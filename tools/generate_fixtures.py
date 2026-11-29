@@ -45,8 +45,11 @@ add('box-sizing','<div style="box-sizing:border-box;width:200px;height:100px;pad
 add('text-basic','<p>Hello Lizard. Ordinary email text.</p><p><strong>Bold</strong> and <em>italic</em> and <span style="color:red">red</span>.</p>',['html-p','html-strong','css-font-weight'])
 add('text-wrap','<div style="width:200px">The quick brown fox jumps over the lazy dog. This is a narrow message.</div>',['css-white-space','css-font-size'])
 add('overflow-anywhere-kerning','<div style="width:101px;font-size:14px;overflow-wrap:anywhere;text-indent:9px">Invoice42AccountResetTokenNeedsReview</div>',['css-overflow-wrap','css-text-indent','css-font-size'],width=320,height=240)
+add('break-all-negative-letter-spacing','<div style="width:137px;word-break:break-all;letter-spacing:-1px">Alpha  beta gamma-delta epsilon zeta.</div>',['css-word-break','css-letter-spacing','css-width'],width=280,height=220)
 add('rtl-negative-indent','<div style="width:101px;direction:rtl;letter-spacing:-1px;text-indent:-4px">Alpha  beta gamma-delta epsilon zeta.</div>',['css-direction','css-letter-spacing','css-text-indent'],width=320,height=240)
 add('overlong-end-safe','<div style="width:137px;font-size:14px;white-space:nowrap;text-align:end">Alpha  beta gamma-delta epsilon zeta.</div>',['css-white-space','css-text-align','css-font-size'])
+add('capitalize-hyphenated-nowrap','<div style="white-space:nowrap;text-transform:capitalize">Alpha  beta gamma-delta epsilon zeta.</div>',['css-white-space','css-text-transform'],width=480,height=360)
+add('rtl-overlong-alignment','<div dir="rtl" style="width:320px;text-align:end">Invoice42AccountResetTokenNeedsReview</div><div dir="rtl" style="width:320px;text-align:center">Invoice42AccountResetTokenNeedsReview</div>',['css-white-space','css-text-align','css-direction'],width=320,height=240)
 add('text-align','<div style="width:300px;text-align:center">Centered text</div><div style="width:300px;text-align:right">Right text</div>',['css-text-align'])
 add('text-align-fractional','<div style="width:314px;text-align:center;line-height:22px"><span style="display:inline-block;width:137.65px;height:18px;background:#369"></span></div><div dir="rtl" style="width:314px;text-align:center;line-height:22px"><span style="display:inline-block;width:137.65px;height:18px;background:#963"></span></div>',['css-text-align','css-display','css-width','css-direction'])
 add('heading-relative-margins','<style>body{font:14px/22px "DejaVu Sans"}</style><div style="height:28px"></div>\n<h2 style="visibility:hidden">Weekly account summary</h2>\n<div style="height:20px;background:#def"></div>',['html-heading','css-margin','css-font-size','css-line-height','css-visibility'])
@@ -54,6 +57,8 @@ add('text-pre','<pre style="margin:0;font:16px/24px \'DejaVu Sans Mono\'">one  t
 add('text-decoration','<p><span style="text-decoration:underline;color:blue">Underlined</span> <del>Deleted</del></p>',['css-text-decoration','html-del'])
 add('table-fixed','<table style="table-layout:fixed;width:300px;border-spacing:0"><tr><td style="width:100px;height:40px;background:#aaccee"></td><td style="background:#88bbdd"></td></tr></table>',['html-table','css-table-layout','css-border-spacing'])
 add('fixed-empty-percent-rounding','<div dir="rtl"><table style="table-layout:fixed;width:61.95px;border-spacing:4px"><tr><td style="width:50%"></td><td style="width:50%"></td></tr></table></div>',['html-table','css-table-layout','css-border-spacing','css-unit-percent','css-direction'],width=600,height=480)
+add('auto-percent-app-unit-remainder','<table style="width:116.9833px;border-spacing:4px"><tr><td style="width:50%"></td><td style="width:50%">x</td></tr></table>',['html-table','css-border-spacing','css-unit-percent'],width=320,height=240)
+add('auto-percent-min-content-floor','<table><tr><td style="width:34%"></td><td>x x <a href="#details">details</a></td></tr><tr><td>x x <a href="#details">details</a></td></tr></table>',['html-table','css-unit-percent','html-anchor-links'],width=600,height=480)
 add('table-span','<table style="width:300px;border-spacing:4px"><tr><td colspan="2" style="height:30px;background:blue"></td></tr><tr><td style="height:40px;background:green"></td><td style="background:red"></td></tr></table>',['html-table','css-border-spacing'])
 add('table-rowspan','<table style="width:300px;border-spacing:2px"><tr><td rowspan="2" style="width:100px;background:blue"></td><td style="height:30px;background:green"></td></tr><tr><td style="height:40px;background:red"></td></tr></table>',['html-table'])
 add('table-text','<table style="width:400px;border-spacing:0"><tr><th>Name</th><th>Price</th></tr><tr><td>Widget</td><td>$12.00</td></tr></table>',['html-table','css-vertical-align'])
@@ -74,6 +79,9 @@ add('decimal-list-fractional-flow','<style>ul{margin:0;list-style-type:decimal}.
 add('disc-list-empty-inline-box','<style>.i{display:inline-block;width:49px;height:9px;vertical-align:-2px}</style><ul><li>First <span class="i"></span> tail</li><li><span>Second wrapped item text</span></li></ul>',['html-lists','css-display','css-vertical-align'])
 add('disc-list-sub-inline-box','<style>.i{display:inline-block;width:11px;vertical-align:sub}</style><ul><li>First <span class="i"></span> tail</li><li><span>Second wrapped item text</span></li></ul>',['html-lists','css-display','css-vertical-align'])
 add('disc-list-super-inline-box','<style>.i{display:inline-block;width:11px;vertical-align:super}</style><ul><li>First <span class="i"></span> tail</li><li><span>Second wrapped item text</span></li></ul>',['html-lists','css-display','css-vertical-align'],width=320,height=240)
+add('painted-empty-super-inline','<style>.i{display:inline-block;width:27px;vertical-align:super;border:1px solid #321}</style><ul><li>First <span class="i"></span> tail</li><li><span>Second wrapped item text</span></li></ul>',['html-lists','css-display','css-vertical-align','css-border'],width=320,height=240)
+add('sized-empty-super-inline','<style>.i{display:inline-block;width:49px;height:19px;vertical-align:super}</style><ul><li>First <span class="i"></span> tail</li><li><span>Second wrapped item text</span></li></ul>',['html-lists','css-display','css-width','css-height','css-vertical-align'],width=600,height=480)
+add('sized-empty-sub-inline','<style>.i{display:inline-block;width:11px;height:31px;vertical-align:sub}</style><ul><li>First <span class="i"></span> tail</li><li><span>Second wrapped item text</span></li></ul>',['html-lists','css-display','css-width','css-height','css-vertical-align'],width=600,height=480)
 add('rtl','<div dir="rtl" style="width:300px">مرحبا hello שלום</div>',['html-dir','css-direction'])
 add('logical','<div style="width:100px;height:40px;padding-inline:10px 20px;margin-inline-start:30px;background:green"></div>',['css-padding-inline-start-end','css-margin-inline-start-end'])
 add('rtl-auto-max-width','<div dir="rtl" style="width:360px"><div style="max-width:90%;height:24px;background:#369"></div></div>',['css-direction','css-max-width','css-width'])
@@ -92,11 +100,13 @@ add('lineheight-inherit','<div style="line-height:1.5"><span style="font-size:32
 add('inline-highlight','<p>Text <span style="background:#ffe080">highlighted words</span> after.</p>',['css-background-color','html-span'])
 add('font-arial','<p style="font-family:Arial,sans-serif">Arial-compatible text.</p>',['css-font'])
 add('nested-email-table','<table width="600" style="margin:0 auto;border-spacing:0"><tr><td style="padding:0"><table width="100%" style="border-spacing:0"><tr><td width="200" style="height:40px;background:#88aaff"></td><td style="background:#aaff88"></td></tr></table></td></tr></table>',['html-table','html-width','css-width'])
+add('constrained-presentational-width','<style>table{border-spacing:0}.container{display:block;max-width:320px;margin:0 auto;padding:16px}</style><table><tr><td></td><td class="container" width="600"><div style="width:320px">Constrained content</div></td><td></td></tr></table>',['html-table','html-width','css-display','css-max-width','css-padding'],width=360,height=260)
 add('cellpadding','<table width="300" cellpadding="10" cellspacing="0"><tr><td style="height:30px;background:#aaccff"></td><td style="background:#88aacc"></td></tr></table>',['html-cellpadding','html-cellspacing','html-table'])
 add('table-collapse','<table style="width:300px;border-collapse:collapse"><tr><td style="height:30px;border:2px solid black;background:#aaccff"></td><td style="border:2px solid black;background:#88aacc"></td></tr></table>',['css-border-collapse','html-table'])
 add('rtl-nested-table','<table dir="rtl" style="width:300px;border-collapse:collapse"><tr><td><table><tr><td style="width:60px;height:20px;background:red"></td><td style="width:40px;background:blue"></td></tr></table></td></tr></table>',['html-table','html-dir','css-direction','css-border-collapse','css-border-spacing'])
 add('image-native',f'<img style="display:block" src="{uri}" width="8" height="4">',['html-img','image-png'])
 add('image-data',f'<img src="{uri}" width="80" height="40">',['html-img','image-base64','image-png'])
+add('image-opacity-53',f'<img alt="pixel" src="{uri}" style="width:53px;height:53px;opacity:.6">',['html-img','image-base64','image-png','css-width','css-height','css-opacity'])
 add('image-auto-81',f'<img src="{uri}" style="width:81px">',['html-img','image-base64','image-png','css-width'])
 add('image-contain-37',f'<img src="{uri}" style="width:37px;object-fit:contain">',['html-img','image-base64','image-png','css-object-fit'])
 add('image-large-origin-phase',f'<span style="display:inline-block;width:739px"></span><img src="{uri}" width="48" height="24">',['html-img','image-base64','image-png','css-display','css-width'])
@@ -116,9 +126,12 @@ add('nested-opacity','<div style="opacity:.5"><div style="width:80px;height:40px
 add('css-wide-inherit','<div style="width:180px;color:red;padding:8px"><p style="width:inherit;color:unset;padding:initial">Inherited text</p></div>',['css-unit-initial','html-style'])
 add('fixed-table-overflow','<table style="table-layout:fixed;width:300px;border-spacing:0"><tr><td style="width:80px;overflow:hidden;white-space:nowrap">ExtremelyLongUnbreakableContent</td><td>Other</td></tr><tr><td>Next</td><td style="width:500px">Wide later row</td></tr></table>',['css-table-layout','html-table','css-overflow'])
 add('nested-fixed-table-intrinsic','<table style="width:100%;border-collapse:collapse"><tr><td><table style="table-layout:fixed;width:100%;border-collapse:collapse"><tr><td style="width:34%;padding:5px;border:1px solid #789"></td><td style="padding:5px;border:1px solid #789">Alpha beta gamma-delta needs attention.</td></tr></table></td></tr></table>',['css-table-layout','html-table','css-width'])
+add('percent-fixed-table-auto-wrapper','<table><tr><td><div><table><tr><td></td><td><table style="width:100%;table-layout:fixed;border-collapse:collapse"><tr><td></td><td>x <a href="#details">details</a></td></tr><tr><td>x x <a href="#details">details</a></td></tr></table></td></tr></table></div></td></tr></table>',['css-table-layout','html-table','css-width','html-anchor-links'],width=360,height=260)
 add('rtl-overflow-anywhere-table','<div dir="rtl" style="width:83.2667px"><table style="width:100%;table-layout:auto;border-collapse:collapse;background:#f6f7f8"><tr><td rowspan="2" style="width:34%;padding:5px;border:1px solid #789"><p style="margin:3px 0;overflow-wrap:anywhere">The project update includes three changes. <span dir="rtl">مرحبا אבגדה</span></p></td><td style="padding:5px;border:1px solid #789"><span dir="rtl">مرحبا بالعالم sample</span></td></tr><tr><td style="padding:5px;border:1px solid #789">x <span dir="rtl">x</span></td></tr></table></div>',['html-table','css-overflow-wrap','css-direction','css-width'],width=320,height=1200)
 add('linked-image-opacity',f'<a href="https://example.invalid/"><img src="{uri}" style="opacity:0;display:block;width:80px;height:40px"></a><p>Visible</p>',['css-opacity','html-img','html-anchor-links'])
+add('inline-image-link-box',f'x <a href="https://example.invalid/"><img alt="Details" src="{uri}"></a>',['html-img','html-anchor-links','css-vertical-align'],width=320,height=240)
 add('wrapped-link','<div style="width:180px"><a href="https://example.invalid/">A wrapped link across several lines of ordinary email text.</a></div>',['html-anchor-links','css-white-space'])
+add('offscreen-inline-link-rect','<div style="margin-left:563.0667px;white-space:nowrap"><a href="https://example.invalid/">details</a></div>',['html-anchor-links','css-white-space','css-margin'],width=600,height=480)
 add('empty-cells','<table style="width:200px;empty-cells:hide;border-spacing:4px"><tr><td style="border:2px solid red;background:blue;height:30px"></td><td style="border:2px solid green">x</td></tr></table>',['css-empty-cells','html-table'])
 add('author-outline','<div style="margin:20px;width:100px;height:40px;outline:3px solid blue;outline-offset:4px;background:#eee"></div>',['css-outline'])
 add('ellipsis','<div style="width:120px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">The quick brown fox jumps over the lazy dog.</div>',['css-text-overflow','css-overflow'])
@@ -127,6 +140,8 @@ add('border-outset-black','<div style="width:100px;height:40px;border-top:3px ou
 add('bidi-isolate-wrap','<div dir="rtl" style="width:180px">Invoice 42 is available now <span dir="rtl">x</span> <span>details</span></div>',['html-dir','css-direction','html-span','css-white-space'])
 add('bidi-neutral-wrap','<div dir="rtl" style="width:106.733px">Invoice 42 is available in your account. <span dir="rtl">مرحبا אבגדה</span></div>',['html-dir','css-direction','html-span','css-white-space'])
 add('float-margin-cell','<table><tr><td><div style="float:right;width:48px;height:24px;margin:0 8px 4px 0;background:#369"></div></td></tr></table>',['html-table','css-float','css-margin'])
+add('auto-width-float-shrink-to-fit','<div style="width:96px;padding:11px;box-sizing:border-box"><span style="float:left;min-width:25px;margin:3px 5px;padding:2px 4px;border:1px solid #a34;box-sizing:border-box">Alpha beta</span><div style="height:25px"></div></div>',['css-float','css-width','css-min-width','css-margin','css-padding','css-border'],width=600,height=480)
+add('oversized-right-float-margin','<div style="width:69px;padding:4px"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAYAAACzzX7wAAAAI0lEQVR4nGP8z8DwnwEJMDYwoAAmBgKAkYHh/380IUaSTAAAurEEhuaPW40AAAAASUVORK5CYII=" style="float:right;width:48px;margin:0 8px 4px 0;border:2px solid #345;padding:2px">x</div>',['html-img','css-float','css-margin','css-padding','css-border'],width=320,height=240)
 retain('fuzz-float-margins',['css-float','css-margin'])
 retain('fuzz-inline-vertical-align',['css-display','css-vertical-align','css-list-style-type'])
 retain('fuzz-parser-caption',['html-table'])
@@ -148,19 +163,26 @@ retain('fuzz-inline-percent-containing',['css-display','css-width','css-max-widt
 # Keep document geometry/alpha and every pixel outside these regions exact.
 image_regions = {
     'image-data': [0, 0, 80, 40],
+    'image-opacity-53': [0, 0, 53, 53],
     'image-positioned': [20, 20, 80, 40],
     'image-block': [0, 0, 80, 40],
     'object-contain': [0, 20, 80, 40],
     'object-cover': [0, 0, 80, 80],
     'background-cover': [0, 0, 80, 80],
 }
+image_reasons = {
+    'image-opacity-53': 'The same 8x4 PNG is enlarged to 53x53 and composited at 60% opacity. Allow one-channel-unit flat-field differences and limited filtering differences at reference-derived image edges; this rectangle contains raster media only. Source/DOM/layout, text/link trace, alpha and all surrounding pixels remain exact.',
+}
 for case in cases:
     if case['name'] in image_regions:
         case['image_raster_tolerance'] = {
             'regions': [image_regions[case['name']]],
-            'max_channel_delta': 32,
+            'edge_radius': 1,
+            'edge_threshold': 8,
+            'max_edge_channel_delta': 32,
+            'max_flat_channel_delta': 1,
             'max_mean_channel_delta': 3.0,
-            'reason': 'Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences; this region contains raster only. Source/DOM/layout, alpha and all surrounding pixels remain exact.',
+            'reason': image_reasons.get(case['name'], 'Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences at reference-derived image edges; this rectangle contains raster media only. Source/DOM/layout, text/link trace, alpha and all surrounding pixels remain exact.'),
         }
 (OUT/'manifest.json').write_text(json.dumps({'version':1,'defaults':{'max_difference':0,'max_pixels':0},'cases':cases},indent=2)+'\n')
 print(len(cases),'fixtures generated')

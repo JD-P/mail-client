@@ -303,6 +303,17 @@
       "height": 240
     },
     {
+      "name": "break-all-negative-letter-spacing",
+      "file": "tests/fixtures/break-all-negative-letter-spacing.html",
+      "features": [
+        "css-word-break",
+        "css-letter-spacing",
+        "css-width"
+      ],
+      "width": 280,
+      "height": 220
+    },
+    {
       "name": "rtl-negative-indent",
       "file": "tests/fixtures/rtl-negative-indent.html",
       "features": [
@@ -323,6 +334,27 @@
       ],
       "width": 800,
       "height": 600
+    },
+    {
+      "name": "capitalize-hyphenated-nowrap",
+      "file": "tests/fixtures/capitalize-hyphenated-nowrap.html",
+      "features": [
+        "css-white-space",
+        "css-text-transform"
+      ],
+      "width": 480,
+      "height": 360
+    },
+    {
+      "name": "rtl-overlong-alignment",
+      "file": "tests/fixtures/rtl-overlong-alignment.html",
+      "features": [
+        "css-white-space",
+        "css-text-align",
+        "css-direction"
+      ],
+      "width": 320,
+      "height": 240
     },
     {
       "name": "text-align",
@@ -398,6 +430,28 @@
         "css-border-spacing",
         "css-unit-percent",
         "css-direction"
+      ],
+      "width": 600,
+      "height": 480
+    },
+    {
+      "name": "auto-percent-app-unit-remainder",
+      "file": "tests/fixtures/auto-percent-app-unit-remainder.html",
+      "features": [
+        "html-table",
+        "css-border-spacing",
+        "css-unit-percent"
+      ],
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "auto-percent-min-content-floor",
+      "file": "tests/fixtures/auto-percent-min-content-floor.html",
+      "features": [
+        "html-table",
+        "css-unit-percent",
+        "html-anchor-links"
       ],
       "width": 600,
       "height": 480
@@ -610,6 +664,44 @@
       "height": 240
     },
     {
+      "name": "painted-empty-super-inline",
+      "file": "tests/fixtures/painted-empty-super-inline.html",
+      "features": [
+        "html-lists",
+        "css-display",
+        "css-vertical-align",
+        "css-border"
+      ],
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "sized-empty-super-inline",
+      "file": "tests/fixtures/sized-empty-super-inline.html",
+      "features": [
+        "html-lists",
+        "css-display",
+        "css-width",
+        "css-height",
+        "css-vertical-align"
+      ],
+      "width": 600,
+      "height": 480
+    },
+    {
+      "name": "sized-empty-sub-inline",
+      "file": "tests/fixtures/sized-empty-sub-inline.html",
+      "features": [
+        "html-lists",
+        "css-display",
+        "css-width",
+        "css-height",
+        "css-vertical-align"
+      ],
+      "width": 600,
+      "height": 480
+    },
+    {
       "name": "rtl",
       "file": "tests/fixtures/rtl.html",
       "features": [
@@ -749,6 +841,19 @@
       "height": 600
     },
     {
+      "name": "constrained-presentational-width",
+      "file": "tests/fixtures/constrained-presentational-width.html",
+      "features": [
+        "html-table",
+        "html-width",
+        "css-display",
+        "css-max-width",
+        "css-padding"
+      ],
+      "width": 360,
+      "height": 260
+    },
+    {
       "name": "cellpadding",
       "file": "tests/fixtures/cellpadding.html",
       "features": [
@@ -811,9 +916,42 @@
             40
           ]
         ],
-        "max_channel_delta": 32,
+        "edge_radius": 1,
+        "edge_threshold": 8,
+        "max_edge_channel_delta": 32,
+        "max_flat_channel_delta": 1,
         "max_mean_channel_delta": 3.0,
-        "reason": "Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences; this region contains raster only. Source/DOM/layout, alpha and all surrounding pixels remain exact."
+        "reason": "Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences at reference-derived image edges; this rectangle contains raster media only. Source/DOM/layout, text/link trace, alpha and all surrounding pixels remain exact."
+      }
+    },
+    {
+      "name": "image-opacity-53",
+      "file": "tests/fixtures/image-opacity-53.html",
+      "features": [
+        "html-img",
+        "image-base64",
+        "image-png",
+        "css-width",
+        "css-height",
+        "css-opacity"
+      ],
+      "width": 800,
+      "height": 600,
+      "image_raster_tolerance": {
+        "regions": [
+          [
+            0,
+            0,
+            53,
+            53
+          ]
+        ],
+        "edge_radius": 1,
+        "edge_threshold": 8,
+        "max_edge_channel_delta": 32,
+        "max_flat_channel_delta": 1,
+        "max_mean_channel_delta": 3.0,
+        "reason": "The same 8x4 PNG is enlarged to 53x53 and composited at 60% opacity. Allow one-channel-unit flat-field differences and limited filtering differences at reference-derived image edges; this rectangle contains raster media only. Source/DOM/layout, text/link trace, alpha and all surrounding pixels remain exact."
       }
     },
     {
@@ -871,9 +1009,12 @@
             40
           ]
         ],
-        "max_channel_delta": 32,
+        "edge_radius": 1,
+        "edge_threshold": 8,
+        "max_edge_channel_delta": 32,
+        "max_flat_channel_delta": 1,
         "max_mean_channel_delta": 3.0,
-        "reason": "Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences; this region contains raster only. Source/DOM/layout, alpha and all surrounding pixels remain exact."
+        "reason": "Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences at reference-derived image edges; this rectangle contains raster media only. Source/DOM/layout, text/link trace, alpha and all surrounding pixels remain exact."
       }
     },
     {
@@ -894,9 +1035,12 @@
             40
           ]
         ],
-        "max_channel_delta": 32,
+        "edge_radius": 1,
+        "edge_threshold": 8,
+        "max_edge_channel_delta": 32,
+        "max_flat_channel_delta": 1,
         "max_mean_channel_delta": 3.0,
-        "reason": "Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences; this region contains raster only. Source/DOM/layout, alpha and all surrounding pixels remain exact."
+        "reason": "Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences at reference-derived image edges; this rectangle contains raster media only. Source/DOM/layout, text/link trace, alpha and all surrounding pixels remain exact."
       }
     },
     {
@@ -917,9 +1061,12 @@
             40
           ]
         ],
-        "max_channel_delta": 32,
+        "edge_radius": 1,
+        "edge_threshold": 8,
+        "max_edge_channel_delta": 32,
+        "max_flat_channel_delta": 1,
         "max_mean_channel_delta": 3.0,
-        "reason": "Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences; this region contains raster only. Source/DOM/layout, alpha and all surrounding pixels remain exact."
+        "reason": "Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences at reference-derived image edges; this rectangle contains raster media only. Source/DOM/layout, text/link trace, alpha and all surrounding pixels remain exact."
       }
     },
     {
@@ -940,9 +1087,12 @@
             80
           ]
         ],
-        "max_channel_delta": 32,
+        "edge_radius": 1,
+        "edge_threshold": 8,
+        "max_edge_channel_delta": 32,
+        "max_flat_channel_delta": 1,
         "max_mean_channel_delta": 3.0,
-        "reason": "Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences; this region contains raster only. Source/DOM/layout, alpha and all surrounding pixels remain exact."
+        "reason": "Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences at reference-derived image edges; this rectangle contains raster media only. Source/DOM/layout, text/link trace, alpha and all surrounding pixels remain exact."
       }
     },
     {
@@ -983,9 +1133,12 @@
             80
           ]
         ],
-        "max_channel_delta": 32,
+        "edge_radius": 1,
+        "edge_threshold": 8,
+        "max_edge_channel_delta": 32,
+        "max_flat_channel_delta": 1,
         "max_mean_channel_delta": 3.0,
-        "reason": "Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences; this region contains raster only. Source/DOM/layout, alpha and all surrounding pixels remain exact."
+        "reason": "Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences at reference-derived image edges; this rectangle contains raster media only. Source/DOM/layout, text/link trace, alpha and all surrounding pixels remain exact."
       }
     },
     {
@@ -1077,6 +1230,18 @@
       "height": 600
     },
     {
+      "name": "percent-fixed-table-auto-wrapper",
+      "file": "tests/fixtures/percent-fixed-table-auto-wrapper.html",
+      "features": [
+        "css-table-layout",
+        "html-table",
+        "css-width",
+        "html-anchor-links"
+      ],
+      "width": 360,
+      "height": 260
+    },
+    {
       "name": "rtl-overflow-anywhere-table",
       "file": "tests/fixtures/rtl-overflow-anywhere-table.html",
       "features": [
@@ -1100,6 +1265,17 @@
       "height": 600
     },
     {
+      "name": "inline-image-link-box",
+      "file": "tests/fixtures/inline-image-link-box.html",
+      "features": [
+        "html-img",
+        "html-anchor-links",
+        "css-vertical-align"
+      ],
+      "width": 320,
+      "height": 240
+    },
+    {
       "name": "wrapped-link",
       "file": "tests/fixtures/wrapped-link.html",
       "features": [
@@ -1108,6 +1284,17 @@
       ],
       "width": 800,
       "height": 600
+    },
+    {
+      "name": "offscreen-inline-link-rect",
+      "file": "tests/fixtures/offscreen-inline-link-rect.html",
+      "features": [
+        "html-anchor-links",
+        "css-white-space",
+        "css-margin"
+      ],
+      "width": 600,
+      "height": 480
     },
     {
       "name": "empty-cells",
@@ -1190,6 +1377,33 @@
       ],
       "width": 800,
       "height": 600
+    },
+    {
+      "name": "auto-width-float-shrink-to-fit",
+      "file": "tests/fixtures/auto-width-float-shrink-to-fit.html",
+      "features": [
+        "css-float",
+        "css-width",
+        "css-min-width",
+        "css-margin",
+        "css-padding",
+        "css-border"
+      ],
+      "width": 600,
+      "height": 480
+    },
+    {
+      "name": "oversized-right-float-margin",
+      "file": "tests/fixtures/oversized-right-float-margin.html",
+      "features": [
+        "html-img",
+        "css-float",
+        "css-margin",
+        "css-padding",
+        "css-border"
+      ],
+      "width": 320,
+      "height": 240
     },
     {
       "name": "fuzz-float-margins",

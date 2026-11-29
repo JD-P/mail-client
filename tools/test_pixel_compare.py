@@ -12,17 +12,41 @@ class ImageAllowanceTests(unittest.TestCase):
         draw.rectangle((4, 4, 7, 7), fill='red')
         draw.rectangle((8, 4, 11, 7), fill='green')
         draw.rectangle((4, 8, 11, 11), fill='blue')
-        self.policy = {'regions': [[4, 4, 8, 8]], 'max_channel_delta': 32, 'max_mean_channel_delta': 3.0, 'reason': 'Isolated synthetic raster; surrounding document remains strict.'}
+        self.policy = {
+            'regions': [[4, 4, 8, 8]],
+            'edge_radius': 1,
+            'edge_threshold': 8,
+            'max_edge_channel_delta': 32,
+            'max_flat_channel_delta': 1,
+            'max_mean_channel_delta': 3.0,
+            'reason': 'Isolated synthetic raster; surrounding document remains strict.',
+        }
 
     def test_exact_is_still_reported_as_exact(self):
         metrics, _ = compare(self.reference, self.reference, self.policy)
-        self.assertEqual(acceptance(metrics, True, True), {'strict_pass': True, 'policy_pass': True, 'accepted_with_image_tolerance': False})
+        self.assertEqual(
+            acceptance(metrics, True, True),
+            {
+                'classification': 'EXACT',
+                'strict_pass': True,
+                'policy_pass': True,
+                'accepted_with_image_tolerance': False,
+            },
+        )
 
     def test_small_raster_change_is_explicitly_tolerated(self):
         candidate = self.reference.copy()
         candidate.putpixel((4, 4), (235, 0, 0, 255))
         metrics, _ = compare(candidate, self.reference, self.policy)
-        self.assertEqual(acceptance(metrics, True, True), {'strict_pass': False, 'policy_pass': True, 'accepted_with_image_tolerance': True})
+        self.assertEqual(
+            acceptance(metrics, True, True),
+            {
+                'classification': 'EQUIVALENT',
+                'strict_pass': False,
+                'policy_pass': True,
+                'accepted_with_image_tolerance': True,
+            },
+        )
         self.assertEqual(metrics['different_pixels'], 1)
         self.assertEqual(metrics['image_tolerance']['outside_different_pixels'], 0)
         strict, _ = compare(candidate, self.reference)
@@ -66,14 +90,31 @@ class ImageAllowanceTests(unittest.TestCase):
                 candidate.putpixel((x, y), (r - 10 if r >= 10 else r + 10, g, b, a))
         metrics, _ = compare(candidate, self.reference, self.policy)
         region = metrics['image_tolerance']['regions'][0]
-        self.assertLessEqual(region['max_rgb_delta'], 32)
+        self.assertLessEqual(region['max_edge_rgb_delta'], 32)
         self.assertGreater(region['mean_rgb_delta'][0], 3)
+        self.assertFalse(metrics['image_tolerance_pass'])
+
+    def test_flat_media_pixels_have_a_tighter_limit_than_edges(self):
+        reference = Image.new('RGBA', (16, 16), 'red')
+        candidate = reference.copy()
+        candidate.putpixel((8, 8), (253, 0, 0, 255))
+        policy = copy.deepcopy(self.policy)
+        policy['regions'] = [[0, 0, 16, 16]]
+        metrics, _ = compare(candidate, reference, policy)
+        region = metrics['image_tolerance']['regions'][0]
+        self.assertEqual(region['max_flat_rgb_delta'], 2)
         self.assertFalse(metrics['image_tolerance_pass'])
 
     def test_dom_geometry_and_viewport_cannot_be_waived(self):
         metrics, _ = compare(self.reference, self.reference, self.policy)
         for dom, geometry in [(False, True), (True, False), (False, False)]:
             self.assertFalse(acceptance(metrics, dom, geometry)['policy_pass'])
+        self.assertFalse(
+            acceptance(metrics, True, True, trace_match=False)['policy_pass']
+        )
+        unsafe = acceptance(metrics, True, True, security_match=False)
+        self.assertEqual(unsafe['classification'], 'UNSAFE')
+        self.assertFalse(unsafe['policy_pass'])
         different_size = Image.new('RGBA', (17, 16), 'white')
         metrics, _ = compare(different_size, self.reference, self.policy)
         self.assertFalse(acceptance(metrics, True, True)['policy_pass'])
@@ -85,7 +126,7 @@ class ImageAllowanceTests(unittest.TestCase):
             bad['regions'] = regions
             policies.append(bad)
         bad = copy.deepcopy(self.policy)
-        bad['max_channel_delta'] = float('nan')
+        bad['max_edge_channel_delta'] = float('nan')
         policies.append(bad)
         for bad in policies:
             with self.assertRaises(ValueError):

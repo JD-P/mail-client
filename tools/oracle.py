@@ -79,7 +79,12 @@ class Gecko:
         const nodes=[];
         function walk(n,parent){if(![1,3,8,9].includes(n.nodeType))return;const id=nodes.length;
           const entry={id,parent,kind:n.nodeType,tag:n.nodeType===1?n.localName:'',text:n.nodeType===3||n.nodeType===8?n.data:'',attrs:n.nodeType===1?Array.from(n.attributes,a=>[a.localName,a.value]):[],children:[]};nodes.push(entry);
-          if(n.nodeType===1){const r=n.getBoundingClientRect(),s=getComputedStyle(n);entry.rect={x:r.x,y:r.y,w:r.width,h:r.height};entry.style=Object.fromEntries(props.map(p=>[p,s.getPropertyValue(p)]));}
+          if(n.nodeType===1){const r=n.getBoundingClientRect(),s=getComputedStyle(n);entry.rect={x:r.x,y:r.y,w:r.width,h:r.height};entry.style=Object.fromEntries(props.map(p=>[p,s.getPropertyValue(p)]));
+            if(n.localName==='a'&&n.hasAttribute('href')){entry.link_target=n.getAttribute('href');entry.client_rects=Array.from(n.getClientRects(),r=>({x:r.x,y:r.y,w:r.width,h:r.height}));}}
+          if(n.nodeType===3){const parent=n.parentElement,computed=parent?getComputedStyle(parent):null;
+            entry.text_rendered=!computed||(computed.display!=='none'&&computed.visibility==='visible');
+            entry.text_traceable=entry.text_rendered&&(!computed||computed.textOverflow!=='ellipsis');
+            const range=document.createRange();range.selectNodeContents(n);entry.text_rects=Array.from(range.getClientRects(),r=>({x:r.x,y:r.y,w:r.width,h:r.height}));range.detach();}
           for(const child of n.childNodes){const next=nodes.length;walk(child,id);if(nodes.length>next)entry.children.push(next);}
         }walk(document,null);return {nodes,width:innerWidth,height:innerHeight,scrollHeight:document.documentElement.scrollHeight};''')
         trace['source_sha256']=hashlib.sha256(source).hexdigest()

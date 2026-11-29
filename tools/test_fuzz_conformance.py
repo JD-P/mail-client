@@ -140,6 +140,29 @@ class ClassificationTests(unittest.TestCase):
             "geometry",
         )
         self.assertEqual(
+            fuzz.failure_kind(
+                {
+                    "exit_code": 0,
+                    "security_match": False,
+                    "dom_match": True,
+                    "geometry_match": True,
+                }
+            ),
+            "unsafe",
+        )
+        self.assertEqual(
+            fuzz.failure_kind(
+                {
+                    "exit_code": 0,
+                    "security_match": True,
+                    "dom_match": True,
+                    "geometry_match": True,
+                    "trace_match": False,
+                }
+            ),
+            "trace",
+        )
+        self.assertEqual(
             fuzz.failure_kind({"exit_code": 0, "dom_match": True, "geometry_match": True, "different_pixels": 1}),
             "pixels",
         )

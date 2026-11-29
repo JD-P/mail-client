@@ -3,6 +3,23 @@
 use crate::{core::*, style::*};
 use base64::Engine as _;
 use serde::Serialize;
+use unicode_segmentation::UnicodeSegmentation;
+
+fn capitalize_words(text: &str) -> String {
+    text.split_word_bounds()
+        .map(|word| {
+            let Some((offset, first)) = word.char_indices().find(|(_, c)| c.is_alphabetic()) else {
+                return word.to_string();
+            };
+            let after = offset + first.len_utf8();
+            let mut transformed = String::with_capacity(word.len());
+            transformed.push_str(&word[..offset]);
+            transformed.extend(first.to_uppercase());
+            transformed.push_str(&word[after..]);
+            transformed
+        })
+        .collect()
+}
 #[derive(Clone)]
 pub struct FontData {
     pub bytes: Vec<u8>,
@@ -95,6 +112,14 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capitalize_uses_typographic_word_boundaries() {
+        assert_eq!(
+            capitalize_words("alpha gamma-delta (epsilon) 42zeta can't"),
+            "Alpha Gamma-Delta (Epsilon) 42Zeta Can't"
+        );
+    }
 
     #[test]
     fn contextual_range_width_handles_descending_rtl_clusters() {
@@ -290,20 +315,7 @@ impl Fonts {
         let text = match s.transform.as_str() {
             "uppercase" => text.to_uppercase(),
             "lowercase" => text.to_lowercase(),
-            "capitalize" => {
-                let mut first = true;
-                text.chars()
-                    .flat_map(|c| {
-                        let upper = first;
-                        first = c.is_whitespace();
-                        if upper {
-                            c.to_uppercase().collect::<Vec<_>>()
-                        } else {
-                            vec![c]
-                        }
-                    })
-                    .collect()
-            }
+            "capitalize" => capitalize_words(text),
             _ => text.to_string(),
         };
         let directional_runs = if let Some(rtl) = resolved_rtl {

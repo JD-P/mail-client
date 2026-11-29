@@ -102,20 +102,26 @@ It loads original fixture files directly. Lizard never preprocesses input for
 Gecko. Raw source hashes, independent DOM/layout traces, screenshots, diffs and
 an HTML report are saved under `results/conformance`.
 
-The default gate requires matching independently parsed DOMs, exact app-unit
-geometry for element boxes Lizard emits, exact alpha, and exact document pixels.
-DOM checks include node kinds, attributes and tree relationships. Missing
-element boxes remain outside geometry probe coverage.
+The runner classifies each case as `EXACT`, `EQUIVALENT`, `MATERIAL` or
+`UNSAFE`. The hard gate requires matching independently parsed DOMs, exact
+app-unit geometry for element boxes Lizard emits, exact canonical painted-text
+line coverage and actionable-link traces, a valid bounded worker-output
+contract, exact alpha, and exact pixels outside any annotated raster-media
+region. DOM checks include node kinds,
+attributes and tree relationships. Missing element boxes remain outside
+geometry probe coverage. See [the conformance contract](spec/render-conformance.md).
 
-Six isolated raster-enlargement fixtures explicitly allow RGB differences only
-inside fixed fixture-authored image rectangles: at most 32/255 per channel at
-any pixel, and at most 3/255 mean error in each channel over each rectangle.
-These are initial test-policy allowances for media filtering, not a claim of
-bit-equivalent media rendering. No rectangle is inferred from Lizard's output.
-All surrounding pixels remain exact, as do DOM, alpha and geometry. The report
-separates exact passes from cases accepted with an image allowance and retains
-the original diffs. `--strict-images` disables those allowances. The 1:1 PNG
-control has no allowance, and the Rust source-pixel test checks decoded RGBA.
+Seven isolated raster-media fixtures explicitly allow RGB differences only
+inside fixed fixture-authored image rectangles. The current policy permits at
+most 1/255 per channel in flat fields, 32/255 within one pixel of a
+reference-derived image edge, and 3/255 mean error in each channel over a
+rectangle. These are test-policy allowances for media filtering/compositing,
+not a claim of bit-equivalent media rendering. No rectangle or edge is inferred
+from Lizard's output or an observed diff. All surrounding pixels remain exact,
+as do DOM, text/link trace, alpha and geometry. The report separates exact
+passes from equivalent media cases and retains the original diffs.
+`--strict-images` disables those allowances. The 1:1 PNG control has no
+allowance, and the Rust source-pixel test checks decoded RGBA.
 
 The runner exits nonzero if cases still fail the selected policy.
 `--reuse-oracle` checks raw bytes, viewport, oracle code and font/FreeType
@@ -146,12 +152,14 @@ family block rotates to the next viewport. `--width`/`--height` retain the old
 single-viewport replay mode.
 
 Passing random cases are discarded by default. Failures, independent traces,
-images, exact environment hashes and `findings.json` are retained. The
+images, canonical text/link traces, output-contract results, exact environment
+hashes and `findings.json` are retained. The
 structure-aware reducer can remove complete generated subtrees, text spans, CSS
 rules, attributes and declarations; pixel-only failures are minimized alongside
-DOM, geometry, crash and timeout failures. It preserves the exact failure bucket
-by default; `--minimize-scope kind` deliberately peels stacked compositional
-faults even when the first differing node changes. `--fail-on crash` supports
+DOM, geometry, trace, unsafe-output, crash and timeout failures. It preserves
+the exact failure bucket by default; `--minimize-scope kind` deliberately peels
+stacked compositional faults even when the first differing node changes.
+`--fail-on crash` supports
 discovery campaigns where known visual differences should be reported without
 making the job permanently red. Minimized failures that remain relevant across
 campaigns live in `tests/fuzz-corpus` until promoted to the fixture manifest.

@@ -23,6 +23,11 @@ from conformance import canon
 import fuzz_cases
 from oracle import Gecko, ORACLE_CODE_SHA256, ORACLE_ENVIRONMENT
 from pixel_compare import acceptance, compare
+from render_equivalence import (
+    compare_render_trace,
+    element_geometry,
+    validate_security_contract,
+)
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -278,22 +283,6 @@ def generate_case(seed, index, families=FAMILIES, viewports=DEFAULT_VIEWPORTS):
     )
 
 
-def geometry(ours, reference, dom_match):
-    differences, compared = [], 0
-    if dom_match:
-        for i, (node, box) in enumerate(zip(ours["document"]["nodes"], ours["scene"]["boxes"])):
-            if not node["tag"] or box is None:
-                continue
-            expected = reference["nodes"][i].get("rect")
-            if expected is None:
-                continue
-            compared += 1
-            delta = {key: box["border"][key] - round(expected[key] * 60) for key in ("x", "y", "w", "h")}
-            if any(delta.values()):
-                differences.append({"node": i, "tag": node["tag"], "delta_app_units": delta})
-    return compared, differences
-
-
 def failure_kind(row):
     if row.get("oracle_error"):
         return "oracle-error"
@@ -301,10 +290,14 @@ def failure_kind(row):
         return "timeout"
     if row.get("exit_code") != 0:
         return "crash"
+    if row.get("security_match") is False:
+        return "unsafe"
     if not row.get("dom_match"):
         return "dom"
     if not row.get("geometry_match"):
         return "geometry"
+    if row.get("trace_match") is False:
+        return "trace"
     if row.get("different_pixels"):
         return "pixels"
     return "pass"
@@ -326,6 +319,12 @@ def failure_signature(row):
         return f"geometry:{family}:{viewport}:{first['tag']}:{components}"
     if kind == "dom":
         return f"dom:{family}:{viewport}"
+    if kind == "trace":
+        fields = ",".join(difference["field"] for difference in row["trace_differences"])
+        return f"trace:{family}:{viewport}:{fields}"
+    if kind == "unsafe":
+        reasons = ",".join(row.get("security_differences", []))
+        return f"unsafe:{family}:{viewport}:{reasons[:160]}"
     if kind == "crash":
         stderr = row.get("stderr", "").splitlines()
         tail = stderr[-1][:120] if stderr else "no-stderr"
@@ -380,7 +379,13 @@ class Campaign:
         try:
             self.oracle.capture(source_path, case.width, case.height, gecko)
         except Exception as error:  # Preserve a malformed-source oracle failure.
-            row.update(exit_code=None, oracle_error=repr(error), strict_pass=False, policy_pass=False)
+            row.update(
+                exit_code=None,
+                oracle_error=repr(error),
+                classification="ORACLE_ERROR",
+                strict_pass=False,
+                policy_pass=False,
+            )
             row["failure_kind"] = failure_kind(row)
             row["signature"] = failure_signature(row)
             return row
@@ -407,27 +412,84 @@ class Campaign:
             if isinstance(stderr, bytes):
                 stderr = stderr.decode("utf-8", "replace")
             row.update(exit_code=None, stderr=stderr[-4000:], timed_out=True)
-            row.update(strict_pass=False, policy_pass=False, accepted_with_image_tolerance=False)
+            row.update(
+                classification="UNSAFE",
+                strict_pass=False,
+                policy_pass=False,
+                accepted_with_image_tolerance=False,
+            )
             row["failure_kind"] = failure_kind(row)
             row["signature"] = failure_signature(row)
             return row
         row.update(exit_code=run.returncode, stderr=run.stderr[-4000:])
         if run.returncode == 0:
-            metrics, diff = compare(lizard_png, gecko.with_suffix(".png"))
-            row.update(metrics)
-            if diff is not None and not metrics["passed"]:
-                diff.save(self.out / f"{stem}-diff.png")
-            ours = json.loads(lizard_json.read_text())
-            row["dom_match"] = [canon(n) for n in ours["document"]["nodes"]] == [canon(n) for n in reference["nodes"]]
-            compared, differences = geometry(ours, reference, row["dom_match"])
-            row.update(
-                box_probes_compared=compared,
-                box_differences=differences,
-                geometry_match=row["dom_match"] and not differences,
-            )
-            row.update(acceptance(metrics, row["dom_match"], row["geometry_match"]))
+            try:
+                ours = json.loads(lizard_json.read_text())
+                security_match, security_differences = validate_security_contract(
+                    ours,
+                    len(case.source),
+                    case.width,
+                    case.height,
+                    reference["scrollHeight"],
+                )
+                metrics, diff = compare(lizard_png, gecko.with_suffix(".png"))
+                row.update(metrics)
+                if diff is not None and not metrics["passed"]:
+                    diff.save(self.out / f"{stem}-diff.png")
+                if security_match:
+                    row["dom_match"] = [canon(n) for n in ours["document"]["nodes"]] == [canon(n) for n in reference["nodes"]]
+                    compared, differences = element_geometry(ours, reference, row["dom_match"])
+                    row.update(
+                        box_probes_compared=compared,
+                        box_differences=differences,
+                        geometry_match=row["dom_match"] and not differences,
+                    )
+                    trace_match, trace_differences = compare_render_trace(
+                        ours, reference, case.width, case.height
+                    )
+                else:
+                    row.update(
+                        dom_match=False,
+                        geometry_match=False,
+                        box_probes_compared=0,
+                        box_differences=[],
+                    )
+                    trace_match, trace_differences = False, []
+                row.update(
+                    trace_match=trace_match,
+                    trace_differences=trace_differences,
+                    security_match=security_match,
+                    security_differences=security_differences,
+                )
+                row.update(
+                    acceptance(
+                        metrics,
+                        row["dom_match"],
+                        row["geometry_match"],
+                        trace_match,
+                        security_match,
+                    )
+                )
+            except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
+                row.update(
+                    passed=False,
+                    dom_match=False,
+                    geometry_match=False,
+                    trace_match=False,
+                    security_match=False,
+                    security_differences=[f"malformed renderer output ({type(error).__name__})"],
+                    classification="UNSAFE",
+                    strict_pass=False,
+                    policy_pass=False,
+                    accepted_with_image_tolerance=False,
+                )
         else:
-            row.update(strict_pass=False, policy_pass=False, accepted_with_image_tolerance=False)
+            row.update(
+                classification="UNSAFE",
+                strict_pass=False,
+                policy_pass=False,
+                accepted_with_image_tolerance=False,
+            )
         row["failure_kind"] = failure_kind(row)
         row["signature"] = failure_signature(row)
         if row["failure_kind"] == "pass" and not self.args.keep_passes:
@@ -522,11 +584,25 @@ def make_report(args, rows, minimized, out):
     coverage = fuzz_cases.coverage_report(rows, tuple(args.families), args.viewports)
     result = {
         "cases": len(rows),
-        "exact_passes": sum(row["failure_kind"] == "pass" for row in rows),
+        "exact_passes": sum(row.get("classification") == "EXACT" for row in rows),
+        "equivalent_passes": sum(row.get("classification") == "EQUIVALENT" for row in rows),
+        "classifications": {
+            label: sum(row.get("classification") == label for row in rows)
+            for label in ("EXACT", "EQUIVALENT", "MATERIAL", "UNSAFE")
+        },
         "failures": sum(row["failure_kind"] != "pass" for row in rows),
         "failure_kinds": {
             kind: sum(row["failure_kind"] == kind for row in rows)
-            for kind in ("crash", "timeout", "dom", "geometry", "pixels", "oracle-error")
+            for kind in (
+                "crash",
+                "timeout",
+                "unsafe",
+                "dom",
+                "geometry",
+                "trace",
+                "pixels",
+                "oracle-error",
+            )
         },
         "buckets": [{"signature": key, "count": len(value), "representative": value[0]} for key, value in sorted(buckets.items()) if key != "pass"],
         "minimized": minimized,
@@ -542,6 +618,9 @@ def make_report(args, rows, minimized, out):
             "viewports": [list(viewport) for viewport in args.viewports],
             "lizard_binary_sha256": hashlib.sha256(pathlib.Path(args.binary).read_bytes()).hexdigest(),
             "runner_sha256": hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(),
+            "trace_compare_sha256": hashlib.sha256(
+                (ROOT / "tools/render_equivalence.py").read_bytes()
+            ).hexdigest(),
             "generator_code_sha256": hashlib.sha256(
                 pathlib.Path(fuzz_cases.__file__).read_bytes()
             ).hexdigest(),
@@ -561,7 +640,11 @@ def make_report(args, rows, minimized, out):
             + "<a href=\"" + name + "-lizard.png\">Lizard</a> "
             + "<a href=\"" + name + "-diff.png\">Diff</a></td></tr>"
         )
-    summary = f"{result['exact_passes']} / {result['cases']} exact; {result['failures']} failures."
+    summary = (
+        f"{result['exact_passes']} / {result['cases']} exact; "
+        f"{result['equivalent_passes']} explicitly equivalent; "
+        f"{result['failures']} material, unsafe or environmental failures."
+    )
     coverage_rows = "".join(
         "<tr><td>" + html.escape(section["name"]) + "</td><td>"
         + str(section["covered"]) + " / " + str(section["total"]) + "</td><td>"
@@ -656,7 +739,7 @@ def main():
             rows.append(row)
             if minimizable_failure(row):
                 representatives.setdefault(row["signature"], (case, row))
-            label = "EXACT" if row["failure_kind"] == "pass" else row["failure_kind"].upper()
+            label = row.get("classification", row["failure_kind"].upper())
             print(f"{offset + 1:04d}/{args.cases:04d} {case.name} {label}", flush=True)
         minimized = []
         for ordinal, (signature, (case, row)) in enumerate(list(representatives.items())[: args.minimize], 1):
@@ -690,7 +773,10 @@ def main():
     if args.fail_on == "difference":
         return 0 if result["failures"] == 0 else 1
     if args.fail_on == "crash":
-        severe = sum(result["failure_kinds"][kind] for kind in ("crash", "timeout", "oracle-error"))
+        severe = sum(
+            result["failure_kinds"][kind]
+            for kind in ("crash", "timeout", "unsafe", "oracle-error")
+        )
         return 0 if severe == 0 else 1
     return 0
 

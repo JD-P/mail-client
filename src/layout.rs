@@ -922,8 +922,11 @@ impl<'a> Engine<'a> {
                             value + edges.left + edges.right
                         }
                     })
-                    .unwrap_or(max)
-                    .min(available)
+                    // An auto-width float is shrink-to-fit; a definite width
+                    // is not. Keeping the clamp on only the intrinsic branch
+                    // lets an explicitly oversized right float overflow to
+                    // the left without regressing ordinary auto-width floats.
+                    .unwrap_or(max.min(available))
                     .max(PX);
                 let mut fy = checked_add(cursor, margins.top)?;
                 let (mut fx, mut fw) = self.line_space(cx, fy, cw, cs.font_size, &floats);
@@ -2062,7 +2065,16 @@ impl<'a> Engine<'a> {
                                     run.ltr_range_width(offset, ends[mid - 1])
                                         .unwrap_or(candidate.width)
                                 };
-                                if measured <= room {
+                                // Gecko does not use a negative trailing
+                                // letter-spacing adjustment to make one more
+                                // grapheme fit at an emergency line edge. The
+                                // adjustment remains in the painted fragment,
+                                // but excluding it from the fit test prevents
+                                // `break-all` from producing a line that Gecko
+                                // would wrap one character earlier.
+                                let fit_measure = measured
+                                    .saturating_add(s.letter_spacing.saturating_neg().max(0));
+                                if fit_measure <= room {
                                     lo = mid;
                                 } else {
                                     hi = mid - 1;
@@ -2656,33 +2668,38 @@ impl<'a> Engine<'a> {
             0
         };
         let aligned_used = used - hanging;
-        let offset = match ps.align {
-            Align::Center => {
-                let free = width - aligned_used;
-                // A half app-unit left over from centering is assigned to the
-                // logical end edge: LTR starts at the lower coordinate, while
-                // RTL starts one app-unit farther right.
-                if free > 0 && ps.direction_rtl {
-                    (free + 1) / 2
-                } else if free > 0 {
-                    free / 2
-                } else {
-                    0
-                }
+        // An overflowing line follows the paragraph's base direction rather
+        // than its alignment keyword. Gecko lets every overlong RTL line
+        // overflow to the physical left (and every LTR line to the right),
+        // including `text-align: end`, `left`, and `center`.
+        let offset = if aligned_used > width {
+            if ps.direction_rtl {
+                width - aligned_used
+            } else {
+                0
             }
-            // Gecko does not shift an overlong unbreakable line into negative
-            // coordinates merely to align its trailing edge. Alignment only
-            // consumes positive free space; overflow begins at the line's
-            // ordinary origin.
-            Align::Right if ps.direction_rtl => width - aligned_used,
-            Align::Right => (width - aligned_used).max(0),
-            Align::Start | Align::Justify if ps.direction_rtl => width - aligned_used,
-            // Logical `end` in an RTL formatting context is the physical
-            // left edge. The bidi pass reorders inline fragments; it must not
-            // also turn logical-end alignment back into physical right.
-            Align::End if ps.direction_rtl => 0,
-            Align::End => (width - aligned_used).max(0),
-            _ => 0,
+        } else {
+            match ps.align {
+                Align::Center => {
+                    let free = width - aligned_used;
+                    // A half app-unit left over from centering is assigned to the
+                    // logical end edge: LTR starts at the lower coordinate, while
+                    // RTL starts one app-unit farther right.
+                    if free > 0 && ps.direction_rtl {
+                        (free + 1) / 2
+                    } else if free > 0 {
+                        free / 2
+                    } else {
+                        0
+                    }
+                }
+                Align::Right if ps.direction_rtl => width - aligned_used,
+                Align::Right => width - aligned_used,
+                Align::Start | Align::Justify if ps.direction_rtl => width - aligned_used,
+                Align::End if ps.direction_rtl => 0,
+                Align::End => width - aligned_used,
+                _ => 0,
+            }
         };
         let baseline = y + ascent;
         self.scene.lines.push(LineBox {
@@ -2799,20 +2816,6 @@ impl<'a> Engine<'a> {
                         // down by half a pixel on a half-pixel line baseline.
                         && self.doc.nodes[*id].tag != "img"
                         && self.cell_empty(*id)?;
-                    let box_style = &self.styles[*id];
-                    let box_has_visible_paint = box_style.background_color & 255 != 0
-                        || [
-                            box_style.border.top,
-                            box_style.border.right,
-                            box_style.border.bottom,
-                            box_style.border.left,
-                        ]
-                        .iter()
-                        .any(|border| {
-                            border.width > 0
-                                && border.color & 255 != 0
-                                && !matches!(border.style, BorderStyle::None | BorderStyle::Hidden)
-                        });
                     let dy = match self.styles[*id].vertical_align.as_str() {
                         "top" | "text-top" => y + margins.top,
                         "bottom" => y + h - margins.bottom - r.h,
@@ -2825,7 +2828,12 @@ impl<'a> Engine<'a> {
                         _ => {
                             let shift = self.vertical_shift(&self.styles[*id]);
                             let baseline_edge = baseline - box_baseline;
-                            if empty_graphical_marker_box {
+                            let snap_empty_baseline = empty_graphical_marker_box
+                                && !(matches!(
+                                    self.styles[*id].vertical_align.as_str(),
+                                    "sub" | "super"
+                                ) && self.styles[*id].height != Size::Auto);
+                            if snap_empty_baseline {
                                 // Gecko snaps the baseline edge of an empty
                                 // inline-block in a graphical-marker line to a
                                 // device-pixel boundary before applying its
@@ -2842,17 +2850,7 @@ impl<'a> Engine<'a> {
                             }
                         }
                     };
-                    let dy = if r.h > 0
-                        && empty_graphical_marker_box
-                        && self.styles[*id].vertical_align == "super"
-                        && box_has_visible_paint
-                    {
-                        // Gecko also snaps the painted top of a non-empty
-                        // superscript box in a graphical-marker line.  The
-                        // zero-height form instead preserves its baseline
-                        // edge, which is covered by the snap above.
-                        dy.div_euclid(PX) * PX
-                    } else if r.h == 0
+                    let dy = if r.h == 0
                         && self.styles[parent].display == Display::ListItem
                         && matches!(
                             self.styles[parent].list_type.as_str(),
@@ -3528,7 +3526,13 @@ impl<'a> Engine<'a> {
                 if length.unit != Unit::Percent || !(1..10_000).contains(&length.n) {
                     continue;
                 }
-                let required = (b[cell.col] * 10_000 + length.n - 1) / length.n;
+                // A percentage column must be large enough for its
+                // min-content floor, but it need not keep every cell in that
+                // column at max-content width. Scaling from `b` here made a
+                // later ordinary text cell force the entire auto table wider
+                // just because an earlier cell in the same track declared a
+                // percentage. Gecko instead permits that text to wrap.
+                let required = a[cell.col] * 10_000 / length.n;
                 max = max.max(required + spacing);
             }
         } else if matches!(n.kind, Kind::Text) {
@@ -3627,14 +3631,54 @@ impl<'a> Engine<'a> {
         let e = intrinsic_edges.unwrap_or_else(|| self.insets(s, self.scene.width));
         min += e.left + e.right;
         max += e.left + e.right;
+        if s.display == Display::Table {
+            if let Size::Length(length) = s.width {
+                if length.unit == Unit::Percent || length.extra[1] != 0 {
+                    // Percentage-width email tables carry a preferred-width
+                    // contribution through auto-sized wrapper tables. In
+                    // particular, a nested fixed `width:100%` table makes the
+                    // wrapper consume the available inline size; treating it
+                    // as zero collapses every enclosing auto table.
+                    max = max.max(self.eval(length, self.scene.width, s));
+                }
+            }
+        }
         if let Size::Length(l) = s.width {
             if l.unit != Unit::Percent && l.extra[1] == 0 {
                 let value = self.eval(l, self.scene.width, s);
-                let w = if s.border_box {
+                let mut w = if s.border_box {
                     value
                 } else {
                     value + e.left + e.right
                 };
+                // Intrinsic table sizing must use the constrained preferred
+                // width. A common email pattern combines a presentational
+                // `width="600"` attribute with `max-width:320px`; treating
+                // the raw width as the anonymous cell's max-content demand
+                // widens the entire table even though the block itself is
+                // clamped during final layout.
+                if let Size::Length(maximum) = s.max_width {
+                    if maximum.unit != Unit::Percent && maximum.extra[1] == 0 {
+                        let value = self.eval(maximum, self.scene.width, s);
+                        let outer = if s.border_box {
+                            value
+                        } else {
+                            value + e.left + e.right
+                        };
+                        w = w.min(outer);
+                    }
+                }
+                if let Size::Length(minimum) = s.min_width {
+                    if minimum.unit != Unit::Percent && minimum.extra[1] == 0 {
+                        let value = self.eval(minimum, self.scene.width, s);
+                        let outer = if s.border_box {
+                            value
+                        } else {
+                            value + e.left + e.right
+                        };
+                        w = w.max(outer);
+                    }
+                }
                 let percentage_max_image = n.tag == "img"
                     && matches!(
                         s.max_width,
@@ -4249,7 +4293,11 @@ impl<'a> Engine<'a> {
             if length.unit != Unit::Percent || !(1..10_000).contains(&length.n) {
                 continue;
             }
-            let required = (maxs[cell.col] * 10_000 + length.n - 1) / length.n;
+            // The table's own preferred width still uses max-content; only
+            // its contribution to an ancestor's intrinsic sizing uses the
+            // min-content floor above. CSS percentage evaluation truncates
+            // at app-unit precision, which is observable at a wrap boundary.
+            let required = maxs[cell.col] * 10_000 / length.n;
             max = max.max(required + spacing + e.left + e.right);
         }
         let mut caption_max = 0;
@@ -4274,6 +4322,8 @@ impl<'a> Engine<'a> {
         let mut specified = vec![false; cols];
         let mut percentage_specified = vec![false; cols];
         let mut percentage_targets = vec![0i64; cols];
+        let mut pure_percentage_parts = vec![None; cols];
+        let mut pure_percentage_conflicts = vec![false; cols];
         let mut empty_pure_fixed_percentages = vec![false; cols];
         let empty_fixed_percentage_row = fixed && cols > 0 && {
             let mut covered = vec![false; cols];
@@ -4369,6 +4419,17 @@ impl<'a> Engine<'a> {
                             } else {
                                 percentage_targets[c].max(mins[c])
                             };
+                            if cell.cs == 1 {
+                                if let Some(length) = pure_percentage {
+                                    match pure_percentage_parts[c] {
+                                        None => pure_percentage_parts[c] = Some(length.n),
+                                        Some(part) if part == length.n => {}
+                                        Some(_) => pure_percentage_conflicts[c] = true,
+                                    }
+                                } else {
+                                    pure_percentage_conflicts[c] = true;
+                                }
+                            }
                         } else {
                             widths[c] = widths[c].max(target);
                         }
@@ -4379,6 +4440,49 @@ impl<'a> Engine<'a> {
                             percentage_targets[c] = percentage_targets[c].max(target);
                         }
                     }
+                }
+            }
+        }
+        if !fixed
+            && cols > 0
+            && pure_percentage_conflicts.iter().all(|conflict| !*conflict)
+            && pure_percentage_parts.iter().all(Option::is_some)
+            && pure_percentage_parts.iter().flatten().sum::<Au>() == 10_000
+        {
+            // When a complete auto-layout row partitions the table with
+            // percentages, Gecko assigns the indivisible app-unit remainder
+            // to the tracks with the largest fractional shares. In an odd
+            // 50%/50% split this gives the first track the extra app unit;
+            // simply handing all residual width to the last column moves the
+            // shared boundary and every descendant on its right.
+            let parts: Vec<Au> = pure_percentage_parts.iter().flatten().copied().collect();
+            let mut allocations: Vec<Au> = parts
+                .iter()
+                .map(|part| (inner as i128 * *part as i128 / 10_000) as Au)
+                .collect();
+            let mut remainder = inner - allocations.iter().sum::<Au>();
+            let mut order: Vec<usize> = (0..cols).collect();
+            order.sort_by(|left, right| {
+                let left_fraction = (inner as i128 * parts[*left] as i128) % 10_000;
+                let right_fraction = (inner as i128 * parts[*right] as i128) % 10_000;
+                right_fraction
+                    .cmp(&left_fraction)
+                    .then_with(|| left.cmp(right))
+            });
+            for column in order {
+                if remainder <= 0 {
+                    break;
+                }
+                allocations[column] += 1;
+                remainder -= 1;
+            }
+            for column in 0..cols {
+                let old_target = percentage_targets[column];
+                percentage_targets[column] = allocations[column];
+                if widths[column] <= old_target {
+                    widths[column] = allocations[column];
+                } else {
+                    widths[column] = widths[column].max(allocations[column]);
                 }
             }
         }
@@ -4885,16 +4989,12 @@ impl<'a> Engine<'a> {
                 ..
             } = &primitive.draw
             {
-                let mut r = Rect::new(
+                let r = Rect::new(
                     *x,
                     *baseline - run.ascent,
                     run.width,
                     run.ascent + run.descent,
-                )
-                .intersect(primitive.clip);
-                if let Some(clip) = primitive.fixed_clip {
-                    r = r.intersect(clip);
-                }
+                );
                 if r.w == 0 || r.h == 0 {
                     continue;
                 }
@@ -4921,11 +5021,32 @@ impl<'a> Engine<'a> {
                 continue;
             }
             if let Some(b) = &self.scene.boxes[id] {
+                let image_rect = b.border;
+                let image_baseline = b.baseline;
                 let mut ancestor = n.parent;
                 while let Some(i) = ancestor {
                     self.budget.charge(1)?;
                     if self.doc.nodes[i].tag == "a" {
-                        fragments[i].push(b.border);
+                        let rectangle = if self.styles[id].display == Display::Inline
+                            && self.styles[i].display == Display::Inline
+                        {
+                            // `getClientRects()` reports the inline anchor's
+                            // font box around an inline replaced child, not
+                            // the child's intrinsic image rectangle. This is
+                            // especially visible for a small icon: the link's
+                            // clickable height remains the surrounding text
+                            // height while the image sits on its baseline.
+                            let run = self.fonts.shape(" ", &self.styles[i], self.budget)?;
+                            Rect::new(
+                                image_rect.x,
+                                image_baseline - run.ascent,
+                                image_rect.w,
+                                run.ascent + run.descent,
+                            )
+                        } else {
+                            image_rect
+                        };
+                        fragments[i].push(rectangle);
                     }
                     ancestor = self.doc.nodes[i].parent;
                 }
