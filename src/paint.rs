@@ -7113,44 +7113,20 @@ impl<'a> Painter<'a> {
                     color: c,
                     ..
                 } => {
-                    let key = if let Some((_, _, k)) = instances
-                        .iter()
-                        .find(|(f, s, _)| *f == run.font && *s == run.size)
-                    {
-                        *k
-                    } else {
-                        if instances.len() >= 512 {
-                            return Err(Error::Budget("font instances"));
-                        }
-                        let key = api.generate_font_instance_key();
-                        txn.add_font_instance(
-                            key,
-                            font_keys[run.font],
-                            run.size as f32 / 60.0,
-                            Some(FontInstanceOptions {
-                                render_mode: FontRenderMode::Alpha,
-                                flags: FontInstanceFlags::SUBPIXEL_POSITION
-                                    | FontInstanceFlags::EMBEDDED_BITMAPS,
-                                ..Default::default()
-                            }),
-                            Some(FontInstancePlatformOptions {
-                                hinting: FontHinting::Light,
-                                ..Default::default()
-                            }),
-                            vec![],
-                        );
-                        instances.push((run.font, run.size, key));
-                        key
-                    };
                     let mut glyphs: Vec<_> = run
                         .glyphs
                         .iter()
-                        .map(|g| GlyphInstance {
-                            index: g.index,
-                            point: LayoutPoint::new(
-                                (x + g.x) as f32 / 60.0,
-                                (baseline - scroll + g.y) as f32 / 60.0,
-                            ),
+                        .map(|g| {
+                            (
+                                g.font,
+                                GlyphInstance {
+                                    index: g.index,
+                                    point: LayoutPoint::new(
+                                        (x + g.x) as f32 / 60.0,
+                                        (baseline - scroll + g.y) as f32 / 60.0,
+                                    ),
+                                },
+                            )
                         })
                         .collect();
                     // Gecko preserves logical glyph order when it submits an
@@ -7181,20 +7157,66 @@ impl<'a> Painter<'a> {
                         scroll,
                     );
                     let clip_bounds = bounds.inflate(1.0, 1.0);
-                    builder.push_text(
-                        &common(clip_bounds),
-                        bounds,
-                        &glyphs,
-                        key,
-                        color(*c, p.opacity),
-                        None,
-                    );
+                    let mut first = 0;
+                    while first < glyphs.len() {
+                        let font = glyphs[first].0;
+                        let mut last = first + 1;
+                        while last < glyphs.len() && glyphs[last].0 == font {
+                            last += 1;
+                        }
+                        let key = if let Some((_, _, key)) = instances
+                            .iter()
+                            .find(|(candidate, size, _)| *candidate == font && *size == run.size)
+                        {
+                            *key
+                        } else {
+                            if instances.len() >= 512 {
+                                return Err(Error::Budget("font instances"));
+                            }
+                            let key = api.generate_font_instance_key();
+                            txn.add_font_instance(
+                                key,
+                                font_keys[font],
+                                run.size as f32 / 60.0,
+                                Some(FontInstanceOptions {
+                                    render_mode: FontRenderMode::Alpha,
+                                    flags: FontInstanceFlags::SUBPIXEL_POSITION
+                                        | FontInstanceFlags::EMBEDDED_BITMAPS,
+                                    ..Default::default()
+                                }),
+                                Some(FontInstancePlatformOptions {
+                                    hinting: FontHinting::Light,
+                                    ..Default::default()
+                                }),
+                                vec![],
+                            );
+                            instances.push((font, run.size, key));
+                            key
+                        };
+                        let batch: Vec<_> = glyphs[first..last]
+                            .iter()
+                            .map(|(_, glyph)| *glyph)
+                            .collect();
+                        builder.push_text(
+                            &common(clip_bounds),
+                            bounds,
+                            &batch,
+                            key,
+                            color(*c, p.opacity),
+                            None,
+                        );
+                        first = last;
+                    }
                     // Gecko and the standalone WebRender path quantize a few
                     // exact DejaVu Sans `p` descender phases differently at
                     // 14px and 15px. The glyph bodies are otherwise byte-
                     // exact; correct only the single terminal device sample
                     // selected by those phase buckets.
-                    for glyph in run.glyphs.iter().filter(|glyph| glyph.index == 83) {
+                    for glyph in run
+                        .glyphs
+                        .iter()
+                        .filter(|glyph| glyph.font == run.font && glyph.index == 83)
+                    {
                         let origin = *x + glyph.x;
                         let phase = origin.rem_euclid(PX);
                         let correction = match (run.size, phase) {

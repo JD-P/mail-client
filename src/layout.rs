@@ -495,10 +495,13 @@ impl Scene {
                     if glyphs > 500_000 {
                         return Err(Error::Budget("glyphs"));
                     }
-                    let font = &fonts.fonts[run.font];
-                    let face = rustybuzz::Face::from_slice(&font.bytes, font.index)
-                        .ok_or(Error::Invalid("font"))?;
                     for g in &run.glyphs {
+                        let font = fonts
+                            .fonts
+                            .get(g.font)
+                            .ok_or(Error::Invalid("paint glyph font"))?;
+                        let face = rustybuzz::Face::from_slice(&font.bytes, font.index)
+                            .ok_or(Error::Invalid("font"))?;
                         if g.index >= face.number_of_glyphs() as u32
                             || !coordinate(g.x)
                             || !coordinate(g.y)
@@ -3368,14 +3371,7 @@ impl<'a> Engine<'a> {
         Ok(())
     }
     fn underline_segments(&self, x: Au, run: &Run, thickness: Au) -> Vec<(Au, Au)> {
-        let Some(font) = self.fonts.fonts.get(run.font) else {
-            return vec![(x, run.width)];
-        };
-        let Some(face) = rustybuzz::Face::from_slice(&font.bytes, font.index) else {
-            return vec![(x, run.width)];
-        };
-        let units = face.units_per_em() as f32;
-        if run.size <= 0 || units <= 0.0 {
+        if run.size <= 0 {
             return vec![(x, run.width)];
         }
         // Keep skip-ink interception on the same vertical band that is
@@ -3383,8 +3379,6 @@ impl<'a> Engine<'a> {
         // interception a quarter pixel above the one-pixel underline and
         // missed the descending shoulder of joined Arabic glyphs.
         let offset = thickness as f32;
-        let band_min = -(offset + thickness as f32) * units / run.size as f32;
-        let band_max = -offset * units / run.size as f32;
         let padding = thickness.max(PX).min(run.size / 5).max(0) as f32;
         // Gecko expands the leading interception edge by an additional
         // one-eighth pixel before snapping. Its trailing edge retains the
@@ -3394,6 +3388,18 @@ impl<'a> Engine<'a> {
         let snap = |value: f32| ((value / PX as f32 + 0.5).floor() as Au) * PX;
         let mut gaps = Vec::new();
         for glyph in &run.glyphs {
+            let Some(font) = self.fonts.fonts.get(glyph.font) else {
+                continue;
+            };
+            let Some(face) = rustybuzz::Face::from_slice(&font.bytes, font.index) else {
+                continue;
+            };
+            let units = face.units_per_em() as f32;
+            if units <= 0.0 {
+                continue;
+            }
+            let band_min = -(offset + thickness as f32) * units / run.size as f32;
+            let band_max = -offset * units / run.size as f32;
             let Ok(index) = u16::try_from(glyph.index) else {
                 continue;
             };

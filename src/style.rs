@@ -1615,6 +1615,38 @@ fn copy_property(to: &mut Style, from: &Style, name: &str) {
         _ => {}
     }
 }
+
+/// Resolve the first locally supported family in a CSS preference list.
+///
+/// `font-family` is ordered. Looking for a known name anywhere in the raw
+/// value makes a later fallback (most commonly `Arial`) override an explicitly
+/// requested first choice. Unknown web-font names are skipped because this
+/// renderer deliberately has no `@font-face` or network font authority.
+fn local_font_family(value: &str) -> Family {
+    for candidate in css::split_top(value, ',') {
+        let family = candidate
+            .trim()
+            .trim_matches(['\'', '"'])
+            .trim()
+            .to_ascii_lowercase();
+        let resolved = match family.as_str() {
+            "dejavu sans mono" | "liberation mono" | "monospace" => Some(Family::Mono),
+            "courier" | "courier new" => Some(Family::Courier),
+            "dejavu sans" | "sans" | "sans-serif" | "system-ui" | "verdana" | "tahoma" => {
+                Some(Family::Sans)
+            }
+            "arial" | "helvetica" | "liberation sans" => Some(Family::Arial),
+            "times" | "times new roman" | "liberation serif" => Some(Family::Times),
+            "dejavu serif" | "serif" => Some(Family::Serif),
+            _ => None,
+        };
+        if let Some(family) = resolved {
+            return family;
+        }
+    }
+    Family::Serif
+}
+
 fn apply(s: &mut Style, name: &str, value: &str, parent: &Style, root: Au, vw: Au, vh: Au) {
     let lower = value.trim().to_ascii_lowercase();
     let initial_value = match name {
@@ -1780,22 +1812,8 @@ fn apply(s: &mut Style, name: &str, value: &str, parent: &Style, root: Au, vw: A
         "font-family" => {
             s.font = if inherit || initial {
                 fallback.font
-            } else if v.contains("courier") {
-                Family::Courier
-            } else if v.contains("arial") || v.contains("helvetica") {
-                Family::Arial
-            } else if v.contains("times new roman") || v.contains("times,") {
-                Family::Times
-            } else if v.contains("mono") {
-                Family::Mono
-            } else if v.contains("sans")
-                || v.contains("system-ui")
-                || v.contains("verdana")
-                || v.contains("tahoma")
-            {
-                Family::Sans
             } else {
-                Family::Serif
+                local_font_family(v)
             };
         }
         "font-weight" => {
@@ -2050,5 +2068,36 @@ fn apply(s: &mut Style, name: &str, value: &str, parent: &Style, root: Au, vw: A
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod font_family_tests {
+    use super::*;
+
+    #[test]
+    fn preference_lists_resolve_in_declared_order() {
+        assert_eq!(
+            local_font_family("\"DejaVu Sans\", Arial, sans-serif"),
+            Family::Sans
+        );
+        assert_eq!(
+            local_font_family("Uninstalled Brand, Arial, sans-serif"),
+            Family::Arial
+        );
+        assert_eq!(
+            local_font_family("'DejaVu Sans Mono', Courier New, monospace"),
+            Family::Mono
+        );
+        assert_eq!(local_font_family("Uninstalled Brand, serif"), Family::Serif);
+    }
+
+    #[test]
+    fn family_names_are_not_substring_matches() {
+        assert_eq!(
+            local_font_family("DefinitelyNotArial, 'DejaVu Sans'"),
+            Family::Sans
+        );
+        assert_eq!(local_font_family("monospace-display, serif"), Family::Serif);
     }
 }

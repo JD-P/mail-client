@@ -118,6 +118,32 @@ fn wrapped_links_expose_fragments_and_never_fetch_targets() {
     assert_eq!(s.links[0].target, "https://example.invalid/private");
     assert!(s.readable_text.contains("one two three"));
 }
+
+#[test]
+fn mixed_script_fallback_scene_uses_valid_glyph_faces() {
+    let fonts = Fonts::system().unwrap();
+    let s = scene(
+        "<style>html,body{margin:0}p{font:20px/28px 'DejaVu Sans',Arial,sans-serif}</style><p>Latin · العربية · 日本語</p>",
+        &fonts,
+        360,
+        80,
+    );
+    let mut used_fonts = std::collections::BTreeSet::new();
+    for primitive in &s.primitives {
+        if let Draw::Text { run, .. } = &primitive.draw {
+            for glyph in &run.glyphs {
+                assert_ne!(glyph.index, 0, "fallback must not emit .notdef glyphs");
+                used_fonts.insert(glyph.font);
+            }
+        }
+    }
+    assert!(
+        used_fonts.len() >= 2,
+        "the CJK text must use a fallback face"
+    );
+    s.validate(&fonts, &[]).unwrap();
+}
+
 #[test]
 fn css_wide_values_copy_only_the_named_property() {
     let limits = Limits::default();

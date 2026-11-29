@@ -73,7 +73,7 @@ fn run(mut job: Job, preloaded: Option<Fonts>) -> Result<(Vec<u8>, serde_json::V
     lizard::resources::collect_data(&doc, &styles, &mut job.resources, &limits, &mut budget)?;
     let fonts = match preloaded {
         Some(f) => f,
-        None => Fonts::system()?,
+        None => Fonts::system_for_text(&job.html)?,
     };
     let scene = Engine::new(
         &doc,
@@ -142,7 +142,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut data = vec![0; size as usize];
         std::io::stdin().read_exact(&mut data)?;
         let job: Job = serde_json::from_slice(&data)?;
-        let fonts = Fonts::system()?;
+        let fonts = Fonts::system_for_text(&job.html)?;
         lizard::sandbox::enter()?;
         let (rgba, trace) = run(job, Some(fonts))?;
         let trace = serde_json::to_vec(&trace)?;

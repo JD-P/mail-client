@@ -23,11 +23,15 @@ No empirical inbox-coverage claim is made.
 ## Build and render
 
 The runnable host/sandbox currently targets **Linux x86-64**. Install Rust
-1.100.0, a C++ compiler, pkg-config, system FreeType development files and DejaVu
-core fonts. Liberation fonts provide the Arial/Helvetica, Times and Courier
+1.100.0, a C++ compiler, pkg-config, system FreeType development files, DejaVu
+core fonts, Liberation fonts, Noto core fonts and Noto CJK fonts. Liberation
+provides the Arial/Helvetica, Times and Courier
 aliases used by the checked environment; those aliases fall back to the generic
-DejaVu families if Liberation is absent. Other platform font resolvers and broad
-CJK/emoji fallback are unfinished. No sender-supplied font files are loaded.
+DejaVu families if Liberation is absent. Noto Sans Arabic and Noto Sans CJK
+provide bounded local fallback for glyphs absent from the selected face; the
+worker preloads those approved files only when the source can require them.
+Other platform font resolvers, language-specific CJK face selection and emoji
+fallback are unfinished. No sender-supplied font files are loaded.
 
 ```sh
 cargo build --locked --release

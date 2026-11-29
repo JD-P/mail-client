@@ -3,6 +3,7 @@
 use crate::{core::*, style::*};
 use base64::Engine as _;
 use serde::Serialize;
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 fn capitalize_words(text: &str) -> String {
@@ -29,9 +30,18 @@ pub struct FontData {
 pub struct Fonts {
     pub fonts: Vec<FontData>,
     marker_font: usize,
+    fallback_fonts: Vec<FallbackFont>,
+}
+#[derive(Clone, Copy)]
+struct FallbackFont {
+    regular: usize,
+    bold: usize,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Glyph {
+    /// Font face used for this glyph. `Run::font` remains the primary face
+    /// whose CSS family was selected for the run.
+    pub font: usize,
     pub index: u32,
     pub x: Au,
     pub y: Au,
@@ -128,18 +138,21 @@ mod tests {
             size: 960,
             glyphs: vec![
                 Glyph {
+                    font: 0,
                     index: 3,
                     x: 0,
                     y: 0,
                     cluster: 4,
                 },
                 Glyph {
+                    font: 0,
                     index: 2,
                     x: 300,
                     y: 0,
                     cluster: 2,
                 },
                 Glyph {
+                    font: 0,
                     index: 1,
                     x: 700,
                     y: 0,
@@ -159,6 +172,22 @@ mod tests {
 }
 impl Fonts {
     pub fn system() -> Result<Self> {
+        Self::system_with_fallbacks(true, true)
+    }
+
+    /// Preload only approved fallback faces that the untrusted source can
+    /// require. The worker performs this bounded Unicode scan before entering
+    /// its filesystem sandbox; shaping still happens only after the sandbox is
+    /// active. Character references conservatively request every fallback
+    /// because their decoded scalar is intentionally left to the HTML parser.
+    pub fn system_for_text(text: &str) -> Result<Self> {
+        let character_reference = text.as_bytes().windows(2).any(|pair| pair == b"&#");
+        let needs_arabic = character_reference || text.chars().any(is_arabic_character);
+        let needs_cjk = character_reference || text.chars().any(is_cjk_character);
+        Self::system_with_fallbacks(needs_arabic, needs_cjk)
+    }
+
+    fn system_with_fallbacks(needs_arabic: bool, needs_cjk: bool) -> Result<Self> {
         let mut fonts = vec![];
         for family in ["DejaVuSerif", "DejaVuSans", "DejaVuSansMono"] {
             for suffix in ["", "-Bold", "-Italic", "-BoldItalic"] {
@@ -221,7 +250,48 @@ impl Fonts {
             path: "builtin:Mozilla_Bullet.ttf".into(),
             index: 0,
         });
-        Ok(Self { fonts, marker_font })
+        let mut fallback_fonts = Vec::new();
+        if needs_arabic {
+            if let Some(fallback) = add_optional_fallback(
+                &mut fonts,
+                &[
+                    "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+                    "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+                    "/usr/share/fonts/google-noto/NotoSansArabic-Regular.ttf",
+                ],
+                &[
+                    "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+                    "/usr/share/fonts/noto/NotoSansArabic-Bold.ttf",
+                    "/usr/share/fonts/google-noto/NotoSansArabic-Bold.ttf",
+                ],
+                0,
+            ) {
+                fallback_fonts.push(fallback);
+            }
+        }
+        if needs_cjk {
+            if let Some(fallback) = add_optional_fallback(
+                &mut fonts,
+                &[
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                ],
+                &[
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
+                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+                ],
+                0,
+            ) {
+                fallback_fonts.push(fallback);
+            }
+        }
+        Ok(Self {
+            fonts,
+            marker_font,
+            fallback_fonts,
+        })
     }
     pub fn id(&self, s: &Style) -> usize {
         let family = match s.font {
@@ -310,14 +380,22 @@ impl Fonts {
         budget: &mut Budget,
     ) -> Result<Run> {
         budget.charge(text.len() as u64 + 1)?;
-        let face = rustybuzz::Face::from_slice(&self.fonts[id].bytes, self.fonts[id].index)
-            .ok_or(Error::Invalid("system font"))?;
         let text = match s.transform.as_str() {
             "uppercase" => text.to_uppercase(),
             "lowercase" => text.to_lowercase(),
             "capitalize" => capitalize_words(text),
             _ => text.to_string(),
         };
+        let candidate_ids = self.fallback_candidates(id, s);
+        let candidate_faces: Vec<_> = candidate_ids
+            .iter()
+            .map(|candidate| {
+                let font = &self.fonts[*candidate];
+                rustybuzz::Face::from_slice(&font.bytes, font.index)
+                    .map(|face| (*candidate, face))
+                    .ok_or(Error::Invalid("system font"))
+            })
+            .collect::<Result<_>>()?;
         let directional_runs = if let Some(rtl) = resolved_rtl {
             vec![(0..text.len(), rtl)]
         } else {
@@ -341,75 +419,96 @@ impl Fonts {
         };
         let mut glyphs = vec![];
         let mut pen = 0i64;
-        let upem = face.units_per_em() as i64;
+        let (mut ascent, mut descent, _) = self.metrics_for(id, s);
         for (range, rtl) in directional_runs {
-            let mut buffer = rustybuzz::UnicodeBuffer::new();
-            buffer.push_str(&text[range.clone()]);
-            buffer.set_direction(if rtl {
-                rustybuzz::Direction::RightToLeft
-            } else {
-                rustybuzz::Direction::LeftToRight
-            });
-            buffer.guess_segment_properties();
-            // Context across a CSS emergency line break is needed to retain
-            // Arabic and Syriac joining forms.  Applying it to Latin text,
-            // however, also retains kerning across the artificial boundary;
-            // Gecko disables that cross-line kerning when it decides which
-            // grapheme fits.  Restrict context to the cursive scripts it is
-            // intended to preserve.
-            if matches!(
-                buffer.script(),
-                rustybuzz::script::ARABIC | rustybuzz::script::SYRIAC
-            ) {
-                if let Some((pre_context, post_context)) = context {
-                    buffer.set_pre_context(pre_context);
-                    buffer.set_post_context(post_context);
+            let mut spans = font_spans(&text, range, &candidate_faces);
+            if spans.len() > 4096 {
+                return Err(Error::Budget("font fallback spans"));
+            }
+            budget.charge(spans.len() as u64)?;
+            // HarfBuzz emits an RTL segment in visual order, but independently
+            // shaped font segments are still discovered in logical order.
+            // Visit those segments from logical end to start so their global
+            // positions remain visual-left-to-right like an unsplit RTL run.
+            if rtl {
+                spans.reverse();
+            }
+            for (range, font_id) in spans {
+                let font = &self.fonts[font_id];
+                let face = rustybuzz::Face::from_slice(&font.bytes, font.index)
+                    .ok_or(Error::Invalid("system font"))?;
+                let upem = face.units_per_em() as i64;
+                let mut buffer = rustybuzz::UnicodeBuffer::new();
+                buffer.push_str(&text[range.clone()]);
+                buffer.set_direction(if rtl {
+                    rustybuzz::Direction::RightToLeft
+                } else {
+                    rustybuzz::Direction::LeftToRight
+                });
+                buffer.guess_segment_properties();
+                // Context across a CSS emergency line break is needed to retain
+                // Arabic and Syriac joining forms. Applying it to Latin text,
+                // however, also retains kerning across the artificial boundary;
+                // Gecko disables that cross-line kerning when it decides which
+                // grapheme fits. Restrict context to the cursive scripts it is
+                // intended to preserve.
+                if matches!(
+                    buffer.script(),
+                    rustybuzz::script::ARABIC | rustybuzz::script::SYRIAC
+                ) {
+                    if let Some((pre_context, post_context)) = context {
+                        buffer.set_pre_context(pre_context);
+                        buffer.set_post_context(post_context);
+                    }
+                }
+                // CSS letter-spacing must not break cursive connections.
+                // Gecko therefore leaves Arabic and Syriac glyph advances
+                // untouched rather than inserting spacing between the
+                // connected glyphs in a shaped run.
+                let letter_spacing = if matches!(
+                    buffer.script(),
+                    rustybuzz::script::ARABIC | rustybuzz::script::SYRIAC
+                ) {
+                    0
+                } else {
+                    s.letter_spacing
+                };
+                let no_kern = "kern=0".parse::<rustybuzz::Feature>().unwrap();
+                let features = if s.kerning { vec![] } else { vec![no_kern] };
+                let shaped = rustybuzz::shape(&face, &features, buffer);
+                let (font_ascent, font_descent, _) = self.metrics_for(font_id, s);
+                ascent = ascent.max(font_ascent);
+                descent = descent.max(font_descent);
+                for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+                    let scale = |n: i32| {
+                        ((n as i128 * s.font_size as i128
+                            + if n >= 0 {
+                                upem as i128 / 2
+                            } else {
+                                -upem as i128 / 2
+                            })
+                            / upem as i128) as Au
+                    };
+                    glyphs.push(Glyph {
+                        font: font_id,
+                        index: info.glyph_id,
+                        // In an RTL run CSS letter spacing occupies the visual
+                        // leading (left) side of each character. Keep the same
+                        // advance and range width, but shift the glyph origin by
+                        // that spacing; otherwise a negatively spaced Hebrew run
+                        // is rasterized one pixel to the right of Gecko.
+                        x: pen + scale(pos.x_offset) + if rtl { letter_spacing } else { 0 },
+                        y: -scale(pos.y_offset),
+                        cluster: info.cluster + range.start as u32,
+                    });
+                    let word_spacing = (text.as_bytes().get(range.start + info.cluster as usize)
+                        == Some(&b' '))
+                    .then_some(s.word_spacing)
+                    .unwrap_or(0);
+                    pen = checked_add(pen, scale(pos.x_advance) + letter_spacing + word_spacing)?;
                 }
             }
-            // CSS letter-spacing must not break cursive connections.
-            // Gecko therefore leaves Arabic and Syriac glyph advances
-            // untouched rather than inserting spacing between the
-            // connected glyphs in a shaped run.
-            let letter_spacing = if matches!(
-                buffer.script(),
-                rustybuzz::script::ARABIC | rustybuzz::script::SYRIAC
-            ) {
-                0
-            } else {
-                s.letter_spacing
-            };
-            let no_kern = "kern=0".parse::<rustybuzz::Feature>().unwrap();
-            let features = if s.kerning { vec![] } else { vec![no_kern] };
-            let shaped = rustybuzz::shape(&face, &features, buffer);
-            for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-                let scale = |n: i32| {
-                    ((n as i128 * s.font_size as i128
-                        + if n >= 0 {
-                            upem as i128 / 2
-                        } else {
-                            -upem as i128 / 2
-                        })
-                        / upem as i128) as Au
-                };
-                glyphs.push(Glyph {
-                    index: info.glyph_id,
-                    // In an RTL run CSS letter spacing occupies the visual
-                    // leading (left) side of each character. Keep the same
-                    // advance and range width, but shift the glyph origin by
-                    // that spacing; otherwise a negatively spaced Hebrew run
-                    // is rasterized one pixel to the right of Gecko.
-                    x: pen + scale(pos.x_offset) + if rtl { letter_spacing } else { 0 },
-                    y: -scale(pos.y_offset),
-                    cluster: info.cluster + range.start as u32,
-                });
-                let word_spacing = (text.as_bytes().get(range.start + info.cluster as usize)
-                    == Some(&b' '))
-                .then_some(s.word_spacing)
-                .unwrap_or(0);
-                pen = checked_add(pen, scale(pos.x_advance) + letter_spacing + word_spacing)?;
-            }
         }
-        let (ascent, descent, _) = self.metrics_for(id, s);
         Ok(Run {
             font: id,
             size: s.font_size,
@@ -419,5 +518,210 @@ impl Fonts {
             descent,
             text,
         })
+    }
+
+    fn fallback_candidates(&self, primary: usize, style: &Style) -> Vec<usize> {
+        if primary == self.marker_font {
+            return vec![primary];
+        }
+        let variant = if primary < 24 {
+            primary % 4
+        } else {
+            usize::from(style.italic) * 2 + usize::from(style.weight >= 600)
+        };
+        let family = primary / 4;
+        let matching_dejavu = match family {
+            0 | 4 => variant,
+            2 | 5 => 8 + variant,
+            _ => 4 + variant,
+        };
+        let mut candidates = Vec::with_capacity(8);
+        for candidate in [primary, matching_dejavu, 4 + variant, variant, 8 + variant] {
+            if candidate < self.fonts.len() && !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        for fallback in &self.fallback_fonts {
+            let candidate = if style.weight >= 600 {
+                fallback.bold
+            } else {
+                fallback.regular
+            };
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        candidates
+    }
+}
+
+fn optional_font(paths: &[&str], index: u32) -> Option<FontData> {
+    paths.iter().find_map(|path| {
+        std::fs::read(path).ok().map(|bytes| FontData {
+            bytes,
+            path: (*path).into(),
+            index,
+        })
+    })
+}
+
+fn add_optional_fallback(
+    fonts: &mut Vec<FontData>,
+    regular_paths: &[&str],
+    bold_paths: &[&str],
+    index: u32,
+) -> Option<FallbackFont> {
+    let regular = optional_font(regular_paths, index)?;
+    let regular_id = fonts.len();
+    fonts.push(regular);
+    let bold_id = if let Some(bold) = optional_font(bold_paths, index) {
+        let id = fonts.len();
+        fonts.push(bold);
+        id
+    } else {
+        regular_id
+    };
+    Some(FallbackFont {
+        regular: regular_id,
+        bold: bold_id,
+    })
+}
+
+fn character_needs_glyph(character: char) -> bool {
+    !character.is_control()
+        && !matches!(
+            character,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{E0100}'..='\u{E01EF}'
+        )
+}
+
+fn is_arabic_character(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0600}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{0870}'..='\u{089F}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
+            | '\u{1EE00}'..='\u{1EEFF}'
+    )
+}
+
+fn is_cjk_character(character: char) -> bool {
+    matches!(
+        character,
+        '\u{2E80}'..='\u{312F}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{31A0}'..='\u{31FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{323AF}'
+    )
+}
+
+fn font_spans(
+    text: &str,
+    range: Range<usize>,
+    candidates: &[(usize, rustybuzz::Face<'_>)],
+) -> Vec<(Range<usize>, usize)> {
+    let primary = candidates[0].0;
+    let mut spans: Vec<(Range<usize>, usize)> = Vec::new();
+    for (offset, grapheme) in text[range.clone()].grapheme_indices(true) {
+        let start = range.start + offset;
+        let end = start + grapheme.len();
+        let font = candidates
+            .iter()
+            .find(|(_, face)| {
+                grapheme
+                    .chars()
+                    .filter(|character| character_needs_glyph(*character))
+                    .all(|character| face.glyph_index(character).is_some())
+            })
+            .map(|(font, _)| *font)
+            .unwrap_or(primary);
+        if let Some((previous_range, previous_font)) = spans.last_mut() {
+            if *previous_font == font && previous_range.end == start {
+                previous_range.end = end;
+                continue;
+            }
+        }
+        spans.push((start..end, font));
+    }
+    if spans.is_empty() {
+        spans.push((range, primary));
+    }
+    spans
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_scripts_use_real_fallback_glyphs() {
+        let fonts = Fonts::system().unwrap();
+        let mut style = Style::default();
+        style.font = Family::Arial;
+        let mut budget = Budget::new(100_000);
+        let run = fonts
+            .shape("Latin العربية 日本語", &style, &mut budget)
+            .unwrap();
+        assert!(run.glyphs.iter().all(|glyph| glyph.index != 0));
+        assert!(run.glyphs.iter().any(|glyph| glyph.font != run.font));
+    }
+
+    #[test]
+    fn rtl_fallback_keeps_descending_logical_clusters() {
+        let fonts = Fonts::system().unwrap();
+        let mut style = Style::default();
+        style.font = Family::Times;
+        style.direction_rtl = true;
+        let mut budget = Budget::new(100_000);
+        let run = fonts
+            .shape_resolved("حبّي،", &style, true, &mut budget)
+            .unwrap();
+        assert!(run.glyphs.iter().all(|glyph| glyph.index != 0));
+        assert!(run
+            .glyphs
+            .windows(2)
+            .filter(|pair| pair[0].cluster != pair[1].cluster)
+            .all(|pair| pair[0].cluster > pair[1].cluster));
+    }
+
+    #[test]
+    fn preloading_detects_literal_scripts_and_encoded_scalars() {
+        assert!(is_arabic_character('ح'));
+        assert!(is_cjk_character('秋'));
+        assert!(!is_cjk_character('A'));
+        assert_eq!(
+            Fonts::system_for_text("plain ASCII")
+                .unwrap()
+                .fallback_fonts
+                .len(),
+            0
+        );
+        assert!(!Fonts::system_for_text("&#x79cb;")
+            .unwrap()
+            .fallback_fonts
+            .is_empty());
+    }
+
+    #[test]
+    fn alternating_script_fallback_spans_are_bounded() {
+        let fonts = Fonts::system().unwrap();
+        let style = Style::default();
+        let text = "A秋".repeat(4097);
+        let mut budget = Budget::new(100_000);
+        assert!(matches!(
+            fonts.shape(&text, &style, &mut budget),
+            Err(Error::Budget("font fallback spans"))
+        ));
     }
 }

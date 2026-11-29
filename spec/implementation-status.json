@@ -594,7 +594,7 @@
         "src/text.rs"
       ],
       "fixtures": [],
-      "notes": "Approved OS DejaVu defaults and Liberation aliases for Arial/Helvetica, Times and Courier; bold/italic variants, kerning, size and font shorthand. No downloaded fonts; script/CJK/emoji fallback and platform resolvers are incomplete."
+      "notes": "Ordered local font-family lists, approved OS DejaVu/Liberation faces and per-glyph Noto Arabic/CJK fallback are implemented with bounded shaping. No downloaded fonts; language-specific CJK selection, emoji and other platform resolvers remain incomplete."
     },
     {
       "slug": "css-font-size-adjust",
@@ -617,7 +617,7 @@
         "font-zero",
         "lineheight-inherit"
       ],
-      "notes": "Approved OS DejaVu defaults and Liberation aliases for Arial/Helvetica, Times and Courier; bold/italic variants, kerning, size and font shorthand. No downloaded fonts; script/CJK/emoji fallback and platform resolvers are incomplete."
+      "notes": "Ordered local font-family lists, approved OS DejaVu/Liberation faces and per-glyph Noto Arabic/CJK fallback are implemented with bounded shaping. No downloaded fonts; language-specific CJK selection, emoji and other platform resolvers remain incomplete."
     },
     {
       "slug": "css-font-stretch",
@@ -638,7 +638,7 @@
       "fixtures": [
         "text-basic"
       ],
-      "notes": "Approved OS DejaVu defaults and Liberation aliases for Arial/Helvetica, Times and Courier; bold/italic variants, kerning, size and font shorthand. No downloaded fonts; script/CJK/emoji fallback and platform resolvers are incomplete."
+      "notes": "Ordered local font-family lists, approved OS DejaVu/Liberation faces and per-glyph Noto Arabic/CJK fallback are implemented with bounded shaping. No downloaded fonts; language-specific CJK selection, emoji and other platform resolvers remain incomplete."
     },
     {
       "slug": "css-font",
@@ -652,7 +652,7 @@
         "font-arial",
         "legacy-font"
       ],
-      "notes": "Approved OS DejaVu defaults and Liberation aliases for Arial/Helvetica, Times and Courier; bold/italic variants, kerning, size and font shorthand. No downloaded fonts; script/CJK/emoji fallback and platform resolvers are incomplete."
+      "notes": "Ordered local font-family lists, approved OS DejaVu/Liberation faces and per-glyph Noto Arabic/CJK fallback are implemented with bounded shaping. No downloaded fonts; language-specific CJK selection, emoji and other platform resolvers remain incomplete."
     },
     {
       "slug": "css-function-clamp",
@@ -1675,7 +1675,7 @@
         "src/text.rs"
       ],
       "fixtures": [],
-      "notes": "Approved OS DejaVu defaults and Liberation aliases for Arial/Helvetica, Times and Courier; bold/italic variants, kerning, size and font shorthand. No downloaded fonts; script/CJK/emoji fallback and platform resolvers are incomplete."
+      "notes": "Ordered local font-family lists, approved OS DejaVu/Liberation faces and per-glyph Noto Arabic/CJK fallback are implemented with bounded shaping. No downloaded fonts; language-specific CJK selection, emoji and other platform resolvers remain incomplete."
     },
     {
       "slug": "css-tab-size",

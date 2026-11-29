@@ -37,6 +37,8 @@ jobs:
             clang \
             fonts-dejavu-core \
             fonts-liberation2 \
+            fonts-noto-cjk \
+            fonts-noto-core \
             g++ \
             libfreetype6-dev \
             pkg-config \
