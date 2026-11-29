@@ -88,6 +88,21 @@ not implemented merely because it is described there.
   locally and show the neutral account detail “Organization: This device only.”
   Remote keywords cannot establish contact trust, Warm/Cold/Spam status, or
   Actionable Once permission.
+- Message filing is available from queues, search/folder results, and the
+  reader. Local destinations are applied immediately; remote destinations and
+  Trash use the durable UIDVALIDITY-anchored IMAP mutation outbox and schedule
+  the account's isolated synchronization worker. Workflow projections exclude
+  messages already in, or pending a move to, the server's advertised
+  `\Trash` mailbox so deleted mail cannot reappear while offline work drains.
+- Cold triage can create a sender contact with an explicit relationship policy
+  or report the selected message as malicious. Reporting and Spam rescue write
+  explicit user classifications and train the local Bayesian model; Rescue
+  returns known senders to Warm and unknown senders to Cold without allowing
+  server metadata to establish trust.
+- Spam exposes a scrollable explanation of the user's override, trusted
+  provider evidence, local Bayesian verdict, model version, and influential
+  terms. Messages can be rescued or moved to Trash without opening their body.
+- Contacts can be created directly as well as accepted through onboarding.
 
 ## Partially implemented
 
@@ -98,9 +113,10 @@ not implemented merely because it is described there.
   notification and remote-content policy remain at defaults during onboarding
   but can be changed immediately from the ordinary Contacts editor.
 - Snooze currently offers a one-day shortcut; a date/time picker is pending.
-- The reader exposes the core work-state actions. Reply, delete, move,
-  attachments, calendar creation, and profile navigation are backed elsewhere
-  in the backend but not yet wired into this terminal surface.
+- The reader exposes the core work-state actions plus Reply, Reply All,
+  physical folder movement, Trash, sender-contact creation, and malicious-mail
+  reporting. Attachments, calendar creation, and profile navigation are backed
+  elsewhere in the backend but not yet wired into this terminal surface.
 - Folder creation, rename, deletion, browsing, and shortcuts are wired. IMAP
   subscription management and a dedicated hierarchy picker remain pending.
 
@@ -112,11 +128,14 @@ not implemented merely because it is described there.
 - JMAP account transport. It is specified as deferred work and is not part of
   the current implementation phase.
 - Sender grouping and priority variants of Warm — Action.
-- Spam rescue, delete-now, classification explanation, and retention display.
+- Spam Empty Spam, irreversible delete-now, and retention display. Recoverable
+  Trash, Rescue, malicious classification, and explanation are wired.
 - Full attachment inspector and raw-message view. Core identity,
   authentication, and warning evidence is present in the ordinary reader;
   exhaustive diagnostic detail remains to be wired.
-- Composer, send review, Drafts, Outbox, and Sent screens.
+- New-message/forward and attachment composition, send review, and dedicated
+  Drafts, Outbox, and Sent screens. Reply/Reply All, explicit draft save, SMTP
+  queueing, retry status, and Sent reconciliation are already wired.
 - Calendar proposal and CalDAV account screens.
 - Contact address history, OpenPGP key binding, contact import/export, and merge.
 - Filter/heuristic editors and rules overview. Similar-mail rule creation and

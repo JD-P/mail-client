@@ -6,7 +6,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use lizard_mail_backend::{Backend, BackendConfig};
+use lizard_mail_backend::{Backend, BackendConfig, WorkflowView};
 use lizard_mail_tui::app::{AppCommand, MailApp, Screen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -222,6 +222,27 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             _ => None,
         };
     }
+    if screen == Screen::MessageMove {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Enter => Some(AppCommand::MessageMoveConfirm),
+            _ => None,
+        };
+    }
+    if screen == Screen::SpamExplanation {
+        return match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::ReaderScrollDown),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::ReaderScrollUp),
+            KeyCode::PageUp => Some(AppCommand::ReaderPageUp),
+            KeyCode::PageDown | KeyCode::Char(' ') => Some(AppCommand::ReaderPageDown),
+            KeyCode::Home | KeyCode::Char('g') => Some(AppCommand::ReaderScrollTop),
+            KeyCode::End | KeyCode::Char('G') => Some(AppCommand::ReaderScrollBottom),
+            _ => None,
+        };
+    }
     if screen == Screen::SimilarityPreview {
         return match key.code {
             KeyCode::Esc | KeyCode::Char('n' | 'N') => Some(AppCommand::SimilarityCancel),
@@ -260,6 +281,7 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::Esc => Some(AppCommand::Back),
             KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
             KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Char('n' | 'N') => Some(AppCommand::ContactNew),
             KeyCode::Enter | KeyCode::Char('e' | 'E') => Some(AppCommand::ContactEdit),
             KeyCode::Char('?') => Some(AppCommand::Help),
             _ => None,
@@ -295,6 +317,9 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::Enter => Some(AppCommand::Open),
             KeyCode::Char('f' | 'F') => Some(AppCommand::Folders),
             KeyCode::Char('/') => Some(AppCommand::SearchStart),
+            KeyCode::Char('m') => Some(AppCommand::MessageMoveStart),
+            KeyCode::Delete | KeyCode::Char('x') => Some(AppCommand::TrashMessage),
+            KeyCode::Char('!') => Some(AppCommand::ReportMalicious),
             KeyCode::Char('5') => Some(AppCommand::FolderOpenShortcut(5)),
             KeyCode::Char('6') => Some(AppCommand::FolderOpenShortcut(6)),
             KeyCode::Char('7') => Some(AppCommand::FolderOpenShortcut(7)),
@@ -320,6 +345,12 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::End | KeyCode::Char('G') => Some(AppCommand::ReaderScrollBottom),
             KeyCode::Char('r') => Some(AppCommand::Reply),
             KeyCode::Char('R') => Some(AppCommand::ReplyAll),
+            KeyCode::Char('m') => Some(AppCommand::MessageMoveStart),
+            KeyCode::Delete | KeyCode::Char('x') => Some(AppCommand::TrashMessage),
+            KeyCode::Char('c') => Some(AppCommand::ContactAddSender),
+            KeyCode::Char('!') => Some(AppCommand::ReportMalicious),
+            KeyCode::Char('e') => Some(AppCommand::ExplainSpam),
+            KeyCode::Char('h') => Some(AppCommand::RescueSpam),
             _ => None,
         };
         if command.is_some() {
@@ -347,7 +378,10 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
         KeyCode::Char('l' | 'L') => Some(AppCommand::Waiting),
         KeyCode::Char('z' | 'Z') => Some(AppCommand::Snoozed),
         KeyCode::Char('D') => Some(AppCommand::Done),
-        KeyCode::Char('c' | 'C') => Some(AppCommand::Contacts),
+        KeyCode::Char('c') if screen == Screen::Queue(WorkflowView::ColdReview) => {
+            Some(AppCommand::ContactAddSender)
+        }
+        KeyCode::Char('C') | KeyCode::Char('c') => Some(AppCommand::Contacts),
         KeyCode::Char('A') => Some(AppCommand::Accounts),
         KeyCode::Char('?') => Some(AppCommand::Help),
         KeyCode::Char('d') => Some(AppCommand::MarkDone),
@@ -359,6 +393,18 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
         KeyCode::Char('>') => Some(AppCommand::MoveToFyi),
         KeyCode::Char('<') => Some(AppCommand::MoveToAction),
         KeyCode::Char('M') => Some(AppCommand::PreviewSimilarFyi),
+        KeyCode::Char('m') => Some(AppCommand::MessageMoveStart),
+        KeyCode::Delete | KeyCode::Char('x') => Some(AppCommand::TrashMessage),
+        KeyCode::Char('!') => Some(AppCommand::ReportMalicious),
+        KeyCode::Char('e') if screen == Screen::Queue(WorkflowView::SpamQuarantine) => {
+            Some(AppCommand::ExplainSpam)
+        }
+        KeyCode::Char('h') if screen == Screen::Queue(WorkflowView::SpamQuarantine) => {
+            Some(AppCommand::RescueSpam)
+        }
+        KeyCode::Char('r') if screen == Screen::Queue(WorkflowView::SpamQuarantine) => {
+            Some(AppCommand::RescueSpam)
+        }
         KeyCode::Char('O') => Some(AppCommand::RestrictedOpen),
         KeyCode::Char('y') if screen == Screen::Onboarding => Some(AppCommand::OnboardingAccept),
         KeyCode::Char('n') if screen == Screen::Onboarding => Some(AppCommand::OnboardingDismiss),
@@ -459,7 +505,6 @@ fn default_profile_directory() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lizard_mail_backend::WorkflowView;
 
     #[test]
     fn explicit_profile_forms_remain_available() {
@@ -635,6 +680,38 @@ mod tests {
         assert!(matches!(
             command_for(Screen::Reader, key(KeyCode::Enter)),
             Some(AppCommand::ReaderOpenLink)
+        ));
+    }
+
+    #[test]
+    fn triage_shortcuts_match_cold_spam_and_folder_workflows() {
+        let key = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
+        assert!(matches!(
+            command_for(Screen::Queue(WorkflowView::ColdReview), key('c')),
+            Some(AppCommand::ContactAddSender)
+        ));
+        assert!(matches!(
+            command_for(Screen::Queue(WorkflowView::ColdReview), key('!')),
+            Some(AppCommand::ReportMalicious)
+        ));
+        assert!(matches!(
+            command_for(Screen::Queue(WorkflowView::SpamQuarantine), key('r')),
+            Some(AppCommand::RescueSpam)
+        ));
+        assert!(matches!(
+            command_for(Screen::Queue(WorkflowView::SpamQuarantine), key('e')),
+            Some(AppCommand::ExplainSpam)
+        ));
+        assert!(matches!(
+            command_for(Screen::Reader, key('m')),
+            Some(AppCommand::MessageMoveStart)
+        ));
+        assert!(matches!(
+            command_for(
+                Screen::Reader,
+                KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)
+            ),
+            Some(AppCommand::TrashMessage)
         ));
     }
 }

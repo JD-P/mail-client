@@ -3,16 +3,18 @@ use lizard_mail_backend::{
     Account, AccountId, AccountKind, Backend, BackendError, Contact, ContactAddress, ContactId,
     ContactRelationship, ContactSuggestion, Draft, FindingPresentation, FindingSeverity, Folder,
     FolderId, FolderKind, ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState,
-    ImapCredential, ImapMailboxSyncState, ImapSecurity, MessageContentAvailability, MessageFilter,
-    MessageId, MessageSummary, NewAccount, NewContact, NewContactRelationship, NewFolder,
-    RelationshipKind, RemoteContentPolicy, ReplyAudience, Result, SearchRequest, SecretValue,
-    SendingLimits, SimilarityPreview, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
-    SmtpSettings, SubmissionId, SubmissionStatus, Thread, ThreadFilter, ThreadId, ThreadSummary,
-    ThreadWorkStatus, WarmRoute, WorkflowView, DEFAULT_SIMILARITY_CUTOFF_MILLIS,
+    ImapCredential, ImapMailboxSyncState, ImapSecurity, InboxClass, Message,
+    MessageContentAvailability, MessageFilter, MessageId, MessageInstance, MessageSummary,
+    NewAccount, NewContact, NewContactRelationship, NewFolder, RelationshipKind,
+    RemoteContentPolicy, ReplyAudience, Result, SearchRequest, SecretValue, SendingLimits,
+    SimilarityPreview, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity, SmtpSettings,
+    SubmissionId, SubmissionStatus, Thread, ThreadFilter, ThreadId, ThreadSummary,
+    ThreadWorkStatus, UserClassification, WarmRoute, WorkflowView,
+    DEFAULT_SIMILARITY_CUTOFF_MILLIS,
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     time::{Duration as StdDuration, Instant},
 };
@@ -44,10 +46,12 @@ pub enum Screen {
     Folders,
     FolderBind,
     FolderMessages,
+    MessageMove,
     FolderEdit,
     FolderDeleteConfirm,
     Contacts,
     ContactEdit,
+    SpamExplanation,
     Help,
 }
 
@@ -297,7 +301,7 @@ impl ContactField {
 }
 
 pub struct ContactEditor {
-    pub contact_id: ContactId,
+    pub contact_id: Option<ContactId>,
     pub display_name: String,
     /// Comma-separated bare mailbox addresses. The backend remains the
     /// authority for normalization, uniqueness, and cross-contact conflicts.
@@ -316,7 +320,7 @@ impl ContactEditor {
             .collect::<Vec<_>>()
             .join(", ");
         Self {
-            contact_id: contact.id,
+            contact_id: Some(contact.id),
             display_name: contact.display_name,
             addresses,
             relationship,
@@ -324,6 +328,48 @@ impl ContactEditor {
             original_addresses: contact.addresses,
         }
     }
+
+    fn from_unknown_sender(address: String, claimed_name: Option<String>) -> Self {
+        let display_name = claimed_name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| address.clone());
+        Self {
+            contact_id: None,
+            display_name,
+            addresses: address,
+            relationship: ContactRelationship::personal(ContactId::new()),
+            selected_field: ContactField::Name,
+            original_addresses: Vec::new(),
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            contact_id: None,
+            display_name: String::new(),
+            addresses: String::new(),
+            relationship: ContactRelationship::personal(ContactId::new()),
+            selected_field: ContactField::Name,
+            original_addresses: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MessageMoveDestination {
+    pub folder: Folder,
+    pub account_name: Option<String>,
+}
+
+pub struct MessageMoveEditor {
+    pub message_id: MessageId,
+    pub thread_id: ThreadId,
+    pub subject: String,
+    pub instances: Vec<MessageInstance>,
+    pub destinations: Vec<MessageMoveDestination>,
+    pub selected: usize,
+    pub return_screen: Screen,
+    preferred_source_folder: Option<FolderId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -380,6 +426,12 @@ pub enum AppCommand {
     FolderSave,
     FolderDelete,
     FolderConfirmDelete,
+    MessageMoveStart,
+    MessageMoveConfirm,
+    TrashMessage,
+    ReportMalicious,
+    RescueSpam,
+    ExplainSpam,
     Open,
     Back,
     WarmAction,
@@ -419,6 +471,8 @@ pub enum AppCommand {
     AccountConfirmDelete,
     AccountCancelDelete,
     ContactEdit,
+    ContactNew,
+    ContactAddSender,
     ContactSave,
     EditNextField,
     EditPreviousField,
@@ -457,6 +511,7 @@ pub struct MailApp {
     pub current_folder_id: Option<FolderId>,
     pub folder_editor: Option<FolderEditor>,
     pub folder_delete_editor: Option<FolderDeleteEditor>,
+    pub message_move_editor: Option<MessageMoveEditor>,
     folder_return_screen: Screen,
     folder_return_selected: usize,
     folder_list_selected: usize,
@@ -470,6 +525,10 @@ pub struct MailApp {
     pub contacts: Vec<Contact>,
     pub contact_relationships: HashMap<ContactId, ContactRelationship>,
     pub contact_editor: Option<ContactEditor>,
+    contact_return_screen: Screen,
+    contact_source_thread_id: Option<ThreadId>,
+    pub spam_explanation: Option<Message>,
+    spam_explanation_return_screen: Screen,
     pub contact_names: HashMap<String, String>,
     pub status: Option<String>,
     pub background_status: Option<String>,
@@ -586,6 +645,7 @@ impl MailApp {
             current_folder_id: None,
             folder_editor: None,
             folder_delete_editor: None,
+            message_move_editor: None,
             folder_return_screen: Screen::Queue(WorkflowView::WarmAction),
             folder_return_selected: 0,
             folder_list_selected: 0,
@@ -598,6 +658,10 @@ impl MailApp {
             contacts,
             contact_relationships,
             contact_editor: None,
+            contact_return_screen: Screen::Contacts,
+            contact_source_thread_id: None,
+            spam_explanation: None,
+            spam_explanation_return_screen: Screen::Queue(WorkflowView::SpamQuarantine),
             contact_names: HashMap::new(),
             status: None,
             background_status: None,
@@ -669,6 +733,8 @@ impl MailApp {
             }
             Screen::Accounts => self.refresh_accounts().await?,
             Screen::Compose
+            | Screen::MessageMove
+            | Screen::SpamExplanation
             | Screen::SearchInput
             | Screen::SearchResults
             | Screen::FolderEdit
@@ -723,6 +789,12 @@ impl MailApp {
             AppCommand::FolderSave => self.save_folder().await?,
             AppCommand::FolderDelete => self.begin_folder_delete(),
             AppCommand::FolderConfirmDelete => self.confirm_folder_delete().await?,
+            AppCommand::MessageMoveStart => self.begin_message_move().await?,
+            AppCommand::MessageMoveConfirm => self.confirm_message_move().await?,
+            AppCommand::TrashMessage => self.trash_selected_message().await?,
+            AppCommand::ReportMalicious => self.report_selected_malicious().await?,
+            AppCommand::RescueSpam => self.rescue_selected_spam().await?,
+            AppCommand::ExplainSpam => self.explain_selected_spam().await?,
             AppCommand::Back => self.go_back().await?,
             AppCommand::Open => self.open_selected().await?,
             AppCommand::WarmAction => self.switch_queue(WorkflowView::WarmAction).await?,
@@ -785,6 +857,8 @@ impl MailApp {
             AppCommand::AccountConfirmDelete => self.confirm_account_delete().await?,
             AppCommand::AccountCancelDelete => self.cancel_account_delete(),
             AppCommand::ContactEdit => self.begin_selected_contact_edit().await?,
+            AppCommand::ContactNew => self.begin_new_contact(),
+            AppCommand::ContactAddSender => self.begin_sender_contact().await?,
             AppCommand::ContactSave => self.save_contact().await?,
             AppCommand::EditNextField => self.move_editor_field(1),
             AppCommand::EditPreviousField => self.move_editor_field(-1),
@@ -1704,18 +1778,386 @@ impl MailApp {
         Ok(())
     }
 
+    fn selected_message_identity(&self) -> Option<(MessageId, ThreadId)> {
+        match self.screen {
+            Screen::Reader => self.current_thread.as_ref().and_then(|thread| {
+                thread
+                    .messages
+                    .last()
+                    .map(|message| (message.summary.id, message.summary.thread_id))
+            }),
+            Screen::Queue(_) => self
+                .selected_thread()
+                .map(|thread| (thread.latest_message_id, thread.id)),
+            Screen::SearchResults => self
+                .search_results
+                .get(self.selected)
+                .map(|message| (message.id, message.thread_id)),
+            Screen::FolderMessages => self
+                .folder_messages
+                .get(self.selected)
+                .map(|message| (message.id, message.thread_id)),
+            _ => None,
+        }
+    }
+
+    fn preferred_source_folder(&self) -> Option<FolderId> {
+        match self.screen {
+            Screen::FolderMessages => self.current_folder_id,
+            Screen::Reader if self.previous_screen == Screen::FolderMessages => {
+                self.current_folder_id
+            }
+            _ => None,
+        }
+    }
+
+    fn folder_is_special_use(&self, folder_id: FolderId, special_use: &str) -> bool {
+        self.folder_states.get(&folder_id).is_some_and(|state| {
+            state
+                .attributes
+                .iter()
+                .any(|attribute| attribute.eq_ignore_ascii_case(special_use))
+        })
+    }
+
+    fn preferred_remote_instance(
+        &self,
+        instances: &[MessageInstance],
+        account_id: AccountId,
+        destination_folder_id: FolderId,
+        preferred_source_folder: Option<FolderId>,
+    ) -> Option<MessageInstance> {
+        let candidates = instances
+            .iter()
+            .filter(|instance| {
+                instance.account_id == account_id && instance.folder_id != destination_folder_id
+            })
+            .collect::<Vec<_>>();
+        preferred_source_folder
+            .and_then(|preferred| {
+                candidates
+                    .iter()
+                    .find(|instance| instance.folder_id == preferred)
+                    .copied()
+            })
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|instance| {
+                        self.folders.iter().any(|folder| {
+                            folder.id == instance.folder_id
+                                && folder
+                                    .remote_name
+                                    .as_deref()
+                                    .is_some_and(|name| name.eq_ignore_ascii_case("INBOX"))
+                        })
+                    })
+                    .copied()
+            })
+            .or_else(|| candidates.first().copied())
+            .cloned()
+    }
+
+    async fn begin_message_move(&mut self) -> Result<()> {
+        let Some((message_id, thread_id)) = self.selected_message_identity() else {
+            self.status = Some("Select a message before choosing a folder".into());
+            return Ok(());
+        };
+        let message = self.backend.messages().get(message_id).await?;
+        let remote_accounts = message
+            .instances
+            .iter()
+            .map(|instance| instance.account_id)
+            .collect::<HashSet<_>>();
+        let destinations = self
+            .folders
+            .iter()
+            .filter(|folder| match folder.kind {
+                FolderKind::Local => !message.local_folder_ids.contains(&folder.id),
+                FolderKind::Remote => folder.account_id.is_some_and(|account_id| {
+                    remote_accounts.contains(&account_id)
+                        && message.instances.iter().any(|instance| {
+                            instance.account_id == account_id && instance.folder_id != folder.id
+                        })
+                        && self
+                            .folder_states
+                            .get(&folder.id)
+                            .is_some_and(|state| state.remote_present && state.selectable)
+                }),
+            })
+            .cloned()
+            .map(|folder| MessageMoveDestination {
+                account_name: folder.account_id.and_then(|account_id| {
+                    self.accounts
+                        .iter()
+                        .find(|account| account.id == account_id)
+                        .map(|account| account.name.clone())
+                }),
+                folder,
+            })
+            .collect::<Vec<_>>();
+        if destinations.is_empty() {
+            self.status = Some("No other compatible folder is available for this message".into());
+            return Ok(());
+        }
+        let return_screen = self.screen;
+        let preferred_source_folder = self.preferred_source_folder();
+        self.message_move_editor = Some(MessageMoveEditor {
+            message_id,
+            thread_id,
+            subject: message
+                .summary
+                .subject
+                .unwrap_or_else(|| "(no subject)".into()),
+            instances: message.instances,
+            destinations,
+            selected: 0,
+            return_screen,
+            preferred_source_folder,
+        });
+        self.screen = Screen::MessageMove;
+        Ok(())
+    }
+
+    async fn confirm_message_move(&mut self) -> Result<()> {
+        let Some(editor) = self.message_move_editor.as_ref() else {
+            return Ok(());
+        };
+        let Some(destination) = editor.destinations.get(editor.selected).cloned() else {
+            return Ok(());
+        };
+        let message_id = editor.message_id;
+        let instances = editor.instances.clone();
+        let preferred_source_folder = editor.preferred_source_folder;
+        let return_screen = editor.return_screen;
+        match destination.folder.kind {
+            FolderKind::Local => {
+                self.backend
+                    .messages()
+                    .add_to_local_folder(message_id, destination.folder.id)
+                    .await?;
+            }
+            FolderKind::Remote => {
+                let account_id = destination.folder.account_id.ok_or_else(|| {
+                    BackendError::InvalidInput("remote folder is missing an account".into())
+                })?;
+                let source = self
+                    .preferred_remote_instance(
+                        &instances,
+                        account_id,
+                        destination.folder.id,
+                        preferred_source_folder,
+                    )
+                    .ok_or_else(|| {
+                        BackendError::InvalidInput(
+                            "message has no movable instance in that account".into(),
+                        )
+                    })?;
+                self.backend
+                    .imap_mutations()
+                    .move_to(message_id, source.folder_id, destination.folder.id)
+                    .await?;
+                self.enqueue_sync(account_id, false, false);
+            }
+        }
+        self.message_move_editor = None;
+        self.screen = return_screen;
+        self.status = Some(format!("Message queued for {}", destination.folder.name));
+        Ok(())
+    }
+
+    fn trash_destination(&self, account_id: AccountId) -> Result<FolderId> {
+        let matches = self
+            .folders
+            .iter()
+            .filter(|folder| {
+                folder.account_id == Some(account_id)
+                    && folder.kind == FolderKind::Remote
+                    && self.folder_is_special_use(folder.id, "\\Trash")
+                    && self
+                        .folder_states
+                        .get(&folder.id)
+                        .is_some_and(|state| state.remote_present && state.selectable)
+            })
+            .map(|folder| folder.id)
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [folder_id] => Ok(*folder_id),
+            [] => Err(BackendError::Conflict(
+                "the account does not advertise a unique Trash mailbox".into(),
+            )),
+            _ => Err(BackendError::Conflict(
+                "the account advertises more than one Trash mailbox".into(),
+            )),
+        }
+    }
+
+    async fn trash_selected_message(&mut self) -> Result<()> {
+        let Some((message_id, thread_id)) = self.selected_message_identity() else {
+            return Ok(());
+        };
+        let message = self.backend.messages().get(message_id).await?;
+        let preferred_source_folder = self.preferred_source_folder();
+        let accounts = message
+            .instances
+            .iter()
+            .map(|instance| instance.account_id)
+            .collect::<HashSet<_>>();
+        let mut operations = Vec::new();
+        for account_id in accounts {
+            let destination = self.trash_destination(account_id)?;
+            if message.instances.iter().any(|instance| {
+                instance.account_id == account_id && instance.folder_id == destination
+            }) {
+                continue;
+            }
+            if let Some(source) = self.preferred_remote_instance(
+                &message.instances,
+                account_id,
+                destination,
+                preferred_source_folder,
+            ) {
+                operations.push((source, destination));
+            }
+        }
+        if operations.is_empty() {
+            self.status = Some(if message.instances.is_empty() {
+                "This local-only message has no server copy to move to Trash".into()
+            } else {
+                "This message is already in Trash".into()
+            });
+            return Ok(());
+        }
+        let mut queued_accounts = HashSet::new();
+        for (source, destination) in operations {
+            self.backend
+                .imap_mutations()
+                .move_to(message_id, source.folder_id, destination)
+                .await?;
+            queued_accounts.insert(source.account_id);
+        }
+        for account_id in queued_accounts {
+            self.enqueue_sync(account_id, false, false);
+        }
+        self.status = Some("Message moved to Trash; server synchronization is queued".into());
+        self.remove_selected_result_and_advance(thread_id, message_id)
+            .await
+    }
+
+    async fn report_selected_malicious(&mut self) -> Result<()> {
+        let Some((message_id, thread_id)) = self.selected_message_identity() else {
+            return Ok(());
+        };
+        self.backend
+            .messages()
+            .classify(message_id, Some(UserClassification::Spam))
+            .await?;
+        self.status =
+            Some("Reported as spam; the local classifier learned from this message".into());
+        self.remove_selected_result_and_advance(thread_id, message_id)
+            .await
+    }
+
+    async fn rescue_selected_spam(&mut self) -> Result<()> {
+        let Some((message_id, thread_id)) = self.selected_message_identity() else {
+            return Ok(());
+        };
+        let message = self.backend.messages().get(message_id).await?;
+        if message.summary.inbox_class != InboxClass::Spam {
+            self.status = Some("This message is not currently classified as spam".into());
+            return Ok(());
+        }
+        self.backend
+            .messages()
+            .classify(message_id, Some(UserClassification::NotSpam))
+            .await?;
+        self.status =
+            Some("Rescued from Spam; the local classifier learned that this is legitimate".into());
+        self.remove_selected_result_and_advance(thread_id, message_id)
+            .await
+    }
+
+    async fn explain_selected_spam(&mut self) -> Result<()> {
+        let Some((message_id, _)) = self.selected_message_identity() else {
+            return Ok(());
+        };
+        self.spam_explanation = Some(self.backend.messages().get(message_id).await?);
+        self.spam_explanation_return_screen = self.screen;
+        self.reset_reader_scroll();
+        self.screen = Screen::SpamExplanation;
+        Ok(())
+    }
+
+    async fn remove_selected_result_and_advance(
+        &mut self,
+        thread_id: ThreadId,
+        message_id: MessageId,
+    ) -> Result<()> {
+        match self.screen {
+            Screen::Reader => self.remove_current_reader_and_advance(thread_id).await?,
+            Screen::Queue(_) => {
+                self.threads.retain(|thread| thread.id != thread_id);
+                self.clamp_selection();
+            }
+            Screen::SearchResults => {
+                self.search_results
+                    .retain(|message| message.id != message_id);
+                self.clamp_selection();
+            }
+            Screen::FolderMessages => {
+                self.folder_messages
+                    .retain(|message| message.id != message_id);
+                self.clamp_selection();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     async fn begin_selected_contact_edit(&mut self) -> Result<()> {
         let Some(contact) = self.selected_contact().cloned() else {
             return Ok(());
         };
         let relationship = self.backend.contacts().relationship(contact.id).await?;
         self.contact_editor = Some(ContactEditor::new(contact, relationship));
+        self.contact_return_screen = Screen::Contacts;
+        self.contact_source_thread_id = None;
+        self.screen = Screen::ContactEdit;
+        Ok(())
+    }
+
+    fn begin_new_contact(&mut self) {
+        self.contact_editor = Some(ContactEditor::empty());
+        self.contact_return_screen = Screen::Contacts;
+        self.contact_source_thread_id = None;
+        self.screen = Screen::ContactEdit;
+    }
+
+    async fn begin_sender_contact(&mut self) -> Result<()> {
+        let Some((message_id, thread_id)) = self.selected_message_identity() else {
+            return Ok(());
+        };
+        let message = self.backend.messages().get(message_id).await?;
+        let Some(address) = message.summary.from_address.clone() else {
+            self.status = Some("This message has no usable From address".into());
+            return Ok(());
+        };
+        if self.contact_names.contains_key(&address.to_lowercase()) {
+            self.status = Some("This sender is already in Contacts".into());
+            return Ok(());
+        }
+        self.contact_editor = Some(ContactEditor::from_unknown_sender(
+            address,
+            message.summary.from_name,
+        ));
+        self.contact_return_screen = self.screen;
+        self.contact_source_thread_id = Some(thread_id);
         self.screen = Screen::ContactEdit;
         Ok(())
     }
 
     async fn save_contact(&mut self) -> Result<()> {
-        let Some(editor) = self.contact_editor.take() else {
+        let Some(mut editor) = self.contact_editor.take() else {
             return Ok(());
         };
         let display_name = editor.display_name.trim().to_owned();
@@ -1746,22 +2188,32 @@ impl MailApp {
             self.contact_editor = Some(editor);
             return Ok(());
         }
-        let contact_id = editor.contact_id;
-        let updated = self
-            .backend
-            .contacts()
-            .update(
-                contact_id,
-                NewContact {
-                    display_name,
-                    addresses,
-                },
-            )
-            .await;
-        if let Err(error) = updated {
-            self.contact_editor = Some(editor);
-            return Err(error);
-        }
+        let new_contact = NewContact {
+            display_name,
+            addresses,
+        };
+        let contact_id = if let Some(contact_id) = editor.contact_id {
+            if let Err(error) = self
+                .backend
+                .contacts()
+                .update(contact_id, new_contact)
+                .await
+            {
+                self.contact_editor = Some(editor);
+                return Err(error);
+            }
+            contact_id
+        } else {
+            match self.backend.contacts().add(new_contact).await {
+                Ok(contact) => contact.id,
+                Err(error) => {
+                    self.contact_editor = Some(editor);
+                    return Err(error);
+                }
+            }
+        };
+        editor.contact_id = Some(contact_id);
+        editor.relationship.contact_id = contact_id;
         if let Err(error) = self
             .backend
             .contacts()
@@ -1777,8 +2229,21 @@ impl MailApp {
             .iter()
             .position(|contact| contact.id == contact_id)
             .unwrap_or(0);
-        self.screen = Screen::Contacts;
-        self.status = Some("Contact and future-mail workflow updated".into());
+        if let Some(thread_id) = self.contact_source_thread_id.take() {
+            let return_screen = self.contact_return_screen;
+            self.contact_editor = None;
+            self.status = Some("Sender added to Contacts with the selected workflow".into());
+            if return_screen == Screen::Reader {
+                self.screen = Screen::Reader;
+                self.remove_current_reader_and_advance(thread_id).await?;
+            } else {
+                self.screen = return_screen;
+                self.refresh().await?;
+            }
+        } else {
+            self.screen = Screen::Contacts;
+            self.status = Some("Contact and future-mail workflow updated".into());
+        }
         Ok(())
     }
 
@@ -2872,8 +3337,24 @@ impl MailApp {
             }
             Screen::ContactEdit => {
                 self.contact_editor = None;
-                self.screen = Screen::Contacts;
-                self.refresh_contacts().await?;
+                self.contact_source_thread_id = None;
+                self.screen = self.contact_return_screen;
+                if self.screen == Screen::Contacts {
+                    self.refresh_contacts().await?;
+                }
+            }
+            Screen::MessageMove => {
+                let return_screen = self
+                    .message_move_editor
+                    .as_ref()
+                    .map_or(Screen::Reader, |editor| editor.return_screen);
+                self.message_move_editor = None;
+                self.screen = return_screen;
+            }
+            Screen::SpamExplanation => {
+                self.spam_explanation = None;
+                self.reset_reader_scroll();
+                self.screen = self.spam_explanation_return_screen;
             }
             Screen::AccountDeleteConfirm => self.cancel_account_delete(),
             Screen::OnboardingEdit => {
@@ -3379,6 +3860,20 @@ impl MailApp {
             }
             return;
         }
+        if self.screen == Screen::MessageMove {
+            let Some(editor) = &mut self.message_move_editor else {
+                return;
+            };
+            if editor.destinations.is_empty() {
+                editor.selected = 0;
+            } else {
+                editor.selected = editor
+                    .selected
+                    .saturating_add_signed(delta)
+                    .min(editor.destinations.len().saturating_sub(1));
+            }
+            return;
+        }
         let length = match self.screen {
             Screen::Accounts => self.accounts.len(),
             Screen::Onboarding => self.suggestions.len(),
@@ -3387,6 +3882,10 @@ impl MailApp {
             Screen::SearchResults => self.search_results.len(),
             Screen::Folders | Screen::FolderBind => self.folders.len(),
             Screen::FolderMessages => self.folder_messages.len(),
+            Screen::MessageMove => self
+                .message_move_editor
+                .as_ref()
+                .map_or(0, |editor| editor.destinations.len()),
             _ => 0,
         };
         if length == 0 {
@@ -3464,7 +3963,7 @@ impl MailApp {
     }
 
     fn scroll_reader(&mut self, delta: isize) {
-        if self.screen == Screen::Reader {
+        if matches!(self.screen, Screen::Reader | Screen::SpamExplanation) {
             self.reader_scroll = self
                 .reader_scroll
                 .saturating_add_signed(delta)
@@ -3608,6 +4107,10 @@ impl MailApp {
             Screen::SearchResults => self.search_results.len(),
             Screen::Folders | Screen::FolderBind => self.folders.len(),
             Screen::FolderMessages => self.folder_messages.len(),
+            Screen::MessageMove => self
+                .message_move_editor
+                .as_ref()
+                .map_or(0, |editor| editor.destinations.len()),
             _ => 0,
         };
         self.selected = self.selected.min(length.saturating_sub(1));

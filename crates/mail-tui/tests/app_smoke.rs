@@ -24,6 +24,129 @@ async fn wait_for_reader_metadata(app: &mut MailApp) {
 }
 
 #[tokio::test]
+async fn cold_triage_can_add_a_sender_and_report_malicious_mail() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    backend
+        .accounts()
+        .add(NewAccount {
+            name: "Local".into(),
+            kind: AccountKind::Local,
+            credential_ref: None,
+            imap: None,
+        })
+        .await
+        .unwrap();
+    let message_id = backend
+        .ingest(IngestMessage::local(
+            b"From: Claimed Person <new.person@example.test>\r\nTo: reader@example.test\r\nMessage-ID: <cold-contact@example.test>\r\nSubject: Hello\r\n\r\nHello\r\n",
+        ))
+        .await
+        .unwrap();
+    let mut app = MailApp::open(backend.clone()).await.unwrap();
+    app.dispatch(AppCommand::Cold).await.unwrap();
+    assert_eq!(app.threads.len(), 1);
+
+    app.dispatch(AppCommand::ContactAddSender).await.unwrap();
+    assert_eq!(app.screen, Screen::ContactEdit);
+    let editor = app.contact_editor.as_ref().unwrap();
+    assert!(editor.contact_id.is_none());
+    assert_eq!(editor.addresses, "new.person@example.test");
+    assert_eq!(editor.display_name, "Claimed Person");
+    app.dispatch(AppCommand::ContactSave).await.unwrap();
+    assert_eq!(app.screen, Screen::Queue(WorkflowView::ColdReview));
+    assert!(app.threads.is_empty());
+    assert_eq!(backend.contacts().list().await.unwrap().len(), 1);
+
+    backend
+        .contacts()
+        .remove(backend.contacts().list().await.unwrap()[0].id)
+        .await
+        .unwrap();
+    app.dispatch(AppCommand::Cold).await.unwrap();
+    assert_eq!(app.threads.len(), 1);
+    app.dispatch(AppCommand::ReportMalicious).await.unwrap();
+    assert!(app.threads.is_empty());
+    assert_eq!(
+        backend
+            .messages()
+            .get(message_id)
+            .await
+            .unwrap()
+            .user_classification,
+        Some(lizard_mail_backend::UserClassification::Spam)
+    );
+}
+
+#[tokio::test]
+async fn spam_explanation_rescue_and_local_folder_move_are_wired() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    backend
+        .accounts()
+        .add(NewAccount {
+            name: "Local".into(),
+            kind: AccountKind::Local,
+            credential_ref: None,
+            imap: None,
+        })
+        .await
+        .unwrap();
+    let projects = backend
+        .folders()
+        .add(NewFolder {
+            account_id: None,
+            name: "Projects".into(),
+            kind: FolderKind::Local,
+            remote_name: None,
+        })
+        .await
+        .unwrap();
+    let mut request = IngestMessage::local(
+        b"From: sender@example.test\r\nTo: reader@example.test\r\nMessage-ID: <spam-rescue@example.test>\r\nSubject: Rescue me\r\n\r\nLegitimate body\r\n",
+    );
+    request.user_classification = Some(lizard_mail_backend::UserClassification::Spam);
+    let message_id = backend.ingest(request).await.unwrap();
+    let mut app = MailApp::open(backend.clone()).await.unwrap();
+    app.dispatch(AppCommand::Spam).await.unwrap();
+    assert_eq!(app.threads.len(), 1);
+
+    app.dispatch(AppCommand::ExplainSpam).await.unwrap();
+    assert_eq!(app.screen, Screen::SpamExplanation);
+    assert_eq!(
+        app.spam_explanation.as_ref().unwrap().summary.id,
+        message_id
+    );
+    app.dispatch(AppCommand::Back).await.unwrap();
+    app.dispatch(AppCommand::RescueSpam).await.unwrap();
+    assert!(app.threads.is_empty());
+
+    app.dispatch(AppCommand::Cold).await.unwrap();
+    assert_eq!(app.threads.len(), 1);
+    app.dispatch(AppCommand::MessageMoveStart).await.unwrap();
+    assert_eq!(app.screen, Screen::MessageMove);
+    assert_eq!(
+        app.message_move_editor.as_ref().unwrap().destinations[0]
+            .folder
+            .id,
+        projects.id
+    );
+    app.dispatch(AppCommand::MessageMoveConfirm).await.unwrap();
+    assert_eq!(app.screen, Screen::Queue(WorkflowView::ColdReview));
+    assert!(backend
+        .messages()
+        .get(message_id)
+        .await
+        .unwrap()
+        .local_folder_ids
+        .contains(&projects.id));
+}
+
+#[tokio::test]
 async fn empty_profile_opens_account_connection_onboarding() {
     let profile = tempfile::tempdir().unwrap();
     let backend = Backend::open(BackendConfig::new(profile.path()))

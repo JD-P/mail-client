@@ -7,10 +7,11 @@ use chrono::{DateTime, Datelike, Local, Utc};
 use lizard_mail_backend::{
     AuthenticationMethodKind, AuthenticationMethodResult, AuthenticationResultsTrust,
     DkimAuthenticationStatus, DkimSignatureStatus, FindingSeverity, FindingTargetKind, FolderKind,
-    HeuristicFinding, ImapOrganizationSync, ImapSecurity, InboxClass, Message,
+    HeuristicFinding, ImapOrganizationSync, ImapSecurity, InboxClass, LocalSpamVerdict, Message,
     MessageContentAvailability, MessageLink, MessageSummary, OpenPgpBindingState,
-    OpenPgpEncryptionStatus, OpenPgpSignatureStatus, RelationshipKind, RemoteContentPolicy,
-    ThreadWorkStatus, WarmRoute, WorkflowView,
+    OpenPgpEncryptionStatus, OpenPgpSignatureStatus, ProviderSpamEvidenceSource,
+    ProviderSpamVerdict, RelationshipKind, RemoteContentPolicy, SpamEvidenceVerdict,
+    ThreadWorkStatus, UserClassification, WarmRoute, WorkflowView,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -56,10 +57,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &MailApp) {
         Screen::SearchResults => draw_search_results(frame, app, areas[1]),
         Screen::Folders | Screen::FolderBind => draw_folders(frame, app, areas[1]),
         Screen::FolderMessages => draw_folder_messages(frame, app, areas[1]),
+        Screen::MessageMove => draw_message_move(frame, app, areas[1]),
         Screen::FolderEdit => draw_folder_editor(frame, app, areas[1]),
         Screen::FolderDeleteConfirm => draw_folder_delete_confirm(frame, app, areas[1]),
         Screen::Contacts => draw_contacts(frame, app, areas[1]),
         Screen::ContactEdit => draw_contact_editor(frame, app, areas[1]),
+        Screen::SpamExplanation => draw_spam_explanation(frame, app, areas[1]),
         Screen::Help => draw_help(frame, areas[1]),
     }
     draw_footer(frame, app, areas[2]);
@@ -914,6 +917,185 @@ fn draw_folder_messages(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     draw_message_results(frame, app, area, &app.folder_messages, title);
 }
 
+fn draw_message_move(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let Some(editor) = &app.message_move_editor else {
+        frame.render_widget(Paragraph::new("No message is being moved"), area);
+        return;
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(4), Constraint::Min(4)])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            Line::from(vec![
+                Span::styled("Message: ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(safe_single_line_text(&editor.subject)),
+            ]),
+            Line::raw(
+                "Choose physical mail placement. This does not change Warm/Cold trust or Action/FYI routing.",
+            ),
+        ]))
+        .block(Block::default().title("Move message").borders(Borders::ALL))
+        .wrap(Wrap { trim: false }),
+        chunks[0],
+    );
+    let items = editor
+        .destinations
+        .iter()
+        .map(|destination| {
+            let prefix = match destination.folder.kind {
+                FolderKind::Local => "This device".to_owned(),
+                FolderKind::Remote => destination
+                    .account_name
+                    .clone()
+                    .unwrap_or_else(|| "Mail account".into()),
+            };
+            let kind = match destination.folder.kind {
+                FolderKind::Local => "local folder",
+                FolderKind::Remote => "server folder",
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{prefix} / "), Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    safe_single_line_text(&destination.folder.name),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {kind}"), Style::default().fg(Color::DarkGray)),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    let mut state = ListState::default().with_selected(Some(editor.selected));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .title("Destination folder")
+                    .borders(Borders::ALL),
+            )
+            .highlight_style(Style::default().bg(Color::Gray).fg(Color::Black))
+            .highlight_symbol("› "),
+        chunks[1],
+        &mut state,
+    );
+}
+
+fn draw_spam_explanation(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let Some(message) = app.spam_explanation.as_ref() else {
+        frame.render_widget(Paragraph::new("No spam evidence is available"), area);
+        return;
+    };
+    let mut lines = vec![
+        Line::styled(
+            "Why this message is in Spam",
+            Style::default().fg(SPAM).add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("From: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(safe_single_line_text(
+                message
+                    .summary
+                    .from_address
+                    .as_deref()
+                    .unwrap_or("unknown sender"),
+            )),
+        ]),
+        Line::from(vec![
+            Span::styled("Subject: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(safe_single_line_text(
+                message.summary.subject.as_deref().unwrap_or("(no subject)"),
+            )),
+        ]),
+        Line::raw(""),
+    ];
+    let explicit = match message.user_classification {
+        Some(UserClassification::Spam) => {
+            "You marked this message as spam. This overrides automated evidence."
+        }
+        Some(UserClassification::NotSpam) => {
+            "You marked this message as legitimate. This overrides automated evidence."
+        }
+        None => "You have not manually classified this message.",
+    };
+    lines.push(Line::styled(
+        "Your decision",
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::raw(explicit));
+    lines.push(Line::raw(""));
+
+    lines.push(Line::styled(
+        "Mail-provider evidence",
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::raw(match message.provider_spam.verdict {
+        ProviderSpamVerdict::Spam => "The mail provider placed or marked this message as junk.",
+        ProviderSpamVerdict::NotSpam => {
+            "The mail provider explicitly marked this message as not junk."
+        }
+        ProviderSpamVerdict::Conflicting => {
+            "The mail provider supplied conflicting junk and not-junk evidence."
+        }
+        ProviderSpamVerdict::Unknown => "The mail provider supplied no trusted junk decision.",
+    }));
+    for evidence in &message.provider_spam.evidence {
+        let source = match evidence.source {
+            ProviderSpamEvidenceSource::ImapJunkMailbox => "message is in the server Junk mailbox",
+            ProviderSpamEvidenceSource::ImapJunkKeyword => "server attached the $Junk keyword",
+            ProviderSpamEvidenceSource::ImapNotJunkKeyword => {
+                "server attached the $NotJunk keyword"
+            }
+        };
+        let verdict = match evidence.verdict {
+            SpamEvidenceVerdict::Spam => "spam",
+            SpamEvidenceVerdict::NotSpam => "not spam",
+        };
+        lines.push(Line::raw(format!("  • {source} → {verdict}")));
+    }
+    lines.push(Line::raw(""));
+
+    lines.push(Line::styled(
+        "Local Bayesian filter",
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+    if let Some(local) = &message.local_spam {
+        let verdict = match local.verdict {
+            LocalSpamVerdict::Spam => "spam",
+            LocalSpamVerdict::NotSpam => "not spam",
+            LocalSpamVerdict::Uncertain => "uncertain",
+        };
+        lines.push(Line::raw(format!(
+            "Verdict: {verdict} · score {:.3} · model version {}",
+            local.score, local.model_version
+        )));
+        lines.push(Line::styled(
+            "The score is classifier evidence, not a probability that the sender is malicious.",
+            Style::default().fg(Color::DarkGray),
+        ));
+        if !local.evidence.is_empty() {
+            lines.push(Line::raw("Most influential learned terms:"));
+            for token in local.evidence.iter().take(12) {
+                lines.push(Line::raw(format!(
+                    "  • {}  spam association {:.3}",
+                    safe_single_line_text(&token.token),
+                    token.probability
+                )));
+            }
+        }
+    } else {
+        lines.push(Line::raw("Local classification is still pending."));
+    }
+    draw_scrolling_panel(
+        frame,
+        app,
+        area,
+        "Spam classification evidence",
+        lines,
+        SPAM,
+    );
+}
+
 fn draw_folder_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     let Some(editor) = &app.folder_editor else {
         frame.render_widget(Paragraph::new("No folder is being edited"), area);
@@ -1692,7 +1874,7 @@ fn append_finding_lines(
             ),
         ));
     }
-    summaries.sort_by(|left, right| right.0.cmp(&left.0));
+    summaries.sort_by_key(|left| std::cmp::Reverse(left.0));
     for (severity, summary) in summaries.iter().take(limit) {
         let (level, style) = finding_visual_style(*severity);
         for line in wrap_untrusted_identity(&format!("{level} — {summary}"), width) {
@@ -2884,13 +3066,18 @@ fn draw_contact_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(5), Constraint::Min(8)])
         .split(area);
+    let action = if editor.contact_id.is_some() {
+        "Edit relationship"
+    } else {
+        "Add contact"
+    };
     frame.render_widget(
         Paragraph::new(
             "This is contact-owned identity and future-mail policy. Action mail may enter your obligation queue; FYI mail remains known but does not create work by default. Addresses are comma-separated.",
         )
         .block(
             Block::default()
-                .title("Edit relationship")
+                .title(action)
                 .borders(Borders::ALL),
         )
         .wrap(Wrap { trim: false }),
@@ -2957,7 +3144,11 @@ fn draw_contact_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         List::new(items)
             .block(
                 Block::default()
-                    .title("Contact identity and policy")
+                    .title(if editor.contact_id.is_some() {
+                        "Contact identity and policy"
+                    } else {
+                        "Confirm sender identity and policy"
+                    })
                     .borders(Borders::ALL),
             )
             .highlight_style(Style::default().bg(WARM).fg(Color::Black))
@@ -3002,6 +3193,8 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         Line::raw(
             "> Action → FYI · < FYI → Action · M Preview this-and-similar → FYI · u Reopen Done",
         ),
+        Line::raw("m Move to folder · x/Delete Move to Trash · ! Report malicious"),
+        Line::raw("Cold: c Add sender to Contacts · Spam: r/h Rescue · e Explain"),
         Line::raw(""),
         Line::styled(
             "Onboarding",
@@ -3022,7 +3215,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         ),
         Line::raw(""),
         Line::styled("Contacts", Style::default().add_modifier(Modifier::BOLD)),
-        Line::raw("Enter/E Edit selected contact"),
+        Line::raw("n New contact · Enter/E Edit selected contact"),
         Line::raw(
             "Editor: change name/addresses · Space cycles policy choices · Ctrl-S save",
         ),
@@ -3054,10 +3247,10 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             "j/k inspect matches · y/Enter save rule · + stricter · - broader · n/Esc cancel"
         }
         Screen::Queue(WorkflowView::ColdReview) => {
-            "j/k move · Enter inspect · a actionable once · d done · s snooze · / search"
+            "j/k move · Enter inspect · c add contact · a actionable once · ! malicious · x trash"
         }
         Screen::Queue(WorkflowView::SpamQuarantine) => {
-            "j/k move · Enter inspect safely · d done · / search · ? help"
+            "j/k move · Enter inspect safely · r rescue · e explain · x trash · / search"
         }
         Screen::Queue(WorkflowView::WarmAction) => {
             "j/k move · > move to FYI · M similar→FYI · d done · u reopen · s snooze · / search"
@@ -3067,7 +3260,13 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         }
         Screen::Queue(_) => "j/k move · Enter inspect · d done · w waiting · s snooze · / search",
         Screen::Reader if app.reader_is_blocked() => {
-            "↑/↓ previous/next · j/k scroll · Esc back · O inspect before reply · r reply"
+            "↑/↓ previous/next · j/k scroll · Esc back · O restricted · ! malicious · x trash"
+        }
+        Screen::Reader if app.previous_screen == Screen::Queue(WorkflowView::ColdReview) => {
+            "↑/↓ previous/next · j/k scroll · c add contact · a actionable once · ! malicious · x trash"
+        }
+        Screen::Reader if app.previous_screen == Screen::Queue(WorkflowView::SpamQuarantine) => {
+            "↑/↓ previous/next · j/k scroll · h rescue · e explain · x trash · Esc back"
         }
         Screen::Reader if app.previous_screen == Screen::SearchResults => {
             "↑/↓ previous/next result · j/k scroll · Tab links · Enter open · r reply · Esc results"
@@ -3085,21 +3284,29 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             "Tab/↑/↓ fields · Enter newline/next · Ctrl-S save draft · Ctrl-D send · Esc save/close"
         }
         Screen::SearchInput => "type query · Enter search · Esc cancel",
-        Screen::SearchResults => "j/k move · Enter open exact match · / edit query · Esc back",
+        Screen::SearchResults => {
+            "j/k move · Enter open exact match · m folder · x trash · / edit query · Esc back"
+        }
         Screen::Folders => {
             "j/k move · Enter open · b bind shortcut · n new · r rename · d delete · Esc back"
         }
         Screen::FolderBind => "press 5/6/7/8/9/0 to bind · Esc cancel",
-        Screen::FolderMessages => "j/k move · Enter open exact message · Esc folders",
+        Screen::FolderMessages => {
+            "j/k move · Enter open exact message · m move · x trash · Esc folders"
+        }
+        Screen::MessageMove => "j/k choose destination · Enter move · Esc cancel",
         Screen::FolderEdit => "type folder name · Enter save · Esc cancel",
         Screen::FolderDeleteConfirm => "type exact folder name · Enter delete · Esc cancel",
         Screen::Onboarding => "j/k move · y accept · n reject · e edit · Enter inspect/edit",
         Screen::OnboardingEdit => {
             "type name · Ctrl-R route · Ctrl-K kind · Enter save · Esc cancel"
         }
-        Screen::Contacts => "j/k move · Enter/e edit contact · Esc back",
+        Screen::Contacts => "j/k move · n new · Enter/e edit contact · Esc back",
         Screen::ContactEdit => {
             "↑/↓ or Tab fields · type value · Space toggle · Ctrl-S save · Esc cancel"
+        }
+        Screen::SpamExplanation => {
+            "j/k scroll · PgUp/PgDn page · Esc back · evidence is local and does not contact sender"
         }
         Screen::Help => "Esc back",
     };
@@ -3165,13 +3372,16 @@ fn accent(app: &MailApp) -> Color {
         Screen::Compose => WARM,
         Screen::SearchInput | Screen::SearchResults => Color::Gray,
         Screen::FolderDeleteConfirm => DANGER,
-        Screen::Folders | Screen::FolderBind | Screen::FolderMessages | Screen::FolderEdit => {
-            Color::Gray
-        }
+        Screen::Folders
+        | Screen::FolderBind
+        | Screen::FolderMessages
+        | Screen::FolderEdit
+        | Screen::MessageMove => Color::Gray,
         Screen::AccountEdit => COLD,
         Screen::ContactEdit => WARM,
         Screen::AccountDeleteConfirm => DANGER,
         Screen::SimilarityPreview => WARM,
+        Screen::SpamExplanation => SPAM,
         _ => Color::Gray,
     }
 }
@@ -3222,10 +3432,22 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::Folders => "FOLDERS",
         Screen::FolderBind => "FOLDERS / BIND SHORTCUT",
         Screen::FolderMessages => "FOLDER / MESSAGES",
+        Screen::MessageMove => "MESSAGE / MOVE TO FOLDER",
         Screen::FolderEdit => "FOLDERS / EDIT",
         Screen::FolderDeleteConfirm => "FOLDERS / CONFIRM DELETION",
         Screen::Contacts => "CONTACTS",
-        Screen::ContactEdit => "CONTACTS / EDIT RELATIONSHIP",
+        Screen::ContactEdit => {
+            if app
+                .contact_editor
+                .as_ref()
+                .is_some_and(|editor| editor.contact_id.is_none())
+            {
+                "CONTACTS / ADD SENDER"
+            } else {
+                "CONTACTS / EDIT RELATIONSHIP"
+            }
+        }
+        Screen::SpamExplanation => "SPAM / CLASSIFICATION EVIDENCE",
         Screen::Help => "HELP",
     }
 }

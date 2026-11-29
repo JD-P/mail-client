@@ -972,11 +972,43 @@ async fn load_work_state_on(connection: &Connection, id: ThreadId) -> Result<Thr
     })
 }
 
+const NOT_TRASHED: &str = r#"
+    NOT EXISTS (
+        SELECT 1
+        FROM message_instances trashed_instance
+        JOIN imap_mailbox_state trashed_state
+            ON trashed_state.folder_id = trashed_instance.folder_id
+        WHERE trashed_instance.message_id = m.id
+          AND EXISTS (
+              SELECT 1
+              FROM json_each(trashed_state.attributes_json) trashed_attribute
+              WHERE lower(CAST(trashed_attribute.value AS TEXT)) = '\trash'
+          )
+    )
+    AND NOT EXISTS (
+        SELECT 1
+        FROM imap_mutations pending_trash
+        JOIN imap_mailbox_state pending_destination
+            ON pending_destination.folder_id = json_extract(
+                pending_trash.operation_json,
+                '$.destination_folder_id'
+            )
+        WHERE pending_trash.message_id = m.id
+          AND pending_trash.status IN ('pending', 'in_flight')
+          AND json_extract(pending_trash.operation_json, '$.kind') = 'move'
+          AND EXISTS (
+              SELECT 1
+              FROM json_each(pending_destination.attributes_json) pending_attribute
+              WHERE lower(CAST(pending_attribute.value AS TEXT)) = '\trash'
+          )
+    )
+"#;
+
 fn workflow_predicate(view: WorkflowView) -> String {
     const ACTIVE: &str = "COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') = 'active'";
     const ACTIVE_OR_DONE: &str = "COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') IN ('active', 'done')";
     const HAS_INBOUND: &str = "EXISTS (SELECT 1 FROM messages inbound WHERE inbound.thread_id = m.thread_id AND inbound.from_address IS NOT NULL AND trim(inbound.from_address) != '' AND NOT EXISTS (SELECT 1 FROM account_identities own_identity WHERE own_identity.email_address = inbound.from_address COLLATE NOCASE))";
-    match view {
+    let predicate = match view {
         WorkflowView::WarmAction => format!(
             "NOT ({SPAM_PREDICATE}) AND ({WARM_PREDICATE} OR COALESCE((SELECT tws.actionable_once FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 0) = 1 OR (SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) = 'action') AND {ACTIVE_OR_DONE} AND {HAS_INBOUND} AND (COALESCE((SELECT tws.actionable_once FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 0) = 1 OR (SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) = 'action' OR ((SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) IS NULL AND EXISTS (SELECT 1 FROM messages tm JOIN contact_addresses ca ON ca.address = tm.from_address COLLATE NOCASE JOIN contact_relationships cr ON cr.contact_id = ca.contact_id WHERE tm.thread_id = m.thread_id AND cr.may_create_obligations = 1)))"
         ),
@@ -992,7 +1024,8 @@ fn workflow_predicate(view: WorkflowView) -> String {
         WorkflowView::Waiting => "COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') = 'waiting'".into(),
         WorkflowView::Snoozed => "COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') = 'snoozed' AND (SELECT tws.snoozed_until FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) > unixepoch()".into(),
         WorkflowView::Done => "COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') = 'done'".into(),
-    }
+    };
+    format!("({predicate}) AND ({NOT_TRASHED})")
 }
 
 fn warm_route_text(value: WarmRoute) -> &'static str {
@@ -1210,6 +1243,96 @@ fn decode_cursor(value: &str) -> Result<ThreadCursor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn workflow_hides_messages_in_or_pending_move_to_trash() {
+        let profile = tempfile::tempdir().unwrap();
+        let backend = Backend::open(crate::BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let account = backend
+            .accounts()
+            .add(crate::NewAccount {
+                name: "Remote".into(),
+                kind: crate::AccountKind::Imap,
+                credential_ref: Some("test:trash-workflow".into()),
+                imap: Some(crate::ImapSettings {
+                    host: "imap.example.test".into(),
+                    port: 993,
+                    username: "reader@example.test".into(),
+                    security: crate::ImapSecurity::ImplicitTls,
+                }),
+            })
+            .await
+            .unwrap();
+        let inbox = backend
+            .folders()
+            .add(crate::NewFolder {
+                account_id: Some(account.id),
+                name: "Inbox".into(),
+                kind: crate::FolderKind::Remote,
+                remote_name: Some("INBOX".into()),
+            })
+            .await
+            .unwrap();
+        let trash = backend
+            .folders()
+            .add(crate::NewFolder {
+                account_id: Some(account.id),
+                name: "Trash".into(),
+                kind: crate::FolderKind::Remote,
+                remote_name: Some("Trash".into()),
+            })
+            .await
+            .unwrap();
+        {
+            let connection = backend.inner.connection.lock().await;
+            connection
+                .execute(
+                    "INSERT INTO imap_mailbox_state(folder_id, attributes_json, selectable, remote_present) VALUES (?1, '[]', 1, 1), (?2, '[\"\\\\Trash\"]', 1, 1)",
+                    (inbox.id.to_string(), trash.id.to_string()),
+                )
+                .await
+                .unwrap();
+        }
+        let message_id = backend
+            .ingest(crate::IngestMessage {
+                raw: b"From: stranger@example.test\r\nTo: reader@example.test\r\nMessage-ID: <trash-workflow@example.test>\r\nSubject: Remove me\r\n\r\nBody\r\n".to_vec(),
+                remote: Some(crate::RemoteMessageIdentity {
+                    account_id: account.id,
+                    folder_id: inbox.id,
+                    uid_validity: 1,
+                    uid: 1,
+                    mod_sequence: None,
+                    flags: Vec::new(),
+                }),
+                received_at: None,
+                user_classification: None,
+            })
+            .await
+            .unwrap();
+        let cold = || crate::ThreadFilter {
+            workflow: Some(crate::WorkflowView::ColdReview),
+            ..crate::ThreadFilter::default()
+        };
+        assert_eq!(backend.threads().list(cold()).await.unwrap().items.len(), 1);
+
+        let mutation = backend
+            .imap_mutations()
+            .move_to(message_id, inbox.id, trash.id)
+            .await
+            .unwrap();
+        assert!(backend
+            .threads()
+            .list(cold())
+            .await
+            .unwrap()
+            .items
+            .is_empty());
+
+        backend.imap_mutations().cancel(mutation.id).await.unwrap();
+        assert_eq!(backend.threads().list(cold()).await.unwrap().items.len(), 1);
+    }
 
     #[tokio::test]
     async fn latest_snapshot_reads_while_general_connection_is_writing() {
