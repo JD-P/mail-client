@@ -282,6 +282,17 @@
       "height": 600
     },
     {
+      "name": "block-margin-before-anonymous-inline",
+      "file": "tests/fixtures/block-margin-before-anonymous-inline.html",
+      "features": [
+        "html-p",
+        "css-margin",
+        "css-width"
+      ],
+      "width": 240,
+      "height": 200
+    },
+    {
       "name": "text-wrap",
       "file": "tests/fixtures/text-wrap.html",
       "features": [
@@ -632,6 +643,61 @@
       "height": 240
     },
     {
+      "name": "fixed-auto-odd-track-remainder",
+      "file": "tests/fixtures/fixed-auto-odd-track-remainder.html",
+      "features": [
+        "html-table",
+        "html-span",
+        "css-table-layout",
+        "css-border-collapse",
+        "css-width"
+      ],
+      "width": 240,
+      "height": 320
+    },
+    {
+      "name": "fixed-positive-percent-padding-overflow",
+      "file": "tests/fixtures/fixed-positive-percent-padding-overflow.html",
+      "features": [
+        "html-table",
+        "html-p",
+        "css-table-layout",
+        "css-border-collapse",
+        "css-unit-percent",
+        "css-padding",
+        "css-border",
+        "css-overflow-wrap"
+      ],
+      "width": 240,
+      "height": 320
+    },
+    {
+      "name": "fixed-column-overflow-later-row",
+      "file": "tests/fixtures/fixed-column-overflow-later-row.html",
+      "features": [
+        "html-table",
+        "css-table-layout",
+        "css-border-collapse",
+        "css-unit-percent",
+        "css-padding",
+        "css-border"
+      ],
+      "width": 240,
+      "height": 320
+    },
+    {
+      "name": "rowspan-proportional-half-tie",
+      "file": "tests/fixtures/rowspan-proportional-half-tie.html",
+      "features": [
+        "html-table",
+        "css-table-layout",
+        "css-border-spacing",
+        "css-height"
+      ],
+      "width": 240,
+      "height": 320
+    },
+    {
       "name": "auto-percent-app-unit-remainder",
       "file": "tests/fixtures/auto-percent-app-unit-remainder.html",
       "features": [
@@ -711,6 +777,22 @@
       ],
       "width": 160,
       "height": 480
+    },
+    {
+      "name": "rtl-anywhere-trailing-neutral-min-content",
+      "file": "tests/fixtures/rtl-anywhere-trailing-neutral-min-content.html",
+      "features": [
+        "html-table",
+        "html-p",
+        "html-span",
+        "css-direction",
+        "css-unit-percent",
+        "css-padding",
+        "css-border",
+        "css-overflow-wrap"
+      ],
+      "width": 240,
+      "height": 900
     },
     {
       "name": "rtl-auto-table-latin-min-content",
@@ -1729,6 +1811,20 @@
       ],
       "width": 600,
       "height": 480
+    },
+    {
+      "name": "auto-width-float-min-content-floor",
+      "file": "tests/fixtures/auto-width-float-min-content-floor.html",
+      "features": [
+        "css-float",
+        "css-width",
+        "css-margin",
+        "css-padding",
+        "css-border",
+        "css-box-sizing"
+      ],
+      "width": 240,
+      "height": 320
     },
     {
       "name": "oversized-right-float-margin",

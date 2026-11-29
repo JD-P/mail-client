@@ -929,6 +929,13 @@ impl<'a> Engine<'a> {
             }
             if cs.float != Float::None {
                 if !inline.is_empty() {
+                    // A block's adjoining margin separates it from a later
+                    // anonymous inline box just as it would from an explicit
+                    // block.  Deferring this margin until the end of the
+                    // parent loses it when a float forces the inline run to
+                    // flush first.
+                    cursor = checked_add(cursor, previous_margin)?;
+                    previous_margin = 0;
                     cursor = self.inline(
                         id,
                         &inline,
@@ -942,7 +949,7 @@ impl<'a> Engine<'a> {
                     inline.clear();
                     first_content = false;
                 }
-                let (_, max) = self.measure(child, depth + 1)?;
+                let (min, max) = self.measure(child, depth + 1)?;
                 let margins = self.margins(&cs, cw);
                 let edges = self.insets(&cs, cw);
                 let available = (cw - margins.left - margins.right).max(PX);
@@ -967,7 +974,13 @@ impl<'a> Engine<'a> {
                         // is not. Keeping the clamp on only the intrinsic branch
                         // lets an explicitly oversized right float overflow to
                         // the left without regressing ordinary auto-width floats.
-                        .unwrap_or(max.min(available))
+                        // Shrink-to-fit is
+                        // min(max(preferred-min-width, available), preferred-width).
+                        // Clamping the preferred width directly to `available`
+                        // let a float become narrower than one unbreakable word;
+                        // its text then overflowed a border box Gecko kept at
+                        // the min-content width.
+                        .unwrap_or(max.min(available.max(min)))
                 }
                 .max(PX);
                 let mut fy = checked_add(cursor, margins.top)?;
@@ -1029,6 +1042,12 @@ impl<'a> Engine<'a> {
                     | Display::Caption
             ) {
                 if !inline.is_empty() {
+                    // The pending bottom margin belongs before the anonymous
+                    // inline run.  Applying it only in the final-inline path
+                    // made a following block pull the run upward by exactly
+                    // that margin.
+                    cursor = checked_add(cursor, previous_margin)?;
+                    previous_margin = 0;
                     cursor = self.inline(
                         id,
                         &inline,
@@ -1040,7 +1059,6 @@ impl<'a> Engine<'a> {
                         depth + 1,
                     )?;
                     inline.clear();
-                    previous_margin = 0;
                     first_content = false;
                 }
                 let mut cleared = false;
@@ -4077,7 +4095,14 @@ impl<'a> Engine<'a> {
                 // taking cluster origins from one sentence-wide run includes
                 // offset changes across a preceding space and can overstate a
                 // later grapheme (notably the `w` in `review.`).
+                let mut search_from = 0;
                 for word in normalized.split_whitespace() {
+                    let word_from = normalized[search_from..]
+                        .find(word)
+                        .map(|offset| search_from + offset)
+                        .unwrap_or(search_from);
+                    let word_to = word_from + word.len();
+                    search_from = word_to;
                     let mut strong_direction = None;
                     let mut mixed_direction = false;
                     for character in word.chars() {
@@ -4090,7 +4115,20 @@ impl<'a> Engine<'a> {
                             strong_direction = Some(direction);
                         }
                     }
-                    let word_run = if mixed_direction {
+                    let trailing_neutral = word
+                        .chars()
+                        .next_back()
+                        .is_some_and(|character| strong_bidi_direction(character).is_none());
+                    let following_direction = normalized[word_to..]
+                        .chars()
+                        .find_map(strong_bidi_direction)
+                        .or_else(|| self.next_intrinsic_strong_direction(id));
+                    let trailing_resolves_with_word = !trailing_neutral
+                        || strong_direction.is_some_and(|direction| {
+                            following_direction == Some(direction)
+                                || (following_direction.is_none() && direction == s.direction_rtl)
+                        });
+                    let word_run = if mixed_direction || !trailing_resolves_with_word {
                         self.fonts.shape(word, s, self.budget)?
                     } else {
                         self.fonts.shape_resolved(
@@ -4952,6 +4990,7 @@ impl<'a> Engine<'a> {
         let mut percentage_targets = vec![0i64; cols];
         let mut pure_percentage_parts = vec![None; cols];
         let mut pure_percentage_conflicts = vec![false; cols];
+        let mut fixed_percentage_parts = vec![0i64; cols];
         let mut complete_pure_fixed_percentages = vec![false; cols];
         let complete_fixed_percentage_row = fixed && cols > 0 && {
             let mut covered = vec![false; cols];
@@ -5007,6 +5046,15 @@ impl<'a> Engine<'a> {
                     };
                     let complete_fixed_percentage =
                         complete_fixed_percentage_row && pure_percentage.is_some();
+                    if fixed {
+                        if let Some(length) = pure_percentage {
+                            let part = length.n / cell.cs as Au;
+                            for column in cell.col..cell.col + cell.cs {
+                                fixed_percentage_parts[column] =
+                                    fixed_percentage_parts[column].max(part);
+                            }
+                        }
+                    }
                     // Auto-layout percentages use CSS length evaluation's
                     // truncation.  Rounding every track independently moves
                     // a 34% boundary one app unit to the right whenever the
@@ -5263,12 +5311,51 @@ impl<'a> Engine<'a> {
         }
         let _ = (extra, grow);
 
+        // Gecko shrinks an overcommitted partial fixed-layout percentage row
+        // through its historical f32 percentage accumulator. It floors the
+        // percentage-derived reduction and then deliberately leaves any
+        // rounding remainder as track overflow rather than normalizing the
+        // grid a second time. Deeply nested email tables expose that remainder
+        // as a one-app-unit cell boundary.
+        let fixed_percentage_total = fixed_percentage_parts
+            .iter()
+            .map(|part| *part as f32 / 10_000.0)
+            .sum::<f32>();
+        let assigned_before_fixed_reduction: Au = widths.iter().sum();
+        let partial_fixed_percentage_overflow = fixed
+            && !complete_fixed_percentage_row
+            && fixed_percentage_total > 0.0
+            && assigned_before_fixed_reduction > inner;
+        if partial_fixed_percentage_overflow {
+            let percentage_used = (fixed_percentage_total * inner as f32).floor() as Au;
+            let reduction = percentage_used.min(assigned_before_fixed_reduction - inner);
+            let reduction_ratio = reduction as f32 / fixed_percentage_total;
+            for (width, part) in widths.iter_mut().zip(&fixed_percentage_parts) {
+                if *part == 0 {
+                    continue;
+                }
+                let percentage = *part as f32 / 10_000.0;
+                *width = width.saturating_sub((percentage * reduction_ratio).floor() as Au);
+            }
+        }
+
         // Definite cell widths participate before distributing residual free width.
         if cols > 0 {
             let assigned: Au = widths.iter().sum();
             if assigned <= inner {
-                widths[cols - 1] += inner - assigned;
-            } else if sum_min <= inner && !rounded_percentage_overflow {
+                // Fixed-layout columns without first-row widths divide the
+                // available width equally at app-unit precision. Gecko floors
+                // every equal share and leaves an indivisible remainder at
+                // the table's trailing edge; it does not enlarge the final
+                // cell. Once any column is authored, the ordinary residual
+                // allocation below still consumes the whole grid.
+                if !fixed || specified.iter().any(|value| *value) {
+                    widths[cols - 1] += inner - assigned;
+                }
+            } else if sum_min <= inner
+                && !rounded_percentage_overflow
+                && !partial_fixed_percentage_overflow
+            {
                 // Per-track rounded growth can overshoot the available grid
                 // by an app unit. Gecko removes that rounding remainder from
                 // the dominant track rather than shrinking an intrinsic
@@ -5369,18 +5456,20 @@ impl<'a> Engine<'a> {
                 if base > 0 {
                     // Gecko allocates a spanning cell's excess in proportion
                     // to the rows' unconstrained natural heights. It walks
-                    // from the final row backwards, rounds each share, and
-                    // gives the originating row the remainder. Equal division
-                    // noticeably shifts baselines in mixed one-line/multiline
-                    // email tables.
+                    // from the final row backwards and gives the originating
+                    // row the remainder. Its calculation deliberately rounds
+                    // the row/base ratio to f32 before multiplying by the
+                    // excess; combining the operations changes which side of
+                    // a half app-unit some shares land on. Equal division or
+                    // exact-rational rounding noticeably shifts baselines in
+                    // mixed one-line/multiline email tables.
                     let mut used = 0;
                     for i in (cell.row..cell.row + cell.rs).rev() {
                         let share = if i == cell.row {
                             missing - used
                         } else {
-                            (((missing as f32) * (row_heights[i] as f32) / (base as f32)).round()
-                                as Au)
-                                .min(missing - used)
+                            let percent = row_heights[i] as f32 / base as f32;
+                            ((missing as f32 * percent).round() as Au).min(missing - used)
                         };
                         row_heights[i] += share;
                         used += share;
@@ -5487,16 +5576,17 @@ impl<'a> Engine<'a> {
             } else {
                 0
             };
-            let reported_overflow = if fixed
-                && cell.row == 0
-                && cell.cs == 1
-                && self.styles[cell.id].display == Display::Cell
-                && self.styles[cell.id].width != Size::Auto
-            {
-                placement_overflow[cell.col]
-            } else {
-                0
-            };
+            let reported_overflow =
+                if fixed && cell.cs == 1 && self.styles[cell.id].display == Display::Cell {
+                    // The first-row cell establishes this column overflow, but
+                    // every cell subsequently occupying the same track has the
+                    // same used border-box width. Keeping the overflow only on
+                    // the authored cell made later rows report the squeezed track
+                    // width even though their padding box visibly overflowed it.
+                    placement_overflow[cell.col]
+                } else {
+                    0
+                };
             let reported_x = if s.direction_rtl {
                 xx - reported_overflow
             } else {
