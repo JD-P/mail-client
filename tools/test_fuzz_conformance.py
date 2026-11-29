@@ -42,6 +42,7 @@ class GeneratorTests(unittest.TestCase):
             self.assertNotIn(b"http://", source)
             self.assertNotIn(b"https://", source)
             self.assertIn(b"<!doctype html>", source)
+            self.assertIn(b"scrollbar-width:none", source)
 
     def test_composition_recursively_combines_email_structures(self):
         cases = [
@@ -128,6 +129,12 @@ class GeneratorTests(unittest.TestCase):
         candidates = list(fuzz.declaration_reductions(source))
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0], b'<div style="width:20px;">Body</div>')
+
+    def test_reducer_preserves_scrollbar_geometry_reset(self):
+        source = b"<style>html{scrollbar-width:none}.x{color:red}</style><div class=x>X</div>"
+        candidates = list(fuzz.reduction_candidates(source))
+        self.assertTrue(candidates)
+        self.assertTrue(all(b"html{scrollbar-width:none}" in candidate for candidate in candidates))
 
 
 class ClassificationTests(unittest.TestCase):

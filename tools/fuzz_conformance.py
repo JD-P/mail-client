@@ -265,6 +265,13 @@ def generate_case(seed, index, families=FAMILIES, viewports=DEFAULT_VIEWPORTS):
         source, features, factors = parts.source, parts.features, parts.factors
     else:
         source, features = GENERATORS[family](rng)
+        # Preserve the byte identity of the original eight-family campaign,
+        # but make all current campaigns compare document geometry rather than
+        # Gecko's browser scrollbar chrome. Lizard deliberately has no chrome.
+        if families != LEGACY_FAMILIES:
+            source = source.replace(
+                b"<style>", b"<style>html{scrollbar-width:none}", 1
+            )
         factors = (
             ("feature_count", str(len(features))),
             ("source_kind", "bounded-grammar"),
@@ -514,7 +521,9 @@ def declaration_reductions(source):
     for match in reversed(matches):
         # Keep reset declarations: removing them mostly rediscovers browser defaults.
         declaration = match.group("decl").lower()
-        if declaration.startswith((b"margin:0", b"padding:0", b"background:white", b"font:")):
+        if declaration.startswith(
+            (b"margin:0", b"padding:0", b"background:white", b"font:", b"scrollbar-width:none")
+        ):
             continue
         start, end = match.span("decl")
         yield source[:start] + source[end:]
@@ -524,8 +533,13 @@ def reduction_candidates(source):
     """Yield structure, text, rule, attribute and declaration reductions once."""
 
     seen = set()
+    protected_scrollbar_reset = b"html{scrollbar-width:none}"
     for candidates in (fuzz_cases.structural_reductions(source), declaration_reductions(source)):
         for candidate in candidates:
+            if protected_scrollbar_reset in source and protected_scrollbar_reset not in candidate:
+                candidate = candidate.replace(
+                    b"<style>", b"<style>" + protected_scrollbar_reset, 1
+                )
             digest = hashlib.sha256(candidate).digest()
             if digest not in seen:
                 seen.add(digest)

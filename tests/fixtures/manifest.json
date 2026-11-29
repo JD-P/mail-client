@@ -314,6 +314,176 @@
       "height": 220
     },
     {
+      "name": "negative-letter-spacing-overflow-fit",
+      "file": "tests/fixtures/negative-letter-spacing-overflow-fit.html",
+      "features": [
+        "css-overflow-wrap",
+        "css-letter-spacing",
+        "css-text-indent",
+        "css-font-size",
+        "css-width"
+      ],
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "positive-indent-break-word-first-line",
+      "file": "tests/fixtures/positive-indent-break-word-first-line.html",
+      "features": [
+        "css-word-break",
+        "css-letter-spacing",
+        "css-text-transform",
+        "css-text-indent",
+        "css-font-size",
+        "css-width"
+      ],
+      "width": 320,
+      "height": 300
+    },
+    {
+      "name": "break-all-punctuation-boundary",
+      "file": "tests/fixtures/break-all-punctuation-boundary.html",
+      "features": [
+        "css-word-break",
+        "css-letter-spacing",
+        "css-word-spacing",
+        "css-width"
+      ],
+      "width": 240,
+      "height": 320
+    },
+    {
+      "name": "break-all-rtl-preferred-space",
+      "file": "tests/fixtures/break-all-rtl-preferred-space.html",
+      "features": [
+        "css-word-break",
+        "css-white-space",
+        "css-direction",
+        "css-width"
+      ],
+      "width": 280,
+      "height": 220
+    },
+    {
+      "name": "justify-single-word-soft-wrap",
+      "file": "tests/fixtures/justify-single-word-soft-wrap.html",
+      "features": [
+        "css-text-align",
+        "css-white-space",
+        "css-width"
+      ],
+      "width": 200,
+      "height": 240
+    },
+    {
+      "name": "bidi-justify-boundary",
+      "file": "tests/fixtures/bidi-justify-boundary.html",
+      "features": [
+        "css-text-align",
+        "css-direction",
+        "css-white-space",
+        "css-width"
+      ],
+      "width": 800,
+      "height": 600
+    },
+    {
+      "name": "prewrap-justify-clipped-hanging",
+      "file": "tests/fixtures/prewrap-justify-clipped-hanging.html",
+      "features": [
+        "css-white-space",
+        "css-text-align",
+        "css-width"
+      ],
+      "width": 600,
+      "height": 480
+    },
+    {
+      "name": "prewrap-justify-space-sequence",
+      "file": "tests/fixtures/prewrap-justify-space-sequence.html",
+      "features": [
+        "css-white-space",
+        "css-text-align",
+        "css-font-size",
+        "css-width"
+      ],
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "prewrap-right-hanging-space",
+      "file": "tests/fixtures/prewrap-right-hanging-space.html",
+      "features": [
+        "css-white-space",
+        "css-text-align"
+      ],
+      "width": 160,
+      "height": 200
+    },
+    {
+      "name": "rtl-prewrap-centered-hanging",
+      "file": "tests/fixtures/rtl-prewrap-centered-hanging.html",
+      "features": [
+        "css-white-space",
+        "css-text-align",
+        "css-direction",
+        "css-width"
+      ],
+      "width": 360,
+      "height": 260
+    },
+    {
+      "name": "rtl-prewrap-leading-space",
+      "file": "tests/fixtures/rtl-prewrap-leading-space.html",
+      "features": [
+        "css-white-space",
+        "css-direction",
+        "css-width"
+      ],
+      "width": 800,
+      "height": 600
+    },
+    {
+      "name": "rtl-prewrap-justify-indent",
+      "file": "tests/fixtures/rtl-prewrap-justify-indent.html",
+      "features": [
+        "css-white-space",
+        "css-text-align",
+        "css-direction",
+        "css-word-break",
+        "css-letter-spacing",
+        "css-text-indent"
+      ],
+      "width": 600,
+      "height": 480
+    },
+    {
+      "name": "rtl-justify-expanded-soft-wrap",
+      "file": "tests/fixtures/rtl-justify-expanded-soft-wrap.html",
+      "features": [
+        "css-text-align",
+        "css-direction",
+        "css-text-transform",
+        "css-width"
+      ],
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "rtl-collapsed-undersized-cell-overflow",
+      "file": "tests/fixtures/rtl-collapsed-undersized-cell-overflow.html",
+      "features": [
+        "html-table",
+        "html-span",
+        "css-direction",
+        "css-table-layout",
+        "css-border-collapse",
+        "css-border"
+      ],
+      "width": 240,
+      "height": 320
+    },
+    {
       "name": "rtl-negative-indent",
       "file": "tests/fixtures/rtl-negative-indent.html",
       "features": [
@@ -435,6 +605,33 @@
       "height": 480
     },
     {
+      "name": "fixed-filled-percent-rounding",
+      "file": "tests/fixtures/fixed-filled-percent-rounding.html",
+      "features": [
+        "html-table",
+        "css-table-layout",
+        "css-border-spacing",
+        "css-unit-percent"
+      ],
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "fixed-collapsed-cell-track-overflow",
+      "file": "tests/fixtures/fixed-collapsed-cell-track-overflow.html",
+      "features": [
+        "html-table",
+        "css-table-layout",
+        "css-border-collapse",
+        "css-unit-percent",
+        "css-padding",
+        "css-border",
+        "css-direction"
+      ],
+      "width": 160,
+      "height": 240
+    },
+    {
       "name": "auto-percent-app-unit-remainder",
       "file": "tests/fixtures/auto-percent-app-unit-remainder.html",
       "features": [
@@ -446,6 +643,19 @@
       "height": 240
     },
     {
+      "name": "auto-percent-exact-minimum-partition",
+      "file": "tests/fixtures/auto-percent-exact-minimum-partition.html",
+      "features": [
+        "html-table",
+        "css-border-spacing",
+        "css-unit-percent",
+        "css-overflow-wrap",
+        "css-font-size"
+      ],
+      "width": 160,
+      "height": 900
+    },
+    {
       "name": "auto-percent-min-content-floor",
       "file": "tests/fixtures/auto-percent-min-content-floor.html",
       "features": [
@@ -455,6 +665,92 @@
       ],
       "width": 600,
       "height": 480
+    },
+    {
+      "name": "auto-percent-anywhere-min-content",
+      "file": "tests/fixtures/auto-percent-anywhere-min-content.html",
+      "features": [
+        "html-table",
+        "html-anchor-links",
+        "css-unit-percent",
+        "css-border-spacing",
+        "css-overflow-wrap",
+        "css-direction"
+      ],
+      "width": 160,
+      "height": 900
+    },
+    {
+      "name": "auto-percent-anywhere-atomic-min-content",
+      "file": "tests/fixtures/auto-percent-anywhere-atomic-min-content.html",
+      "features": [
+        "html-table",
+        "html-anchor-links",
+        "css-unit-percent",
+        "css-border-collapse",
+        "css-overflow-wrap",
+        "css-display",
+        "css-padding",
+        "css-border"
+      ],
+      "width": 160,
+      "height": 480
+    },
+    {
+      "name": "auto-percent-anywhere-nested-box-minimum",
+      "file": "tests/fixtures/auto-percent-anywhere-nested-box-minimum.html",
+      "features": [
+        "html-table",
+        "html-anchor-links",
+        "css-unit-percent",
+        "css-border-collapse",
+        "css-border-spacing",
+        "css-overflow-wrap",
+        "css-padding",
+        "css-border"
+      ],
+      "width": 160,
+      "height": 480
+    },
+    {
+      "name": "rtl-auto-table-latin-min-content",
+      "file": "tests/fixtures/rtl-auto-table-latin-min-content.html",
+      "features": [
+        "html-table",
+        "html-anchor-links",
+        "css-direction",
+        "css-width",
+        "css-padding"
+      ],
+      "width": 160,
+      "height": 360
+    },
+    {
+      "name": "rtl-auto-table-isolate-neutral-min-content",
+      "file": "tests/fixtures/rtl-auto-table-isolate-neutral-min-content.html",
+      "features": [
+        "html-table",
+        "css-direction",
+        "css-width",
+        "css-padding"
+      ],
+      "width": 160,
+      "height": 360
+    },
+    {
+      "name": "anonymous-table-cell-proportional-growth",
+      "file": "tests/fixtures/anonymous-table-cell-proportional-growth.html",
+      "features": [
+        "html-table",
+        "html-p",
+        "css-display",
+        "css-max-width",
+        "css-margin",
+        "css-padding",
+        "css-border-spacing"
+      ],
+      "width": 375,
+      "height": 300
     },
     {
       "name": "table-span",
@@ -642,6 +938,22 @@
       "height": 600
     },
     {
+      "name": "disc-list-tall-empty-inline-baseline",
+      "file": "tests/fixtures/disc-list-tall-empty-inline-baseline.html",
+      "features": [
+        "html-lists",
+        "css-list-style-type",
+        "css-list-style-position",
+        "css-display",
+        "css-width",
+        "css-height",
+        "css-vertical-align",
+        "css-border"
+      ],
+      "width": 160,
+      "height": 200
+    },
+    {
       "name": "disc-list-sub-inline-box",
       "file": "tests/fixtures/disc-list-sub-inline-box.html",
       "features": [
@@ -700,6 +1012,32 @@
       ],
       "width": 600,
       "height": 480
+    },
+    {
+      "name": "empty-inline-vertical-shift",
+      "file": "tests/fixtures/empty-inline-vertical-shift.html",
+      "features": [
+        "html-lists",
+        "html-span",
+        "css-vertical-align"
+      ],
+      "width": 160,
+      "height": 200
+    },
+    {
+      "name": "inside-circle-tall-inline-box",
+      "file": "tests/fixtures/inside-circle-tall-inline-box.html",
+      "features": [
+        "html-lists",
+        "css-list-style-type",
+        "css-list-style-position",
+        "css-display",
+        "css-width",
+        "css-height",
+        "css-vertical-align"
+      ],
+      "width": 160,
+      "height": 200
     },
     {
       "name": "rtl",
@@ -1404,6 +1742,36 @@
       ],
       "width": 320,
       "height": 240
+    },
+    {
+      "name": "constrained-right-float-position",
+      "file": "tests/fixtures/constrained-right-float-position.html",
+      "features": [
+        "html-img",
+        "css-direction",
+        "css-float",
+        "css-max-width",
+        "css-margin",
+        "css-padding",
+        "css-border",
+        "css-object-fit"
+      ],
+      "width": 160,
+      "height": 200
+    },
+    {
+      "name": "zero-width-float-inline-clearance",
+      "file": "tests/fixtures/zero-width-float-inline-clearance.html",
+      "features": [
+        "css-float",
+        "css-width",
+        "css-height",
+        "css-margin",
+        "css-padding",
+        "css-font"
+      ],
+      "width": 160,
+      "height": 200
     },
     {
       "name": "fuzz-float-margins",

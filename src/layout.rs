@@ -4,6 +4,39 @@
 use crate::{core::*, dom::*, style::*, text::*};
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
+
+fn prohibited_soft_line_start(character: char) -> bool {
+    matches!(
+        character,
+        '-' | '\u{2010}'
+            | '\u{2011}'
+            | '\u{2012}'
+            | '\u{2013}'
+            | '\u{2014}'
+            | '.'
+            | ','
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | '%'
+            | ')'
+            | ']'
+            | '}'
+            | '\u{00bb}'
+            | '\u{2019}'
+            | '\u{201d}'
+    )
+}
+
+fn strong_bidi_direction(character: char) -> Option<bool> {
+    match unicode_bidi::bidi_class(character) {
+        unicode_bidi::BidiClass::L => Some(false),
+        unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL => Some(true),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImageResource {
     pub key: String,
@@ -913,21 +946,30 @@ impl<'a> Engine<'a> {
                 let margins = self.margins(&cs, cw);
                 let edges = self.insets(&cs, cw);
                 let available = (cw - margins.left - margins.right).max(PX);
-                let desired = self
-                    .val(cs.width, cw, &cs)
-                    .map(|value| {
-                        if cs.border_box {
-                            value
-                        } else {
-                            value + edges.left + edges.right
-                        }
-                    })
-                    // An auto-width float is shrink-to-fit; a definite width
-                    // is not. Keeping the clamp on only the intrinsic branch
-                    // lets an explicitly oversized right float overflow to
-                    // the left without regressing ordinary auto-width floats.
-                    .unwrap_or(max.min(available))
-                    .max(PX);
+                let desired = if self.doc.nodes[child].tag == "img" {
+                    // Replaced elements resolve their min/max constraints as
+                    // part of intrinsic sizing. Position the float from that
+                    // constrained border box: using its unconstrained author
+                    // width here and constraining only in `image_box` shifts a
+                    // right float left by exactly the discarded width.
+                    let (content_width, _, _) = self.image_size(child, cw);
+                    content_width + edges.left + edges.right
+                } else {
+                    self.val(cs.width, cw, &cs)
+                        .map(|value| {
+                            if cs.border_box {
+                                value
+                            } else {
+                                value + edges.left + edges.right
+                            }
+                        })
+                        // An auto-width float is shrink-to-fit; a definite width
+                        // is not. Keeping the clamp on only the intrinsic branch
+                        // lets an explicitly oversized right float overflow to
+                        // the left without regressing ordinary auto-width floats.
+                        .unwrap_or(max.min(available))
+                }
+                .max(PX);
                 let mut fy = checked_add(cursor, margins.top)?;
                 let (mut fx, mut fw) = self.line_space(cx, fy, cw, cs.font_size, &floats);
                 while fw < desired {
@@ -1649,8 +1691,24 @@ impl<'a> Engine<'a> {
             }
             return Ok(());
         }
+        let item_start = items.len();
         for child in node.children.clone() {
             self.collect(child, items, depth + 1)?;
+        }
+        if items.len() == item_start
+            && s.display == Display::Inline
+            && matches!(node.kind, Kind::Element)
+        {
+            // Empty inline boxes still contribute their font metrics and
+            // vertical-align to the line box.  Represent the otherwise
+            // invisible box with a zero-advance run so the ordinary inline
+            // metric path accounts for it without manufacturing painted
+            // content.
+            items.push(Item::Text {
+                node: id,
+                run: self.fonts.shape("", &s, self.budget)?,
+                space: false,
+            });
         }
         Ok(())
     }
@@ -1863,6 +1921,30 @@ impl<'a> Engine<'a> {
         let (mut lx, mut lw) = self.line_space(x, y, width, default_height, floats);
         let mut pen = 0;
         let mut line: Vec<Placed> = vec![];
+        let mut line_starts_with_emergency_continuation = false;
+        let suppress_single_run_bidi_justification =
+            |line: &[Placed],
+             pending_space: &Option<(NodeId, Run, unicode_bidi::Level)>,
+             next_level: unicode_bidi::Level,
+             emergency_continuation: bool| {
+                pending_space
+                    .as_ref()
+                    .is_some_and(|(_, _, separator_level)| {
+                        *separator_level != next_level
+                            && line.last().is_some_and(|item| match item {
+                                Placed::Text { level, .. } | Placed::Box { level, .. } => {
+                                    level == separator_level
+                                }
+                            })
+                            && !emergency_continuation
+                            && line.iter().all(|item| match item {
+                                Placed::Text { run, .. } => {
+                                    !run.text.chars().any(char::is_whitespace)
+                                }
+                                Placed::Box { .. } => false,
+                            })
+                    })
+            };
         let (strut_a, strut_d, _) = self.fonts.metrics(&ps);
         let strut_above = strut_a + (default_height - strut_a - strut_d).div_euclid(2);
         let (mut line_ascent, marker_below) = self.marker_line_metrics(&ps, default_height);
@@ -1887,6 +1969,7 @@ impl<'a> Engine<'a> {
                     )?;
                     y = checked_add(y, line_height)?;
                     line.clear();
+                    line_starts_with_emergency_continuation = false;
                     pen = 0;
                     line_height = default_height;
                     line_ascent = strut_above;
@@ -1898,15 +1981,56 @@ impl<'a> Engine<'a> {
                 Item::Text { node, run, space } => {
                     let s = self.styles[node].clone();
                     let preserve = matches!(s.whitespace, WhiteSpace::Pre | WhiteSpace::PreWrap);
+                    if run.text.is_empty() {
+                        // An empty inline participates in vertical metrics,
+                        // but it does not interrupt whitespace collapsing.
+                        // In particular, the spaces on either side of
+                        // `text <span></span> text` collapse into one.
+                        let (_, _, font_height) = self.fonts.metrics(&s);
+                        let used = if !s.normal_line_height {
+                            s.line_height
+                        } else {
+                            font_height
+                        };
+                        let extra = used - run.ascent - run.descent;
+                        let leading_above = extra.div_euclid(2);
+                        let leading_below = extra - leading_above;
+                        let vertical_shift = self.vertical_shift(&s);
+                        let below = (line_height - line_ascent)
+                            .max(run.descent + leading_below - vertical_shift);
+                        line_ascent = line_ascent.max(run.ascent + leading_above + vertical_shift);
+                        line_height = line_ascent + below;
+                        if first && line.is_empty() {
+                            pen += self.eval(ps.indent, width, &ps);
+                        }
+                        let empty_x = checked_add(
+                            pen,
+                            pending_space
+                                .as_ref()
+                                .map(|(_, run, _)| run.width)
+                                .unwrap_or(0),
+                        )?;
+                        line.push(Placed::Text {
+                            node,
+                            run,
+                            x: empty_x,
+                            level: bidi_level,
+                        });
+                        continue;
+                    }
                     if space && !preserve {
-                        if !line.is_empty() {
+                        if !line.is_empty() && pending_space.is_none() {
                             pending_space = Some((node, run, bidi_level));
                         }
                         continue;
                     }
                     let sw = pending_space.as_ref().map(|(_, r, _)| r.width).unwrap_or(0);
                     let wrapping = !matches!(s.whitespace, WhiteSpace::Pre | WhiteSpace::Nowrap);
-                    if wrapping && line.is_empty() && pen + sw + fit_width > lw && lw < width {
+                    if wrapping
+                        && line.is_empty()
+                        && pen + sw + fit_width > lw
+                        && (lw < width || width == 0)
+                    {
                         if let Some(bottom) = floats
                             .iter()
                             .filter(|floating| {
@@ -1917,27 +2041,60 @@ impl<'a> Engine<'a> {
                         {
                             let (next_x, next_width) =
                                 self.line_space(x, bottom, width, default_height, floats);
-                            if next_width > lw {
+                            // A zero-width block still has to advance past an
+                            // overlapping float before laying out overflowing
+                            // inline content. The available width cannot grow
+                            // in that degenerate containing block, but Gecko
+                            // nevertheless applies the float's vertical
+                            // exclusion and starts the line at its bottom.
+                            if next_width > lw || width == 0 {
                                 y = bottom;
                                 lx = next_x;
                                 lw = next_width;
                             }
                         }
                     }
+                    let first_line_indent = if first && line.is_empty() {
+                        self.eval(ps.indent, width, &ps)
+                    } else {
+                        0
+                    };
                     let split_run = wrapping
+                        && !(space && preserve)
                         && (s.word_break == "break-all"
                             || ((s.word_break == "break-word" || s.overflow_wrap != "normal")
-                                && run.width > lw));
+                                && (run.width > lw
+                                    || run.width > (lw - first_line_indent).max(0))));
+                    let preserved_preferred_break = preserve
+                        && matches!(line.last(), Some(Placed::Text { run, .. }) if run.text.ends_with(char::is_whitespace));
                     if split_run
-                        && pending_space.is_some()
+                        && (pending_space.is_some() || preserved_preferred_break)
                         && !line.is_empty()
                         && bidi_level.is_rtl()
                         && pen + sw + run.width > lw
                     {
-                        // A collapsible space is a preferred break. Gecko
-                        // takes it before emergency break-all opportunities
-                        // inside the following word, even when one more
-                        // grapheme would fit on the current line.
+                        // A preceding space is a preferred break. Gecko takes
+                        // it before emergency break-all opportunities inside
+                        // the following RTL word, even when one more grapheme
+                        // would fit on the current line. This applies to both
+                        // collapsible and pre-wrap-preserved separators.
+                        let suppress_justification = suppress_single_run_bidi_justification(
+                            &line,
+                            &pending_space,
+                            bidi_level,
+                            line_starts_with_emergency_continuation,
+                        );
+                        if ps.align == Align::Justify && !suppress_justification {
+                            if let Some((n, r, level)) = pending_space.take() {
+                                line.push(Placed::Text {
+                                    node: n,
+                                    run: r.clone(),
+                                    x: pen,
+                                    level,
+                                });
+                                pen = checked_add(pen, r.width)?;
+                            }
+                        }
                         self.finish_line(
                             parent,
                             &line,
@@ -1947,11 +2104,12 @@ impl<'a> Engine<'a> {
                             pen,
                             line_height,
                             line_ascent,
-                            true,
+                            !suppress_justification,
                             clip,
                         )?;
                         y = checked_add(y, line_height)?;
                         line.clear();
+                        line_starts_with_emergency_continuation = false;
                         pen = 0;
                         line_height = default_height;
                         line_ascent = strut_above;
@@ -1960,6 +2118,7 @@ impl<'a> Engine<'a> {
                         (lx, lw) = self.line_space(x, y, width, default_height, floats);
                     }
                     if wrapping
+                        && !(space && preserve)
                         && s.word_break != "break-all"
                         && (!unbreakable_continuation
                             || s.word_break == "break-word"
@@ -1972,6 +2131,38 @@ impl<'a> Engine<'a> {
                         // that fragment attached for ordinary wrapping, but
                         // `overflow-wrap` is explicitly allowed to break at
                         // every grapheme when the complete item cannot fit.
+                        //
+                        // A collapsible space at a justified soft wrap still
+                        // belongs to Gecko's text range.  It is the expansion
+                        // opportunity which makes a one-word intermediate
+                        // line cover the full line box.  Preserve it for
+                        // finish_line's justification pass instead of
+                        // discarding it with the pending separator.
+                        // When the next word changes bidi level, a separator
+                        // that resolved with the sole preceding word is not a
+                        // visible inter-word opportunity on that line. Gecko
+                        // leaves that word and its natural trailing range
+                        // unexpanded. Earlier same-line separators remain
+                        // ordinary opportunities, so multi-word lines still
+                        // justify normally.
+                        let suppress_single_run_bidi_justification =
+                            suppress_single_run_bidi_justification(
+                                &line,
+                                &pending_space,
+                                bidi_level,
+                                line_starts_with_emergency_continuation,
+                            );
+                        if ps.align == Align::Justify && !suppress_single_run_bidi_justification {
+                            if let Some((n, r, level)) = pending_space.take() {
+                                line.push(Placed::Text {
+                                    node: n,
+                                    run: r.clone(),
+                                    x: pen,
+                                    level,
+                                });
+                                pen = checked_add(pen, r.width)?;
+                            }
+                        }
                         self.finish_line(
                             parent,
                             &line,
@@ -1981,11 +2172,12 @@ impl<'a> Engine<'a> {
                             pen,
                             line_height,
                             line_ascent,
-                            true,
+                            !suppress_single_run_bidi_justification,
                             clip,
                         )?;
                         y = checked_add(y, line_height)?;
                         line.clear();
+                        line_starts_with_emergency_continuation = false;
                         pen = 0;
                         line_height = default_height;
                         line_ascent = strut_above;
@@ -2065,23 +2257,39 @@ impl<'a> Engine<'a> {
                                     run.ltr_range_width(offset, ends[mid - 1])
                                         .unwrap_or(candidate.width)
                                 };
-                                // Gecko does not use a negative trailing
-                                // letter-spacing adjustment to make one more
-                                // grapheme fit at an emergency line edge. The
-                                // adjustment remains in the painted fragment,
-                                // but excluding it from the fit test prevents
-                                // `break-all` from producing a line that Gecko
-                                // would wrap one character earlier.
-                                let fit_measure = measured
-                                    .saturating_add(s.letter_spacing.saturating_neg().max(0));
+                                // Negative letter spacing participates in
+                                // Gecko's fit decision for both `break-all`
+                                // and emergency overflow wrapping.  Do not add
+                                // the terminal adjustment back here: doing so
+                                // strands a grapheme that the painted advance
+                                // still fits on this line.
+                                let fit_measure = measured;
                                 if fit_measure <= room {
                                     lo = mid;
                                 } else {
                                     hi = mid - 1;
                                 }
                             }
+                            if s.word_break == "break-all" && lo > 1 {
+                                let boundary = ends[lo - 1];
+                                if run.text[boundary..]
+                                    .chars()
+                                    .next()
+                                    .is_some_and(prohibited_soft_line_start)
+                                {
+                                    // `break-all` adds emergency
+                                    // opportunities between letters, but it
+                                    // does not discard the ordinary ban on a
+                                    // leading hyphen or closing punctuation.
+                                    // Keep one preceding grapheme with that
+                                    // punctuation instead of stranding the
+                                    // punctuation at the next line's start.
+                                    lo -= 1;
+                                }
+                            }
                             if lo == 0 && !line.is_empty() {
-                                if matches!(line.last(), Some(Placed::Text { run, .. }) if run.text.chars().all(char::is_whitespace))
+                                if !preserve
+                                    && matches!(line.last(), Some(Placed::Text { run, .. }) if run.text.chars().all(char::is_whitespace))
                                 {
                                     if let Some(Placed::Text { run, .. }) = line.pop() {
                                         pen -= run.width;
@@ -2101,6 +2309,7 @@ impl<'a> Engine<'a> {
                                 )?;
                                 y = checked_add(y, line_height)?;
                                 line.clear();
+                                line_starts_with_emergency_continuation = false;
                                 pen = 0;
                                 line_height = default_height;
                                 line_ascent = strut_above;
@@ -2148,6 +2357,9 @@ impl<'a> Engine<'a> {
                                 x: pen,
                                 level: bidi_level,
                             });
+                            if line.len() == 1 && offset > 0 {
+                                line_starts_with_emergency_continuation = true;
+                            }
                             pen = checked_add(pen, piece.width)?;
                             offset = end;
                             if offset < run.text.len() {
@@ -2165,6 +2377,7 @@ impl<'a> Engine<'a> {
                                 )?;
                                 y = checked_add(y, line_height)?;
                                 line.clear();
+                                line_starts_with_emergency_continuation = false;
                                 pen = 0;
                                 line_height = default_height;
                                 line_ascent = strut_above;
@@ -2199,20 +2412,27 @@ impl<'a> Engine<'a> {
                 }
                 Item::Block(id) => {
                     if !line.is_empty() {
-                        self.finish_line(
-                            parent,
-                            &line,
-                            lx,
-                            y,
-                            lw,
-                            pen,
-                            line_height,
-                            line_ascent,
-                            false,
-                            clip,
-                        )?;
-                        y = checked_add(y, line_height)?;
+                        let has_content = line.iter().any(|item| match item {
+                            Placed::Text { run, .. } => !run.text.is_empty(),
+                            Placed::Box { .. } => true,
+                        });
+                        if has_content {
+                            self.finish_line(
+                                parent,
+                                &line,
+                                lx,
+                                y,
+                                lw,
+                                pen,
+                                line_height,
+                                line_ascent,
+                                false,
+                                clip,
+                            )?;
+                            y = checked_add(y, line_height)?;
+                        }
                         line.clear();
+                        line_starts_with_emergency_continuation = false;
                     }
                     let s = self.styles[id].clone();
                     let margins = self.margins(&s, width);
@@ -2279,6 +2499,7 @@ impl<'a> Engine<'a> {
                         )?;
                         y = checked_add(y, line_height)?;
                         line.clear();
+                        line_starts_with_emergency_continuation = false;
                         pen = 0;
                         line_height = default_height;
                         line_ascent = strut_above;
@@ -2374,7 +2595,10 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        if !line.is_empty() {
+        if line.iter().any(|item| match item {
+            Placed::Text { run, .. } => !run.text.is_empty(),
+            Placed::Box { .. } => true,
+        }) {
             self.finish_line(
                 parent,
                 &line,
@@ -2477,7 +2701,53 @@ impl<'a> Engine<'a> {
             }
         }
         let mut used = used;
-        if justify_line && ps.align == Align::Justify && used < width {
+        let mut clipped_preserved_hanging_advance = None;
+        let mut expanded_trailing_soft_wrap_only = false;
+        if used > width && !(ps.whitespace == WhiteSpace::PreWrap && ps.align == Align::Justify) {
+            if let Some(Placed::Text { run, .. }) = coalesced.last_mut() {
+                let cutoff = run.text.trim_end_matches(char::is_whitespace).len();
+                if cutoff < run.text.len() {
+                    if let Some(trailing) = run.contextual_range_width(cutoff, run.text.len()) {
+                        // A non-justified pre-wrap line may place a preserved
+                        // separator after its last visible word even when the
+                        // separator's natural advance crosses the line edge.
+                        // Gecko's range geometry clips that invisible hanging
+                        // advance at the edge; do the same without touching
+                        // any painted glyph.
+                        let clipped = (used - width).min(trailing);
+                        run.width -= clipped;
+                        used -= clipped;
+                    }
+                }
+            }
+        }
+        if justify_line && ps.align == Align::Justify {
+            if matches!(ps.whitespace, WhiteSpace::Normal | WhiteSpace::PreLine) {
+                let mut trimming_trailing_space = true;
+                for item in coalesced.iter_mut().rev() {
+                    match item {
+                        Placed::Text { run, .. } if trimming_trailing_space => {
+                            let cutoff = run.text.trim_end_matches(char::is_whitespace).len();
+                            if cutoff < run.text.len() {
+                                let trailing = run
+                                    .contextual_range_width(cutoff, run.text.len())
+                                    .unwrap_or(0);
+                                // A collapsible separator retained at a soft
+                                // wrap has zero natural advance for
+                                // justification. It may receive expansion as
+                                // the sole opportunity on a one-word line,
+                                // but it must not steal width from an earlier
+                                // visible inter-word gap.
+                                run.width -= trailing;
+                                used -= trailing;
+                            }
+                            trimming_trailing_space = cutoff == 0;
+                        }
+                        Placed::Text { .. } => {}
+                        Placed::Box { .. } => trimming_trailing_space = false,
+                    }
+                }
+            }
             let mut justification_cutoffs = coalesced
                 .iter()
                 .map(|item| match item {
@@ -2498,28 +2768,186 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            let justification_ends = coalesced
-                .iter()
-                .zip(&justification_cutoffs)
-                .map(|(item, cutoff)| match item {
-                    Placed::Text { run, .. } => run
-                        .text
-                        .char_indices()
-                        .filter_map(|(offset, character)| {
-                            let end = offset + character.len_utf8();
-                            (character.is_whitespace() && end <= *cutoff).then_some(end)
+            let hanging_advance = if ps.whitespace == WhiteSpace::PreWrap {
+                coalesced
+                    .iter()
+                    .zip(&justification_cutoffs)
+                    .map(|(item, cutoff)| match item {
+                        Placed::Text { run, .. } if *cutoff < run.text.len() => run
+                            .contextual_range_width(*cutoff, run.text.len())
+                            .unwrap_or(0),
+                        _ => 0,
+                    })
+                    .sum()
+            } else {
+                0
+            };
+            let justification_used = used - hanging_advance;
+            let mut hanging_opportunities = 0usize;
+            let justification_ends = if ps.whitespace == WhiteSpace::PreWrap {
+                let mut seen_non_whitespace = false;
+                coalesced
+                    .iter()
+                    .zip(&justification_cutoffs)
+                    .enumerate()
+                    .map(|(item_index, (item, cutoff))| match item {
+                        Placed::Text { run, .. } => {
+                            let mut ends = Vec::new();
+                            let characters = run.text.char_indices().collect::<Vec<_>>();
+                            for (index, (offset, character)) in
+                                characters.iter().copied().enumerate()
+                            {
+                                let end = offset + character.len_utf8();
+                                if character.is_whitespace() {
+                                    let trailing = end > *cutoff;
+                                    // A sequence of N internal preserved
+                                    // spaces has N+1 expansion opportunities:
+                                    // one between each pair plus one at both
+                                    // outer edges. Leading and hanging
+                                    // trailing sequences have only N because
+                                    // their outside edge cannot justify.
+                                    // Attach the internal sequence's extra
+                                    // opportunity to its last space; spaces
+                                    // carry no ink, so this preserves the
+                                    // painted positions while expressing the
+                                    // correct total weight.
+                                    let next_is_non_whitespace = characters
+                                        .get(index + 1)
+                                        .is_some_and(|(_, next)| !next.is_whitespace())
+                                        || (index + 1 == characters.len()
+                                            && coalesced[item_index + 1..]
+                                                .iter()
+                                                .find_map(|following| match following {
+                                                    Placed::Text { run, .. }
+                                                        if run.text.is_empty() =>
+                                                    {
+                                                        None
+                                                    }
+                                                    Placed::Text { run, .. } => run
+                                                        .text
+                                                        .chars()
+                                                        .next()
+                                                        .map(|next| !next.is_whitespace()),
+                                                    Placed::Box { .. } => Some(true),
+                                                })
+                                                .unwrap_or(false));
+                                    let weight = 1 + usize::from(
+                                        !trailing && seen_non_whitespace && next_is_non_whitespace,
+                                    );
+                                    ends.extend(std::iter::repeat_n(end, weight));
+                                    if trailing {
+                                        hanging_opportunities += weight;
+                                    }
+                                } else {
+                                    seen_non_whitespace = true;
+                                }
+                            }
+                            ends
+                        }
+                        Placed::Box { .. } => {
+                            seen_non_whitespace = true;
+                            Vec::new()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                let mut cutoffs = coalesced
+                    .iter()
+                    .map(|item| match item {
+                        Placed::Text { run, .. } => run.text.len(),
+                        Placed::Box { .. } => 0,
+                    })
+                    .collect::<Vec<_>>();
+                let mut trimming_trailing_space = true;
+                for (item, cutoff) in coalesced.iter().zip(&mut cutoffs).rev() {
+                    match item {
+                        Placed::Text { run, .. } if trimming_trailing_space => {
+                            *cutoff = run.text.trim_end_matches(char::is_whitespace).len();
+                            trimming_trailing_space = *cutoff == 0;
+                        }
+                        Placed::Text { .. } => {}
+                        Placed::Box { .. } => trimming_trailing_space = false,
+                    }
+                }
+                let visible = coalesced
+                    .iter()
+                    .zip(&cutoffs)
+                    .map(|(item, cutoff)| match item {
+                        Placed::Text { run, .. } => run
+                            .text
+                            .char_indices()
+                            .filter_map(|(offset, character)| {
+                                let end = offset + character.len_utf8();
+                                (character.is_whitespace() && end <= *cutoff).then_some(end)
+                            })
+                            .collect::<Vec<_>>(),
+                        Placed::Box { .. } => Vec::new(),
+                    })
+                    .collect::<Vec<_>>();
+                if visible.iter().any(|ends| !ends.is_empty()) {
+                    visible
+                } else {
+                    // A single-word intermediate line has no internal gap.
+                    // Gecko expands its retained soft-wrap separator so the
+                    // text range still covers the justified line box.
+                    expanded_trailing_soft_wrap_only = true;
+                    coalesced
+                        .iter()
+                        .map(|item| match item {
+                            Placed::Text { run, .. } => run
+                                .text
+                                .char_indices()
+                                .filter_map(|(offset, character)| {
+                                    let end = offset + character.len_utf8();
+                                    character.is_whitespace().then_some(end)
+                                })
+                                .collect::<Vec<_>>(),
+                            Placed::Box { .. } => Vec::new(),
                         })
-                        .collect::<Vec<_>>(),
-                    Placed::Box { .. } => Vec::new(),
-                })
-                .collect::<Vec<_>>();
+                        .collect::<Vec<_>>()
+                }
+            };
             let opportunities = justification_ends.iter().map(Vec::len).sum::<usize>();
-            if opportunities > 0 {
-                let extra = width - used;
-                let base = extra / opportunities as Au;
-                let remainder = (extra % opportunities as Au) as usize;
+            let visible_opportunities = opportunities - hanging_opportunities;
+            if visible_opportunities == 0 && used > width {
+                if let Some(Placed::Text { run, .. }) = coalesced.last_mut() {
+                    let cutoff = run.text.trim_end_matches(char::is_whitespace).len();
+                    if cutoff < run.text.len() {
+                        if let Some(trailing) = run.contextual_range_width(cutoff, run.text.len()) {
+                            // A line containing only a trailing preserved
+                            // separator has nothing Gecko can justify.  The
+                            // separator still hangs for alignment, but range
+                            // geometry is clipped when its natural advance
+                            // alone crosses the line edge.  Lines with a real
+                            // (visible) opportunity take the expansion path
+                            // below and retain their expanded hanging space.
+                            let clipped = (used - width).min(trailing);
+                            clipped_preserved_hanging_advance = Some(trailing);
+                            run.width -= clipped;
+                            used -= clipped;
+                        }
+                    }
+                }
+            }
+            if visible_opportunities > 0 && justification_used < width {
+                // Pre-wrap trailing spaces hang outside the line box. They
+                // are excluded from both the expansion opportunities and
+                // the occupied width: Gecko first justifies the visible
+                // content to the edge, then leaves the trailing advance
+                // protruding beyond it.
+                let visible_extra = width - justification_used;
+                let extra = visible_extra * opportunities as Au / visible_opportunities as Au;
                 let allocations: Vec<Au> = (0..opportunities)
-                    .map(|index| base + if index < remainder { 1 } else { 0 })
+                    .map(|index| {
+                        // Gecko consumes justification width cumulatively:
+                        // floor(extra * handled / opportunities).  Taking
+                        // adjacent differences spreads indivisible app units
+                        // through the line instead of front-loading every
+                        // remainder unit into its first spaces.
+                        let before = extra * index as Au / opportunities as Au;
+                        let after = extra * (index + 1) as Au / opportunities as Au;
+                        after - before
+                    })
                     .collect();
                 let mut opportunity = 0usize;
                 let mut preceding = 0;
@@ -2654,19 +3082,31 @@ impl<'a> Engine<'a> {
             // ink), but including its width shifts right/start-aligned RTL
             // lines left by roughly one space. Pre-wrap also hangs trailing
             // spaces rather than using them to align the line.
-            line.iter()
-                .rev()
-                .take_while(|item| {
-                    matches!(item, Placed::Text { run, .. } if run.text.chars().all(char::is_whitespace))
-                })
-                .map(|item| match item {
-                    Placed::Text { run, .. } => run.width,
-                    Placed::Box { .. } => 0,
-                })
-                .sum()
+            let mut hanging = 0;
+            for item in line.iter().rev() {
+                let Placed::Text { run, .. } = item else {
+                    break;
+                };
+                let cutoff = run.text.trim_end_matches(char::is_whitespace).len();
+                if cutoff == run.text.len() {
+                    break;
+                }
+                hanging += run
+                    .contextual_range_width(cutoff, run.text.len())
+                    .unwrap_or(0);
+                if cutoff != 0 {
+                    break;
+                }
+            }
+            hanging
         } else {
             0
         };
+        // Clipping a preserved trailing run changes its reported range width,
+        // not the logical advance that Gecko excludes when aligning RTL text.
+        // Retain that pre-clip advance so a negative or positive text-indent
+        // changes the first-line extent without moving its aligned origin.
+        let hanging = clipped_preserved_hanging_advance.unwrap_or(hanging);
         let aligned_used = used - hanging;
         // An overflowing line follows the paragraph's base direction rather
         // than its alignment keyword. Gecko lets every overlong RTL line
@@ -2724,13 +3164,37 @@ impl<'a> Engine<'a> {
                 Placed::Box { advance, .. } => *advance,
             };
         }
+        let logical_leading_whitespace = matches!(
+            line.first(),
+            Some(Placed::Text { run, .. }) if run.text.starts_with(char::is_whitespace)
+        );
+        let rtl_leading_hanging = ps.direction_rtl && hanging > 0 && !logical_leading_whitespace;
+        let explicit_rtl_hanging =
+            rtl_leading_hanging && !reorder && expanded_trailing_soft_wrap_only;
+        if (reorder && rtl_leading_hanging) || explicit_rtl_hanging {
+            // Logical trailing whitespace is visually leading in an RTL
+            // line. Alignment excludes the hanging advance, so it must extend
+            // before the aligned content rather than displacing that content
+            // to the right. Bidi reordering normally supplies the visual
+            // order, but an all-Latin run and its neutral separator can have
+            // equal resolved levels; in that case reorder_visual is the
+            // identity and the hanging suffix must be placed explicitly.
+            for position in &mut positions {
+                *position -= hanging;
+            }
+        }
+        let use_visual_positions = reorder || explicit_rtl_hanging;
         let mut inline_backgrounds: Vec<(NodeId, Rect)> = vec![];
         for (index, p) in line.iter().enumerate() {
             if let Placed::Text {
                 node, run, x: xx, ..
             } = p
             {
-                let xx = if reorder { positions[index] } else { *xx };
+                let xx = if use_visual_positions {
+                    positions[index]
+                } else {
+                    *xx
+                };
                 let r = Rect::new(
                     x + offset + xx,
                     baseline - run.ascent,
@@ -2777,7 +3241,11 @@ impl<'a> Engine<'a> {
                     x: original_x,
                     ..
                 } => {
-                    let xx = if reorder { &bidi_x } else { original_x };
+                    let xx = if use_visual_positions {
+                        &bidi_x
+                    } else {
+                        original_x
+                    };
                     let s = self.styles[*node].clone();
                     let yy = baseline - self.vertical_shift(&s);
                     let r = Rect::new(
@@ -2829,6 +3297,12 @@ impl<'a> Engine<'a> {
                             let shift = self.vertical_shift(&self.styles[*id]);
                             let baseline_edge = baseline - box_baseline;
                             let snap_empty_baseline = empty_graphical_marker_box
+                                // A tall box establishes the completed line's
+                                // baseline directly; Gecko retains that
+                                // half-device-pixel position.  Only a short
+                                // empty box riding the graphical marker's
+                                // strut receives the device-pixel snap.
+                                && margins.top + box_baseline + shift < ascent
                                 && !(matches!(
                                     self.styles[*id].vertical_align.as_str(),
                                     "sub" | "super"
@@ -3454,6 +3928,60 @@ impl<'a> Engine<'a> {
         Ok(r)
     }
 
+    fn first_intrinsic_strong_direction(&self, id: NodeId) -> (Option<bool>, bool) {
+        let node = &self.doc.nodes[id];
+        if matches!(node.kind, Kind::Text) {
+            return (node.text.chars().find_map(strong_bidi_direction), false);
+        }
+        if !node.element() {
+            return (None, false);
+        }
+        let style = &self.styles[id];
+        if style.display == Display::None
+            || style.display == Display::InlineBlock
+            || style.float != Float::None
+            || node.attr("dir").is_some()
+        {
+            // Atomic inline boxes, floats, and directionality isolates do not
+            // supply surrounding strong characters to the parent's bidi run.
+            return (None, false);
+        }
+        if node.tag == "br" || style.display != Display::Inline {
+            return (None, true);
+        }
+        for child in &node.children {
+            let (direction, stops) = self.first_intrinsic_strong_direction(*child);
+            if direction.is_some() || stops {
+                return (direction, stops);
+            }
+        }
+        (None, false)
+    }
+
+    fn next_intrinsic_strong_direction(&self, id: NodeId) -> Option<bool> {
+        let mut current = id;
+        while let Some(parent) = self.doc.nodes[current].parent {
+            let siblings = &self.doc.nodes[parent].children;
+            if let Some(index) = siblings.iter().position(|sibling| *sibling == current) {
+                for sibling in &siblings[index + 1..] {
+                    let (direction, stops) = self.first_intrinsic_strong_direction(*sibling);
+                    if direction.is_some() {
+                        return direction;
+                    }
+                    if stops {
+                        return None;
+                    }
+                }
+            }
+            let parent_node = &self.doc.nodes[parent];
+            if parent_node.attr("dir").is_some() || self.styles[parent].display != Display::Inline {
+                break;
+            }
+            current = parent;
+        }
+        None
+    }
+
     fn measure(&mut self, id: NodeId, depth: usize) -> Result<(Au, Au)> {
         self.budget.charge(1)?;
         if depth > self.limits.depth {
@@ -3542,19 +4070,58 @@ impl<'a> Engine<'a> {
             if matches!(s.whitespace, WhiteSpace::Nowrap | WhiteSpace::Pre) {
                 min = max;
             } else if s.word_break == "break-all" || s.overflow_wrap == "anywhere" {
-                for (from, grapheme) in run.text.grapheme_indices(true) {
-                    let to = from + grapheme.len();
-                    // As with actual emergency wrapping, Gecko computes
-                    // min-content opportunities from the already-shaped
-                    // word.  Contextual kerning can make the final grapheme
-                    // narrower (notably `w.`); shaping every grapheme alone
-                    // overstates a nested auto table's minimum width.
-                    let width = if let Some(width) = run.contextual_range_width(from, to) {
-                        width
+                let mut shaping_style = s.clone();
+                shaping_style.transform = "none".into();
+                // Inline itemization shapes each whitespace-delimited word
+                // independently. Do the same for min-content measurement:
+                // taking cluster origins from one sentence-wide run includes
+                // offset changes across a preceding space and can overstate a
+                // later grapheme (notably the `w` in `review.`).
+                for word in normalized.split_whitespace() {
+                    let mut strong_direction = None;
+                    let mut mixed_direction = false;
+                    for character in word.chars() {
+                        let direction = strong_bidi_direction(character);
+                        if let Some(direction) = direction {
+                            if strong_direction.is_some_and(|seen| seen != direction) {
+                                mixed_direction = true;
+                                break;
+                            }
+                            strong_direction = Some(direction);
+                        }
+                    }
+                    let word_run = if mixed_direction {
+                        self.fonts.shape(word, s, self.budget)?
                     } else {
-                        self.fonts.shape(grapheme, s, self.budget)?.width
+                        self.fonts.shape_resolved(
+                            word,
+                            s,
+                            strong_direction.unwrap_or(s.direction_rtl),
+                            self.budget,
+                        )?
                     };
-                    min = min.max(width);
+                    for (from, grapheme) in word_run.text.grapheme_indices(true) {
+                        let to = from + grapheme.len();
+                        let width = if let Some(width) = word_run.contextual_range_width(from, to) {
+                            width
+                        } else {
+                            // Descending or non-monotonic clusters need an
+                            // explicit emergency fragment. Latin kerning is
+                            // reset at that synthetic boundary; cursive
+                            // scripts retain joining context.
+                            self.fonts
+                                .shape_resolved_with_context(
+                                    grapheme,
+                                    &word_run.text[..from],
+                                    &word_run.text[to..],
+                                    &shaping_style,
+                                    s.direction_rtl,
+                                    self.budget,
+                                )?
+                                .width
+                        };
+                        min = min.max(width);
+                    }
                 }
             } else if s.word_break == "keep-all" {
                 for word in normalized.split_whitespace() {
@@ -3569,7 +4136,43 @@ impl<'a> Engine<'a> {
                 for (to, _) in unicode_linebreak::linebreaks(&normalized) {
                     let piece = normalized[from..to].trim_matches(char::is_whitespace);
                     if !piece.is_empty() {
-                        min = min.max(self.fonts.shape(piece, s, self.budget)?.width);
+                        let mut strong_direction = None;
+                        let mut mixed_direction = false;
+                        for character in piece.chars() {
+                            let direction = strong_bidi_direction(character);
+                            if let Some(direction) = direction {
+                                if strong_direction.is_some_and(|seen| seen != direction) {
+                                    mixed_direction = true;
+                                    break;
+                                }
+                                strong_direction = Some(direction);
+                            }
+                        }
+                        let trailing_neutral = piece
+                            .chars()
+                            .next_back()
+                            .is_some_and(|character| strong_bidi_direction(character).is_none());
+                        let following_direction = normalized[to..]
+                            .chars()
+                            .find_map(strong_bidi_direction)
+                            .or_else(|| self.next_intrinsic_strong_direction(id));
+                        let trailing_resolves_with_word = !trailing_neutral
+                            || strong_direction.is_some_and(|direction| {
+                                following_direction == Some(direction)
+                                    || (following_direction.is_none()
+                                        && direction == s.direction_rtl)
+                            });
+                        let run = if mixed_direction || !trailing_resolves_with_word {
+                            self.fonts.shape(piece, s, self.budget)?
+                        } else {
+                            self.fonts.shape_resolved(
+                                piece,
+                                s,
+                                strong_direction.unwrap_or(s.direction_rtl),
+                                self.budget,
+                            )?
+                        };
+                        min = min.max(run.width);
                     }
                     from = to;
                 }
@@ -3631,7 +4234,7 @@ impl<'a> Engine<'a> {
         let e = intrinsic_edges.unwrap_or_else(|| self.insets(s, self.scene.width));
         min += e.left + e.right;
         max += e.left + e.right;
-        if s.display == Display::Table {
+        if s.display == Display::Table && s.table_fixed {
             if let Size::Length(length) = s.width {
                 if length.unit == Unit::Percent || length.extra[1] != 0 {
                     // Percentage-width email tables carry a preferred-width
@@ -3711,6 +4314,18 @@ impl<'a> Engine<'a> {
                 continue;
             }
             let style = &self.styles[node];
+            if node != id && self.doc.nodes[node].element() {
+                let edges = self.insets(style, self.scene.width);
+                if edges.left + edges.right > 0 {
+                    // `overflow-wrap:anywhere` can collapse text to one
+                    // grapheme, but it cannot collapse the padding or border
+                    // of a descendant box. Keep that hard minimum when
+                    // deciding whether a percentage table track may underflow
+                    // its measured min-content contribution; nested tables
+                    // with padded cells are a common email example.
+                    return Ok(false);
+                }
+            }
             if matches!(self.doc.nodes[node].kind, Kind::Text)
                 && !self.doc.nodes[node].text.trim().is_empty()
             {
@@ -4283,6 +4898,7 @@ impl<'a> Engine<'a> {
         let spacing = sx * (cols as i64 + 1);
         let min: Au = mins.iter().sum::<Au>() + spacing + e.left + e.right;
         let mut max: Au = maxs.iter().sum::<Au>() + spacing + e.left + e.right;
+        let mut intrinsic_percentage_parts = vec![0i64; cols];
         for cell in &cells {
             if cell.cs != 1 {
                 continue;
@@ -4293,11 +4909,23 @@ impl<'a> Engine<'a> {
             if length.unit != Unit::Percent || !(1..10_000).contains(&length.n) {
                 continue;
             }
+            intrinsic_percentage_parts[cell.col] =
+                intrinsic_percentage_parts[cell.col].max(length.n);
             // The table's own preferred width still uses max-content; only
             // its contribution to an ancestor's intrinsic sizing uses the
             // min-content floor above. CSS percentage evaluation truncates
             // at app-unit precision, which is observable at a wrap boundary.
             let required = maxs[cell.col] * 10_000 / length.n;
+            max = max.max(required + spacing + e.left + e.right);
+        }
+        let intrinsic_percentage_total = intrinsic_percentage_parts.iter().sum::<Au>();
+        if intrinsic_percentage_total < 10_000 {
+            let ordinary: Au = maxs
+                .iter()
+                .zip(&intrinsic_percentage_parts)
+                .filter_map(|(width, part)| (*part == 0).then_some(*width))
+                .sum();
+            let required = ordinary * 10_000 / (10_000 - intrinsic_percentage_total);
             max = max.max(required + spacing + e.left + e.right);
         }
         let mut caption_max = 0;
@@ -4324,8 +4952,8 @@ impl<'a> Engine<'a> {
         let mut percentage_targets = vec![0i64; cols];
         let mut pure_percentage_parts = vec![None; cols];
         let mut pure_percentage_conflicts = vec![false; cols];
-        let mut empty_pure_fixed_percentages = vec![false; cols];
-        let empty_fixed_percentage_row = fixed && cols > 0 && {
+        let mut complete_pure_fixed_percentages = vec![false; cols];
+        let complete_fixed_percentage_row = fixed && cols > 0 && {
             let mut covered = vec![false; cols];
             for cell in &cells {
                 if cell.row != 0 || self.styles[cell.id].display != Display::Cell {
@@ -4337,15 +4965,7 @@ impl<'a> Engine<'a> {
                         if length.unit == crate::style::Unit::Percent
                             && length.extra.iter().all(|coefficient| *coefficient == 0)
                 );
-                let directly_empty = self.doc.nodes[cell.id].children.iter().all(|child| {
-                    let node = &self.doc.nodes[*child];
-                    node.disabled
-                        || self.styles[*child].display == Display::None
-                        || matches!(node.kind, Kind::Comment)
-                        || matches!(node.kind, Kind::Text)
-                            && node.text.chars().all(|character| character.is_whitespace())
-                });
-                if pure_percentage && directly_empty {
+                if pure_percentage {
                     for column in cell.col..cell.col + cell.cs {
                         covered[column] = true;
                     }
@@ -4370,8 +4990,9 @@ impl<'a> Engine<'a> {
                     // In auto layout a percentage is a track constraint.  In
                     // fixed layout the first-row cell contributes its
                     // content width plus cell edges, as CSS 2.1 specifies.
-                    // A fully percentage-sized row is normalized back to the
-                    // table's available inner width below.
+                    // Mixed or partial percentage rows are normalized back
+                    // to the available inner width below; a complete pure
+                    // percentage partition takes the border-box path below.
                     let percentage_track = !fixed && percentage_declared;
                     let can_underflow_min_content = percentage_track
                         && self.percentage_track_can_underflow_min_content(cell.id)?;
@@ -4384,15 +5005,18 @@ impl<'a> Engine<'a> {
                         }
                         _ => None,
                     };
-                    let empty_fixed_percentage =
-                        empty_fixed_percentage_row && pure_percentage.is_some();
+                    let complete_fixed_percentage =
+                        complete_fixed_percentage_row && pure_percentage.is_some();
                     // Auto-layout percentages use CSS length evaluation's
                     // truncation.  Rounding every track independently moves
                     // a 34% boundary one app unit to the right whenever the
                     // fractional part is at least one half.  Gecko only uses
-                    // independent nearest rounding for the all-empty fixed
-                    // first-row quirk handled above.
-                    let independently_rounded = empty_fixed_percentage;
+                    // independent nearest rounding when a fixed first row is
+                    // completely partitioned by pure percentages. In that
+                    // case the percentage defines the track border box: cell
+                    // padding does not get added a second time, and an odd
+                    // 50/50 split may overflow the grid by one app unit.
+                    let independently_rounded = complete_fixed_percentage;
                     let percentage_value = if independently_rounded {
                         let length = pure_percentage.unwrap();
                         ((inner as i128 * length.n as i128 + 5000) / 10_000)
@@ -4435,7 +5059,7 @@ impl<'a> Engine<'a> {
                         }
                         specified[c] = true;
                         percentage_specified[c] |= percentage_declared;
-                        empty_pure_fixed_percentages[c] |= empty_fixed_percentage;
+                        complete_pure_fixed_percentages[c] |= complete_fixed_percentage;
                         if percentage_declared && !percentage_track {
                             percentage_targets[c] = percentage_targets[c].max(target);
                         }
@@ -4479,7 +5103,20 @@ impl<'a> Engine<'a> {
             for column in 0..cols {
                 let old_target = percentage_targets[column];
                 percentage_targets[column] = allocations[column];
-                if widths[column] <= old_target {
+                if sum_min == inner {
+                    // Min-content exactly exhausts the grid, so percentage
+                    // preferences have no free space to redistribute. This
+                    // is observable when two 50% tracks have unequal minima
+                    // and the available width is odd.
+                    widths[column] = mins[column];
+                } else if sum_min < inner {
+                    // When every intrinsic minimum fits, a complete
+                    // percentage partition does not need its emergency
+                    // underflow escape hatch. Preserve the real minima and
+                    // let the general excess pass below take any rounding
+                    // remainder from tracks that still have slack.
+                    widths[column] = allocations[column].max(mins[column]);
+                } else if widths[column] <= old_target {
                     widths[column] = allocations[column];
                 } else {
                     widths[column] = widths[column].max(allocations[column]);
@@ -4490,9 +5127,9 @@ impl<'a> Engine<'a> {
         let rounded_percentage_overflow = cols > 0
             && percentage_specified.iter().all(|specified| *specified)
             && (!fixed
-                || empty_pure_fixed_percentages
+                || complete_pure_fixed_percentages
                     .iter()
-                    .all(|empty_pure| *empty_pure))
+                    .all(|complete_pure| *complete_pure))
             && assigned > inner
             && assigned - inner <= cols as Au;
         if !fixed && assigned > inner && !rounded_percentage_overflow {
@@ -4565,19 +5202,64 @@ impl<'a> Engine<'a> {
         };
         let growth: Au = targets.iter().map(|i| (maxs[*i] - widths[*i]).max(0)).sum();
         let preferred: Au = targets.iter().map(|i| maxs[*i]).sum();
-        for i in &targets {
-            let g = (maxs[*i] - widths[*i]).max(0);
-            widths[*i] += if residual <= growth && growth > 0 {
-                (residual * g + growth / 2) / growth
-            } else {
-                g + if preferred > 0 {
-                    ((residual - growth).max(0) * maxs[*i] + preferred / 2) / preferred
-                } else if !targets.is_empty() {
-                    residual / targets.len() as i64
-                } else {
-                    0
+        let mut anonymous_proportional_bases = mins.clone();
+        for cell in &cells {
+            if cell.anonymous_group.is_none() || cell.cs != 1 {
+                continue;
+            }
+            let style = &self.styles[cell.id];
+            if let Size::Length(maximum) = style.max_width {
+                if maximum.unit != Unit::Percent && maximum.extra[1] == 0 {
+                    let edges = self.insets(&self.effective(cell.id), inner);
+                    let preferred = self.eval(maximum, inner, style) + edges.left + edges.right;
+                    anonymous_proportional_bases[cell.col] =
+                        anonymous_proportional_bases[cell.col].max(preferred);
                 }
-            };
+            }
+        }
+        let anonymous_proportional_total: Au = anonymous_proportional_bases.iter().sum();
+        let anonymous_proportional_tracks = !fixed
+            && residual > 0
+            && anonymous_proportional_total > 0
+            && anonymous_proportional_total <= inner
+            && targets.len() == cols
+            && cells.iter().any(|cell| cell.anonymous_group.is_some());
+        if anonymous_proportional_tracks {
+            // A non-cell row child is wrapped in an anonymous table cell.
+            // Gecko grows that anonymous grid by scaling every column's
+            // min-content share, including otherwise-empty flanking cells.
+            // Growing only toward max-content instead leaves those cells at
+            // their padding minimum and shifts the trailing table boundary.
+            let mut assigned = 0;
+            for (width, basis) in widths.iter_mut().zip(&anonymous_proportional_bases) {
+                *width = ((inner as i128 * *basis as i128
+                    + (anonymous_proportional_total / 2) as i128)
+                    / anonymous_proportional_total as i128) as Au;
+                assigned += *width;
+            }
+            if let Some(dominant) = anonymous_proportional_bases
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, basis)| **basis)
+                .map(|(index, _)| index)
+            {
+                widths[dominant] += inner - assigned;
+            }
+        } else {
+            for i in &targets {
+                let g = (maxs[*i] - widths[*i]).max(0);
+                widths[*i] += if residual <= growth && growth > 0 {
+                    (residual * g + growth / 2) / growth
+                } else {
+                    g + if preferred > 0 {
+                        ((residual - growth).max(0) * maxs[*i] + preferred / 2) / preferred
+                    } else if !targets.is_empty() {
+                        residual / targets.len() as i64
+                    } else {
+                        0
+                    }
+                };
+            }
         }
         let _ = (extra, grow);
 
@@ -4711,6 +5393,27 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        // Fixed layout may squeeze the declared grid below a first-row
+        // cell's irreducible padding/border box. Gecko keeps the table's
+        // declared width, but lets that cell overflow its track and carries
+        // the overflow forward when positioning the following columns. This
+        // is common in deeply nested responsive email tables whose available
+        // width has collapsed to only a few pixels.
+        let mut placement_overflow = vec![0; cols];
+        if fixed {
+            for (cell, (_, _, _, r, _, _)) in cells.iter().zip(&placements) {
+                if cell.row != 0
+                    || cell.cs != 1
+                    || self.styles[cell.id].display != Display::Cell
+                    || self.styles[cell.id].width == Size::Auto
+                {
+                    continue;
+                }
+                let cell_width = widths[cell.col];
+                placement_overflow[cell.col] =
+                    placement_overflow[cell.col].max((r.w - cell_width).max(0));
+            }
+        }
         let mut row_y = vec![];
         let mut yy = top + e.top + sy;
         for h in &row_heights {
@@ -4723,12 +5426,18 @@ impl<'a> Engine<'a> {
         {
             let cell_width =
                 widths[cell.col..cell.col + cell.cs].iter().sum::<Au>() + sx * (cell.cs - 1) as i64;
+            let prior_placement_overflow: Au = placement_overflow[..cell.col].iter().sum();
             let xx = if s.direction_rtl {
                 let after = cell.col + cell.cs;
                 bx + e.left + sx + widths[after..].iter().sum::<Au>() + sx * (cols - after) as i64
                     - track_overflow
+                    - prior_placement_overflow
             } else {
-                bx + e.left + sx + widths[..cell.col].iter().sum::<Au>() + sx * cell.col as i64
+                bx + e.left
+                    + sx
+                    + widths[..cell.col].iter().sum::<Au>()
+                    + sx * cell.col as i64
+                    + prior_placement_overflow
             };
             let cell_h = row_heights[cell.row..cell.row + cell.rs].iter().sum::<Au>()
                 + sy * (cell.rs - 1) as i64;
@@ -4749,13 +5458,51 @@ impl<'a> Engine<'a> {
             // auto margins, or negative overflow offset is meaningful. Keep
             // that offset when moving the anonymous wrapper into its track.
             let undersized_rtl_track = if s.direction_rtl && !anonymous && r.w > cell_width {
+                let authored = &self.styles[cell.id];
+                let horizontal_padding = self.eval(authored.padding.left, cell_width, authored)
+                    + self.eval(authored.padding.right, cell_width, authored);
                 let collapsed_borders = self.collapsed[cell.id]
                     .map(|edges| edges.left.width + edges.right.width)
                     .unwrap_or(0);
-                (r.w - cell_width - collapsed_borders).max(0)
+                // `block` expands an undersized cell to its full insets and
+                // resolves the over-constraint toward the RTL start edge.
+                // Padding makes the collapsed half-borders participate in
+                // that overflow for a declared-width first-row cell. An auto
+                // cell in a zero-width track (or a border-only cell) instead
+                // keeps its content origin and lets the collapsed border
+                // straddle the track.
+                let decorative_only = if horizontal_padding == 0 {
+                    collapsed_borders
+                } else if authored.width == Size::Auto {
+                    // An auto track narrower than its collapsed half-borders
+                    // lets only the uncovered decorative remainder straddle
+                    // the track. Discounting that remainder keeps RTL inline
+                    // overflow aligned to the track boundary while the
+                    // reported cell border box retains its fractional width.
+                    (collapsed_borders - cell_width).max(0)
+                } else {
+                    0
+                };
+                (r.w - cell_width - decorative_only).max(0)
             } else {
                 0
             };
+            let reported_overflow = if fixed
+                && cell.row == 0
+                && cell.cs == 1
+                && self.styles[cell.id].display == Display::Cell
+                && self.styles[cell.id].width != Size::Auto
+            {
+                placement_overflow[cell.col]
+            } else {
+                0
+            };
+            let reported_x = if s.direction_rtl {
+                xx - reported_overflow
+            } else {
+                xx
+            };
+            let reported_width = cell_width + reported_overflow;
             let translate_x = if anonymous {
                 xx
             } else {
@@ -4769,7 +5516,7 @@ impl<'a> Engine<'a> {
                 translate_x,
                 row_y[cell.row] - r.y + stack_offset + delta,
             );
-            let before = Rect::new(xx, row_y[cell.row] + stack_offset + delta, r.w, r.h);
+            let before = Rect::new(reported_x, row_y[cell.row] + stack_offset + delta, r.w, r.h);
             if !anonymous {
                 for primitive in &mut self.scene.primitives[first..last] {
                     if let Draw::Border { rect, .. } = &mut primitive.draw {
@@ -4781,8 +5528,8 @@ impl<'a> Engine<'a> {
             }
             if !anonymous {
                 if let Some(b) = self.scene.boxes[cell.id].as_mut() {
-                    b.border.x = xx;
-                    b.border.w = cell_width;
+                    b.border.x = reported_x;
+                    b.border.w = reported_width;
                     b.border.y = row_y[cell.row] + stack_offset;
                     b.border.h = cell_h;
                 }
@@ -4791,8 +5538,8 @@ impl<'a> Engine<'a> {
                     ..
                 }) = self.scene.primitives.get_mut(first)
                 {
-                    rect.x = xx;
-                    rect.w = cell_width;
+                    rect.x = reported_x;
+                    rect.w = reported_width;
                     rect.y = row_y[cell.row] + stack_offset;
                     rect.h = cell_h;
                 }
