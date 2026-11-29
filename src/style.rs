@@ -199,8 +199,11 @@ pub struct Style {
     pub border: Edges<Border>,
     pub outline: Border,
     pub outline_offset: Au,
-    pub radius: Au,
-    pub radius_percent: Option<i64>,
+    /// Circular border radii in CSS corner order: top-left, top-right,
+    /// bottom-right, bottom-left. Elliptical (`/`) radii are outside the
+    /// bounded mail profile.
+    pub radii: [Au; 4],
+    pub radius_percents: [Option<i64>; 4],
     pub border_box: bool,
     pub width: Size,
     pub height: Size,
@@ -222,7 +225,7 @@ pub struct Style {
     pub letter_spacing: Au,
     pub word_spacing: Au,
     pub word_break: String,
-    pub overflow_wrap: bool,
+    pub overflow_wrap: String,
     pub overflow_hidden: bool,
     pub text_overflow: String,
     pub float: Float,
@@ -271,8 +274,8 @@ impl Default for Style {
                 style: BorderStyle::None,
             },
             outline_offset: 0,
-            radius: 0,
-            radius_percent: None,
+            radii: [0; 4],
+            radius_percents: [None; 4],
             border_box: false,
             width: Size::Auto,
             height: Size::Auto,
@@ -294,7 +297,7 @@ impl Default for Style {
             letter_spacing: 0,
             word_spacing: 0,
             word_break: "normal".into(),
-            overflow_wrap: false,
+            overflow_wrap: "normal".into(),
             overflow_hidden: false,
             text_overflow: "clip".into(),
             float: Float::None,
@@ -338,7 +341,7 @@ fn inherited(parent: &Style) -> Style {
         letter_spacing: parent.letter_spacing,
         word_spacing: parent.word_spacing,
         word_break: parent.word_break.clone(),
-        overflow_wrap: parent.overflow_wrap,
+        overflow_wrap: parent.overflow_wrap.clone(),
         border_collapse: parent.border_collapse,
         border_spacing: parent.border_spacing,
         empty_cells: parent.empty_cells,
@@ -1191,6 +1194,8 @@ fn ua(n: &Node, s: &mut Style) {
     if matches!(n.tag.as_str(), "ul" | "ol") {
         if n.tag == "ol" {
             s.list_type = "decimal".into();
+        } else {
+            s.list_type = "disc".into();
         }
     }
     if matches!(n.tag.as_str(), "b" | "strong" | "th") {
@@ -1323,6 +1328,31 @@ pub fn compute(
         let parent = n.parent.map(|p| &styles[p]).unwrap_or(&initial_parent);
         let mut s = inherited(&parent);
         ua(n, &mut s);
+        if matches!(n.tag.as_str(), "ul" | "ol") {
+            // Gecko's UA sheet suppresses the block margins on lists nested
+            // inside another list.  Keeping the ordinary 1em list margin here
+            // inserts a spurious blank line before every nested list.  Apply
+            // this as a UA default so an author declaration below can still
+            // restore either margin explicitly.
+            let mut ancestor = n.parent;
+            let mut list_depth = 0usize;
+            while let Some(i) = ancestor {
+                if matches!(doc.nodes[i].tag.as_str(), "ul" | "ol") {
+                    list_depth += 1;
+                    s.margin.top = Size::Length(Length::px(0));
+                    s.margin.bottom = Size::Length(Length::px(0));
+                }
+                ancestor = doc.nodes[i].parent;
+            }
+            if n.tag == "ul" && list_depth > 0 {
+                s.list_type = match list_depth % 3 {
+                    1 => "circle",
+                    2 => "square",
+                    _ => "disc",
+                }
+                .into();
+            }
+        }
         if s.display == Display::Cell {
             let mut ancestor = n.parent;
             while let Some(i) = ancestor {
@@ -1559,8 +1589,8 @@ fn copy_property(to: &mut Style, from: &Style, name: &str) {
             to.normal_line_height = from.normal_line_height;
         }
         "border-radius" => {
-            to.radius = from.radius;
-            to.radius_percent = from.radius_percent;
+            to.radii = from.radii;
+            to.radius_percents = from.radius_percents;
         }
         "margin-top" => to.margin.top = from.margin.top,
         "margin-right" => to.margin.right = from.margin.right,
@@ -1849,13 +1879,24 @@ fn apply(s: &mut Style, name: &str, value: &str, parent: &Style, root: Au, vw: A
             }
         }
         "border-radius" => {
-            if let Some(l) = value.split_ascii_whitespace().next().and_then(length) {
-                if l.unit == Unit::Percent {
-                    s.radius_percent = Some(l.n.max(0));
-                    s.radius = 0;
-                } else {
-                    s.radius_percent = None;
-                    s.radius = l.eval(s.font_size, s.font_size, root, vw, vh).max(0);
+            let values: Vec<_> = value.split_ascii_whitespace().take(5).map(length).collect();
+            if (1..=4).contains(&values.len()) && values.iter().all(Option::is_some) {
+                let values: Vec<_> = values.into_iter().flatten().collect();
+                let corners = match values.len() {
+                    1 => [values[0]; 4],
+                    2 => [values[0], values[1], values[0], values[1]],
+                    3 => [values[0], values[1], values[2], values[1]],
+                    4 => [values[0], values[1], values[2], values[3]],
+                    _ => unreachable!(),
+                };
+                for (index, radius) in corners.into_iter().enumerate() {
+                    if radius.unit == Unit::Percent {
+                        s.radius_percents[index] = Some(radius.n.max(0));
+                        s.radii[index] = 0;
+                    } else {
+                        s.radius_percents[index] = None;
+                        s.radii[index] = radius.eval(s.font_size, s.font_size, root, vw, vh).max(0);
+                    }
                 }
             }
         }
@@ -1949,7 +1990,7 @@ fn apply(s: &mut Style, name: &str, value: &str, parent: &Style, root: Au, vw: A
             }
         }
         "word-break" => s.word_break = v.into(),
-        "overflow-wrap" | "word-wrap" => s.overflow_wrap = v == "break-word" || v == "anywhere",
+        "overflow-wrap" | "word-wrap" => s.overflow_wrap = v.into(),
         "overflow" | "overflow-x" | "overflow-y" => {
             if matches!(v, "hidden" | "visible" | "clip") {
                 s.overflow_hidden = v != "visible";

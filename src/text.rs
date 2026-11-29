@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Font loading and shaping are unverified adapters, outside the integer kernel.
 use crate::{core::*, style::*};
+use base64::Engine as _;
 use serde::Serialize;
 #[derive(Clone)]
 pub struct FontData {
@@ -10,6 +11,7 @@ pub struct FontData {
 }
 pub struct Fonts {
     pub fonts: Vec<FontData>,
+    marker_font: usize,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Glyph {
@@ -27,6 +29,108 @@ pub struct Run {
     pub ascent: Au,
     pub descent: Au,
     pub text: String,
+}
+impl Run {
+    pub fn ltr_range_width(&self, start: usize, end: usize) -> Option<Au> {
+        if start > end || end > self.text.len() {
+            return None;
+        }
+        if self
+            .glyphs
+            .windows(2)
+            .any(|pair| pair[0].cluster > pair[1].cluster)
+        {
+            return None;
+        }
+        let boundary = |offset: usize| {
+            if offset == 0 {
+                Some(0)
+            } else if offset == self.text.len() {
+                Some(self.width)
+            } else {
+                self.glyphs
+                    .iter()
+                    .filter(|glyph| glyph.cluster as usize == offset)
+                    .map(|glyph| glyph.x)
+                    .min()
+            }
+        };
+        Some(boundary(end)? - boundary(start)?)
+    }
+
+    /// Return the advance occupied by a logical byte range when the shaped
+    /// clusters are monotonic. HarfBuzz emits increasing clusters for an LTR
+    /// run and decreasing clusters for an RTL run. Keeping the measurement in
+    /// the original run preserves contextual Arabic shaping and kerning; an
+    /// isolated grapheme can be substantially wider than its joined form.
+    pub fn contextual_range_width(&self, start: usize, end: usize) -> Option<Au> {
+        if let Some(width) = self.ltr_range_width(start, end) {
+            return Some(width);
+        }
+        if start > end || end > self.text.len() || self.glyphs.is_empty() {
+            return None;
+        }
+        if self
+            .glyphs
+            .windows(2)
+            .any(|pair| pair[0].cluster < pair[1].cluster)
+        {
+            return None;
+        }
+        let boundary = |offset: usize| {
+            if offset == 0 {
+                Some(self.width)
+            } else {
+                self.glyphs
+                    .iter()
+                    .filter(|glyph| (glyph.cluster as usize) < offset)
+                    .map(|glyph| glyph.x)
+                    .min()
+            }
+        };
+        Some(boundary(start)? - boundary(end)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contextual_range_width_handles_descending_rtl_clusters() {
+        let run = Run {
+            font: 0,
+            size: 960,
+            glyphs: vec![
+                Glyph {
+                    index: 3,
+                    x: 0,
+                    y: 0,
+                    cluster: 4,
+                },
+                Glyph {
+                    index: 2,
+                    x: 300,
+                    y: 0,
+                    cluster: 2,
+                },
+                Glyph {
+                    index: 1,
+                    x: 700,
+                    y: 0,
+                    cluster: 0,
+                },
+            ],
+            width: 1000,
+            ascent: 0,
+            descent: 0,
+            text: "abcde".into(),
+        };
+        assert_eq!(run.contextual_range_width(0, 2), Some(300));
+        assert_eq!(run.contextual_range_width(2, 4), Some(400));
+        assert_eq!(run.contextual_range_width(4, 5), Some(300));
+        assert_eq!(run.contextual_range_width(0, 5), Some(1000));
+    }
 }
 impl Fonts {
     pub fn system() -> Result<Self> {
@@ -79,7 +183,20 @@ impl Fonts {
                 }
             }
         }
-        Ok(Self { fonts })
+        let marker_bytes = base64::engine::general_purpose::STANDARD
+            .decode(
+                include_str!("../assets/mozilla-bullet.ttf.b64")
+                    .split_whitespace()
+                    .collect::<String>(),
+            )
+            .map_err(|_| Error::Resource("embedded Mozilla Bullet font".into()))?;
+        let marker_font = fonts.len();
+        fonts.push(FontData {
+            bytes: marker_bytes,
+            path: "builtin:Mozilla_Bullet.ttf".into(),
+            index: 0,
+        });
+        Ok(Self { fonts, marker_font })
     }
     pub fn id(&self, s: &Style) -> usize {
         let family = match s.font {
@@ -93,7 +210,13 @@ impl Fonts {
         family * 4 + if s.italic { 2 } else { 0 } + if s.weight >= 600 { 1 } else { 0 }
     }
     pub fn metrics(&self, s: &Style) -> (Au, Au, Au) {
-        let face = rustybuzz::Face::from_slice(&self.fonts[self.id(s)].bytes, 0).unwrap();
+        self.metrics_for(self.id(s), s)
+    }
+    pub fn marker_metrics(&self, s: &Style) -> (Au, Au, Au) {
+        self.metrics_for(self.marker_font, s)
+    }
+    fn metrics_for(&self, id: usize, s: &Style) -> (Au, Au, Au) {
+        let face = rustybuzz::Face::from_slice(&self.fonts[id].bytes, 0).unwrap();
         let u = face.units_per_em() as i64;
         let scale = |v: i64| ((v as i128 * s.font_size as i128 + u as i128 / 2) / u as i128) as Au;
         let a = ((scale(face.ascender() as i64) + PX - 1) / PX) * PX;
@@ -120,8 +243,48 @@ impl Fonts {
         ((scaled + PX / 2) / PX) * PX
     }
     pub fn shape(&self, text: &str, s: &Style, budget: &mut Budget) -> Result<Run> {
+        self.shape_with_font(text, s, self.id(s), None, None, budget)
+    }
+    pub fn shape_marker(&self, text: &str, s: &Style, budget: &mut Budget) -> Result<Run> {
+        self.shape_with_font(text, s, self.marker_font, None, None, budget)
+    }
+    pub fn shape_resolved(
+        &self,
+        text: &str,
+        s: &Style,
+        rtl: bool,
+        budget: &mut Budget,
+    ) -> Result<Run> {
+        self.shape_with_font(text, s, self.id(s), Some(rtl), None, budget)
+    }
+    pub fn shape_resolved_with_context(
+        &self,
+        text: &str,
+        pre_context: &str,
+        post_context: &str,
+        s: &Style,
+        rtl: bool,
+        budget: &mut Budget,
+    ) -> Result<Run> {
+        self.shape_with_font(
+            text,
+            s,
+            self.id(s),
+            Some(rtl),
+            Some((pre_context, post_context)),
+            budget,
+        )
+    }
+    fn shape_with_font(
+        &self,
+        text: &str,
+        s: &Style,
+        id: usize,
+        resolved_rtl: Option<bool>,
+        context: Option<(&str, &str)>,
+        budget: &mut Budget,
+    ) -> Result<Run> {
         budget.charge(text.len() as u64 + 1)?;
-        let id = self.id(s);
         let face = rustybuzz::Face::from_slice(&self.fonts[id].bytes, self.fonts[id].index)
             .ok_or(Error::Invalid("system font"))?;
         let text = match s.transform.as_str() {
@@ -143,55 +306,98 @@ impl Fonts {
             }
             _ => text.to_string(),
         };
-        let bidi = unicode_bidi::BidiInfo::new(
-            &text,
-            Some(if s.direction_rtl {
-                unicode_bidi::Level::rtl()
-            } else {
-                unicode_bidi::Level::ltr()
-            }),
-        );
+        let directional_runs = if let Some(rtl) = resolved_rtl {
+            vec![(0..text.len(), rtl)]
+        } else {
+            let bidi = unicode_bidi::BidiInfo::new(
+                &text,
+                Some(if s.direction_rtl {
+                    unicode_bidi::Level::rtl()
+                } else {
+                    unicode_bidi::Level::ltr()
+                }),
+            );
+            let mut runs = Vec::new();
+            for para in &bidi.paragraphs {
+                let (_, visual) = bidi.visual_runs(para, para.range.clone());
+                runs.extend(visual.into_iter().map(|range| {
+                    let rtl = bidi.levels[range.start].is_rtl();
+                    (range, rtl)
+                }));
+            }
+            runs
+        };
         let mut glyphs = vec![];
         let mut pen = 0i64;
         let upem = face.units_per_em() as i64;
-        for para in &bidi.paragraphs {
-            let (_, runs) = bidi.visual_runs(para, para.range.clone());
-            for range in runs {
-                let mut buffer = rustybuzz::UnicodeBuffer::new();
-                buffer.push_str(&text[range.clone()]);
-                buffer.set_direction(if bidi.levels[range.start].is_rtl() {
-                    rustybuzz::Direction::RightToLeft
-                } else {
-                    rustybuzz::Direction::LeftToRight
-                });
-                buffer.guess_segment_properties();
-                let no_kern = "kern=0".parse::<rustybuzz::Feature>().unwrap();
-                let features = if s.kerning { vec![] } else { vec![no_kern] };
-                let shaped = rustybuzz::shape(&face, &features, buffer);
-                for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-                    let scale = |n: i32| {
-                        ((n as i128 * s.font_size as i128
-                            + if n >= 0 {
-                                upem as i128 / 2
-                            } else {
-                                -upem as i128 / 2
-                            })
-                            / upem as i128) as Au
-                    };
-                    glyphs.push(Glyph {
-                        index: info.glyph_id,
-                        x: pen + scale(pos.x_offset),
-                        y: -scale(pos.y_offset),
-                        cluster: info.cluster + range.start as u32,
-                    });
-                    pen = checked_add(pen, scale(pos.x_advance) + s.letter_spacing)?;
+        for (range, rtl) in directional_runs {
+            let mut buffer = rustybuzz::UnicodeBuffer::new();
+            buffer.push_str(&text[range.clone()]);
+            buffer.set_direction(if rtl {
+                rustybuzz::Direction::RightToLeft
+            } else {
+                rustybuzz::Direction::LeftToRight
+            });
+            buffer.guess_segment_properties();
+            // Context across a CSS emergency line break is needed to retain
+            // Arabic and Syriac joining forms.  Applying it to Latin text,
+            // however, also retains kerning across the artificial boundary;
+            // Gecko disables that cross-line kerning when it decides which
+            // grapheme fits.  Restrict context to the cursive scripts it is
+            // intended to preserve.
+            if matches!(
+                buffer.script(),
+                rustybuzz::script::ARABIC | rustybuzz::script::SYRIAC
+            ) {
+                if let Some((pre_context, post_context)) = context {
+                    buffer.set_pre_context(pre_context);
+                    buffer.set_post_context(post_context);
                 }
             }
+            // CSS letter-spacing must not break cursive connections.
+            // Gecko therefore leaves Arabic and Syriac glyph advances
+            // untouched rather than inserting spacing between the
+            // connected glyphs in a shaped run.
+            let letter_spacing = if matches!(
+                buffer.script(),
+                rustybuzz::script::ARABIC | rustybuzz::script::SYRIAC
+            ) {
+                0
+            } else {
+                s.letter_spacing
+            };
+            let no_kern = "kern=0".parse::<rustybuzz::Feature>().unwrap();
+            let features = if s.kerning { vec![] } else { vec![no_kern] };
+            let shaped = rustybuzz::shape(&face, &features, buffer);
+            for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+                let scale = |n: i32| {
+                    ((n as i128 * s.font_size as i128
+                        + if n >= 0 {
+                            upem as i128 / 2
+                        } else {
+                            -upem as i128 / 2
+                        })
+                        / upem as i128) as Au
+                };
+                glyphs.push(Glyph {
+                    index: info.glyph_id,
+                    // In an RTL run CSS letter spacing occupies the visual
+                    // leading (left) side of each character. Keep the same
+                    // advance and range width, but shift the glyph origin by
+                    // that spacing; otherwise a negatively spaced Hebrew run
+                    // is rasterized one pixel to the right of Gecko.
+                    x: pen + scale(pos.x_offset) + if rtl { letter_spacing } else { 0 },
+                    y: -scale(pos.y_offset),
+                    cluster: info.cluster + range.start as u32,
+                });
+                let word_spacing = (text.as_bytes().get(range.start + info.cluster as usize)
+                    == Some(&b' '))
+                .then_some(s.word_spacing)
+                .unwrap_or(0);
+                pen = checked_add(pen, scale(pos.x_advance) + letter_spacing + word_spacing)?;
+            }
         }
-        if text == " " {
-            pen = checked_add(pen, s.word_spacing)?;
-        }
-        let (ascent, descent, _) = self.metrics(s);
+        let (ascent, descent, _) = self.metrics_for(id, s);
         Ok(Run {
             font: id,
             size: s.font_size,

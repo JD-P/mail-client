@@ -1,0 +1,8 @@
+Copyright Mozilla contributors.
+
+The Mozilla Bullet font is licensed under the SIL Open Font License 1.1:
+https://openfontlicense.org/open-font-license-official-text/
+
+Font metadata identifies Mozilla as the manufacturer and Mats Palmgren as the
+designer. The unmodified font data is embedded as base64 solely so source-only
+patch tooling can carry the binary reproducibly.

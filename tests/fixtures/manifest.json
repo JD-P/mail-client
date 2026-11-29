@@ -76,6 +76,60 @@
       "height": 600
     },
     {
+      "name": "rounded-dotted-pill",
+      "file": "tests/fixtures/rounded-dotted-pill.html",
+      "features": [
+        "css-border-radius",
+        "css-border"
+      ],
+      "width": 800,
+      "height": 600
+    },
+    {
+      "name": "rounded-dotted-underlay",
+      "file": "tests/fixtures/rounded-dotted-underlay.html",
+      "features": [
+        "css-border-radius",
+        "css-border",
+        "css-outline"
+      ],
+      "width": 800,
+      "height": 600
+    },
+    {
+      "name": "rounded-outset-uneven",
+      "file": "tests/fixtures/rounded-outset-uneven.html",
+      "features": [
+        "css-border-radius",
+        "css-border"
+      ],
+      "width": 360,
+      "height": 260
+    },
+    {
+      "name": "rounded-outset-background",
+      "file": "tests/fixtures/rounded-outset-background.html",
+      "features": [
+        "css-border-radius",
+        "css-border",
+        "css-background-color"
+      ],
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "rounded-outset-gradient",
+      "file": "tests/fixtures/rounded-outset-gradient.html",
+      "features": [
+        "css-border-radius",
+        "css-border",
+        "css-linear-gradient",
+        "css-background-repeat"
+      ],
+      "width": 800,
+      "height": 600
+    },
+    {
       "name": "display-none",
       "file": "tests/fixtures/display-none.html",
       "features": [
@@ -238,6 +292,39 @@
       "height": 600
     },
     {
+      "name": "overflow-anywhere-kerning",
+      "file": "tests/fixtures/overflow-anywhere-kerning.html",
+      "features": [
+        "css-overflow-wrap",
+        "css-text-indent",
+        "css-font-size"
+      ],
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "rtl-negative-indent",
+      "file": "tests/fixtures/rtl-negative-indent.html",
+      "features": [
+        "css-direction",
+        "css-letter-spacing",
+        "css-text-indent"
+      ],
+      "width": 320,
+      "height": 240
+    },
+    {
+      "name": "overlong-end-safe",
+      "file": "tests/fixtures/overlong-end-safe.html",
+      "features": [
+        "css-white-space",
+        "css-text-align",
+        "css-font-size"
+      ],
+      "width": 800,
+      "height": 600
+    },
+    {
       "name": "text-align",
       "file": "tests/fixtures/text-align.html",
       "features": [
@@ -303,6 +390,19 @@
       "height": 600
     },
     {
+      "name": "fixed-empty-percent-rounding",
+      "file": "tests/fixtures/fixed-empty-percent-rounding.html",
+      "features": [
+        "html-table",
+        "css-table-layout",
+        "css-border-spacing",
+        "css-unit-percent",
+        "css-direction"
+      ],
+      "width": 600,
+      "height": 480
+    },
+    {
       "name": "table-span",
       "file": "tests/fixtures/table-span.html",
       "features": [
@@ -351,6 +451,17 @@
       "height": 600
     },
     {
+      "name": "parser-foster-overflow",
+      "file": "tests/fixtures/parser-foster-overflow.html",
+      "features": [
+        "html-table",
+        "css-border-collapse",
+        "css-overflow"
+      ],
+      "width": 800,
+      "height": 600
+    },
+    {
       "name": "parser-adoption",
       "file": "tests/fixtures/parser-adoption.html",
       "features": [
@@ -387,6 +498,18 @@
       ],
       "width": 800,
       "height": 600
+    },
+    {
+      "name": "float-unbreakable-clearance",
+      "file": "tests/fixtures/float-unbreakable-clearance.html",
+      "features": [
+        "css-float",
+        "css-clear",
+        "html-anchor-links",
+        "css-white-space"
+      ],
+      "width": 320,
+      "height": 240
     },
     {
       "name": "inline-block",
@@ -474,6 +597,17 @@
       ],
       "width": 800,
       "height": 600
+    },
+    {
+      "name": "disc-list-super-inline-box",
+      "file": "tests/fixtures/disc-list-super-inline-box.html",
+      "features": [
+        "html-lists",
+        "css-display",
+        "css-vertical-align"
+      ],
+      "width": 320,
+      "height": 240
     },
     {
       "name": "rtl",
@@ -681,6 +815,43 @@
         "max_mean_channel_delta": 3.0,
         "reason": "Isolated enlargement of the same 8x4 PNG. Allow limited media filtering precision differences; this region contains raster only. Source/DOM/layout, alpha and all surrounding pixels remain exact."
       }
+    },
+    {
+      "name": "image-auto-81",
+      "file": "tests/fixtures/image-auto-81.html",
+      "features": [
+        "html-img",
+        "image-base64",
+        "image-png",
+        "css-width"
+      ],
+      "width": 800,
+      "height": 600
+    },
+    {
+      "name": "image-contain-37",
+      "file": "tests/fixtures/image-contain-37.html",
+      "features": [
+        "html-img",
+        "image-base64",
+        "image-png",
+        "css-object-fit"
+      ],
+      "width": 800,
+      "height": 600
+    },
+    {
+      "name": "image-large-origin-phase",
+      "file": "tests/fixtures/image-large-origin-phase.html",
+      "features": [
+        "html-img",
+        "image-base64",
+        "image-png",
+        "css-display",
+        "css-width"
+      ],
+      "width": 800,
+      "height": 600
     },
     {
       "name": "image-positioned",
@@ -906,6 +1077,18 @@
       "height": 600
     },
     {
+      "name": "rtl-overflow-anywhere-table",
+      "file": "tests/fixtures/rtl-overflow-anywhere-table.html",
+      "features": [
+        "html-table",
+        "css-overflow-wrap",
+        "css-direction",
+        "css-width"
+      ],
+      "width": 320,
+      "height": 1200
+    },
+    {
       "name": "linked-image-opacity",
       "file": "tests/fixtures/linked-image-opacity.html",
       "features": [
@@ -976,6 +1159,18 @@
     {
       "name": "bidi-isolate-wrap",
       "file": "tests/fixtures/bidi-isolate-wrap.html",
+      "features": [
+        "html-dir",
+        "css-direction",
+        "html-span",
+        "css-white-space"
+      ],
+      "width": 800,
+      "height": 600
+    },
+    {
+      "name": "bidi-neutral-wrap",
+      "file": "tests/fixtures/bidi-neutral-wrap.html",
       "features": [
         "html-dir",
         "css-direction",

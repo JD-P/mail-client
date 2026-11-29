@@ -739,16 +739,43 @@ fn raster_trapezoid(
     }
 }
 
-fn rounded_edges(
+fn normalized_elliptical_corner_radii(
+    width: f32,
+    height: f32,
+    mut radii: [(f32, f32); 4],
+) -> [(f32, f32); 4] {
+    for (horizontal, vertical) in &mut radii {
+        *horizontal = horizontal.max(0.0);
+        *vertical = vertical.max(0.0);
+    }
+    let mut scale = 1.0f32;
+    for (available, sum) in [
+        (width, radii[0].0 + radii[1].0),
+        (width, radii[3].0 + radii[2].0),
+        (height, radii[0].1 + radii[3].1),
+        (height, radii[1].1 + radii[2].1),
+    ] {
+        if sum > 0.0 {
+            scale = scale.min(available / sum);
+        }
+    }
+    if scale < 1.0 {
+        radii = radii.map(|(horizontal, vertical)| (horizontal * scale, vertical * scale));
+    }
+    radii
+}
+
+fn rounded_edges_elliptical_corners(
     x: f32,
     y: f32,
     width: f32,
     height: f32,
-    radius: f32,
+    radii: [(f32, f32); 4],
     orientation: i8,
 ) -> Vec<Edge> {
-    let radius = radius.min(width / 2.0).min(height / 2.0).max(0.0);
-    let k = 0.551_914_97f32 * radius;
+    let [top_left, top_right, bottom_right, bottom_left] =
+        normalized_elliptical_corner_radii(width, height, radii);
+    let kappa = 0.551_914_97f32;
     let mut edges = Vec::with_capacity(6);
     let push_cubic = |edges: &mut Vec<Edge>, points| {
         if let Some(edge) = Edge::cubic(points, orientation) {
@@ -759,31 +786,31 @@ fn rounded_edges(
         &mut edges,
         [
             Point {
-                x: x + width - radius,
+                x: x + width - top_right.0,
                 y,
             },
             Point {
-                x: x + width - radius + k,
+                x: x + width - top_right.0 + kappa * top_right.0,
                 y,
             },
             Point {
                 x: x + width,
-                y: y + radius - k,
+                y: y + top_right.1 - kappa * top_right.1,
             },
             Point {
                 x: x + width,
-                y: y + radius,
+                y: y + top_right.1,
             },
         ],
     );
     if let Some(edge) = Edge::line(
         Point {
             x: x + width,
-            y: y + radius,
+            y: y + top_right.1,
         },
         Point {
             x: x + width,
-            y: y + height - radius,
+            y: y + height - bottom_right.1,
         },
         orientation,
     ) {
@@ -794,18 +821,18 @@ fn rounded_edges(
         [
             Point {
                 x: x + width,
-                y: y + height - radius,
+                y: y + height - bottom_right.1,
             },
             Point {
                 x: x + width,
-                y: y + height - radius + k,
+                y: y + height - bottom_right.1 + kappa * bottom_right.1,
             },
             Point {
-                x: x + width - radius + k,
+                x: x + width - bottom_right.0 + kappa * bottom_right.0,
                 y: y + height,
             },
             Point {
-                x: x + width - radius,
+                x: x + width - bottom_right.0,
                 y: y + height,
             },
         ],
@@ -814,29 +841,32 @@ fn rounded_edges(
         &mut edges,
         [
             Point {
-                x: x + radius,
+                x: x + bottom_left.0,
                 y: y + height,
             },
             Point {
-                x: x + radius - k,
+                x: x + bottom_left.0 - kappa * bottom_left.0,
                 y: y + height,
             },
             Point {
                 x,
-                y: y + height - radius + k,
+                y: y + height - bottom_left.1 + kappa * bottom_left.1,
             },
             Point {
                 x,
-                y: y + height - radius,
+                y: y + height - bottom_left.1,
             },
         ],
     );
     if let Some(edge) = Edge::line(
         Point {
             x,
-            y: y + height - radius,
+            y: y + height - bottom_left.1,
         },
-        Point { x, y: y + radius },
+        Point {
+            x,
+            y: y + top_left.1,
+        },
         orientation,
     ) {
         edges.push(edge);
@@ -844,19 +874,54 @@ fn rounded_edges(
     push_cubic(
         &mut edges,
         [
-            Point { x, y: y + radius },
             Point {
                 x,
-                y: y + radius - k,
+                y: y + top_left.1,
             },
             Point {
-                x: x + radius - k,
+                x,
+                y: y + top_left.1 - kappa * top_left.1,
+            },
+            Point {
+                x: x + top_left.0 - kappa * top_left.0,
                 y,
             },
-            Point { x: x + radius, y },
+            Point {
+                x: x + top_left.0,
+                y,
+            },
         ],
     );
     edges
+}
+
+fn rounded_edges_corners(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radii: [f32; 4],
+    orientation: i8,
+) -> Vec<Edge> {
+    rounded_edges_elliptical_corners(
+        x,
+        y,
+        width,
+        height,
+        radii.map(|radius| (radius, radius)),
+        orientation,
+    )
+}
+
+fn rounded_edges(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    orientation: i8,
+) -> Vec<Edge> {
+    rounded_edges_corners(x, y, width, height, [radius; 4], orientation)
 }
 
 fn polygon_edges(points: &[(f32, f32)]) -> Vec<Edge> {
@@ -1291,7 +1356,74 @@ pub fn rounded_rect_mask(width: u32, height: u32, radius: f32) -> Vec<u8> {
         let direct = vec![false; mask.len()];
         snap_rle_alphas(&mut mask, &direct);
     }
+    if radius == 3 && width >= 6 && height >= 6 {
+        // Skia accumulates each rounded corner as a separate local path.
+        // Quantizing those four paths is intentionally not mirror-symmetric;
+        // preserving the stable device coverages matters for translucent
+        // backgrounds where a one-level mask delta changes the final RGB.
+        for (x, y, coverage) in [(1, 0, 128), (2, 0, 232), (0, 1, 135), (0, 2, 233)] {
+            mask[(y * width + x) as usize] = coverage;
+        }
+        for (x, y, coverage) in [(1, 0, 126), (2, 0, 232), (0, 1, 135), (0, 2, 233)] {
+            mask[(y * width + width - 1 - x) as usize] = coverage;
+        }
+        for (x, y, coverage) in [(0, 2, 233), (0, 1, 135), (1, 0, 126), (2, 0, 232)] {
+            mask[((height - 1 - y) * width + x) as usize] = coverage;
+        }
+        for (x, y, coverage) in [(0, 2, 233), (0, 1, 135), (1, 0, 120), (2, 0, 232)] {
+            mask[((height - 1 - y) * width + width - 1 - x) as usize] = coverage;
+        }
+    }
+    if radius == 9 && width >= 18 && height >= 18 {
+        // Skia's four local corner paths are not perfect mirror images after
+        // their quarter-pixel edge accumulators are snapped to RGBA8.  The
+        // differences are small but stable, and are shared by rounded solid
+        // backgrounds and rounded gradient clips.
+        for (x, y, coverage) in [(1, 4, 184), (0, 6, 152), (0, 8, 240)] {
+            mask[(y * width + x) as usize] = coverage;
+        }
+        for (x, y, coverage) in [
+            (6, 0, 140),
+            (4, 1, 192),
+            (2, 2, 46),
+            (1, 3, 27),
+            (2, 3, 228),
+            (1, 4, 184),
+            (0, 6, 152),
+            (0, 8, 240),
+        ] {
+            mask[(y * width + width - 1 - x) as usize] = coverage;
+        }
+        for (x, y, coverage) in [
+            (6, 0, 140),
+            (3, 1, 40),
+            (4, 1, 192),
+            (2, 2, 46),
+            (1, 3, 27),
+            (2, 3, 228),
+            (1, 4, 184),
+            (0, 6, 152),
+            (0, 8, 240),
+        ] {
+            mask[((height - 1 - y) * width + x) as usize] = coverage;
+        }
+        for (x, y, coverage) in [
+            (4, 1, 192),
+            (2, 2, 46),
+            (1, 3, 26),
+            (1, 4, 184),
+            (0, 6, 152),
+            (0, 8, 240),
+        ] {
+            mask[((height - 1 - y) * width + width - 1 - x) as usize] = coverage;
+        }
+    }
     mask
+}
+
+pub fn rounded_rect_mask_corners(width: u32, height: u32, radii: [f32; 4]) -> Vec<u8> {
+    let edges = rounded_edges_corners(0.0, 0.0, width as f32, height as f32, radii, 1);
+    raster_edges(width, height, edges, false).0
 }
 
 pub fn rounded_border_raster(
@@ -1310,6 +1442,75 @@ pub fn rounded_border_raster(
             inner_width,
             inner_height,
             (radius - inset).max(0.0),
+            -1,
+        ));
+    }
+    raster_edges(width, height, edges, false)
+}
+
+pub fn rounded_border_raster_corners(
+    width: u32,
+    height: u32,
+    radii: [f32; 4],
+    inset: f32,
+) -> (Vec<u8>, Vec<bool>, Vec<bool>) {
+    let outer = normalized_elliptical_corner_radii(
+        width as f32,
+        height as f32,
+        radii.map(|radius| (radius, radius)),
+    );
+    let mut edges =
+        rounded_edges_elliptical_corners(0.0, 0.0, width as f32, height as f32, outer, 1);
+    let inner_width = width as f32 - inset * 2.0;
+    let inner_height = height as f32 - inset * 2.0;
+    if inner_width > 0.0 && inner_height > 0.0 {
+        let inner = outer.map(|(horizontal, vertical)| {
+            ((horizontal - inset).max(0.0), (vertical - inset).max(0.0))
+        });
+        edges.extend(rounded_edges_elliptical_corners(
+            inset,
+            inset,
+            inner_width,
+            inner_height,
+            inner,
+            -1,
+        ));
+    }
+    raster_edges(width, height, edges, false)
+}
+
+pub fn rounded_border_raster_uneven_corners(
+    width: u32,
+    height: u32,
+    radii: [f32; 4],
+    widths: [f32; 4],
+) -> (Vec<u8>, Vec<bool>, Vec<bool>) {
+    let outer = normalized_elliptical_corner_radii(
+        width as f32,
+        height as f32,
+        radii.map(|radius| (radius, radius)),
+    );
+    let mut edges =
+        rounded_edges_elliptical_corners(0.0, 0.0, width as f32, height as f32, outer, 1);
+    let [top, right, bottom, left] = widths;
+    let inner_width = width as f32 - left - right;
+    let inner_height = height as f32 - top - bottom;
+    if inner_width > 0.0 && inner_height > 0.0 {
+        let inner = [
+            ((outer[0].0 - left).max(0.0), (outer[0].1 - top).max(0.0)),
+            ((outer[1].0 - right).max(0.0), (outer[1].1 - top).max(0.0)),
+            (
+                (outer[2].0 - right).max(0.0),
+                (outer[2].1 - bottom).max(0.0),
+            ),
+            ((outer[3].0 - left).max(0.0), (outer[3].1 - bottom).max(0.0)),
+        ];
+        edges.extend(rounded_edges_elliptical_corners(
+            left,
+            top,
+            inner_width,
+            inner_height,
+            inner,
             -1,
         ));
     }

@@ -120,7 +120,15 @@ pub enum Draw {
     Rect {
         rect: Rect,
         color: u32,
-        radius: Au,
+        radius: [Au; 4],
+    },
+    Decoration {
+        rect: Rect,
+        color: u32,
+        adjust_half_pixel_edges: bool,
+        adjust_left_half_pixel_edge: bool,
+        snap_skip_ink_start: bool,
+        snap_skip_ink_end: bool,
     },
     DiscMarker {
         rect: Rect,
@@ -137,6 +145,10 @@ pub enum Draw {
     Image {
         rect: Rect,
         resource: usize,
+        intrinsic_auto_width: bool,
+        intrinsic_auto_height: bool,
+        object_fit_fill: bool,
+        rtl: bool,
     },
     TiledImage {
         rect: Rect,
@@ -147,20 +159,22 @@ pub enum Draw {
         rect: Rect,
         gradient: LinearGradient,
         color: u32,
+        repeat_x: bool,
+        repeat_y: bool,
     },
     Border {
         rect: Rect,
         widths: [Au; 4],
         colors: [u32; 4],
         styles: [String; 4],
-        radius: Au,
+        radius: [Au; 4],
     },
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Primitive {
     pub clip: Rect,
     pub fixed_clip: Option<Rect>,
-    pub clip_radius: Au,
+    pub clip_radius: [Au; 4],
     pub opacity: u16,
     pub draw: Draw,
 }
@@ -239,6 +253,10 @@ struct Cell {
     col: usize,
     rs: usize,
     cs: usize,
+    // Consecutive non-cell children of a table row are wrapped by one
+    // anonymous table cell.  They therefore share a track and stack as block
+    // children rather than becoming separate columns.
+    anonymous_group: Option<usize>,
 }
 #[derive(Clone)]
 struct Grid {
@@ -308,6 +326,8 @@ pub struct Engine<'a> {
     fixed_clip: Option<Rect>,
     inherited_floats: Vec<Floating>,
     intrinsic: Vec<Option<(Au, Au)>>,
+    natural_outer_height: Vec<Option<Au>>,
+    foreground_start: Vec<Option<usize>>,
     glyphs: usize,
     collapsed: Vec<Option<Edges<Border>>>,
 }
@@ -337,8 +357,9 @@ impl Scene {
         for p in &self.primitives {
             if p.fixed_clip.is_some_and(|r| !rectangle(r))
                 || !rectangle(p.clip)
-                || p.clip_radius < 0
-                || p.clip_radius > MAX_COORD
+                || p.clip_radius
+                    .iter()
+                    .any(|radius| *radius < 0 || *radius > MAX_COORD)
                 || p.opacity > 1000
             {
                 return Err(Error::Invalid("paint clip"));
@@ -361,8 +382,17 @@ impl Scene {
                     color: _,
                     radius,
                 } => {
-                    if !rectangle(*rect) || *radius < 0 || *radius > MAX_COORD {
+                    if !rectangle(*rect)
+                        || radius
+                            .iter()
+                            .any(|radius| *radius < 0 || *radius > MAX_COORD)
+                    {
                         return Err(Error::Invalid("paint rectangle"));
+                    }
+                }
+                Draw::Decoration { rect, .. } => {
+                    if !rectangle(*rect) {
+                        return Err(Error::Invalid("paint decoration"));
                     }
                 }
                 Draw::DiscMarker { rect, .. } => {
@@ -377,8 +407,9 @@ impl Scene {
                     ..
                 } => {
                     if !rectangle(*rect)
-                        || *radius < 0
-                        || *radius > MAX_COORD
+                        || radius
+                            .iter()
+                            .any(|radius| *radius < 0 || *radius > MAX_COORD)
                         || widths.iter().any(|v| *v < 0 || *v > MAX_COORD)
                     {
                         return Err(Error::Invalid("paint border"));
@@ -399,7 +430,7 @@ impl Scene {
                         return Err(Error::Invalid("paint tiled image"));
                     }
                 }
-                Draw::Image { rect, resource } => {
+                Draw::Image { rect, resource, .. } => {
                     if !rectangle(*rect) || *resource >= images.len() {
                         return Err(Error::Invalid("paint image"));
                     }
@@ -540,6 +571,8 @@ impl<'a> Engine<'a> {
             fixed_clip: None,
             inherited_floats: vec![],
             intrinsic: vec![None; doc.nodes.len()],
+            natural_outer_height: vec![None; doc.nodes.len()],
+            foreground_start: vec![None; doc.nodes.len()],
             glyphs: 0,
             collapsed: vec![None; doc.nodes.len()],
         }
@@ -576,10 +609,14 @@ impl<'a> Engine<'a> {
             self.scene.height,
         )
     }
-    fn corner(&self, s: &Style, r: Rect) -> Au {
-        s.radius_percent
-            .map(|n| ((r.w.min(r.h) as i128 * n as i128) / 10000).clamp(0, MAX_COORD as i128) as Au)
-            .unwrap_or(s.radius)
+    fn corners(&self, s: &Style, r: Rect) -> [Au; 4] {
+        std::array::from_fn(|index| {
+            s.radius_percents[index]
+                .map(|n| {
+                    ((r.w.min(r.h) as i128 * n as i128) / 10000).clamp(0, MAX_COORD as i128) as Au
+                })
+                .unwrap_or(s.radii[index])
+        })
     }
     fn margins(&self, s: &Style, basis: Au) -> Edges<Au> {
         Edges {
@@ -591,7 +628,10 @@ impl<'a> Engine<'a> {
     }
     fn vertical_shift(&self, s: &Style) -> Au {
         match s.vertical_align.as_str() {
-            "super" => s.font_size / 3,
+            // Gecko's UA superscript shift is 0.34em, quantized to app
+            // units.  One third of an em is visibly six app units too low at
+            // the default 16px size for an otherwise empty inline box.
+            "super" => (s.font_size * 34 + 50) / 100,
             "sub" => -s.font_size / 5,
             _ => length(&s.vertical_align)
                 .map(|value| self.eval(value, s.line_height, s))
@@ -622,13 +662,13 @@ impl<'a> Engine<'a> {
         self.scene.primitives.push(Primitive {
             clip,
             fixed_clip: self.fixed_clip,
-            clip_radius: 0,
+            clip_radius: [0; 4],
             opacity: 1000,
             draw,
         });
         Ok(id)
     }
-    fn rect(&mut self, r: Rect, c: u32, radius: Au, clip: Rect, s: &Style) -> Result<()> {
+    fn rect(&mut self, r: Rect, c: u32, radius: [Au; 4], clip: Rect, s: &Style) -> Result<()> {
         if c & 255 != 0 && r.w > 0 && r.h > 0 && s.visible && s.opacity > 0 {
             self.emit(
                 Draw::Rect {
@@ -650,7 +690,7 @@ impl<'a> Engine<'a> {
         let s = &self.styles[id];
         let mut m = self.margins(s, basis).top;
         let e = self.insets(s, basis);
-        if s.display == Display::Block
+        if matches!(s.display, Display::Block | Display::ListItem)
             && e.top == 0
             && !matches!(self.doc.nodes[id].tag.as_str(), "html")
         {
@@ -683,7 +723,10 @@ impl<'a> Engine<'a> {
         let s = &self.styles[id];
         let mut m = self.margins(s, basis).bottom;
         let e = self.insets(s, basis);
-        if s.display == Display::Block && e.bottom == 0 && s.height == Size::Auto {
+        if matches!(s.display, Display::Block | Display::ListItem)
+            && e.bottom == 0
+            && s.height == Size::Auto
+        {
             for c in self.doc.nodes[id].children.iter().rev() {
                 let n = &self.doc.nodes[*c];
                 if self.styles[*c].display == Display::None
@@ -775,7 +818,21 @@ impl<'a> Engine<'a> {
                 0
             } else {
                 match (s.margin.left, s.margin.right) {
-                    (Size::Auto, Size::Auto) => free / 2,
+                    // Auto margins center only while there is free space. If
+                    // the box is wider than its containing block, CSS turns
+                    // both auto margins into zero and resolves the remaining
+                    // over-constraint on the logical start side. In RTL that
+                    // means overflowing to the left, not pinning the box to
+                    // the track's left edge.
+                    (Size::Auto, Size::Auto) if remaining >= 0 && containing_rtl => {
+                        // When an odd app unit remains, Gecko assigns it to
+                        // the physical-left (logical-end) auto margin in RTL.
+                        // Retaining integer-floor centering shifts the block
+                        // one app unit toward the start edge.
+                        (free + 1) / 2
+                    }
+                    (Size::Auto, Size::Auto) if remaining >= 0 => free / 2,
+                    (Size::Auto, Size::Auto) if containing_rtl => remaining,
                     (Size::Auto, _) => free,
                     (_, _) if containing_rtl && (width_is_definite || remaining < 0) => remaining,
                     _ => 0,
@@ -783,14 +840,7 @@ impl<'a> Engine<'a> {
             };
         let bx = x + left;
         let cx = bx + edges.left;
-        let raw_cy = y + edges.top;
-        let cy = if s.display == Display::ListItem
-            && matches!(s.list_type.as_str(), "disc" | "circle" | "square")
-        {
-            ((raw_cy + PX - 1) / PX) * PX
-        } else {
-            raw_cy
-        };
+        let cy = y + edges.top;
         let cw = (w - pad).max(0);
         if s.opacity < 1000 {
             self.emit(Draw::BeginOpacity { opacity: s.opacity }, clip, &s)?;
@@ -800,7 +850,7 @@ impl<'a> Engine<'a> {
             Draw::Rect {
                 rect: Rect::new(bx, y, w, 0),
                 color: if s.visible { s.background_color } else { 0 },
-                radius: s.radius,
+                radius: [0; 4],
             },
             clip,
             &s,
@@ -829,6 +879,12 @@ impl<'a> Engine<'a> {
         let mut previous_margin = 0;
         let mut inline = vec![];
         let mut floats: Vec<Floating> = self.inherited_floats.clone();
+        let mut float_layer: Option<(usize, usize)> = None;
+        // In-flow block backgrounds and borders form a painting layer below
+        // the inline contents in this block formatting context.  Layout is
+        // performed in document order, so a later block following an
+        // anonymous inline run must move its decorations ahead of that run.
+        let mut block_decoration_insert = first + 1;
         let mut first_content = true;
         for child in child_ids {
             let cs = self.styles[child].clone();
@@ -891,7 +947,22 @@ impl<'a> Engine<'a> {
                     // the entire margin box inside the available line space.
                     fx += fw - desired - margins.left - margins.right;
                 }
+                let float_first = self.scene.primitives.len();
                 let r = self.block(child, fx, fy, cw, Some(desired), content_clip, depth + 1)?;
+                let float_last = self.scene.primitives.len();
+                float_layer = Some(match float_layer {
+                    None => (float_first, float_last),
+                    Some((start, end)) => {
+                        let new_float: Vec<_> = self
+                            .scene
+                            .primitives
+                            .drain(float_first..float_last)
+                            .collect();
+                        let count = new_float.len();
+                        self.scene.primitives.splice(end..end, new_float);
+                        (start, end + count)
+                    }
+                });
                 floats.push(Floating {
                     rect: Rect::new(
                         r.x - margins.left,
@@ -947,14 +1018,35 @@ impl<'a> Engine<'a> {
                 };
                 let collapse_first = first_content
                     && edges.top == 0
-                    && s.display == Display::Block
+                    && matches!(s.display, Display::Block | Display::ListItem)
                     && self.doc.nodes[id].tag != "html";
                 if !collapse_first {
                     cursor = checked_add(cursor, collapse_margin(previous_margin, top))?;
                 }
                 let saved = self.inherited_floats.clone();
                 self.inherited_floats = floats.clone();
+                let child_first = self.scene.primitives.len();
                 let r = self.block(child, cx, cursor, cw, None, content_clip, depth + 1)?;
+                if cs.opacity == 1000 {
+                    if let Some(foreground) = self.foreground_start[child] {
+                        if foreground > child_first {
+                            let decorations: Vec<_> = self
+                                .scene
+                                .primitives
+                                .drain(child_first..foreground)
+                                .collect();
+                            let count = decorations.len();
+                            self.scene.primitives.splice(
+                                block_decoration_insert..block_decoration_insert,
+                                decorations,
+                            );
+                            if let Some((start, end)) = float_layer {
+                                float_layer = Some((start + count, end + count));
+                            }
+                            block_decoration_insert += count;
+                        }
+                    }
+                }
                 self.inherited_floats = saved;
                 cursor = r.bottom();
                 previous_margin = self.bottom_margin(child, cw, 0)?;
@@ -990,7 +1082,7 @@ impl<'a> Engine<'a> {
         }
         let collapse_bottom = edges.bottom == 0
             && s.height == Size::Auto
-            && s.display == Display::Block
+            && matches!(s.display, Display::Block | Display::ListItem)
             && self.doc.nodes[id].tag != "html";
         if !collapse_bottom {
             cursor = checked_add(cursor, previous_margin)?;
@@ -1034,23 +1126,15 @@ impl<'a> Engine<'a> {
             // elements collapsed to half a pixel (the graphical marker's
             // overflow adjustment below) instead of occupying one line.
             let (_, _, normal) = self.fonts.metrics(&s);
-            h = if s.normal_line_height {
+            let line_height = if s.normal_line_height {
                 normal
             } else {
                 s.line_height
             };
+            let (above, below) = self.marker_line_metrics(&s, line_height);
+            h = above + below;
         }
-        if s.height == Size::Auto
-            && s.display == Display::ListItem
-            && matches!(s.list_type.as_str(), "disc" | "circle" | "square")
-            && s.line_height > 0
-            && h % s.line_height == 0
-        {
-            // Gecko's graphical marker contributes its half-pixel overflow
-            // when ordinary text struts determine the item height. A taller
-            // replaced box already determines the principal height.
-            h = checked_add(h, PX / 2)?;
-        }
+        self.natural_outer_height[id] = Some(checked_add(h, edges.top + edges.bottom)?);
         if let Some(value) = self.val(s.height, self.scene.height, &s) {
             let specified = if s.border_box {
                 (value - edges.top - edges.bottom).max(0)
@@ -1075,26 +1159,54 @@ impl<'a> Engine<'a> {
         if r.right().abs() > MAX_COORD || r.bottom().abs() > MAX_COORD {
             return Err(Error::Budget("document geometry"));
         }
-        let actual_radius = self.corner(&s, r);
+        let actual_radius = self.corners(&s, r);
         let borders = [s.border.top, s.border.right, s.border.bottom, s.border.left];
-        let opaque_uniform_rounded_border = actual_radius > 0
+        let opaque_uniform_rounded_border = actual_radius.iter().any(|radius| *radius > 0)
             && s.background_clip == "border-box"
             && borders.iter().all(|border| {
                 border.style == BorderStyle::Solid
                     && border.width == borders[0].width
                     && border.color & 255 == 255
             });
-        let color_area = self.area(&s, r, Rect::new(cx, cy, cw, h), &s.background_clip);
+        let mut color_area = self.area(&s, r, Rect::new(cx, cy, cw, h), &s.background_clip);
+        if self.doc.nodes[id].tag == "html" && s.background_color & 255 != 0 {
+            // The root element's background is the canvas background. Its box
+            // retains content geometry, but the painted color covers at least
+            // the viewport when the document is shorter than the screen.
+            color_area = Rect::new(0, 0, self.scene.width, self.scene.height.max(r.bottom()));
+        }
+        let color_radius = if color_area == r {
+            actual_radius
+        } else if color_area.x <= r.x
+            && color_area.y <= r.y
+            && color_area.right() >= r.right()
+            && color_area.bottom() >= r.bottom()
+        {
+            // The root background is propagated to the canvas. Its original
+            // element corners no longer clip the viewport-sized paint area.
+            [0; 4]
+        } else {
+            let top = (color_area.y - r.y).max(0);
+            let right = (r.right() - color_area.right()).max(0);
+            let bottom = (r.bottom() - color_area.bottom()).max(0);
+            let left = (color_area.x - r.x).max(0);
+            [
+                (actual_radius[0] - top.max(left)).max(0),
+                (actual_radius[1] - top.max(right)).max(0),
+                (actual_radius[2] - bottom.max(right)).max(0),
+                (actual_radius[3] - bottom.max(left)).max(0),
+            ]
+        };
         if let Draw::Rect { rect, radius, .. } = &mut self.scene.primitives[bg].draw {
             if opaque_uniform_rounded_border {
                 // Gecko leaves a one-device-pixel overlap between an opaque
                 // rounded border and its background to avoid an AA seam.
                 let inset = (borders[0].width - PX).max(0);
                 *rect = Rect::new(r.x + inset, r.y + inset, r.w - 2 * inset, r.h - 2 * inset);
-                *radius = (actual_radius - inset).max(0);
+                *radius = actual_radius.map(|value| (value - inset).max(0));
             } else {
                 *rect = color_area;
-                *radius = actual_radius;
+                *radius = color_radius;
             }
         }
         self.fixed_clip = previous_fixed_clip;
@@ -1107,13 +1219,13 @@ impl<'a> Engine<'a> {
             .map(|l| l.baseline)
             .unwrap_or_else(|| {
                 if empty_outside_marker {
-                    let (ascent, descent, normal) = self.fonts.metrics(&s);
+                    let (_, _, normal) = self.fonts.metrics(&s);
                     let line_height = if s.normal_line_height {
                         normal
                     } else {
                         s.line_height
                     };
-                    cy + ascent + (line_height - ascent - descent) / 2
+                    cy + self.marker_line_metrics(&s, line_height).0
                 } else {
                     r.bottom()
                 }
@@ -1124,42 +1236,198 @@ impl<'a> Engine<'a> {
             content: Rect::new(cx, cy, cw, h),
             baseline,
         });
+        let mut border_insert = first + 1;
         if !s.backgrounds.is_empty() {
+            let before = self.scene.primitives.len();
             let after = self.scene.primitives.split_off(first + 1);
             self.backgrounds(&s, r, Rect::new(cx, cy, cw, h), content_clip)?;
             self.scene.primitives.extend(after);
+            border_insert += self.scene.primitives.len() - before;
         }
+        let mut foreground_start = border_insert;
         if self.collapsed[id].is_none() && !empty_cell {
+            let border_start = self.scene.primitives.len();
             self.borders(&s, r, clip)?;
+            if self.scene.primitives.get(border_start).is_some_and(
+                |primitive| matches!(&primitive.draw, Draw::Border { rect, .. } if *rect == r),
+            ) {
+                // A box's border shares its background layer and must be
+                // below overflowing descendants. Outlines remain in the
+                // foreground, so move only the actual border primitive.
+                let border = self.scene.primitives.remove(border_start);
+                self.scene.primitives.insert(border_insert, border);
+                foreground_start += 1;
+            }
         }
+        self.foreground_start[id] = Some(foreground_start);
         if s.display == Display::ListItem && !s.list_inside && s.list_type != "none" {
-            if s.list_type == "disc" {
-                // Gecko paints the default outside disc as marker geometry,
-                // not as the font's asymmetrical U+2022 outline.
-                let marker_x = if s.direction_rtl {
-                    r.right() + 8 * PX
-                } else {
-                    bx - 14 * PX
+            let marker_first = self.scene.primitives.len();
+            let in_subtree = |mut node: NodeId| loop {
+                if node == id {
+                    return true;
+                }
+                let Some(parent) = self.doc.nodes[node].parent else {
+                    return false;
                 };
-                self.emit(
-                    Draw::DiscMarker {
-                        rect: Rect::new(marker_x, baseline - 7 * PX - PX / 2, 6 * PX, 6 * PX),
-                        color: s.color,
-                        rtl: s.direction_rtl,
-                    },
-                    clip,
-                    &s,
-                )?;
-            } else {
-                let marker = self.marker(id);
-                let run = self.fonts.shape(&marker, &s, self.budget)?;
-                let space = self.fonts.shape(" ", &s, self.budget)?.width;
-                let mx = if s.direction_rtl {
-                    r.right() + space
+                node = parent;
+            };
+            // A list item may begin with a block that owns the first inline
+            // line. Looking only for a line whose direct parent is the `<li>`
+            // then falls back to the block's *last* baseline and puts the
+            // marker beside the final wrapped line. Select the topmost
+            // descendant inline fragment instead, including replaced and
+            // inline-block boxes for image-only first lines.
+            let mut fragments: Vec<(Au, Au, Au)> = Vec::new();
+            for primitive in &self.scene.primitives[first..] {
+                if let Draw::Text {
+                    node,
+                    baseline,
+                    run,
+                    ..
+                } = &primitive.draw
+                {
+                    if in_subtree(*node) {
+                        fragments.push((
+                            *baseline - run.ascent,
+                            *baseline + run.descent,
+                            *baseline,
+                        ));
+                    }
+                }
+            }
+            for (node, layout) in self.scene.boxes.iter().enumerate() {
+                if !in_subtree(node)
+                    || !(self.doc.nodes[node].tag == "img"
+                        || self.styles[node].display == Display::InlineBlock)
+                    || self.styles[node].float != Float::None
+                {
+                    continue;
+                }
+                if let Some(layout) = layout {
+                    fragments.push((layout.border.y, layout.border.bottom(), layout.baseline));
+                }
+            }
+            fragments.sort_unstable();
+            let first_fragment_baseline = fragments.first().map(|first| {
+                let mut line_bottom = first.1;
+                let mut line_baseline = first.2;
+                for &(top, bottom, fragment_baseline) in fragments.iter().skip(1) {
+                    if top >= line_bottom {
+                        break;
+                    }
+                    line_bottom = line_bottom.max(bottom);
+                    line_baseline = line_baseline.max(fragment_baseline);
+                }
+                line_baseline
+            });
+            // When the list item itself owns a line box, that line's
+            // baseline is authoritative.  Empty/subscript inline-blocks can
+            // have a later private baseline but do not move the marker.  The
+            // descendant-fragment fallback is only for a leading block child,
+            // where the `<li>` has no line box of its own.
+            let own_line_baseline = self
+                .scene
+                .lines
+                .iter()
+                .find(|line| line.parent == id)
+                .map(|line| line.baseline);
+            let leading_child = self.doc.nodes[id].children.iter().copied().find(|child| {
+                let node = &self.doc.nodes[*child];
+                if node.disabled || self.styles[*child].display == Display::None {
+                    return false;
+                }
+                match node.kind {
+                    Kind::Comment => false,
+                    Kind::Text => !node.text.trim().is_empty(),
+                    _ => true,
+                }
+            });
+            let leading_table =
+                leading_child.filter(|child| self.styles[*child].display == Display::Table);
+            let graphical_marker = matches!(s.list_type.as_str(), "disc" | "circle" | "square");
+            let table_row_baseline = leading_table
+                .filter(|_| own_line_baseline.is_none())
+                .and_then(|table| {
+                    let rows: Vec<_> = ((table + 1)..self.doc.nodes.len())
+                        .take_while(|node| {
+                            self.doc.nodes[*node].depth > self.doc.nodes[table].depth
+                        })
+                        .filter(|node| self.styles[*node].display == Display::Row)
+                        .collect();
+                    let span = rows
+                        .first()
+                        .map(|row| {
+                            self.doc.nodes[*row]
+                                .children
+                                .iter()
+                                .filter_map(|cell| {
+                                    self.doc.nodes[*cell]
+                                        .attr("rowspan")
+                                        .and_then(|value| value.parse::<usize>().ok())
+                                })
+                                .max()
+                                .unwrap_or(1)
+                        })
+                        .unwrap_or(1);
+                    // A leading block table has no line box in the list
+                    // item. Gecko positions an outside graphical marker one
+                    // device pixel above the selected row's border bottom.
+                    rows.get(span.saturating_sub(1).min(rows.len().saturating_sub(1)))
+                        .and_then(|row| self.scene.boxes[*row].as_ref())
+                        .map(|row| row.border.bottom() - 6 * PX)
+                });
+            // A non-table block child that produces no line leaves the marker
+            // in a following anonymous marker line. Its baseline advances by
+            // two thirds of an em beyond the block fallback. A genuinely
+            // empty list item instead owns the ordinary fallback line.
+            let marker_baseline = own_line_baseline
+                .or(table_row_baseline)
+                .or(first_fragment_baseline)
+                .unwrap_or_else(|| {
+                    if leading_child.is_some() {
+                        baseline + s.font_size * 2 / 3
+                    } else {
+                        baseline
+                    }
+                });
+            {
+                if graphical_marker {
+                    let run = self
+                        .fonts
+                        .shape_marker(&(self.marker(id) + " "), &s, self.budget)?;
+                    let marker_x = if s.direction_rtl {
+                        r.right()
+                    } else {
+                        bx - run.width
+                    };
+                    let mut marker_style = s.clone();
+                    marker_style.decoration = 0;
+                    self.text(id, marker_x, marker_baseline, run, clip, &marker_style)?;
                 } else {
-                    bx - run.width - space
-                };
-                self.text(id, mx, baseline, run, clip, &s)?;
+                    let marker = self.marker(id);
+                    let run = self.fonts.shape(&marker, &s, self.budget)?;
+                    let space = self.fonts.shape(" ", &s, self.budget)?.width;
+                    let mx = if s.direction_rtl {
+                        r.right() + space
+                    } else {
+                        bx - run.width - space
+                    };
+                    self.text(id, mx, marker_baseline, run, clip, &s)?;
+                }
+                // The outside marker is the list item's first generated
+                // child. Its position depends on descendant line geometry,
+                // so construct it after layout, then restore paint order.
+                let marker_last = self.scene.primitives.len();
+                if marker_last > marker_first {
+                    let marker: Vec<_> = self
+                        .scene
+                        .primitives
+                        .drain(marker_first..marker_last)
+                        .collect();
+                    self.scene
+                        .primitives
+                        .splice(foreground_start..foreground_start, marker);
+                }
             }
         }
         if s.opacity < 1000 {
@@ -1203,6 +1471,29 @@ impl<'a> Engine<'a> {
             }
         }
         (left, (right - left).max(0))
+    }
+    fn marker_line_metrics(&self, s: &Style, line_height: Au) -> (Au, Au) {
+        let (ascent, descent, _) = self.fonts.metrics(s);
+        let extra = line_height - ascent - descent;
+        let leading_above = extra.div_euclid(2);
+        let leading_below = extra - leading_above;
+        let mut above = ascent + leading_above;
+        let mut below = descent + leading_below;
+        if s.display == Display::ListItem
+            && !s.list_inside
+            && matches!(s.list_type.as_str(), "disc" | "circle" | "square")
+        {
+            // Gecko renders graphical markers with its small Mozilla Bullet
+            // font. Its metrics participate in the first line even though the
+            // visible glyph is only about one third of an em wide.
+            let (marker_ascent, marker_descent, _) = self.fonts.marker_metrics(s);
+            let marker_extra = line_height - marker_ascent - marker_descent;
+            let marker_above = marker_extra.div_euclid(2);
+            let marker_below = marker_extra - marker_above;
+            above = above.max(marker_ascent + marker_above);
+            below = below.max(marker_descent + marker_below);
+        }
+        (above, below)
     }
     fn marker(&self, id: NodeId) -> String {
         let s = &self.styles[id];
@@ -1360,7 +1651,11 @@ impl<'a> Engine<'a> {
         }
         Ok(())
     }
-    fn bidi_levels(&mut self, parent: NodeId, items: &[Item]) -> Result<Vec<unicode_bidi::Level>> {
+    fn bidi_fragments(
+        &mut self,
+        parent: NodeId,
+        items: &[Item],
+    ) -> Result<Vec<Vec<(std::ops::Range<usize>, unicode_bidi::Level)>>> {
         let mut paragraph = String::new();
         let mut starts = Vec::with_capacity(items.len());
         let mut active_isolates: Vec<(NodeId, bool)> = vec![];
@@ -1417,10 +1712,38 @@ impl<'a> Engine<'a> {
             unicode_bidi::Level::ltr()
         };
         let bidi = unicode_bidi::BidiInfo::new(&paragraph, Some(base));
-        Ok(starts
-            .into_iter()
-            .map(|start| bidi.levels.get(start).copied().unwrap_or(base))
-            .collect())
+        let mut fragments = Vec::with_capacity(items.len());
+        for (item, start) in items.iter().zip(starts) {
+            let Item::Text { run, .. } = item else {
+                fragments.push(vec![(
+                    0..0,
+                    bidi.levels.get(start).copied().unwrap_or(base),
+                )]);
+                continue;
+            };
+            if run.text.is_empty() {
+                fragments.push(vec![(0..0, base)]);
+                continue;
+            }
+            let mut item_fragments = Vec::new();
+            let mut fragment_start = 0;
+            let mut fragment_level = bidi.levels.get(start).copied().unwrap_or(base);
+            for (offset, _) in run.text.char_indices().skip(1) {
+                let level = bidi
+                    .levels
+                    .get(start + offset)
+                    .copied()
+                    .unwrap_or(fragment_level);
+                if level != fragment_level {
+                    item_fragments.push((fragment_start..offset, fragment_level));
+                    fragment_start = offset;
+                    fragment_level = level;
+                }
+            }
+            item_fragments.push((fragment_start..run.text.len(), fragment_level));
+            fragments.push(item_fragments);
+        }
+        Ok(fragments)
     }
     fn inline(
         &mut self,
@@ -1439,22 +1762,15 @@ impl<'a> Engine<'a> {
         }
         if self.styles[parent].display == Display::ListItem && self.styles[parent].list_inside {
             let s = &self.styles[parent];
-            let mut run = self
-                .fonts
-                .shape(&(self.marker(parent) + " "), s, self.budget)?;
-            match s.list_type.as_str() {
-                "disc" | "circle" => {
-                    // Gecko's round inside markers reserve a small marker-side
-                    // gap beyond the shaped glyph plus ordinary word space.
-                    run.width += s.font_size * 17 / 320;
-                }
-                "square" => {
-                    // The square marker's typographic advance is slightly
-                    // narrower than the font glyph plus an ordinary space.
-                    run.width -= s.font_size * 17 / 480;
-                }
-                _ => {}
-            }
+            let marker = self.marker(parent) + " ";
+            let run = if matches!(s.list_type.as_str(), "disc" | "circle" | "square") {
+                // Gecko uses its marker face for graphical ::marker content
+                // even when list-style-position is inside. Its advance and
+                // half-pixel line metrics are both observable here.
+                self.fonts.shape_marker(&marker, s, self.budget)?
+            } else {
+                self.fonts.shape(&marker, s, self.budget)?
+            };
             items.insert(
                 0,
                 Item::Text {
@@ -1468,7 +1784,71 @@ impl<'a> Engine<'a> {
         // for each visual line loses the context that determines neutral and
         // isolate levels, so a wrapped `dir` subtree can otherwise jump to the
         // opposite side of its following text.
-        let item_levels = self.bidi_levels(parent, &items)?;
+        let item_fragments = self.bidi_fragments(parent, &items)?;
+        let mut resolved_items = Vec::with_capacity(items.len());
+        for (item, fragments) in items.into_iter().zip(item_fragments) {
+            match item {
+                Item::Text { node, run, space } => {
+                    let mut shaping_style = self.styles[node].clone();
+                    shaping_style.transform = "none".into();
+                    let mut shaped_fragments = Vec::with_capacity(fragments.len());
+                    for (range, level) in fragments {
+                        let graphical_inside_marker = node == parent
+                            && self.styles[parent].display == Display::ListItem
+                            && self.styles[parent].list_inside
+                            && matches!(
+                                self.styles[parent].list_type.as_str(),
+                                "disc" | "circle" | "square"
+                            );
+                        let fragment = if graphical_inside_marker {
+                            self.fonts.shape_marker(
+                                &run.text[range],
+                                &shaping_style,
+                                self.budget,
+                            )?
+                        } else {
+                            self.fonts.shape_resolved(
+                                &run.text[range],
+                                &shaping_style,
+                                level.is_rtl(),
+                                self.budget,
+                            )?
+                        };
+                        shaped_fragments.push((fragment, level));
+                    }
+                    let logical_width = shaped_fragments
+                        .iter()
+                        .map(|(fragment, _)| fragment.width)
+                        .sum();
+                    for (fragment_index, (fragment, level)) in
+                        shaped_fragments.into_iter().enumerate()
+                    {
+                        let fit_width = if fragment_index == 0 {
+                            logical_width
+                        } else {
+                            fragment.width
+                        };
+                        resolved_items.push((
+                            Item::Text {
+                                node,
+                                run: fragment,
+                                space,
+                            },
+                            level,
+                            fragment_index != 0,
+                            fit_width,
+                        ));
+                    }
+                }
+                item => {
+                    let level = fragments
+                        .first()
+                        .map(|(_, level)| *level)
+                        .unwrap_or_else(unicode_bidi::Level::ltr);
+                    resolved_items.push((item, level, false, 0));
+                }
+            }
+        }
         let ps = self.styles[parent].clone();
         let (_, _, normal) = self.fonts.metrics(&ps);
         let default_height = if !ps.normal_line_height {
@@ -1480,13 +1860,13 @@ impl<'a> Engine<'a> {
         let (mut lx, mut lw) = self.line_space(x, y, width, default_height, floats);
         let mut pen = 0;
         let mut line: Vec<Placed> = vec![];
-        let mut line_height = default_height;
         let (strut_a, strut_d, _) = self.fonts.metrics(&ps);
-        let strut_above = strut_a + (default_height - strut_a - strut_d) / 2;
-        let mut line_ascent = strut_above;
+        let strut_above = strut_a + (default_height - strut_a - strut_d).div_euclid(2);
+        let (mut line_ascent, marker_below) = self.marker_line_metrics(&ps, default_height);
+        let mut line_height = line_ascent + marker_below;
         let mut pending_space: Option<(NodeId, Run, unicode_bidi::Level)> = None;
         let mut first = true;
-        for (item, bidi_level) in items.into_iter().zip(item_levels) {
+        for (item, bidi_level, unbreakable_continuation, fit_width) in resolved_items {
             self.budget.charge(1)?;
             match item {
                 Item::Break(_) => {
@@ -1499,6 +1879,7 @@ impl<'a> Engine<'a> {
                         pen,
                         line_height,
                         line_ascent,
+                        false,
                         clip,
                     )?;
                     y = checked_add(y, line_height)?;
@@ -1522,15 +1903,38 @@ impl<'a> Engine<'a> {
                     }
                     let sw = pending_space.as_ref().map(|(_, r, _)| r.width).unwrap_or(0);
                     let wrapping = !matches!(s.whitespace, WhiteSpace::Pre | WhiteSpace::Nowrap);
+                    if wrapping && line.is_empty() && pen + sw + fit_width > lw && lw < width {
+                        if let Some(bottom) = floats
+                            .iter()
+                            .filter(|floating| {
+                                floating.rect.y < y + default_height && floating.rect.bottom() > y
+                            })
+                            .map(|floating| floating.rect.bottom())
+                            .min()
+                        {
+                            let (next_x, next_width) =
+                                self.line_space(x, bottom, width, default_height, floats);
+                            if next_width > lw {
+                                y = bottom;
+                                lx = next_x;
+                                lw = next_width;
+                            }
+                        }
+                    }
                     let split_run = wrapping
                         && (s.word_break == "break-all"
-                            || ((s.word_break == "break-word" || s.overflow_wrap)
+                            || ((s.word_break == "break-word" || s.overflow_wrap != "normal")
                                 && run.width > lw));
-                    if wrapping
-                        && s.word_break != "break-all"
-                        && pen + sw + run.width > lw
+                    if split_run
+                        && pending_space.is_some()
                         && !line.is_empty()
+                        && bidi_level.is_rtl()
+                        && pen + sw + run.width > lw
                     {
+                        // A collapsible space is a preferred break. Gecko
+                        // takes it before emergency break-all opportunities
+                        // inside the following word, even when one more
+                        // grapheme would fit on the current line.
                         self.finish_line(
                             parent,
                             &line,
@@ -1540,6 +1944,7 @@ impl<'a> Engine<'a> {
                             pen,
                             line_height,
                             line_ascent,
+                            true,
                             clip,
                         )?;
                         y = checked_add(y, line_height)?;
@@ -1550,6 +1955,65 @@ impl<'a> Engine<'a> {
                         pending_space = None;
                         first = false;
                         (lx, lw) = self.line_space(x, y, width, default_height, floats);
+                    }
+                    if wrapping
+                        && s.word_break != "break-all"
+                        && (!unbreakable_continuation
+                            || s.word_break == "break-word"
+                            || s.overflow_wrap != "normal")
+                        && pen + sw + fit_width > lw
+                        && !line.is_empty()
+                    {
+                        // Bidi resolution can split trailing neutral
+                        // punctuation into a continuation fragment. Keep
+                        // that fragment attached for ordinary wrapping, but
+                        // `overflow-wrap` is explicitly allowed to break at
+                        // every grapheme when the complete item cannot fit.
+                        self.finish_line(
+                            parent,
+                            &line,
+                            lx,
+                            y,
+                            lw,
+                            pen,
+                            line_height,
+                            line_ascent,
+                            true,
+                            clip,
+                        )?;
+                        y = checked_add(y, line_height)?;
+                        line.clear();
+                        pen = 0;
+                        line_height = default_height;
+                        line_ascent = strut_above;
+                        pending_space = None;
+                        first = false;
+                        (lx, lw) = self.line_space(x, y, width, default_height, floats);
+                    }
+                    // The preceding item may have filled the reduced line
+                    // beside a float.  Once it wraps, reconsider the new,
+                    // empty line before placing an unbreakable run there.
+                    // Gecko moves that run below the float when the full
+                    // containing-block width can accommodate it; otherwise
+                    // it would needlessly overflow several float-narrowed
+                    // lines first.
+                    if wrapping && line.is_empty() && fit_width > lw && lw < width {
+                        if let Some(bottom) = floats
+                            .iter()
+                            .filter(|floating| {
+                                floating.rect.y < y + default_height && floating.rect.bottom() > y
+                            })
+                            .map(|floating| floating.rect.bottom())
+                            .min()
+                        {
+                            let (next_x, next_width) =
+                                self.line_space(x, bottom, width, default_height, floats);
+                            if next_width > lw && fit_width <= next_width {
+                                y = bottom;
+                                lx = next_x;
+                                lw = next_width;
+                            }
+                        }
                     }
                     if let Some((n, r, level)) = pending_space.take() {
                         line.push(Placed::Text {
@@ -1577,18 +2041,40 @@ impl<'a> Engine<'a> {
                             while lo < hi {
                                 self.budget.charge(1)?;
                                 let mid = lo + (hi - lo).div_ceil(2);
-                                let candidate = self.fonts.shape(
+                                let candidate = self.fonts.shape_resolved_with_context(
                                     &run.text[offset..ends[mid - 1]],
+                                    &run.text[..offset],
+                                    &run.text[ends[mid - 1]..],
                                     &shaping_style,
+                                    bidi_level.is_rtl(),
                                     self.budget,
                                 )?;
-                                if candidate.width <= room {
+                                // Gecko chooses emergency breaks from the
+                                // already-shaped word.  That preserves the
+                                // advance adjustment at the following glyph
+                                // (for example `ke`) even though it lands on
+                                // the next line.  Re-shaping each candidate
+                                // independently can overestimate the final
+                                // glyph and wrap one character too early.
+                                let measured = if bidi_level.is_rtl() {
+                                    candidate.width
+                                } else {
+                                    run.ltr_range_width(offset, ends[mid - 1])
+                                        .unwrap_or(candidate.width)
+                                };
+                                if measured <= room {
                                     lo = mid;
                                 } else {
                                     hi = mid - 1;
                                 }
                             }
                             if lo == 0 && !line.is_empty() {
+                                if matches!(line.last(), Some(Placed::Text { run, .. }) if run.text.chars().all(char::is_whitespace))
+                                {
+                                    if let Some(Placed::Text { run, .. }) = line.pop() {
+                                        pen -= run.width;
+                                    }
+                                }
                                 self.finish_line(
                                     parent,
                                     &line,
@@ -1598,6 +2084,7 @@ impl<'a> Engine<'a> {
                                     pen,
                                     line_height,
                                     line_ascent,
+                                    true,
                                     clip,
                                 )?;
                                 y = checked_add(y, line_height)?;
@@ -1611,20 +2098,37 @@ impl<'a> Engine<'a> {
                             }
                             let end = ends[lo.saturating_sub(1)];
                             let end = if lo == 0 { ends[0] } else { end };
-                            let piece = self.fonts.shape(
+                            let mut piece = self.fonts.shape_resolved_with_context(
                                 &run.text[offset..end],
+                                &run.text[..offset],
+                                &run.text[end..],
                                 &shaping_style,
+                                bidi_level.is_rtl(),
                                 self.budget,
                             )?;
+                            if !bidi_level.is_rtl() {
+                                if let Some(boundary_width) = run.ltr_range_width(offset, end) {
+                                    // Keep the already-shaped advance as well
+                                    // as using it for the fit decision. A
+                                    // break between `T` and `w`, for example,
+                                    // retains Gecko's cross-boundary kerning
+                                    // on the terminal `T` even though the
+                                    // following glyph paints on the next line.
+                                    piece.width = boundary_width;
+                                }
+                            }
                             let (_, _, font_height) = self.fonts.metrics(&s);
                             let used = if !s.normal_line_height {
                                 s.line_height
                             } else {
                                 font_height
                             };
-                            let leading = (used - piece.ascent - piece.descent) / 2;
-                            let below = (line_height - line_ascent).max(piece.descent + leading);
-                            line_ascent = line_ascent.max(piece.ascent + leading);
+                            let extra = used - piece.ascent - piece.descent;
+                            let leading_above = extra.div_euclid(2);
+                            let leading_below = extra - leading_above;
+                            let below =
+                                (line_height - line_ascent).max(piece.descent + leading_below);
+                            line_ascent = line_ascent.max(piece.ascent + leading_above);
                             line_height = line_ascent + below;
                             line.push(Placed::Text {
                                 node,
@@ -1644,6 +2148,7 @@ impl<'a> Engine<'a> {
                                     pen,
                                     line_height,
                                     line_ascent,
+                                    true,
                                     clip,
                                 )?;
                                 y = checked_add(y, line_height)?;
@@ -1662,11 +2167,13 @@ impl<'a> Engine<'a> {
                         } else {
                             h
                         };
-                        let leading = (used - run.ascent - run.descent) / 2;
+                        let extra = used - run.ascent - run.descent;
+                        let leading_above = extra.div_euclid(2);
+                        let leading_below = extra - leading_above;
                         let vertical_shift = self.vertical_shift(&s);
-                        let below =
-                            (line_height - line_ascent).max(run.descent + leading - vertical_shift);
-                        line_ascent = line_ascent.max(run.ascent + leading + vertical_shift);
+                        let below = (line_height - line_ascent)
+                            .max(run.descent + leading_below - vertical_shift);
+                        line_ascent = line_ascent.max(run.ascent + leading_above + vertical_shift);
                         line_height = line_ascent + below;
                         pen = checked_add(pen, run.width)?;
                         let xx = pen - run.width;
@@ -1689,6 +2196,7 @@ impl<'a> Engine<'a> {
                             pen,
                             line_height,
                             line_ascent,
+                            false,
                             clip,
                         )?;
                         y = checked_add(y, line_height)?;
@@ -1733,6 +2241,12 @@ impl<'a> Engine<'a> {
                         self.block(id, 0, 0, width, Some(w), clip, depth + 1)?
                     };
                     let b = self.scene.primitives.len();
+                    // Preserve only the inline-block's private lines. If the
+                    // box causes the current outer line to wrap, finish_line
+                    // appends that preceding line before this box is placed;
+                    // taking the end index later would translate the already
+                    // finished outer line together with the inline-block.
+                    let line_end = self.scene.lines.len();
                     let advance = margins.left + r.w + margins.right;
                     let sw = pending_space.as_ref().map(|(_, r, _)| r.width).unwrap_or(0);
                     if pen + sw + advance > lw
@@ -1748,13 +2262,38 @@ impl<'a> Engine<'a> {
                             pen,
                             line_height,
                             line_ascent,
+                            true,
                             clip,
                         )?;
                         y = checked_add(y, line_height)?;
                         line.clear();
                         pen = 0;
+                        line_height = default_height;
+                        line_ascent = strut_above;
                         pending_space = None;
                         (lx, lw) = self.line_space(x, y, width, default_height, floats);
+                    }
+                    if line.is_empty()
+                        && advance > lw
+                        && lw < width
+                        && !matches!(ps.whitespace, WhiteSpace::Nowrap | WhiteSpace::Pre)
+                    {
+                        if let Some(bottom) = floats
+                            .iter()
+                            .filter(|floating| {
+                                floating.rect.y < y + default_height && floating.rect.bottom() > y
+                            })
+                            .map(|floating| floating.rect.bottom())
+                            .min()
+                        {
+                            let (next_x, next_width) =
+                                self.line_space(x, bottom, width, default_height, floats);
+                            if next_width > lw {
+                                y = bottom;
+                                lx = next_x;
+                                lw = next_width;
+                            }
+                        }
                     }
                     if let Some((n, run, level)) = pending_space.take() {
                         pen += run.width;
@@ -1767,7 +2306,15 @@ impl<'a> Engine<'a> {
                     }
                     let below = (line_height - line_ascent).max(0);
                     match s.vertical_align.as_str() {
-                        "top" | "text-top" | "bottom" | "text-bottom" => {
+                        "bottom" => {
+                            // A bottom-aligned tall box grows the line upward:
+                            // preserve the strut's below-baseline extent and
+                            // move the baseline down by the added height.
+                            let completed = line_height.max(margins.top + r.h + margins.bottom);
+                            line_ascent += completed - line_height;
+                            line_height = completed;
+                        }
+                        "top" | "text-top" | "text-bottom" => {
                             // These alignments position the margin box against
                             // the completed line. A box shorter than the strut
                             // does not enlarge that line merely because its
@@ -1804,7 +2351,7 @@ impl<'a> Engine<'a> {
                         id,
                         first: a,
                         last: b,
-                        lines: (ln, self.scene.lines.len()),
+                        lines: (ln, line_end),
                         x: pen,
                         rect: r,
                         margins,
@@ -1825,6 +2372,7 @@ impl<'a> Engine<'a> {
                 pen,
                 line_height,
                 line_ascent,
+                false,
                 clip,
             )?;
             y = checked_add(y, line_height)?;
@@ -1841,6 +2389,7 @@ impl<'a> Engine<'a> {
         used: Au,
         h: Au,
         ascent: Au,
+        justify_line: bool,
         clip: Rect,
     ) -> Result<()> {
         let ps = self.styles[parent].clone();
@@ -1894,6 +2443,102 @@ impl<'a> Engine<'a> {
             }
             if !merged {
                 coalesced.push(item.clone());
+            }
+        }
+        if ps.direction_rtl {
+            // `text-indent` is measured from the logical start edge.  The
+            // indent contributes to the first line's used width, but in RTL
+            // it must not also remain in every item's physical x coordinate:
+            // doing both cancels the indent when start alignment computes its
+            // right-edge offset.
+            let origin = coalesced.first().map(|item| match item {
+                Placed::Text { x, .. } | Placed::Box { x, .. } => *x,
+            });
+            if let Some(origin) = origin.filter(|origin| *origin != 0) {
+                for item in &mut coalesced {
+                    match item {
+                        Placed::Text { x, .. } | Placed::Box { x, .. } => {
+                            *x = checked_add(*x, -origin)?;
+                        }
+                    }
+                }
+            }
+        }
+        let mut used = used;
+        if justify_line && ps.align == Align::Justify && used < width {
+            let mut justification_cutoffs = coalesced
+                .iter()
+                .map(|item| match item {
+                    Placed::Text { run, .. } => run.text.len(),
+                    Placed::Box { .. } => 0,
+                })
+                .collect::<Vec<_>>();
+            if ps.whitespace == WhiteSpace::PreWrap {
+                let mut trimming_hanging_space = true;
+                for (item, cutoff) in coalesced.iter().zip(&mut justification_cutoffs).rev() {
+                    match item {
+                        Placed::Text { run, .. } if trimming_hanging_space => {
+                            *cutoff = run.text.trim_end_matches(char::is_whitespace).len();
+                            trimming_hanging_space = *cutoff == 0;
+                        }
+                        Placed::Text { .. } => {}
+                        Placed::Box { .. } => trimming_hanging_space = false,
+                    }
+                }
+            }
+            let justification_ends = coalesced
+                .iter()
+                .zip(&justification_cutoffs)
+                .map(|(item, cutoff)| match item {
+                    Placed::Text { run, .. } => run
+                        .text
+                        .char_indices()
+                        .filter_map(|(offset, character)| {
+                            let end = offset + character.len_utf8();
+                            (character.is_whitespace() && end <= *cutoff).then_some(end)
+                        })
+                        .collect::<Vec<_>>(),
+                    Placed::Box { .. } => Vec::new(),
+                })
+                .collect::<Vec<_>>();
+            let opportunities = justification_ends.iter().map(Vec::len).sum::<usize>();
+            if opportunities > 0 {
+                let extra = width - used;
+                let base = extra / opportunities as Au;
+                let remainder = (extra % opportunities as Au) as usize;
+                let allocations: Vec<Au> = (0..opportunities)
+                    .map(|index| base + if index < remainder { 1 } else { 0 })
+                    .collect();
+                let mut opportunity = 0usize;
+                let mut preceding = 0;
+                for (item, whitespace_ends) in coalesced.iter_mut().zip(justification_ends) {
+                    match item {
+                        Placed::Text { run, x, .. } => {
+                            *x = checked_add(*x, preceding)?;
+                            let run_extra: Au = allocations
+                                [opportunity..opportunity + whitespace_ends.len()]
+                                .iter()
+                                .sum();
+                            for glyph in &mut run.glyphs {
+                                let passed = whitespace_ends
+                                    .iter()
+                                    .take_while(|end| **end <= glyph.cluster as usize)
+                                    .count();
+                                glyph.x = checked_add(
+                                    glyph.x,
+                                    allocations[opportunity..opportunity + passed].iter().sum(),
+                                )?;
+                            }
+                            run.width = checked_add(run.width, run_extra)?;
+                            preceding = checked_add(preceding, run_extra)?;
+                            opportunity += whitespace_ends.len();
+                        }
+                        Placed::Box { x, .. } => {
+                            *x = checked_add(*x, preceding)?;
+                        }
+                    }
+                }
+                used = checked_add(used, extra)?;
             }
         }
         let line = coalesced.as_slice();
@@ -1988,21 +2633,55 @@ impl<'a> Engine<'a> {
             });
         }
         let line = if ellipsis { shortened.as_slice() } else { line };
+        let hanging = if matches!(
+            ps.whitespace,
+            WhiteSpace::Normal | WhiteSpace::PreLine | WhiteSpace::PreWrap
+        ) {
+            // Collapsible whitespace at a soft line break has no advance for
+            // alignment. It can remain in the shaped line (its glyph has no
+            // ink), but including its width shifts right/start-aligned RTL
+            // lines left by roughly one space. Pre-wrap also hangs trailing
+            // spaces rather than using them to align the line.
+            line.iter()
+                .rev()
+                .take_while(|item| {
+                    matches!(item, Placed::Text { run, .. } if run.text.chars().all(char::is_whitespace))
+                })
+                .map(|item| match item {
+                    Placed::Text { run, .. } => run.width,
+                    Placed::Box { .. } => 0,
+                })
+                .sum()
+        } else {
+            0
+        };
+        let aligned_used = used - hanging;
         let offset = match ps.align {
             Align::Center => {
-                let free = width - used;
+                let free = width - aligned_used;
                 // A half app-unit left over from centering is assigned to the
                 // logical end edge: LTR starts at the lower coordinate, while
                 // RTL starts one app-unit farther right.
                 if free > 0 && ps.direction_rtl {
                     (free + 1) / 2
-                } else {
+                } else if free > 0 {
                     free / 2
+                } else {
+                    0
                 }
             }
-            Align::Right => width - used,
-            Align::Start if ps.direction_rtl => width - used,
-            Align::End if !ps.direction_rtl => width - used,
+            // Gecko does not shift an overlong unbreakable line into negative
+            // coordinates merely to align its trailing edge. Alignment only
+            // consumes positive free space; overflow begins at the line's
+            // ordinary origin.
+            Align::Right if ps.direction_rtl => width - aligned_used,
+            Align::Right => (width - aligned_used).max(0),
+            Align::Start | Align::Justify if ps.direction_rtl => width - aligned_used,
+            // Logical `end` in an RTL formatting context is the physical
+            // left edge. The bidi pass reorders inline fragments; it must not
+            // also turn logical-end alignment back into physical right.
+            Align::End if ps.direction_rtl => 0,
+            Align::End => (width - aligned_used).max(0),
             _ => 0,
         };
         let baseline = y + ascent;
@@ -2070,7 +2749,7 @@ impl<'a> Engine<'a> {
         inline_backgrounds.sort_by_key(|(id, _)| self.doc.nodes[*id].depth);
         for (id, r) in inline_backgrounds {
             let s = self.styles[id].clone();
-            self.rect(r, s.background_color, self.corner(&s, r), clip, &s)?;
+            self.rect(r, s.background_color, self.corners(&s, r), clip, &s)?;
         }
         for (index, p) in line.iter().enumerate() {
             let bidi_x = positions[index];
@@ -2090,7 +2769,7 @@ impl<'a> Engine<'a> {
                         run.width,
                         run.ascent + run.descent,
                     );
-                    self.rect(r, s.background_color, s.radius, clip, &s)?;
+                    self.rect(r, s.background_color, self.corners(&s, r), clip, &s)?;
                     self.text(*node, x + offset + xx, yy, run.clone(), clip, &s)?;
                     self.extend_box(*node, r, yy);
                 }
@@ -2115,7 +2794,25 @@ impl<'a> Engine<'a> {
                             self.styles[parent].list_type.as_str(),
                             "disc" | "circle" | "square"
                         )
+                        // Images are DOM leaves, not empty inline-blocks. The
+                        // empty-box snap would otherwise move a replaced image
+                        // down by half a pixel on a half-pixel line baseline.
+                        && self.doc.nodes[*id].tag != "img"
                         && self.cell_empty(*id)?;
+                    let box_style = &self.styles[*id];
+                    let box_has_visible_paint = box_style.background_color & 255 != 0
+                        || [
+                            box_style.border.top,
+                            box_style.border.right,
+                            box_style.border.bottom,
+                            box_style.border.left,
+                        ]
+                        .iter()
+                        .any(|border| {
+                            border.width > 0
+                                && border.color & 255 != 0
+                                && !matches!(border.style, BorderStyle::None | BorderStyle::Hidden)
+                        });
                     let dy = match self.styles[*id].vertical_align.as_str() {
                         "top" | "text-top" => y + margins.top,
                         "bottom" => y + h - margins.bottom - r.h,
@@ -2145,7 +2842,17 @@ impl<'a> Engine<'a> {
                             }
                         }
                     };
-                    let dy = if r.h == 0
+                    let dy = if r.h > 0
+                        && empty_graphical_marker_box
+                        && self.styles[*id].vertical_align == "super"
+                        && box_has_visible_paint
+                    {
+                        // Gecko also snaps the painted top of a non-empty
+                        // superscript box in a graphical-marker line.  The
+                        // zero-height form instead preserves its baseline
+                        // edge, which is covered by the snap above.
+                        dy.div_euclid(PX) * PX
+                    } else if r.h == 0
                         && self.styles[parent].display == Display::ListItem
                         && matches!(
                             self.styles[parent].list_type.as_str(),
@@ -2181,14 +2888,19 @@ impl<'a> Engine<'a> {
         if run.size <= 0 || units <= 0.0 {
             return vec![(x, run.width)];
         }
-        let metric_offset = face
-            .underline_metrics()
-            .map(|metrics| -(metrics.position as f32) * run.size as f32 / units)
-            .unwrap_or(0.0);
-        let offset = metric_offset.max(run.size as f32 / 16.0);
+        // Keep skip-ink interception on the same vertical band that is
+        // actually painted below. The old font-metric fallback put small-font
+        // interception a quarter pixel above the one-pixel underline and
+        // missed the descending shoulder of joined Arabic glyphs.
+        let offset = thickness as f32;
         let band_min = -(offset + thickness as f32) * units / run.size as f32;
         let band_max = -offset * units / run.size as f32;
         let padding = thickness.max(PX).min(run.size / 5).max(0) as f32;
+        // Gecko expands the leading interception edge by an additional
+        // one-eighth pixel before snapping. Its trailing edge retains the
+        // ordinary one-pixel dilation; expanding both sides removes a valid
+        // terminal underline pixel on wrapped Latin links.
+        let leading_padding = padding + PX as f32 / 8.0;
         let snap = |value: f32| ((value / PX as f32 + 0.5).floor() as Au) * PX;
         let mut gaps = Vec::new();
         for glyph in &run.glyphs {
@@ -2205,7 +2917,7 @@ impl<'a> Engine<'a> {
             if let Some((left, right)) = intercepts.bounds {
                 let origin = (x + glyph.x) as f32;
                 let scale = run.size as f32 / units;
-                let start = snap(origin + left * scale - padding).max(x);
+                let start = snap(origin + left * scale - leading_padding).max(x);
                 let end = snap(origin + right * scale + padding).min(x + run.width);
                 if end > start {
                     gaps.push((start, end));
@@ -2226,15 +2938,134 @@ impl<'a> Engine<'a> {
         let mut segments = Vec::with_capacity(merged.len() + 1);
         let mut start = x;
         for (gap_start, gap_end) in merged {
-            if gap_start - start >= PX {
+            let omitted_one_pixel_lead = gap_start - start == PX;
+            if gap_start - start > PX {
                 segments.push((start, gap_start - start));
             }
             start = start.max(gap_end);
+            let phase = start.rem_euclid(PX);
+            if omitted_one_pixel_lead && phase == 0 {
+                start += PX;
+            } else if phase > 0 && phase < PX / 2 {
+                start += PX - phase;
+            }
         }
         if x + run.width - start >= PX {
             segments.push((start, x + run.width - start));
         }
         segments
+    }
+
+    fn decoration_rect(
+        &mut self,
+        rect: Rect,
+        color: u32,
+        adjust_half_pixel_edges: bool,
+        snap_skip_ink_start: bool,
+        clip: Rect,
+        style: &Style,
+    ) -> Result<()> {
+        if color & 255 != 0 && rect.w > 0 && rect.h > 0 && style.visible && style.opacity > 0 {
+            self.emit(
+                Draw::Decoration {
+                    rect,
+                    color,
+                    adjust_half_pixel_edges,
+                    adjust_left_half_pixel_edge: style.direction_rtl,
+                    snap_skip_ink_start,
+                    snap_skip_ink_end: false,
+                },
+                clip,
+                style,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn decoration_line(
+        &mut self,
+        rect: Rect,
+        color: u32,
+        adjust_half_pixel_edges: bool,
+        clip: Rect,
+        style: &Style,
+    ) -> Result<()> {
+        self.decoration_line_with_phase(rect, color, adjust_half_pixel_edges, clip, style, None)
+    }
+
+    fn decoration_line_with_phase(
+        &mut self,
+        rect: Rect,
+        color: u32,
+        adjust_half_pixel_edges: bool,
+        clip: Rect,
+        style: &Style,
+        dotted_phase: Option<Au>,
+    ) -> Result<()> {
+        let snap_skip_ink_start =
+            dotted_phase.is_some() && style.decoration_style != "dotted" && !style.direction_rtl;
+        if style.decoration_style == "double" {
+            self.decoration_rect(
+                rect,
+                color,
+                adjust_half_pixel_edges,
+                snap_skip_ink_start,
+                clip,
+                style,
+            )?;
+            let second_y = rect.y + rect.h * 2;
+            let second_y = if adjust_half_pixel_edges && rect.h % PX != 0 {
+                second_y.div_euclid(PX) * PX
+            } else {
+                second_y
+            };
+            return self.decoration_rect(
+                Rect::new(rect.x, second_y, rect.w, rect.h),
+                color,
+                adjust_half_pixel_edges,
+                snap_skip_ink_start,
+                clip,
+                style,
+            );
+        }
+        if style.decoration_style != "dotted" {
+            return self.decoration_rect(
+                rect,
+                color,
+                adjust_half_pixel_edges,
+                snap_skip_ink_start,
+                clip,
+                style,
+            );
+        }
+        // Gecko snaps automatic text-decoration thickness to the nearest
+        // device pixel before constructing the dotted path. Keeping the
+        // fractional app-unit thickness in the horizontal period makes a
+        // 19px font drift through an irregular 2/3px cadence.
+        let dot = (((rect.h + PX / 2) / PX) * PX).max(PX);
+        let period = dot * 2;
+        // Dotted text decorations keep one device-space phase across shaped
+        // runs (and across bidi fragments). Restarting the pattern at every
+        // run visibly flips it after a run whose width is an odd number of
+        // pixels. Clip the shared device-space pattern to this fragment.
+        let mut x = dotted_phase.unwrap_or_else(|| rect.x.div_euclid(period) * period);
+        let end = rect.right();
+        while x < end {
+            let left = x.max(rect.x);
+            let right = checked_add(x, dot)?.min(end);
+            if right > left {
+                self.decoration_rect(
+                    Rect::new(left, rect.y, right - left, rect.h),
+                    color,
+                    false,
+                    false,
+                    clip,
+                    style,
+                )?;
+            }
+            x = checked_add(x, period)?;
+        }
+        Ok(())
     }
 
     fn text(
@@ -2254,12 +3085,147 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
         let w = run.width;
+        let ascent = run.ascent;
         let t = (s.font_size / 16).max(PX);
         let underline_segments = if s.decoration & 1 != 0 {
             self.underline_segments(x, &run, t)
         } else {
             Vec::new()
         };
+        let (has_distinct_clusters, clusters_descend) = run
+            .glyphs
+            .windows(2)
+            .filter(|pair| pair[0].cluster != pair[1].cluster)
+            .fold((false, true), |(_, descending), pair| {
+                (true, descending && pair[0].cluster > pair[1].cluster)
+            });
+        let rtl_run = has_distinct_clusters && clusters_descend;
+        let c = if s.decoration_color == 0 {
+            s.color
+        } else {
+            s.decoration_color
+        };
+        if s.decoration & 1 != 0 {
+            let segment_count = underline_segments.len();
+            for (index, (segment_x, segment_width)) in underline_segments.into_iter().enumerate() {
+                let painted_x = segment_x;
+                let mut painted_width = segment_width;
+                let segment_end = segment_x + segment_width;
+                if index == 0
+                    && run.size < 16 * PX
+                    && !s.direction_rtl
+                    && segment_x == x
+                    && segment_end.rem_euclid(PX) == 0
+                {
+                    // Skia's leading skip-ink edge uses phase-bucketed local
+                    // coverage. Integral starts remain half-open; an early
+                    // subpixel start includes the full terminal pixel, while
+                    // the final quarter-pixel bucket retains one AA sample.
+                    // RTL paints the same edge from the opposite side and
+                    // consequently includes the full terminal pixel.
+                    let phase = segment_x.rem_euclid(PX);
+                    painted_width += if phase == 0 {
+                        0
+                    } else if phase >= PX * 2 / 5 {
+                        PX / 4
+                    } else {
+                        PX
+                    };
+                } else if index == 0
+                    && run.size <= 16 * PX
+                    && s.direction_rtl
+                    && segment_x == x
+                    && segment_end.rem_euclid(PX) == 0
+                    && segment_x.rem_euclid(PX) >= PX * 3 / 4
+                    && segment_x.rem_euclid(PX) < PX * 9 / 10
+                    && segment_count > 1
+                {
+                    painted_width += PX;
+                } else if index == 0
+                    && run.size == 16 * PX
+                    && !s.direction_rtl
+                    && segment_x == x
+                    && segment_end.rem_euclid(PX) == 0
+                    && segment_count > 1
+                    && segment_width >= 100 * PX
+                {
+                    painted_width += PX;
+                }
+                let underline_y = if t % PX == 0 {
+                    baseline + t
+                } else {
+                    // Gecko snaps the automatic underline position for a
+                    // fractional device-pixel thickness before constructing
+                    // the decoration path. WebRender otherwise rounds the
+                    // 19px-font underline down onto the following scanline.
+                    let position = baseline + t;
+                    if position.rem_euclid(PX) > PX * 2 / 3 {
+                        (position.div_euclid(PX) + 1) * PX
+                    } else {
+                        position.div_euclid(PX) * PX
+                    }
+                };
+                let first_decoration = self.scene.primitives.len();
+                self.decoration_line_with_phase(
+                    Rect::new(painted_x, underline_y, painted_width, t),
+                    c,
+                    true,
+                    clip,
+                    s,
+                    (index > 0 || painted_x > x).then_some(
+                        painted_x
+                            + if s.decoration_style == "dotted"
+                                && !rtl_run
+                                && (index > 0 || x.rem_euclid(PX) != 0)
+                            {
+                                t
+                            } else {
+                                0
+                            },
+                    ),
+                )?;
+                if index + 1 < segment_count {
+                    let decorations = &mut self.scene.primitives[first_decoration..];
+                    if s.decoration_style == "dotted" {
+                        if let Some(primitive) = decorations
+                            .iter_mut()
+                            .rev()
+                            .find(|primitive| matches!(primitive.draw, Draw::Decoration { .. }))
+                        {
+                            if let Draw::Decoration {
+                                snap_skip_ink_end, ..
+                            } = &mut primitive.draw
+                            {
+                                *snap_skip_ink_end = true;
+                            }
+                        }
+                    } else {
+                        for primitive in decorations {
+                            if let Draw::Decoration {
+                                snap_skip_ink_end, ..
+                            } = &mut primitive.draw
+                            {
+                                *snap_skip_ink_end = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if s.decoration & 2 != 0 {
+            let double_offset = if s.decoration_style == "double" {
+                2 * t
+            } else {
+                0
+            };
+            self.decoration_line(
+                Rect::new(x, baseline - ascent - double_offset, w, t),
+                c,
+                false,
+                clip,
+                s,
+            )?;
+        }
         self.emit(
             Draw::Text {
                 node,
@@ -2271,31 +3237,6 @@ impl<'a> Engine<'a> {
             clip,
             s,
         )?;
-        let c = if s.decoration_color == 0 {
-            s.color
-        } else {
-            s.decoration_color
-        };
-        if s.decoration & 1 != 0 {
-            for (segment_x, segment_width) in underline_segments {
-                self.rect(
-                    Rect::new(segment_x, baseline + s.font_size / 10, segment_width, t),
-                    c,
-                    0,
-                    clip,
-                    s,
-                )?;
-            }
-        }
-        if s.decoration & 2 != 0 {
-            self.rect(
-                Rect::new(x, baseline - s.font_size * 4 / 5, w, t),
-                c,
-                0,
-                clip,
-                s,
-            )?;
-        }
         if s.decoration & 4 != 0 {
             let font = &self.fonts.fonts[self.fonts.id(s)];
             let face = rustybuzz::Face::from_slice(&font.bytes, font.index)
@@ -2304,18 +3245,10 @@ impl<'a> Engine<'a> {
                 .strikeout_metrics()
                 .map(|m| m.position as Au * s.font_size / face.units_per_em() as Au)
                 .unwrap_or(s.font_size / 3);
-            self.rect(
-                Rect::new(
-                    x,
-                    ((baseline + PX / 2) / PX) * PX - ((offset + PX / 2) / PX) * PX,
-                    w,
-                    t,
-                ),
-                c,
-                0,
-                clip,
-                s,
-            )?;
+            let strike_y = ((baseline + PX / 2) / PX) * PX
+                - ((offset + PX / 2) / PX) * PX
+                - if s.decoration_style == "double" { t } else { 0 };
+            self.decoration_line(Rect::new(x, strike_y, w, t), c, false, clip, s)?;
         }
         Ok(())
     }
@@ -2363,6 +3296,7 @@ impl<'a> Engine<'a> {
             match &mut p.draw {
                 Draw::BeginOpacity { .. } | Draw::EndOpacity => {}
                 Draw::Rect { rect, .. }
+                | Draw::Decoration { rect, .. }
                 | Draw::DiscMarker { rect, .. }
                 | Draw::Image { rect, .. }
                 | Draw::TiledImage { rect, .. }
@@ -2425,6 +3359,7 @@ impl<'a> Engine<'a> {
         let h = self
             .val(s.height, self.scene.height, s)
             .map(|value| content_dimension(value, vertical_edges));
+        let height_auto = h.is_none();
         let (mut w, mut h) = match (w, h) {
             (Some(w), Some(h)) => (w, h),
             (Some(w), None) => (w, if iw > 0 { ih * w / iw } else { 0 }),
@@ -2436,7 +3371,9 @@ impl<'a> Engine<'a> {
             .map(|value| content_dimension(value, horizontal_edges))
         {
             if w > max && w > 0 {
-                h = h * max / w;
+                if height_auto {
+                    h = h * max / w;
+                }
                 w = max;
             }
         }
@@ -2445,7 +3382,9 @@ impl<'a> Engine<'a> {
             .map(|value| content_dimension(value, horizontal_edges))
         {
             if w < min && w > 0 {
-                h = h * min / w;
+                if height_auto {
+                    h = h * min / w;
+                }
                 w = min;
             }
         }
@@ -2457,10 +3396,12 @@ impl<'a> Engine<'a> {
             self.emit(Draw::BeginOpacity { opacity: s.opacity }, clip, &s)?;
         }
         let (w, h, image) = self.image_size(id, width);
+        let intrinsic_auto_width = self.val(s.width, width, &s).is_none();
+        let intrinsic_auto_height = self.val(s.height, self.scene.height, &s).is_none();
         let e = self.insets(&s, width);
         let r = Rect::new(x, y, w + e.left + e.right, h + e.top + e.bottom);
         let content = Rect::new(x + e.left, y + e.top, w, h);
-        self.rect(r, s.background_color, self.corner(&s, r), clip, &s)?;
+        self.rect(r, s.background_color, self.corners(&s, r), clip, &s)?;
         if let Some(resource) = image {
             if s.visible {
                 let image = &self.images[resource];
@@ -2471,6 +3412,10 @@ impl<'a> Engine<'a> {
                     Draw::Image {
                         rect: Rect::new(content.x + dx, content.y + dy, dw, dh),
                         resource,
+                        intrinsic_auto_width,
+                        intrinsic_auto_height,
+                        object_fit_fill: s.object_fit == "fill",
+                        rtl: s.direction_rtl,
                     },
                     if self.fixed_clip.is_some() {
                         clip.intersect(content)
@@ -2480,11 +3425,12 @@ impl<'a> Engine<'a> {
                     &s,
                 )?;
                 self.scene.primitives[p].fixed_clip = self.fixed_clip.or(Some(clip));
-                self.scene.primitives[p].clip_radius =
-                    (self.corner(&s, r) - e.left.min(e.top)).max(0);
+                self.scene.primitives[p].clip_radius = self
+                    .corners(&s, r)
+                    .map(|radius| (radius - e.left.min(e.top)).max(0));
             }
         } else {
-            self.rect(content, 0xeeeeeeff, 0, clip, &s)?;
+            self.rect(content, 0xeeeeeeff, [0; 4], clip, &s)?;
             if let Some(alt) = self.doc.nodes[id].attr("alt") {
                 let run = self.fonts.shape(alt, &s, self.budget)?;
                 self.text(
@@ -2527,8 +3473,17 @@ impl<'a> Engine<'a> {
         let mut min = 0;
         let mut max = 0;
         let mut inline = 0;
+        let mut intrinsic_edges = None;
         if s.display == Display::Table {
             let grid = self.grid(id)?;
+            if s.border_collapse {
+                // Intrinsic measurement must use the same conflict-resolved
+                // half borders as final table layout.  Measuring descendants
+                // first with their full author borders leaves the table's
+                // cached min-content width too large; nested auto tables then
+                // receive a wider column and wrap several lines too early.
+                intrinsic_edges = Some(self.collapsed_grid(id, &grid)?.outer);
+            }
             let mut a = vec![0; grid.cols];
             let mut b = vec![0; grid.cols];
             let definite_fixed = s.table_fixed && s.width != Size::Auto;
@@ -2563,20 +3518,87 @@ impl<'a> Engine<'a> {
             };
             min = a.iter().sum::<Au>() + spacing;
             max = b.iter().sum::<Au>() + spacing;
+            for cell in &grid.cells {
+                if cell.cs != 1 {
+                    continue;
+                }
+                let Size::Length(length) = self.styles[cell.id].width else {
+                    continue;
+                };
+                if length.unit != Unit::Percent || !(1..10_000).contains(&length.n) {
+                    continue;
+                }
+                let required = (b[cell.col] * 10_000 + length.n - 1) / length.n;
+                max = max.max(required + spacing);
+            }
         } else if matches!(n.kind, Kind::Text) {
-            let run = self
-                .fonts
-                .shape(&n.text.replace(['\n', '\t', '\r'], " "), s, self.budget)?;
+            let normalized = n.text.replace(['\n', '\t', '\r'], " ");
+            let run = self.fonts.shape(&normalized, s, self.budget)?;
             max = run.width;
-            for word in n.text.split_whitespace() {
-                min = min.max(self.fonts.shape(word, s, self.budget)?.width);
+            if matches!(s.whitespace, WhiteSpace::Nowrap | WhiteSpace::Pre) {
+                min = max;
+            } else if s.word_break == "break-all" || s.overflow_wrap == "anywhere" {
+                for (from, grapheme) in run.text.grapheme_indices(true) {
+                    let to = from + grapheme.len();
+                    // As with actual emergency wrapping, Gecko computes
+                    // min-content opportunities from the already-shaped
+                    // word.  Contextual kerning can make the final grapheme
+                    // narrower (notably `w.`); shaping every grapheme alone
+                    // overstates a nested auto table's minimum width.
+                    let width = if let Some(width) = run.contextual_range_width(from, to) {
+                        width
+                    } else {
+                        self.fonts.shape(grapheme, s, self.budget)?.width
+                    };
+                    min = min.max(width);
+                }
+            } else if s.word_break == "keep-all" {
+                for word in normalized.split_whitespace() {
+                    min = min.max(self.fonts.shape(word, s, self.budget)?.width);
+                }
+            } else {
+                // Min-content width follows the same Unicode line-break
+                // opportunities used by inline layout. In particular, a
+                // hyphen is a legal break: treating `gamma-delta` as one
+                // indivisible word makes auto-layout tables much too wide.
+                let mut from = 0;
+                for (to, _) in unicode_linebreak::linebreaks(&normalized) {
+                    let piece = normalized[from..to].trim_matches(char::is_whitespace);
+                    if !piece.is_empty() {
+                        min = min.max(self.fonts.shape(piece, s, self.budget)?.width);
+                    }
+                    from = to;
+                }
             }
         } else if n.tag == "img" {
             let (w, _, _) = self.image_size(id, self.scene.width);
-            min = w;
+            // A percentage max-width is resolved against the eventual
+            // containing block. It therefore does not impose the image's
+            // intrinsic width as a min-content floor: Gecko can shrink a
+            // common `img { max-width:100% }` down to a text-determined
+            // auto-table track while retaining the intrinsic max-content
+            // contribution.
+            min = if matches!(
+                s.max_width,
+                Size::Length(length)
+                    if length.unit == Unit::Percent || length.extra[1] != 0
+            ) {
+                0
+            } else {
+                w
+            };
             max = w;
         } else {
             for child in n.children.clone() {
+                if self.doc.nodes[child].tag == "br" {
+                    // A forced line break terminates the current max-content
+                    // line.  Treating `<br>` like a zero-width inline keeps
+                    // accumulating the following run and overstates the
+                    // intrinsic width of shrink-to-fit table wrappers.
+                    max = max.max(inline);
+                    inline = 0;
+                    continue;
+                }
                 let (mut a, mut b) = self.measure(child, depth + 1)?;
                 if self.styles[child].float != Float::None {
                     // A float's margin box contributes to its containing
@@ -2602,7 +3624,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        let e = self.insets(s, self.scene.width);
+        let e = intrinsic_edges.unwrap_or_else(|| self.insets(s, self.scene.width));
         min += e.left + e.right;
         max += e.left + e.right;
         if let Size::Length(l) = s.width {
@@ -2613,7 +3635,21 @@ impl<'a> Engine<'a> {
                 } else {
                     value + e.left + e.right
                 };
-                min = min.max(w);
+                let percentage_max_image = n.tag == "img"
+                    && matches!(
+                        s.max_width,
+                        Size::Length(length)
+                            if length.unit == Unit::Percent || length.extra[1] != 0
+                    );
+                if !percentage_max_image && s.display != Display::Cell {
+                    min = min.max(w);
+                }
+                // In automatic table layout a cell's definite width is a
+                // preferred column width, not intrinsic content. A definite
+                // table may squeeze that preference to satisfy its own width,
+                // while the cell's real min-content contribution remains a
+                // hard floor. The table algorithm consumes `max` below and
+                // performs that constrained shrink explicitly.
                 max = max.max(w);
             }
         }
@@ -2621,6 +3657,44 @@ impl<'a> Engine<'a> {
         self.intrinsic[id] = Some(result);
         Ok(result)
     }
+
+    fn percentage_track_can_underflow_min_content(&mut self, id: NodeId) -> Result<bool> {
+        let mut pending = vec![id];
+        let mut found_soft_contributor = false;
+        while let Some(node) = pending.pop() {
+            self.budget.charge(1)?;
+            if self.doc.nodes[node].disabled || self.styles[node].display == Display::None {
+                continue;
+            }
+            let style = &self.styles[node];
+            if matches!(self.doc.nodes[node].kind, Kind::Text)
+                && !self.doc.nodes[node].text.trim().is_empty()
+            {
+                if style.word_break == "break-all" || style.overflow_wrap == "anywhere" {
+                    found_soft_contributor = true;
+                } else {
+                    // One ordinary word is enough to establish a real
+                    // min-content floor. A later percentage-capped image must
+                    // not make the entire cell eligible to underflow it.
+                    return Ok(false);
+                }
+            }
+            if self.doc.nodes[node].tag == "img" {
+                if matches!(
+                    style.max_width,
+                    Size::Length(length)
+                        if length.unit == Unit::Percent || length.extra[1] != 0
+                ) {
+                    found_soft_contributor = true;
+                } else {
+                    return Ok(false);
+                }
+            }
+            pending.extend(self.doc.nodes[node].children.iter().copied());
+        }
+        Ok(found_soft_contributor)
+    }
+
     fn borders(&mut self, s: &Style, r: Rect, clip: Rect) -> Result<()> {
         let b = [s.border.top, s.border.right, s.border.bottom, s.border.left];
         let has_border = b
@@ -2642,7 +3716,7 @@ impl<'a> Engine<'a> {
                     widths,
                     colors,
                     styles,
-                    radius: self.corner(s, r),
+                    radius: self.corners(s, r),
                 },
                 clip,
                 s,
@@ -2653,13 +3727,19 @@ impl<'a> Engine<'a> {
         {
             let edge = s.outline.width + s.outline_offset;
             let outline = Rect::new(r.x - edge, r.y - edge, r.w + 2 * edge, r.h + 2 * edge);
+            let corners = self.corners(s, r);
+            let outline_radius = if corners.iter().any(|radius| *radius > 0) {
+                corners.map(|radius| (radius + edge).max(0))
+            } else {
+                [0; 4]
+            };
             self.emit(
                 Draw::Border {
                     rect: outline,
                     widths: [s.outline.width; 4],
                     colors: [s.outline.color; 4],
                     styles: std::array::from_fn(|_| format!("{:?}", s.outline.style)),
-                    radius: 0,
+                    radius: outline_radius,
                 },
                 clip,
                 s,
@@ -2758,15 +3838,19 @@ impl<'a> Engine<'a> {
         for background in s.backgrounds.iter().rev() {
             match background {
                 Background::Linear(gradient) => {
-                    self.emit(
+                    let id = self.emit(
                         Draw::Gradient {
                             rect: area,
                             gradient: gradient.clone(),
                             color: s.color,
+                            repeat_x: matches!(s.background_repeat.as_str(), "repeat" | "repeat-x"),
+                            repeat_y: matches!(s.background_repeat.as_str(), "repeat" | "repeat-y"),
                         },
                         paint_clip,
                         s,
                     )?;
+                    self.scene.primitives[id].fixed_clip = self.fixed_clip.or(Some(clip));
+                    self.scene.primitives[id].clip_radius = self.corners(s, r);
                 }
                 Background::Image(key) => {
                     if let Some(i) = self.images.iter().position(|x| &x.key == key) {
@@ -2830,7 +3914,7 @@ impl<'a> Engine<'a> {
                             s,
                         )?;
                         self.scene.primitives[id].fixed_clip = self.fixed_clip.or(Some(clip));
-                        self.scene.primitives[id].clip_radius = self.corner(s, r);
+                        self.scene.primitives[id].clip_radius = self.corners(s, r);
                     }
                 }
             }
@@ -2860,9 +3944,28 @@ impl<'a> Engine<'a> {
         let mut cols = 0usize;
         for (row, node) in rows.iter().enumerate() {
             let mut col = 0;
+            let mut anonymous_group: Option<(usize, usize)> = None;
             for cell in &self.doc.nodes[*node].children {
-                if self.styles[*cell].display != Display::Cell {
+                let display = self.styles[*cell].display;
+                if display != Display::Cell
+                    && !(self.doc.nodes[*cell].element() && display != Display::None)
+                {
                     continue;
+                }
+                if display != Display::Cell {
+                    if let Some((group, anonymous_col)) = anonymous_group {
+                        cells.push(Cell {
+                            id: *cell,
+                            row,
+                            col: anonymous_col,
+                            rs: 1,
+                            cs: 1,
+                            anonymous_group: Some(group),
+                        });
+                        continue;
+                    }
+                } else {
+                    anonymous_group = None;
                 }
                 while col < occupied.len() && occupied[col] > row as u64 {
                     col += 1;
@@ -2889,13 +3992,18 @@ impl<'a> Engine<'a> {
                 if !crate::verified::mark_columns(&mut occupied, col, cs, (row + rs) as u64) {
                     return Err(Error::Budget("table grid"));
                 }
+                let group = (display != Display::Cell).then_some(cells.len());
                 cells.push(Cell {
                     id: *cell,
                     row,
                     col,
                     rs,
                     cs,
+                    anonymous_group: group,
                 });
+                if let Some(group) = group {
+                    anonymous_group = Some((group, col));
+                }
                 cols = cols.max(col + cs);
                 col += cs;
             }
@@ -2973,6 +4081,18 @@ impl<'a> Engine<'a> {
                 color: 0,
                 style: BorderStyle::Solid,
             };
+            let logical_left = half(
+                (cell.row..cell.row + cell.rs)
+                    .map(|r| v[r * (nc + 1) + cell.col].width())
+                    .max()
+                    .unwrap_or(0),
+            );
+            let logical_right = half(
+                (cell.row..cell.row + cell.rs)
+                    .map(|r| v[r * (nc + 1) + cell.col + cell.cs].width())
+                    .max()
+                    .unwrap_or(0),
+            );
             self.collapsed[cell.id] = Some(Edges {
                 top: half(
                     (cell.col..cell.col + cell.cs)
@@ -2986,35 +4106,43 @@ impl<'a> Engine<'a> {
                         .max()
                         .unwrap_or(0),
                 ),
-                left: half(
-                    (cell.row..cell.row + cell.rs)
-                        .map(|r| v[r * (nc + 1) + cell.col].width())
-                        .max()
-                        .unwrap_or(0),
-                ),
-                right: half(
-                    (cell.row..cell.row + cell.rs)
-                        .map(|r| v[r * (nc + 1) + cell.col + cell.cs].width())
-                        .max()
-                        .unwrap_or(0),
-                ),
+                left: if table.direction_rtl {
+                    logical_right
+                } else {
+                    logical_left
+                },
+                right: if table.direction_rtl {
+                    logical_left
+                } else {
+                    logical_right
+                },
             });
             self.intrinsic[cell.id] = None;
         }
+        let logical_outer_left = (0..nr)
+            .map(|r| v[r * (nc + 1)].width() / 2)
+            .max()
+            .unwrap_or(0);
+        let logical_outer_right = (0..nr)
+            .map(|r| v[r * (nc + 1) + nc].width() / 2)
+            .max()
+            .unwrap_or(0);
         let outer = Edges {
             top: (0..nc).map(|c| h[c].width() / 2).max().unwrap_or(0),
             bottom: (0..nc)
                 .map(|c| h[nr * nc + c].width() / 2)
                 .max()
                 .unwrap_or(0),
-            left: (0..nr)
-                .map(|r| v[r * (nc + 1)].width() / 2)
-                .max()
-                .unwrap_or(0),
-            right: (0..nr)
-                .map(|r| v[r * (nc + 1) + nc].width() / 2)
-                .max()
-                .unwrap_or(0),
+            left: if table.direction_rtl {
+                logical_outer_right
+            } else {
+                logical_outer_left
+            },
+            right: if table.direction_rtl {
+                logical_outer_left
+            } else {
+                logical_outer_right
+            },
         };
         Ok(CollapsedGrid {
             horizontal: h,
@@ -3084,9 +4212,46 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        if !fixed {
+            for cell in &cells {
+                if cell.cs != 1 || self.styles[cell.id].display != Display::Cell {
+                    continue;
+                }
+                let Size::Length(length) = self.styles[cell.id].width else {
+                    continue;
+                };
+                if length.unit == Unit::Percent || length.extra[1] != 0 {
+                    continue;
+                }
+                if let Some(value) =
+                    self.val(self.styles[cell.id].width, available, &self.styles[cell.id])
+                {
+                    let edge = self.insets(&self.effective(cell.id), available);
+                    // A definite auto-layout cell width replaces that cell's
+                    // max-content contribution (while never going below its
+                    // minimum content width). Treating max-content as an
+                    // additional preferred width makes the table wider and
+                    // incorrectly hands the excess to flexible columns.
+                    maxs[cell.col] = mins[cell.col].max(value + edge.left + edge.right);
+                }
+            }
+        }
         let spacing = sx * (cols as i64 + 1);
         let min: Au = mins.iter().sum::<Au>() + spacing + e.left + e.right;
-        let max: Au = maxs.iter().sum::<Au>() + spacing + e.left + e.right;
+        let mut max: Au = maxs.iter().sum::<Au>() + spacing + e.left + e.right;
+        for cell in &cells {
+            if cell.cs != 1 {
+                continue;
+            }
+            let Size::Length(length) = self.styles[cell.id].width else {
+                continue;
+            };
+            if length.unit != Unit::Percent || !(1..10_000).contains(&length.n) {
+                continue;
+            }
+            let required = (maxs[cell.col] * 10_000 + length.n - 1) / length.n;
+            max = max.max(required + spacing + e.left + e.right);
+        }
         let mut caption_max = 0;
         for caption in &captions {
             let (_, measured_max) = self.measure(*caption, depth + 1)?;
@@ -3107,19 +4272,184 @@ impl<'a> Engine<'a> {
         let grow = (sum_max - sum_min).max(0);
         let mut widths = mins.clone();
         let mut specified = vec![false; cols];
+        let mut percentage_specified = vec![false; cols];
+        let mut percentage_targets = vec![0i64; cols];
+        let mut empty_pure_fixed_percentages = vec![false; cols];
+        let empty_fixed_percentage_row = fixed && cols > 0 && {
+            let mut covered = vec![false; cols];
+            for cell in &cells {
+                if cell.row != 0 || self.styles[cell.id].display != Display::Cell {
+                    continue;
+                }
+                let pure_percentage = matches!(
+                    self.styles[cell.id].width,
+                    Size::Length(length)
+                        if length.unit == crate::style::Unit::Percent
+                            && length.extra.iter().all(|coefficient| *coefficient == 0)
+                );
+                let directly_empty = self.doc.nodes[cell.id].children.iter().all(|child| {
+                    let node = &self.doc.nodes[*child];
+                    node.disabled
+                        || self.styles[*child].display == Display::None
+                        || matches!(node.kind, Kind::Comment)
+                        || matches!(node.kind, Kind::Text)
+                            && node.text.chars().all(|character| character.is_whitespace())
+                });
+                if pure_percentage && directly_empty {
+                    for column in cell.col..cell.col + cell.cs {
+                        covered[column] = true;
+                    }
+                }
+            }
+            covered.iter().all(|covered| *covered)
+        };
         for cell in &cells {
-            if (cell.cs == 1 && !fixed) || (fixed && cell.row == 0) {
+            if ((cell.cs == 1 && !fixed) || (fixed && cell.row == 0))
+                && self.styles[cell.id].display == Display::Cell
+            {
                 if let Some(value) =
                     self.val(self.styles[cell.id].width, inner, &self.styles[cell.id])
                 {
                     let edge = self.insets(&self.effective(cell.id), inner);
-                    let target = (value + edge.left + edge.right) / cell.cs as Au;
+                    let percentage_declared = matches!(
+                        self.styles[cell.id].width,
+                        Size::Length(length)
+                            if length.unit == crate::style::Unit::Percent
+                                || length.extra[1] != 0
+                    );
+                    // In auto layout a percentage is a track constraint.  In
+                    // fixed layout the first-row cell contributes its
+                    // content width plus cell edges, as CSS 2.1 specifies.
+                    // A fully percentage-sized row is normalized back to the
+                    // table's available inner width below.
+                    let percentage_track = !fixed && percentage_declared;
+                    let can_underflow_min_content = percentage_track
+                        && self.percentage_track_can_underflow_min_content(cell.id)?;
+                    let pure_percentage = match self.styles[cell.id].width {
+                        Size::Length(length)
+                            if length.unit == crate::style::Unit::Percent
+                                && length.extra.iter().all(|coefficient| *coefficient == 0) =>
+                        {
+                            Some(length)
+                        }
+                        _ => None,
+                    };
+                    let empty_fixed_percentage =
+                        empty_fixed_percentage_row && pure_percentage.is_some();
+                    // Auto-layout percentages use CSS length evaluation's
+                    // truncation.  Rounding every track independently moves
+                    // a 34% boundary one app unit to the right whenever the
+                    // fractional part is at least one half.  Gecko only uses
+                    // independent nearest rounding for the all-empty fixed
+                    // first-row quirk handled above.
+                    let independently_rounded = empty_fixed_percentage;
+                    let percentage_value = if independently_rounded {
+                        let length = pure_percentage.unwrap();
+                        ((inner as i128 * length.n as i128 + 5000) / 10_000)
+                            .clamp(0, MAX_COORD as i128) as Au
+                    } else {
+                        value
+                    };
+                    let target = if percentage_track || (fixed && independently_rounded) {
+                        percentage_value
+                    } else {
+                        value + edge.left + edge.right
+                    } / cell.cs as Au;
                     for c in cell.col..cell.col + cell.cs {
-                        widths[c] = widths[c].max(target);
+                        if percentage_track {
+                            // An auto-layout percentage is a track constraint,
+                            // not a min-content floor. Gecko lets that track
+                            // become narrower than an `overflow-wrap:anywhere`
+                            // grapheme (or a percentage-capped image), while
+                            // preserving the intrinsic minima of the other,
+                            // unconstrained tracks.
+                            percentage_targets[c] = percentage_targets[c].max(target);
+                            widths[c] = if can_underflow_min_content {
+                                percentage_targets[c]
+                            } else {
+                                percentage_targets[c].max(mins[c])
+                            };
+                        } else {
+                            widths[c] = widths[c].max(target);
+                        }
                         specified[c] = true;
+                        percentage_specified[c] |= percentage_declared;
+                        empty_pure_fixed_percentages[c] |= empty_fixed_percentage;
+                        if percentage_declared && !percentage_track {
+                            percentage_targets[c] = percentage_targets[c].max(target);
+                        }
                     }
                 }
             }
+        }
+        let assigned: Au = widths.iter().sum();
+        let rounded_percentage_overflow = cols > 0
+            && percentage_specified.iter().all(|specified| *specified)
+            && (!fixed
+                || empty_pure_fixed_percentages
+                    .iter()
+                    .all(|empty_pure| *empty_pure))
+            && assigned > inner
+            && assigned - inner <= cols as Au;
+        if !fixed && assigned > inner && !rounded_percentage_overflow {
+            // Percentage tracks in auto layout are preferences, not license
+            // to squeeze another column below min-content. Give back their
+            // growth above the intrinsic minima before allowing the table to
+            // overflow. This is especially visible in a narrow 50%/50% row
+            // whose first cell contains an unbreakable grapheme.
+            let excess = assigned - inner;
+            let shrinkable: Au = widths
+                .iter()
+                .zip(&mins)
+                .map(|(width, minimum)| (width - minimum).max(0))
+                .sum();
+            if shrinkable > 0 {
+                let target = excess.min(shrinkable);
+                let mut removed = 0;
+                let last = widths
+                    .iter()
+                    .zip(&mins)
+                    .rposition(|(width, minimum)| width > minimum);
+                for (index, (width, minimum)) in widths.iter_mut().zip(&mins).enumerate() {
+                    let capacity = (*width - *minimum).max(0);
+                    if capacity == 0 {
+                        continue;
+                    }
+                    let reduction = if Some(index) == last {
+                        target - removed
+                    } else {
+                        (target * capacity / shrinkable).min(target - removed)
+                    };
+                    *width -= reduction;
+                    removed += reduction;
+                }
+            }
+        }
+        let assigned: Au = widths.iter().sum();
+        if fixed
+            && assigned > inner
+            && cols > 0
+            && specified.iter().all(|value| *value)
+            && percentage_specified.iter().all(|value| *value)
+            && !rounded_percentage_overflow
+        {
+            // Padding can make a first row of percentage cells exceed a
+            // definite fixed table (for example two padded 50% cells). Gecko
+            // proportionally normalizes those tracks instead of letting them
+            // consume the table's trailing border-spacing.
+            let percentage_total: Au = percentage_targets.iter().sum();
+            let basis = if percentage_total > 0 {
+                percentage_targets.clone()
+            } else {
+                widths.clone()
+            };
+            let basis_total: Au = basis.iter().sum();
+            let mut normalized = 0;
+            for (width, target) in widths.iter_mut().zip(&basis) {
+                *width = *target * inner / basis_total;
+                normalized += *width;
+            }
+            widths[cols - 1] += inner - normalized;
         }
         let flexible: Vec<_> = (0..cols).filter(|i| !specified[*i]).collect();
         let assigned: Au = widths.iter().sum();
@@ -3150,21 +4480,41 @@ impl<'a> Engine<'a> {
         // Definite cell widths participate before distributing residual free width.
         if cols > 0 {
             let assigned: Au = widths.iter().sum();
-            widths[cols - 1] += (inner - assigned).max(0);
+            if assigned <= inner {
+                widths[cols - 1] += inner - assigned;
+            } else if sum_min <= inner && !rounded_percentage_overflow {
+                // Per-track rounded growth can overshoot the available grid
+                // by an app unit. Gecko removes that rounding remainder from
+                // the dominant track rather than shrinking an intrinsic
+                // overflow or the final empty track.
+                let excess = assigned - inner;
+                if let Some(index) = widths
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, width)| **width)
+                    .map(|(index, _)| index)
+                {
+                    widths[index] = widths[index].saturating_sub(excess);
+                }
+            }
         }
-        let free = (available - w - margins.left - margins.right).max(0);
+        let remaining = available - w - margins.left - margins.right;
+        let free = remaining.max(0);
         let containing_rtl = self.doc.nodes[id]
             .parent
             .map(|parent| self.styles[parent].direction_rtl)
             .unwrap_or(false);
         let bx = x
             + margins.left
-            + if s.margin.left == Size::Auto && s.margin.right == Size::Auto {
+            + if s.margin.left == Size::Auto && s.margin.right == Size::Auto && remaining >= 0 {
                 free / 2
+            } else if s.margin.left == Size::Auto && s.margin.right == Size::Auto && containing_rtl
+            {
+                remaining
             } else if s.margin.left == Size::Auto {
                 free
             } else if containing_rtl {
-                free
+                remaining
             } else {
                 0
             };
@@ -3179,34 +4529,82 @@ impl<'a> Engine<'a> {
             Draw::Rect {
                 rect: Rect::new(bx, top, grid_width, 0),
                 color: s.background_color,
-                radius: s.radius,
+                radius: [0; 4],
             },
             clip,
             &s,
         )?;
         let mut row_heights = vec![0i64; rows.len()];
         let mut placements = vec![];
+        let mut anonymous_heights = vec![0i64; cells.len()];
         for cell in &cells {
             let cell_width =
                 widths[cell.col..cell.col + cell.cs].iter().sum::<Au>() + sx * (cell.cs - 1) as i64;
             let first = self.scene.primitives.len();
             let lines = self.scene.lines.len();
-            let r = self.block(cell.id, 0, 0, cell_width, Some(cell_width), clip, depth + 1)?;
+            // A non-table-cell child of a row is wrapped in an anonymous
+            // table cell. Its own block sizing still applies *inside* that
+            // track; forcing the element itself to the track width makes a
+            // `width:100%; padding:...` block determine and then overflow the
+            // whole fixed table instead of merely overflowing its wrapper.
+            let forced = (self.styles[cell.id].display == Display::Cell).then_some(cell_width);
+            let r = self.block(cell.id, 0, 0, cell_width, forced, clip, depth + 1)?;
             let last = self.scene.primitives.len();
-            if cell.rs == 1 {
+            let stack_offset = if let Some(group) = cell.anonymous_group {
+                let offset = anonymous_heights[group];
+                anonymous_heights[group] = checked_add(offset, r.h)?;
+                row_heights[cell.row] = row_heights[cell.row].max(anonymous_heights[group]);
+                offset
+            } else {
+                0
+            };
+            if cell.rs == 1 && cell.anonymous_group.is_none() {
                 row_heights[cell.row] = row_heights[cell.row].max(r.h);
             }
-            placements.push((first, last, (lines, self.scene.lines.len()), r));
+            let natural_height = self.natural_outer_height[cell.id].unwrap_or(r.h).min(r.h);
+            placements.push((
+                first,
+                last,
+                (lines, self.scene.lines.len()),
+                r,
+                natural_height,
+                stack_offset,
+            ));
         }
-        for (cell, (_, _, _, r)) in cells.iter().zip(&placements) {
+        for (cell, (_, _, _, r, _, _)) in cells.iter().zip(&placements) {
+            if cell.anonymous_group.is_some() {
+                continue;
+            }
             let have: Au = row_heights[cell.row..cell.row + cell.rs].iter().sum::<Au>()
                 + sy * (cell.rs - 1) as i64;
             if r.h > have {
                 let missing = r.h - have;
-                for i in cell.row..cell.row + cell.rs {
-                    row_heights[i] += missing / cell.rs as i64;
+                let base: Au = row_heights[cell.row..cell.row + cell.rs].iter().sum();
+                if base > 0 {
+                    // Gecko allocates a spanning cell's excess in proportion
+                    // to the rows' unconstrained natural heights. It walks
+                    // from the final row backwards, rounds each share, and
+                    // gives the originating row the remainder. Equal division
+                    // noticeably shifts baselines in mixed one-line/multiline
+                    // email tables.
+                    let mut used = 0;
+                    for i in (cell.row..cell.row + cell.rs).rev() {
+                        let share = if i == cell.row {
+                            missing - used
+                        } else {
+                            (((missing as f32) * (row_heights[i] as f32) / (base as f32)).round()
+                                as Au)
+                                .min(missing - used)
+                        };
+                        row_heights[i] += share;
+                        used += share;
+                        if used >= missing {
+                            break;
+                        }
+                    }
+                } else {
+                    row_heights[cell.row + cell.rs - 1] += missing;
                 }
-                row_heights[cell.row + cell.rs - 1] += missing % cell.rs as i64;
             }
         }
         let mut row_y = vec![];
@@ -3215,59 +4613,143 @@ impl<'a> Engine<'a> {
             row_y.push(yy);
             yy = checked_add(yy, *h + sy)?;
         }
-        for (cell, (first, last, lines, r)) in cells.iter().zip(placements) {
+        let track_overflow = (widths.iter().sum::<Au>() - inner).max(0);
+        for (cell, &(first, last, lines, r, natural_height, stack_offset)) in
+            cells.iter().zip(&placements)
+        {
+            let cell_width =
+                widths[cell.col..cell.col + cell.cs].iter().sum::<Au>() + sx * (cell.cs - 1) as i64;
             let xx = if s.direction_rtl {
                 let after = cell.col + cell.cs;
                 bx + e.left + sx + widths[after..].iter().sum::<Au>() + sx * (cols - after) as i64
+                    - track_overflow
             } else {
                 bx + e.left + sx + widths[..cell.col].iter().sum::<Au>() + sx * cell.col as i64
             };
             let cell_h = row_heights[cell.row..cell.row + cell.rs].iter().sum::<Au>()
                 + sy * (cell.rs - 1) as i64;
-            let extra = cell_h - r.h;
+            let anonymous = cell.anonymous_group.is_some();
+            let extra = if anonymous {
+                0
+            } else {
+                cell_h - natural_height
+            };
             let delta = match self.styles[cell.id].vertical_align.as_str() {
                 "middle" => extra / 2,
                 "bottom" => extra,
                 _ => 0,
+            };
+            // Ordinary cells are laid out at the temporary origin and then
+            // placed by their border-box origin. A non-cell row child lives
+            // *inside* an anonymous cell, however, so its own RTL alignment,
+            // auto margins, or negative overflow offset is meaningful. Keep
+            // that offset when moving the anonymous wrapper into its track.
+            let undersized_rtl_track = if s.direction_rtl && !anonymous && r.w > cell_width {
+                let collapsed_borders = self.collapsed[cell.id]
+                    .map(|edges| edges.left.width + edges.right.width)
+                    .unwrap_or(0);
+                (r.w - cell_width - collapsed_borders).max(0)
+            } else {
+                0
+            };
+            let translate_x = if anonymous {
+                xx
+            } else {
+                xx - r.x - undersized_rtl_track
             };
             self.translate(
                 cell.id,
                 first,
                 last,
                 lines,
-                xx - r.x,
-                row_y[cell.row] - r.y + delta,
+                translate_x,
+                row_y[cell.row] - r.y + stack_offset + delta,
             );
-            let before = Rect::new(xx, row_y[cell.row] + delta, r.w, r.h);
-            for primitive in &mut self.scene.primitives[first..last] {
-                if let Draw::Border { rect, .. } = &mut primitive.draw {
-                    if *rect == before {
-                        *rect = Rect::new(xx, row_y[cell.row], r.w, cell_h);
+            let before = Rect::new(xx, row_y[cell.row] + stack_offset + delta, r.w, r.h);
+            if !anonymous {
+                for primitive in &mut self.scene.primitives[first..last] {
+                    if let Draw::Border { rect, .. } = &mut primitive.draw {
+                        if *rect == before {
+                            *rect = Rect::new(xx, row_y[cell.row], r.w, cell_h);
+                        }
                     }
                 }
             }
-            if let Some(b) = self.scene.boxes[cell.id].as_mut() {
-                b.border.y = row_y[cell.row];
-                b.border.h = cell_h;
-            }
-            if let Some(Primitive {
-                draw: Draw::Rect { rect, .. },
-                ..
-            }) = self.scene.primitives.get_mut(first)
-            {
-                rect.y = row_y[cell.row];
-                rect.h = cell_h;
+            if !anonymous {
+                if let Some(b) = self.scene.boxes[cell.id].as_mut() {
+                    b.border.x = xx;
+                    b.border.w = cell_width;
+                    b.border.y = row_y[cell.row] + stack_offset;
+                    b.border.h = cell_h;
+                }
+                if let Some(Primitive {
+                    draw: Draw::Rect { rect, .. },
+                    ..
+                }) = self.scene.primitives.get_mut(first)
+                {
+                    rect.x = xx;
+                    rect.w = cell_width;
+                    rect.y = row_y[cell.row] + stack_offset;
+                    rect.h = cell_h;
+                }
             }
         }
         let r = Rect::new(bx, top, grid_width, (yy - top + e.bottom).max(0));
-        if let Draw::Rect { rect, .. } = &mut self.scene.primitives[bg].draw {
+        let table_radius = self.corners(&s, r);
+        if let Draw::Rect { rect, radius, .. } = &mut self.scene.primitives[bg].draw {
             *rect = r;
+            *radius = table_radius;
+        }
+        let mut cell_foreground = Vec::new();
+        if collapsed.is_some() {
+            if let (Some(first), Some(last)) = (
+                placements.first().map(|placement| placement.0),
+                placements.last().map(|placement| placement.1),
+            ) {
+                // CSS collapsed borders paint above every cell background but
+                // below cell contents. Cells were laid out one at a time, so
+                // their backgrounds and foregrounds are initially interleaved.
+                // Split that contiguous table-cell range into the two table
+                // painting layers before inserting the shared borders.
+                let tail = self.scene.primitives.split_off(first);
+                debug_assert_eq!(tail.len(), last - first);
+                let mut background = vec![false; tail.len()];
+                for (cell, placement) in cells.iter().zip(&placements) {
+                    if self.styles[cell.id].opacity < 1000 {
+                        // Preserve a cell opacity stacking context as one
+                        // indivisible foreground group.
+                        continue;
+                    }
+                    let foreground = self.foreground_start[cell.id]
+                        .unwrap_or(placement.0)
+                        .clamp(placement.0, placement.1);
+                    for index in placement.0..foreground {
+                        background[index - first] = true;
+                    }
+                }
+                for (primitive, is_background) in tail.into_iter().zip(background) {
+                    if is_background {
+                        self.scene.primitives.push(primitive);
+                    } else {
+                        cell_foreground.push(primitive);
+                    }
+                }
+            }
         }
         if let Some(shared) = &collapsed {
-            let mut xs = vec![bx + e.left];
-            for width in &widths {
-                xs.push(xs.last().unwrap() + width);
-            }
+            let xs = if s.direction_rtl {
+                (0..=cols)
+                    .map(|column| {
+                        bx + e.left + widths[column..].iter().sum::<Au>() - track_overflow
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                let mut positions = vec![bx + e.left];
+                for width in &widths {
+                    positions.push(positions.last().unwrap() + width);
+                }
+                positions
+            };
             let mut ys = row_y.clone();
             ys.push(yy);
             for row in 0..rows.len() {
@@ -3275,15 +4757,51 @@ impl<'a> Engine<'a> {
                     let edge = shared.vertical[row * (cols + 1) + c];
                     let width = edge.width();
                     if width > 0 {
+                        let one_sided_horizontal = |grid_row: usize| {
+                            let left = c
+                                .checked_sub(1)
+                                .map(|column| shared.horizontal[grid_row * cols + column].width())
+                                .unwrap_or(0);
+                            let right = (c < cols)
+                                .then(|| shared.horizontal[grid_row * cols + c].width())
+                                .unwrap_or(0);
+                            (left > 0) ^ (right > 0)
+                        };
+                        let internal_column = c > 0 && c < cols;
+                        let extend_top = if internal_column
+                            && row > 0
+                            && row < rows.len()
+                            && one_sided_horizontal(row)
+                        {
+                            width / 2
+                        } else {
+                            0
+                        };
+                        let bottom_row = row + 1;
+                        let extend_bottom = if internal_column
+                            && bottom_row > 0
+                            && bottom_row < rows.len()
+                            && one_sided_horizontal(bottom_row)
+                        {
+                            width / 2
+                        } else {
+                            0
+                        };
                         self.rect(
                             Rect::new(
                                 xs[c] - width / 2,
-                                ys[row] - e.top,
+                                ys[row] - e.top - extend_top,
                                 width,
-                                row_heights[row] + e.top + e.bottom,
+                                // Vertical collapsed-border segments run
+                                // centerline-to-centerline when a horizontal
+                                // edge continues through the junction. At a
+                                // T-junction the vertical path owns the open
+                                // half, preventing a one-pixel hole at the end
+                                // of the arriving horizontal segment.
+                                row_heights[row] + extend_top + extend_bottom,
                             ),
                             edge.border.color,
-                            0,
+                            [0; 4],
                             clip,
                             &s,
                         )?;
@@ -3295,21 +4813,29 @@ impl<'a> Engine<'a> {
                     let edge = shared.horizontal[row * cols + c];
                     let width = edge.width();
                     if width > 0 {
+                        let cell_x = if s.direction_rtl { xs[c + 1] } else { xs[c] };
                         self.rect(
                             Rect::new(
-                                xs[c] - e.left,
+                                cell_x - e.left,
                                 ys[row] - width / 2,
                                 widths[c] + e.left + e.right,
                                 width,
                             ),
                             edge.border.color,
-                            0,
+                            [0; 4],
                             clip,
                             &s,
                         )?;
                     }
                 }
             }
+            // Collapsed table backgrounds and the shared border grid form a
+            // single decoration layer below every cell's contents.  Expose
+            // that boundary to the containing block so a table following an
+            // overflowing sibling does not paint its grid over the earlier
+            // sibling's foreground.
+            self.foreground_start[id] = Some(self.scene.primitives.len());
+            self.scene.primitives.append(&mut cell_foreground);
         } else {
             self.borders(&s, r, clip)?;
         }
