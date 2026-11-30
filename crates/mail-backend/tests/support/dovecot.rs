@@ -12,6 +12,7 @@ use tokio::time::{sleep, timeout};
 
 const DOVECOT_IMAGE: &str =
     "dovecot/dovecot@sha256:a2e908c9a93698f3923104ea5be7f4beacde9586242aff5d8059599d0042c62a";
+const DOVECOT_CONFIG: &str = include_str!("../fixtures/dovecot/99-integration-test.conf");
 
 pub struct DovecotContainer {
     id: String,
@@ -56,6 +57,8 @@ impl DovecotContainer {
             server_key.serialize_pem(),
         )
         .expect("write Dovecot test key");
+        fs::write(certificates.path().join("dovecot.conf"), DOVECOT_CONFIG)
+            .expect("write Dovecot integration configuration");
         let certificate_der = root.der().to_vec();
         if !docker(&["image", "inspect", DOVECOT_IMAGE])
             .status
@@ -78,10 +81,7 @@ impl DovecotContainer {
             "--volume",
             &format!(
                 "{}:/etc/dovecot/conf.d/zz-integration-test.conf:ro",
-                concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/tests/fixtures/dovecot/99-integration-test.conf"
-                )
+                certificates.path().join("dovecot.conf").display()
             ),
             "--volume",
             &format!("{}:/lizard-test-certs:ro", certificates.path().display()),

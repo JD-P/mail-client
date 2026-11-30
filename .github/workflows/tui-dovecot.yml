@@ -1,0 +1,31 @@
+name: tui-dovecot
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tui-dovecot-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  terminal-workflows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Drive the terminal client against Dovecot
+        run: >-
+          cargo test --locked -p lizard-mail-tui --test dovecot_pty --
+          --ignored --nocapture --test-threads=1

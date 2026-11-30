@@ -33,5 +33,9 @@ name = "lizard-mail-tui-render-worker"
 path = "src/bin/lizard-mail-tui-render-worker.rs"
 
 [dev-dependencies]
+async-imap = { path = "../../vendor/async-imap", default-features = false, features = ["runtime-tokio"] }
+portable-pty = "0.9"
 ratatui = { version = "=0.30.2", default-features = false }
+rcgen = "0.14"
 tempfile = "3"
+vt100 = "0.15"
