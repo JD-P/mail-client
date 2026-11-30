@@ -73,9 +73,13 @@ async fn run(
                         | Screen::OnboardingEdit
                         | Screen::ContactEdit
                         | Screen::Compose
+                        | Screen::ComposeAttachmentPath
+                        | Screen::MessageExport
                         | Screen::SearchInput
                         | Screen::FolderEdit
                         | Screen::FolderDeleteConfirm
+                        | Screen::CalendarAccountEdit
+                        | Screen::CalendarEventEdit
                 ) =>
             {
                 Some(AppCommand::EditPaste(Zeroizing::new(value)))
@@ -120,6 +124,9 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             (KeyCode::Char('s' | 'S'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(AppCommand::ComposeSave)
             }
+            (KeyCode::Char('a' | 'A'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(AppCommand::ComposeAttachments)
+            }
             (KeyCode::Char('d' | 'D'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
                 Some(AppCommand::ComposeSend)
             }
@@ -128,6 +135,166 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                 Some(AppCommand::EditCharacter(character))
             }
+            _ => None,
+        };
+    }
+    if screen == Screen::ComposeAccount {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Enter => Some(AppCommand::ComposeChooseAccount),
+            _ => None,
+        };
+    }
+    if screen == Screen::ComposeAttachments {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Char('n' | 'N') | KeyCode::Enter => Some(AppCommand::ComposeAttachmentAdd),
+            KeyCode::Char('d') | KeyCode::Delete => Some(AppCommand::ComposeAttachmentRemove),
+            _ => None,
+        };
+    }
+    if screen == Screen::ComposeAttachmentPath {
+        return match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => Some(AppCommand::Back),
+            (KeyCode::Enter, _) => Some(AppCommand::ComposeAttachmentConfirm),
+            (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditCharacter(character))
+            }
+            _ => None,
+        };
+    }
+    if screen == Screen::ComposeReview {
+        return match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => Some(AppCommand::ComposeConfirmSend),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(AppCommand::Back),
+            _ => None,
+        };
+    }
+    if screen == Screen::MessageAttachments {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Enter | KeyCode::Char('e') => Some(AppCommand::ExportSelectedAttachment),
+            KeyCode::Char('p' | 'P') => Some(AppCommand::PreviewSelectedAttachment),
+            KeyCode::Char('i' | 'I') => Some(AppCommand::InspectSelectedAttachment),
+            KeyCode::Char('V') => Some(AppCommand::ShowRawMessage),
+            _ => None,
+        };
+    }
+    if screen == Screen::MessageExport {
+        return match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => Some(AppCommand::Back),
+            (KeyCode::Enter, _) => Some(AppCommand::ConfirmFileExport),
+            (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditCharacter(character))
+            }
+            _ => None,
+        };
+    }
+    if screen == Screen::RawMessage {
+        return match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::ReaderScrollDown),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::ReaderScrollUp),
+            KeyCode::PageUp => Some(AppCommand::ReaderPageUp),
+            KeyCode::PageDown | KeyCode::Char(' ') => Some(AppCommand::ReaderPageDown),
+            KeyCode::Home | KeyCode::Char('g') => Some(AppCommand::ReaderScrollTop),
+            KeyCode::End | KeyCode::Char('G') => Some(AppCommand::ReaderScrollBottom),
+            KeyCode::Char('e') => Some(AppCommand::ExportRawMessage),
+            _ => None,
+        };
+    }
+    if screen == Screen::CalendarAccountEdit {
+        return match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => Some(AppCommand::Back),
+            (KeyCode::Tab | KeyCode::Down, _) => Some(AppCommand::EditNextField),
+            (KeyCode::BackTab | KeyCode::Up, _) => Some(AppCommand::EditPreviousField),
+            (KeyCode::Left | KeyCode::Right, _) => Some(AppCommand::EditToggleChoice),
+            (KeyCode::Char(' '), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditSpace)
+            }
+            (KeyCode::Enter, _) => Some(AppCommand::EditNextField),
+            (KeyCode::Char('s' | 'S'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(AppCommand::CalendarAccountSave)
+            }
+            (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditCharacter(character))
+            }
+            _ => None,
+        };
+    }
+    if screen == Screen::CalendarEventEdit {
+        return match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => Some(AppCommand::Back),
+            (KeyCode::Tab | KeyCode::Down, _) => Some(AppCommand::EditNextField),
+            (KeyCode::BackTab | KeyCode::Up, _) => Some(AppCommand::EditPreviousField),
+            (KeyCode::Left | KeyCode::Right, _) => Some(AppCommand::EditToggleChoice),
+            (KeyCode::Char(' '), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditSpace)
+            }
+            (KeyCode::Enter, _) => Some(AppCommand::EditNextField),
+            (KeyCode::Char('s' | 'S'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(AppCommand::CalendarEventSave)
+            }
+            (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditCharacter(character))
+            }
+            _ => None,
+        };
+    }
+    if screen == Screen::CalendarEventCreated {
+        return match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => Some(AppCommand::CalendarEventMarkDone),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(AppCommand::CalendarEventKeepOpen),
+            _ => None,
+        };
+    }
+    if screen == Screen::CalendarAccountDeleteConfirm {
+        return match key.code {
+            KeyCode::Char('y' | 'Y') => Some(AppCommand::CalendarAccountConfirmDelete),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                Some(AppCommand::CalendarAccountCancelDelete)
+            }
+            _ => None,
+        };
+    }
+    if screen == Screen::CalendarAccounts {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Char('n' | 'N') => Some(AppCommand::CalendarAccountNew),
+            KeyCode::Char('e' | 'E') => Some(AppCommand::CalendarAccountEdit),
+            KeyCode::Char('s' | 'S') => Some(AppCommand::CalendarAccountDiscover),
+            KeyCode::Char('d') => Some(AppCommand::CalendarAccountDelete),
+            KeyCode::Enter => Some(AppCommand::CalendarOpenAccount),
+            _ => None,
+        };
+    }
+    if screen == Screen::Calendars {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Char('s' | 'S') => Some(AppCommand::CalendarSync),
+            KeyCode::Enter => Some(AppCommand::CalendarOpenEvents),
+            _ => None,
+        };
+    }
+    if screen == Screen::CalendarEvents {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
             _ => None,
         };
     }
@@ -345,6 +512,10 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::End | KeyCode::Char('G') => Some(AppCommand::ReaderScrollBottom),
             KeyCode::Char('r') => Some(AppCommand::Reply),
             KeyCode::Char('R') => Some(AppCommand::ReplyAll),
+            KeyCode::Char('F') => Some(AppCommand::Forward),
+            KeyCode::Char('t') => Some(AppCommand::ShowAttachments),
+            KeyCode::Char('V') => Some(AppCommand::ShowRawMessage),
+            KeyCode::Char('v') => Some(AppCommand::CalendarEventFromMessage),
             KeyCode::Char('m') => Some(AppCommand::MessageMoveStart),
             KeyCode::Delete | KeyCode::Char('x') => Some(AppCommand::TrashMessage),
             KeyCode::Char('c') => Some(AppCommand::ContactAddSender),
@@ -383,6 +554,8 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
         }
         KeyCode::Char('C') | KeyCode::Char('c') => Some(AppCommand::Contacts),
         KeyCode::Char('A') => Some(AppCommand::Accounts),
+        KeyCode::Char('K') => Some(AppCommand::Calendars),
+        KeyCode::Char('n') if screen != Screen::Onboarding => Some(AppCommand::ComposeNew),
         KeyCode::Char('?') => Some(AppCommand::Help),
         KeyCode::Char('d') => Some(AppCommand::MarkDone),
         KeyCode::Char('u') => Some(AppCommand::Reopen),
@@ -567,6 +740,22 @@ mod tests {
             command_for(Screen::Reader, key(KeyCode::Char('R'))),
             Some(AppCommand::ReplyAll)
         ));
+        assert!(matches!(
+            command_for(Screen::Reader, key(KeyCode::Char('F'))),
+            Some(AppCommand::Forward)
+        ));
+        assert!(matches!(
+            command_for(Screen::Reader, key(KeyCode::Char('t'))),
+            Some(AppCommand::ShowAttachments)
+        ));
+        assert!(matches!(
+            command_for(Screen::Reader, key(KeyCode::Char('V'))),
+            Some(AppCommand::ShowRawMessage)
+        ));
+        assert!(matches!(
+            command_for(Screen::Reader, key(KeyCode::Char('v'))),
+            Some(AppCommand::CalendarEventFromMessage)
+        ));
     }
 
     #[test]
@@ -588,9 +777,41 @@ mod tests {
         assert!(matches!(
             command_for(
                 Screen::Compose,
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)
+            ),
+            Some(AppCommand::ComposeAttachments)
+        ));
+        assert!(matches!(
+            command_for(
+                Screen::Compose,
                 KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
             ),
             Some(AppCommand::Back)
+        ));
+    }
+
+    #[test]
+    fn compose_review_and_calendar_have_explicit_commands() {
+        assert!(matches!(
+            command_for(
+                Screen::ComposeReview,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+            ),
+            Some(AppCommand::ComposeConfirmSend)
+        ));
+        assert!(matches!(
+            command_for(
+                Screen::Queue(WorkflowView::WarmAction),
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)
+            ),
+            Some(AppCommand::ComposeNew)
+        ));
+        assert!(matches!(
+            command_for(
+                Screen::Queue(WorkflowView::WarmAction),
+                KeyEvent::new(KeyCode::Char('K'), KeyModifiers::NONE)
+            ),
+            Some(AppCommand::Calendars)
         ));
     }
 

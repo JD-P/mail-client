@@ -4,7 +4,7 @@ use lizard_mail_backend::{
     IngestMessage, NewAccount, NewContact, NewFolder, RemoteMessageIdentity, SmtpAuthMethod,
     SmtpSecurity, SmtpSettings, ThreadWorkStatus, WarmRoute, WorkflowView,
 };
-use lizard_mail_tui::app::{AppCommand, MailApp, Screen};
+use lizard_mail_tui::app::{AppCommand, CalendarAccountField, ComposeMode, MailApp, Screen};
 use lizard_mail_tui::{HtmlRenderIsolationConfig, IsolatedHtmlRenderer, Limits};
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -290,6 +290,22 @@ async fn reader_creates_and_saves_a_threaded_reply_with_visible_recipients() {
     if app.reader_is_blocked() {
         app.dispatch(AppCommand::RestrictedOpen).await.unwrap();
     }
+    app.dispatch(AppCommand::Forward).await.unwrap();
+    assert_eq!(app.screen, Screen::Compose);
+    assert_eq!(
+        app.compose_editor.as_ref().unwrap().mode,
+        ComposeMode::Forward
+    );
+    assert_eq!(
+        app.compose_editor.as_ref().unwrap().draft.attachments.len(),
+        1
+    );
+    assert_eq!(
+        app.compose_editor.as_ref().unwrap().draft.attachments[0].media_type,
+        "message/rfc822"
+    );
+    app.dispatch(AppCommand::Back).await.unwrap();
+    assert_eq!(app.screen, Screen::Reader);
     app.dispatch(AppCommand::ReplyAll).await.unwrap();
     assert_eq!(app.screen, Screen::Compose);
     let editor = app.compose_editor.as_mut().unwrap();
@@ -330,14 +346,291 @@ async fn reader_creates_and_saves_a_threaded_reply_with_visible_recipients() {
         .iter()
         .map(|cell| cell.symbol())
         .collect::<String>();
-    assert!(text.contains("WARM / REPLY"));
+    assert!(text.contains("COMPOSE / REPLY"));
     assert!(text.contains("verify this address before sending"));
     assert!(text.contains("friend@example.test"));
-    assert!(text.contains("Ctrl-D send"));
+    assert!(text.contains("Ctrl-D review"));
 
     app.dispatch(AppCommand::ComposeSend).await.unwrap();
+    assert_eq!(app.screen, Screen::ComposeReview);
+    app.dispatch(AppCommand::ComposeConfirmSend).await.unwrap();
     assert_eq!(app.screen, Screen::Reader);
     assert_eq!(backend.outbox().list().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn attachment_inspector_exports_decoded_files_and_exact_raw_mail() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    backend
+        .accounts()
+        .add(NewAccount {
+            name: "Local".into(),
+            kind: AccountKind::Local,
+            credential_ref: None,
+            imap: None,
+        })
+        .await
+        .unwrap();
+    let raw = concat!(
+        "From: Files <files@example.test>\r\n",
+        "To: reader@example.test\r\n",
+        "Message-ID: <attachment-inspector@example.test>\r\n",
+        "Subject: Attached notes\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=boundary42\r\n\r\n",
+        "--boundary42\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Please read the attachment.\r\n",
+        "--boundary42\r\n",
+        "Content-Type: text/plain; name=notes.txt\r\n",
+        "Content-Disposition: attachment; filename=notes.txt\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\n",
+        "SGVsbG8gZnJvbSBMaXphcmQhCg==\r\n",
+        "--boundary42--\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    backend
+        .ingest(IngestMessage::local(raw.clone()))
+        .await
+        .unwrap();
+
+    let mut app = MailApp::open(backend).await.unwrap();
+    app.dispatch(AppCommand::Cold).await.unwrap();
+    app.dispatch(AppCommand::Open).await.unwrap();
+    wait_for_reader_metadata(&mut app).await;
+    app.dispatch(AppCommand::ShowAttachments).await.unwrap();
+    assert_eq!(app.screen, Screen::MessageAttachments);
+    let view = app.message_attachment_view.as_ref().unwrap();
+    assert_eq!(view.attachments.len(), 1);
+    assert_eq!(view.attachments[0].name.as_deref(), Some("notes.txt"));
+    assert_eq!(view.mime_structure.parts.len(), 3);
+
+    app.dispatch(AppCommand::PreviewSelectedAttachment)
+        .await
+        .unwrap();
+    assert!(app
+        .message_attachment_view
+        .as_ref()
+        .unwrap()
+        .text_preview
+        .as_deref()
+        .unwrap()
+        .contains("Hello from Lizard!"));
+    let terminal_backend = TestBackend::new(100, 28);
+    let mut terminal = Terminal::new(terminal_backend).unwrap();
+    terminal
+        .draw(|frame| lizard_mail_tui::ui::draw(frame, &app))
+        .unwrap();
+    let attachment_screen = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(attachment_screen.contains("Selected attachment structure"));
+    assert!(attachment_screen.contains("Bounded inert text preview"));
+
+    app.dispatch(AppCommand::ExportSelectedAttachment)
+        .await
+        .unwrap();
+    let attachment_path = profile.path().join("exported-notes.txt");
+    app.file_export_editor.as_mut().unwrap().destination =
+        attachment_path.to_string_lossy().into_owned();
+    app.dispatch(AppCommand::ConfirmFileExport).await.unwrap();
+    assert_eq!(app.screen, Screen::MessageAttachments);
+    assert_eq!(
+        std::fs::read(&attachment_path).unwrap(),
+        b"Hello from Lizard!\n"
+    );
+
+    app.dispatch(AppCommand::ShowRawMessage).await.unwrap();
+    assert_eq!(app.screen, Screen::RawMessage);
+    assert!(app
+        .raw_message_view
+        .as_ref()
+        .unwrap()
+        .text
+        .contains("Content-Transfer-Encoding: base64"));
+    terminal
+        .draw(|frame| lizard_mail_tui::ui::draw(frame, &app))
+        .unwrap();
+    let raw_screen = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(raw_screen.contains("Display-only view"));
+    app.dispatch(AppCommand::ExportRawMessage).await.unwrap();
+    let eml_path = profile.path().join("exact.eml");
+    app.file_export_editor.as_mut().unwrap().destination = eml_path.to_string_lossy().into_owned();
+    app.dispatch(AppCommand::ConfirmFileExport).await.unwrap();
+    assert_eq!(std::fs::read(eml_path).unwrap(), raw);
+}
+
+#[tokio::test]
+async fn new_message_supports_bcc_attachments_and_send_review() {
+    let profile = tempfile::tempdir().unwrap();
+    let attachment_path = profile.path().join("proposal.txt");
+    std::fs::write(&attachment_path, b"proposal body\n").unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let account = backend
+        .accounts()
+        .add_with_credential(
+            NewAccount {
+                name: "Personal".into(),
+                kind: AccountKind::Imap,
+                credential_ref: None,
+                imap: Some(ImapSettings {
+                    host: "imap.example.test".into(),
+                    port: 993,
+                    username: "reader@example.test".into(),
+                    security: ImapSecurity::ImplicitTls,
+                }),
+            },
+            lizard_mail_backend::ImapCredential::Password(lizard_mail_backend::SecretValue::new(
+                "password",
+            )),
+        )
+        .await
+        .unwrap();
+    backend
+        .sending()
+        .configure_smtp(
+            account.id,
+            SmtpSettings {
+                host: "127.0.0.1".into(),
+                port: 9,
+                username: "reader@example.test".into(),
+                security: SmtpSecurity::ImplicitTls,
+                auth: SmtpAuthMethod::Password,
+            },
+            account.credential_ref.clone().unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut app = MailApp::open(backend.clone()).await.unwrap();
+
+    app.dispatch(AppCommand::ComposeNew).await.unwrap();
+    assert_eq!(app.screen, Screen::Compose);
+    let editor = app.compose_editor.as_mut().unwrap();
+    assert_eq!(editor.mode, ComposeMode::New);
+    editor.to = "recipient@example.test".into();
+    editor.bcc = "audit@example.test".into();
+    editor.subject = "A proposal".into();
+    editor.body = "Please review the attached proposal.".into();
+
+    app.dispatch(AppCommand::ComposeAttachments).await.unwrap();
+    app.dispatch(AppCommand::ComposeAttachmentAdd)
+        .await
+        .unwrap();
+    app.compose_attachment_path = Some(attachment_path.to_string_lossy().into_owned());
+    app.dispatch(AppCommand::ComposeAttachmentConfirm)
+        .await
+        .unwrap();
+    assert_eq!(app.screen, Screen::ComposeAttachments);
+    assert_eq!(
+        app.compose_editor.as_ref().unwrap().draft.attachments.len(),
+        1
+    );
+    app.dispatch(AppCommand::Back).await.unwrap();
+    app.dispatch(AppCommand::ComposeSend).await.unwrap();
+    assert_eq!(app.screen, Screen::ComposeReview);
+    assert!(backend.outbox().list().await.unwrap().is_empty());
+    let terminal_backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(terminal_backend).unwrap();
+    terminal
+        .draw(|frame| lizard_mail_tui::ui::draw(frame, &app))
+        .unwrap();
+    let review = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(review.contains("Review before sending"));
+    assert!(review.contains("audit@example.test"));
+    app.dispatch(AppCommand::ComposeConfirmSend).await.unwrap();
+    assert_eq!(app.screen, Screen::Queue(WorkflowView::WarmAction));
+
+    let submissions = backend.outbox().list().await.unwrap();
+    assert_eq!(submissions.len(), 1);
+    let draft = backend.drafts().get(submissions[0].draft_id).await.unwrap();
+    assert_eq!(draft.content.bcc_addresses, ["audit@example.test"]);
+    assert_eq!(draft.attachments[0].name, "proposal.txt");
+    assert_eq!(draft.attachments[0].media_type, "text/plain");
+}
+
+#[tokio::test]
+async fn calendar_account_screen_stores_credentials_and_requires_discovery() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    backend
+        .accounts()
+        .add(NewAccount {
+            name: "Local".into(),
+            kind: AccountKind::Local,
+            credential_ref: None,
+            imap: None,
+        })
+        .await
+        .unwrap();
+    let mut app = MailApp::open(backend.clone()).await.unwrap();
+    app.dispatch(AppCommand::Calendars).await.unwrap();
+    assert_eq!(app.screen, Screen::CalendarAccounts);
+    app.dispatch(AppCommand::CalendarAccountNew).await.unwrap();
+    {
+        let editor = app.calendar_account_editor.as_mut().unwrap();
+        editor.name = "Work calendar".into();
+        editor.base_url = "https://calendar.example.test/dav/".into();
+        editor.username = "reader@example.test".into();
+        editor.selected_field = CalendarAccountField::Secret;
+    }
+    app.dispatch(AppCommand::EditPaste(Zeroizing::new("app-password".into())))
+        .await
+        .unwrap();
+    app.dispatch(AppCommand::CalendarAccountSave).await.unwrap();
+    assert_eq!(app.screen, Screen::CalendarAccounts);
+    assert_eq!(app.calendar_accounts.len(), 1);
+    assert!(app.calendar_accounts[0]
+        .credential_ref
+        .starts_with("lizard-credential:v1:"));
+    let terminal_backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(terminal_backend).unwrap();
+    terminal
+        .draw(|frame| lizard_mail_tui::ui::draw(frame, &app))
+        .unwrap();
+    let calendar_screen = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(calendar_screen.contains("Work calendar"));
+    assert!(calendar_screen.contains("not yet discovered"));
+
+    app.dispatch(AppCommand::CalendarOpenAccount).await.unwrap();
+    assert_eq!(app.screen, Screen::Calendars);
+    assert!(app.calendar_collections.is_empty());
+    assert!(app.status.as_deref().unwrap().contains("press S"));
+    app.dispatch(AppCommand::Back).await.unwrap();
+    app.dispatch(AppCommand::CalendarAccountEdit).await.unwrap();
+    assert_eq!(
+        app.calendar_account_editor.as_ref().unwrap().secret_label(),
+        "unchanged"
+    );
 }
 
 #[tokio::test]

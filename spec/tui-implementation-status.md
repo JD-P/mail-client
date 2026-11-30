@@ -103,6 +103,23 @@ not implemented merely because it is described there.
   provider evidence, local Bayesian verdict, model version, and influential
   terms. Messages can be rescued or moved to Trash without opening their body.
 - Contacts can be created directly as well as accepted through onboarding.
+- The reader exposes a bounded attachment inspector with declared/detected MIME
+  types, decode state, targeted security findings, safe create-new export, and
+  an executable-attachment export block. Exact RFC 5322 source can be inspected
+  as terminal-inert, URL-defanged text and exported without alteration or
+  overwrite; oversized source views are visibly truncated while export remains
+  lossless.
+- New-message, Reply, Reply All, and Forward composition are wired. New mail can
+  choose its sending account, edit To/Cc/Bcc, manage durable bounded
+  attachments, save explicitly or on exit, and must pass through an envelope
+  recipient/attachment review before entering the SMTP outbox. Forwarding uses
+  the backend's protected fresh-thread `message/rfc822` construction.
+- CalDAV account add/edit/remove, credential storage, authenticated discovery,
+  calendar browsing, non-blocking synchronization, and cached event browsing
+  are wired. A reader message can become an explicitly edited event proposal;
+  no event is published until the user supplies its times, chooses a writable
+  calendar, and saves it. After creation, the client explicitly asks whether
+  the source conversation should now be marked Done.
 
 ## Partially implemented
 
@@ -113,10 +130,11 @@ not implemented merely because it is described there.
   notification and remote-content policy remain at defaults during onboarding
   but can be changed immediately from the ordinary Contacts editor.
 - Snooze currently offers a one-day shortcut; a date/time picker is pending.
-- The reader exposes the core work-state actions plus Reply, Reply All,
-  physical folder movement, Trash, sender-contact creation, and malicious-mail
-  reporting. Attachments, calendar creation, and profile navigation are backed
-  elsewhere in the backend but not yet wired into this terminal surface.
+- The reader exposes the core work-state actions plus Reply, Reply All, Forward,
+  attachment/source inspection, calendar-event proposal, physical folder
+  movement, Trash, sender-contact creation, and malicious-mail reporting.
+  Profile navigation remains backed elsewhere but is not wired into this
+  terminal surface.
 - Folder creation, rename, deletion, browsing, and shortcuts are wired. IMAP
   subscription management and a dedicated hierarchy picker remain pending.
 
@@ -130,13 +148,11 @@ not implemented merely because it is described there.
 - Sender grouping and priority variants of Warm — Action.
 - Spam Empty Spam, irreversible delete-now, and retention display. Recoverable
   Trash, Rescue, malicious classification, and explanation are wired.
-- Full attachment inspector and raw-message view. Core identity,
-  authentication, and warning evidence is present in the ordinary reader;
-  exhaustive diagnostic detail remains to be wired.
-- New-message/forward and attachment composition, send review, and dedicated
-  Drafts, Outbox, and Sent screens. Reply/Reply All, explicit draft save, SMTP
-  queueing, retry status, and Sent reconciliation are already wired.
-- Calendar proposal and CalDAV account screens.
+- Dedicated Drafts, Outbox, and Sent screens. Composition, explicit draft save,
+  send review, SMTP queueing, retry status, and Sent reconciliation are wired.
+- Existing-event detail/update/delete screens. Account management, discovery,
+  collection sync, cached event lists, and mail-derived event creation are
+  wired.
 - Contact address history, OpenPGP key binding, contact import/export, and merge.
 - Filter/heuristic editors and rules overview. Similar-mail rule creation and
   preview are wired; listing, disabling, and deleting those rules still need a

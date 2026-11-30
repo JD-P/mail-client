@@ -1,23 +1,28 @@
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
 use lizard_mail_backend::{
-    Account, AccountId, AccountKind, Backend, BackendError, Contact, ContactAddress, ContactId,
-    ContactRelationship, ContactSuggestion, Draft, FindingPresentation, FindingSeverity, Folder,
-    FolderId, FolderKind, ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState,
-    ImapCredential, ImapMailboxSyncState, ImapSecurity, InboxClass, Message,
+    Account, AccountId, AccountKind, ArchiveInspection, ArchiveLimits, Attachment, Backend,
+    BackendError, CalDavEngineConfig, CalendarAccount, CalendarAccountId, CalendarCollection,
+    CalendarDiscoveryReport, CalendarEvent, CalendarEventDraft, CalendarEventFilter, CalendarId,
+    CalendarMoment, CalendarSyncReport, Contact, ContactAddress, ContactId, ContactRelationship,
+    ContactSuggestion, Draft, DraftAttachmentDisposition, FindingPresentation, FindingSeverity,
+    Folder, FolderId, FolderKind, ImapAccountEngineConfig, ImapAccountSyncReport,
+    ImapAccountSyncState, ImapCredential, ImapMailboxSyncState, ImapSecurity, InboxClass, Message,
     MessageContentAvailability, MessageFilter, MessageId, MessageInstance, MessageSummary,
-    NewAccount, NewContact, NewContactRelationship, NewFolder, RelationshipKind,
-    RemoteContentPolicy, ReplyAudience, Result, SearchRequest, SecretValue, SendingLimits,
-    SimilarityPreview, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity, SmtpSettings,
-    SubmissionId, SubmissionStatus, Thread, ThreadFilter, ThreadId, ThreadSummary,
-    ThreadWorkStatus, UserClassification, WarmRoute, WorkflowView,
-    DEFAULT_SIMILARITY_CUTOFF_MILLIS,
+    MimeStructure, NewAccount, NewCalendarAccount, NewContact, NewContactRelationship,
+    NewDraftAttachment, NewFolder, RelationshipKind, RemoteContentPolicy, ReplyAudience, Result,
+    SearchRequest, SecretValue, SendingLimits, SimilarityPreview, SmtpAccount, SmtpAuthMethod,
+    SmtpEngineConfig, SmtpSecurity, SmtpSettings, SubmissionId, SubmissionStatus, Thread,
+    ThreadFilter, ThreadId, ThreadSummary, ThreadWorkStatus, UserClassification, WarmRoute,
+    WorkflowView, DEFAULT_SIMILARITY_CUTOFF_MILLIS,
 };
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
     time::{Duration as StdDuration, Instant},
 };
+use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -29,6 +34,8 @@ use crate::{IsolatedHtmlRenderer, RenderedPage};
 const DEFAULT_AUTO_SYNC_INTERVAL: StdDuration = StdDuration::from_secs(5 * 60);
 const SYNC_PROGRESS_REFRESH_INTERVAL: StdDuration = StdDuration::from_secs(1);
 const SIMILARITY_PREVIEW_LIMIT: usize = 5_000;
+const RAW_VIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
+const EXPORT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Screen {
@@ -40,7 +47,14 @@ pub enum Screen {
     SimilarityPreview,
     Queue(WorkflowView),
     Reader,
+    MessageAttachments,
+    MessageExport,
+    RawMessage,
+    ComposeAccount,
     Compose,
+    ComposeAttachments,
+    ComposeAttachmentPath,
+    ComposeReview,
     SearchInput,
     SearchResults,
     Folders,
@@ -52,6 +66,13 @@ pub enum Screen {
     Contacts,
     ContactEdit,
     SpamExplanation,
+    CalendarAccounts,
+    CalendarAccountEdit,
+    CalendarAccountDeleteConfirm,
+    Calendars,
+    CalendarEvents,
+    CalendarEventEdit,
+    CalendarEventCreated,
     Help,
 }
 
@@ -200,18 +221,28 @@ impl AccountEditor {
 pub enum ComposeField {
     To,
     Cc,
+    Bcc,
     Subject,
     Body,
 }
 
 impl ComposeField {
-    const ALL: [Self; 4] = [Self::To, Self::Cc, Self::Subject, Self::Body];
+    const ALL: [Self; 5] = [Self::To, Self::Cc, Self::Bcc, Self::Subject, Self::Body];
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComposeMode {
+    New,
+    Reply,
+    Forward,
 }
 
 pub struct ComposeEditor {
     pub draft: Draft,
+    pub mode: ComposeMode,
     pub to: String,
     pub cc: String,
+    pub bcc: String,
     pub subject: String,
     pub body: String,
     pub selected_field: ComposeField,
@@ -242,16 +273,163 @@ pub struct FolderDeleteEditor {
 }
 
 impl ComposeEditor {
-    fn new(draft: Draft) -> Self {
+    fn new(draft: Draft, mode: ComposeMode) -> Self {
         Self {
+            mode,
             to: draft.content.to_addresses.join(", "),
             cc: draft.content.cc_addresses.join(", "),
+            bcc: draft.content.bcc_addresses.join(", "),
             subject: draft.content.subject.clone(),
             body: draft.content.body_text.clone(),
             draft,
             selected_field: ComposeField::Body,
         }
     }
+}
+
+pub struct MessageAttachmentView {
+    pub message_id: MessageId,
+    pub subject: String,
+    pub attachments: Vec<Attachment>,
+    pub findings: Vec<lizard_mail_backend::HeuristicFinding>,
+    pub mime_structure: MimeStructure,
+    pub archive_inspection: Option<ArchiveInspection>,
+    pub text_preview: Option<String>,
+    pub selected: usize,
+    pub return_screen: Screen,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExportTarget {
+    Attachment { attachment_id: String },
+    RawMessage,
+}
+
+pub struct FileExportEditor {
+    pub message_id: MessageId,
+    pub target: ExportTarget,
+    pub destination: String,
+    pub return_screen: Screen,
+}
+
+pub struct RawMessageView {
+    pub message_id: MessageId,
+    pub text: String,
+    pub truncated: bool,
+    pub return_screen: Screen,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CalendarAccountField {
+    Name,
+    BaseUrl,
+    Username,
+    Authentication,
+    Secret,
+}
+
+impl CalendarAccountField {
+    pub const ALL: [Self; 5] = [
+        Self::Name,
+        Self::BaseUrl,
+        Self::Username,
+        Self::Authentication,
+        Self::Secret,
+    ];
+}
+
+pub struct CalendarAccountEditor {
+    pub account_id: Option<CalendarAccountId>,
+    pub name: String,
+    pub base_url: String,
+    pub username: String,
+    pub authentication: AccountAuthentication,
+    pub selected_field: CalendarAccountField,
+    pub secret_entered: bool,
+    secret: Zeroizing<String>,
+    credential_ref: Option<String>,
+    original_authentication: Option<AccountAuthentication>,
+}
+
+impl CalendarAccountEditor {
+    fn new() -> Self {
+        Self {
+            account_id: None,
+            name: "Calendar".into(),
+            base_url: "https://apidata.googleusercontent.com/caldav/v2/".into(),
+            username: String::new(),
+            authentication: AccountAuthentication::Password,
+            selected_field: CalendarAccountField::Username,
+            secret_entered: false,
+            secret: Zeroizing::new(String::new()),
+            credential_ref: None,
+            original_authentication: None,
+        }
+    }
+
+    fn from_account(account: &CalendarAccount) -> Self {
+        Self {
+            account_id: Some(account.id),
+            name: account.name.clone(),
+            base_url: account.base_url.clone(),
+            username: account.username.clone(),
+            authentication: AccountAuthentication::Password,
+            selected_field: CalendarAccountField::Name,
+            secret_entered: false,
+            secret: Zeroizing::new(String::new()),
+            credential_ref: Some(account.credential_ref.clone()),
+            original_authentication: None,
+        }
+    }
+
+    pub fn secret_label(&self) -> &'static str {
+        if self.secret_entered {
+            "entered — hidden"
+        } else if self.account_id.is_some() {
+            "unchanged"
+        } else {
+            "required"
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CalendarEventField {
+    Calendar,
+    Summary,
+    Start,
+    End,
+    Location,
+    Description,
+}
+
+impl CalendarEventField {
+    pub const ALL: [Self; 6] = [
+        Self::Calendar,
+        Self::Summary,
+        Self::Start,
+        Self::End,
+        Self::Location,
+        Self::Description,
+    ];
+}
+
+pub struct CalendarEventEditor {
+    pub draft: CalendarEventDraft,
+    pub calendar_id: CalendarId,
+    pub starts_at: String,
+    pub ends_at: String,
+    pub location: String,
+    pub description: String,
+    pub selected_field: CalendarEventField,
+    pub return_screen: Screen,
+    pub source_thread_id: Option<ThreadId>,
+}
+
+pub struct CalendarEventCompletion {
+    pub summary: String,
+    pub thread_id: Option<ThreadId>,
+    pub return_screen: Screen,
 }
 
 struct SmtpWorkerTask {
@@ -264,6 +442,24 @@ struct AccountSyncTask {
     announce: bool,
     begin_contact_onboarding: bool,
     handle: JoinHandle<Result<ImapAccountSyncReport>>,
+}
+
+enum CalendarTaskOutput {
+    Discovery {
+        account_id: CalendarAccountId,
+        selected_account: usize,
+        report: CalendarDiscoveryReport,
+    },
+    Sync(CalendarSyncReport),
+    Event {
+        event: CalendarEvent,
+        return_screen: Screen,
+        source_thread_id: Option<ThreadId>,
+    },
+}
+
+struct CalendarTask {
+    handle: JoinHandle<Result<CalendarTaskOutput>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -409,10 +605,25 @@ pub enum AppCommand {
     ReaderNextLink,
     ReaderPreviousLink,
     ReaderOpenLink,
+    ShowAttachments,
+    ExportSelectedAttachment,
+    InspectSelectedAttachment,
+    PreviewSelectedAttachment,
+    ShowRawMessage,
+    ExportRawMessage,
+    ConfirmFileExport,
+    Forward,
     Reply,
     ReplyAll,
+    ComposeNew,
+    ComposeChooseAccount,
+    ComposeAttachments,
+    ComposeAttachmentAdd,
+    ComposeAttachmentConfirm,
+    ComposeAttachmentRemove,
     ComposeSave,
     ComposeSend,
+    ComposeConfirmSend,
     ComposeNewline,
     SearchStart,
     SearchSubmit,
@@ -474,6 +685,21 @@ pub enum AppCommand {
     ContactNew,
     ContactAddSender,
     ContactSave,
+    Calendars,
+    CalendarAccountNew,
+    CalendarAccountEdit,
+    CalendarAccountSave,
+    CalendarAccountDiscover,
+    CalendarAccountDelete,
+    CalendarAccountConfirmDelete,
+    CalendarAccountCancelDelete,
+    CalendarOpenAccount,
+    CalendarSync,
+    CalendarOpenEvents,
+    CalendarEventFromMessage,
+    CalendarEventSave,
+    CalendarEventMarkDone,
+    CalendarEventKeepOpen,
     EditNextField,
     EditPreviousField,
     EditToggleChoice,
@@ -495,6 +721,14 @@ pub struct MailApp {
     pub smtp_accounts: HashMap<AccountId, SmtpAccount>,
     pub account_editor: Option<AccountEditor>,
     pub compose_editor: Option<ComposeEditor>,
+    pub compose_account_candidates: Vec<AccountId>,
+    pub compose_attachment_path: Option<String>,
+    pub compose_attachment_selected: usize,
+    compose_return_screen: Screen,
+    compose_return_selected: usize,
+    pub message_attachment_view: Option<MessageAttachmentView>,
+    pub file_export_editor: Option<FileExportEditor>,
+    pub raw_message_view: Option<RawMessageView>,
     pub search_editor: Option<SearchEditor>,
     pub search_query: String,
     pub search_results: Vec<MessageSummary>,
@@ -529,6 +763,21 @@ pub struct MailApp {
     contact_source_thread_id: Option<ThreadId>,
     pub spam_explanation: Option<Message>,
     spam_explanation_return_screen: Screen,
+    pub calendar_accounts: Vec<CalendarAccount>,
+    pub calendar_collections: Vec<CalendarCollection>,
+    pub calendar_events: Vec<CalendarEvent>,
+    pub calendar_account_editor: Option<CalendarAccountEditor>,
+    pub calendar_event_editor: Option<CalendarEventEditor>,
+    pub calendar_event_completion: Option<CalendarEventCompletion>,
+    pub pending_calendar_account_delete: Option<CalendarAccountId>,
+    pub current_calendar_account_id: Option<CalendarAccountId>,
+    pub current_calendar_id: Option<CalendarId>,
+    calendar_return_screen: Screen,
+    calendar_return_selected: usize,
+    calendar_account_list_selected: usize,
+    calendar_collection_list_selected: usize,
+    calendar_task: Option<CalendarTask>,
+    pub calendar_background_status: Option<String>,
     pub contact_names: HashMap<String, String>,
     pub status: Option<String>,
     pub background_status: Option<String>,
@@ -629,6 +878,14 @@ impl MailApp {
             smtp_accounts,
             pending_account_delete: None,
             compose_editor: None,
+            compose_account_candidates: Vec::new(),
+            compose_attachment_path: None,
+            compose_attachment_selected: 0,
+            compose_return_screen: Screen::Queue(WorkflowView::WarmAction),
+            compose_return_selected: 0,
+            message_attachment_view: None,
+            file_export_editor: None,
+            raw_message_view: None,
             search_editor: None,
             search_query: String::new(),
             search_results: Vec::new(),
@@ -662,6 +919,21 @@ impl MailApp {
             contact_source_thread_id: None,
             spam_explanation: None,
             spam_explanation_return_screen: Screen::Queue(WorkflowView::SpamQuarantine),
+            calendar_accounts: Vec::new(),
+            calendar_collections: Vec::new(),
+            calendar_events: Vec::new(),
+            calendar_account_editor: None,
+            calendar_event_editor: None,
+            calendar_event_completion: None,
+            pending_calendar_account_delete: None,
+            current_calendar_account_id: None,
+            current_calendar_id: None,
+            calendar_return_screen: Screen::Queue(WorkflowView::WarmAction),
+            calendar_return_selected: 0,
+            calendar_account_list_selected: 0,
+            calendar_collection_list_selected: 0,
+            calendar_task: None,
+            calendar_background_status: None,
             contact_names: HashMap::new(),
             status: None,
             background_status: None,
@@ -732,7 +1004,17 @@ impl MailApp {
                 }
             }
             Screen::Accounts => self.refresh_accounts().await?,
+            Screen::CalendarAccounts => self.refresh_calendar_accounts().await?,
+            Screen::Calendars => self.refresh_calendars().await?,
+            Screen::CalendarEvents => self.refresh_calendar_events().await?,
             Screen::Compose
+            | Screen::ComposeAccount
+            | Screen::ComposeAttachments
+            | Screen::ComposeAttachmentPath
+            | Screen::ComposeReview
+            | Screen::MessageAttachments
+            | Screen::MessageExport
+            | Screen::RawMessage
             | Screen::MessageMove
             | Screen::SpamExplanation
             | Screen::SearchInput
@@ -741,6 +1023,10 @@ impl MailApp {
             | Screen::FolderDeleteConfirm
             | Screen::AccountEdit
             | Screen::AccountDeleteConfirm
+            | Screen::CalendarAccountEdit
+            | Screen::CalendarAccountDeleteConfirm
+            | Screen::CalendarEventEdit
+            | Screen::CalendarEventCreated
             | Screen::Onboarding
             | Screen::OnboardingEdit
             | Screen::ContactEdit
@@ -757,6 +1043,9 @@ impl MailApp {
                 if let Some(worker) = &self.smtp_worker {
                     worker.cancellation.cancel();
                 }
+                if let Some(task) = &self.calendar_task {
+                    task.handle.abort();
+                }
                 self.quit = true;
             }
             AppCommand::Next => self.move_selection(1),
@@ -772,10 +1061,25 @@ impl MailApp {
             AppCommand::ReaderNextLink => self.move_reader_link(1),
             AppCommand::ReaderPreviousLink => self.move_reader_link(-1),
             AppCommand::ReaderOpenLink => self.open_reader_link(),
+            AppCommand::ShowAttachments => self.show_message_attachments().await?,
+            AppCommand::ExportSelectedAttachment => self.begin_attachment_export(),
+            AppCommand::InspectSelectedAttachment => self.inspect_selected_attachment().await?,
+            AppCommand::PreviewSelectedAttachment => self.preview_selected_attachment().await?,
+            AppCommand::ShowRawMessage => self.show_raw_message().await?,
+            AppCommand::ExportRawMessage => self.begin_raw_message_export(),
+            AppCommand::ConfirmFileExport => self.confirm_file_export().await?,
+            AppCommand::Forward => self.begin_forward().await?,
             AppCommand::Reply => self.begin_reply(ReplyAudience::Sender).await?,
             AppCommand::ReplyAll => self.begin_reply(ReplyAudience::All).await?,
+            AppCommand::ComposeNew => self.begin_new_message().await?,
+            AppCommand::ComposeChooseAccount => self.choose_compose_account().await?,
+            AppCommand::ComposeAttachments => self.open_compose_attachments(),
+            AppCommand::ComposeAttachmentAdd => self.begin_compose_attachment_add(),
+            AppCommand::ComposeAttachmentConfirm => self.add_compose_attachment().await?,
+            AppCommand::ComposeAttachmentRemove => self.remove_compose_attachment().await?,
             AppCommand::ComposeSave => self.save_compose_draft(true).await?,
-            AppCommand::ComposeSend => self.send_compose().await?,
+            AppCommand::ComposeSend => self.review_compose().await?,
+            AppCommand::ComposeConfirmSend => self.send_compose().await?,
             AppCommand::ComposeNewline => self.compose_newline(),
             AppCommand::SearchStart => self.begin_search(),
             AppCommand::SearchSubmit => self.submit_search().await?,
@@ -860,6 +1164,23 @@ impl MailApp {
             AppCommand::ContactNew => self.begin_new_contact(),
             AppCommand::ContactAddSender => self.begin_sender_contact().await?,
             AppCommand::ContactSave => self.save_contact().await?,
+            AppCommand::Calendars => self.open_calendar_accounts().await?,
+            AppCommand::CalendarAccountNew => self.begin_new_calendar_account(),
+            AppCommand::CalendarAccountEdit => self.begin_calendar_account_edit().await?,
+            AppCommand::CalendarAccountSave => self.save_calendar_account().await?,
+            AppCommand::CalendarAccountDiscover => self.discover_calendar_account().await?,
+            AppCommand::CalendarAccountDelete => self.begin_calendar_account_delete(),
+            AppCommand::CalendarAccountConfirmDelete => {
+                self.confirm_calendar_account_delete().await?
+            }
+            AppCommand::CalendarAccountCancelDelete => self.cancel_calendar_account_delete(),
+            AppCommand::CalendarOpenAccount => self.open_selected_calendar_account().await?,
+            AppCommand::CalendarSync => self.sync_selected_calendar().await?,
+            AppCommand::CalendarOpenEvents => self.open_selected_calendar_events().await?,
+            AppCommand::CalendarEventFromMessage => self.begin_calendar_event().await?,
+            AppCommand::CalendarEventSave => self.save_calendar_event().await?,
+            AppCommand::CalendarEventMarkDone => self.finish_calendar_event(true).await?,
+            AppCommand::CalendarEventKeepOpen => self.finish_calendar_event(false).await?,
             AppCommand::EditNextField => self.move_editor_field(1),
             AppCommand::EditPreviousField => self.move_editor_field(-1),
             AppCommand::EditToggleChoice => self.toggle_editor_choice(),
@@ -881,8 +1202,79 @@ impl MailApp {
         self.refresh_pending_submission(Instant::now()).await?;
         self.refresh_running_sync_progress(Instant::now()).await?;
         self.collect_finished_sync().await?;
+        self.collect_finished_calendar_task().await?;
         self.schedule_auto_sync(Instant::now());
         self.start_next_queued_sync()
+    }
+
+    async fn collect_finished_calendar_task(&mut self) -> Result<()> {
+        let Some(task) = self.calendar_task.take() else {
+            return Ok(());
+        };
+        if !task.handle.is_finished() {
+            self.calendar_task = Some(task);
+            return Ok(());
+        }
+        self.calendar_background_status = None;
+        match task.handle.await {
+            Ok(Ok(CalendarTaskOutput::Discovery {
+                account_id,
+                selected_account,
+                report,
+            })) => {
+                self.current_calendar_account_id = Some(account_id);
+                self.calendar_collections = report.calendars;
+                self.calendar_account_list_selected = selected_account;
+                if self.screen == Screen::CalendarAccounts {
+                    self.selected = 0;
+                    self.screen = Screen::Calendars;
+                }
+                self.status = Some(format!(
+                    "Discovered {} calendar{}",
+                    self.calendar_collections.len(),
+                    if self.calendar_collections.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ));
+            }
+            Ok(Ok(CalendarTaskOutput::Sync(report))) => {
+                self.status = Some(format!(
+                    "Calendar synchronized: {} new, {} updated, {} removed",
+                    report.created, report.updated, report.deleted
+                ));
+                if self.screen == Screen::Calendars {
+                    self.refresh_calendars().await?;
+                } else if self.screen == Screen::CalendarEvents {
+                    self.refresh_calendar_events().await?;
+                }
+            }
+            Ok(Ok(CalendarTaskOutput::Event {
+                event,
+                return_screen,
+                source_thread_id,
+            })) => {
+                self.calendar_event_editor = None;
+                if self.screen == Screen::CalendarEventEdit {
+                    self.screen = Screen::CalendarEventCreated;
+                }
+                self.calendar_event_completion = Some(CalendarEventCompletion {
+                    summary: event.summary.unwrap_or_else(|| "(untitled)".into()),
+                    thread_id: source_thread_id,
+                    return_screen,
+                });
+                self.status = Some("Calendar event created".into());
+            }
+            Ok(Err(error)) => {
+                self.status = Some(format!("Calendar operation failed: {error}"));
+            }
+            Err(error) if error.is_cancelled() => {}
+            Err(error) => {
+                self.status = Some(format!("Calendar operation stopped unexpectedly: {error}"));
+            }
+        }
+        Ok(())
     }
 
     async fn collect_smtp_worker(&mut self) {
@@ -919,11 +1311,11 @@ impl MailApp {
         let submission = self.backend.outbox().get(submission_id).await?;
         match submission.status {
             SubmissionStatus::Pending | SubmissionStatus::InFlight => {
-                self.status = Some("Sending reply…".into());
+                self.status = Some("Sending message…".into());
             }
             SubmissionStatus::RetryScheduled => {
                 self.status = Some(format!(
-                    "Reply could not be sent yet; retry scheduled{}",
+                    "Message could not be sent yet; retry scheduled{}",
                     submission
                         .last_error
                         .as_deref()
@@ -932,12 +1324,12 @@ impl MailApp {
                 ));
             }
             SubmissionStatus::Sent => {
-                self.status = Some("Reply sent".into());
+                self.status = Some("Message sent".into());
                 self.pending_submission = None;
             }
             SubmissionStatus::Failed | SubmissionStatus::Ambiguous => {
                 self.status = Some(format!(
-                    "Reply delivery failed{}",
+                    "Message delivery failed{}",
                     submission
                         .last_error
                         .as_deref()
@@ -947,7 +1339,7 @@ impl MailApp {
                 self.pending_submission = None;
             }
             SubmissionStatus::Cancelled => {
-                self.status = Some("Reply delivery was cancelled".into());
+                self.status = Some("Message delivery was cancelled".into());
                 self.pending_submission = None;
             }
         }
@@ -2348,6 +2740,229 @@ impl MailApp {
         self.refresh().await
     }
 
+    async fn show_message_attachments(&mut self) -> Result<()> {
+        let Some((message_id, _)) = self.selected_message_identity() else {
+            return Ok(());
+        };
+        let message = self.backend.messages().get(message_id).await?;
+        if message.attachments.is_empty() {
+            self.status = Some("This message has no attachments".into());
+            return Ok(());
+        }
+        let mime_structure = self.backend.mime().structure(message_id).await?;
+        self.message_attachment_view = Some(MessageAttachmentView {
+            message_id,
+            subject: message
+                .summary
+                .subject
+                .unwrap_or_else(|| "(no subject)".into()),
+            attachments: message.attachments,
+            findings: message.findings,
+            mime_structure,
+            archive_inspection: None,
+            text_preview: None,
+            selected: 0,
+            return_screen: self.screen,
+        });
+        self.screen = Screen::MessageAttachments;
+        Ok(())
+    }
+
+    fn begin_attachment_export(&mut self) {
+        let Some(view) = &self.message_attachment_view else {
+            return;
+        };
+        let Some(attachment) = view.attachments.get(view.selected) else {
+            return;
+        };
+        if attachment_export_blocked(attachment) {
+            self.status = Some(
+                "Executable attachments are blocked. Use raw-message export only if forensic preservation is required."
+                    .into(),
+            );
+            return;
+        }
+        let name = safe_attachment_name(attachment);
+        self.file_export_editor = Some(FileExportEditor {
+            message_id: view.message_id,
+            target: ExportTarget::Attachment {
+                attachment_id: attachment.id.clone(),
+            },
+            destination: default_export_destination(&name)
+                .to_string_lossy()
+                .into_owned(),
+            return_screen: Screen::MessageAttachments,
+        });
+        self.screen = Screen::MessageExport;
+    }
+
+    async fn inspect_selected_attachment(&mut self) -> Result<()> {
+        let Some(view) = &self.message_attachment_view else {
+            return Ok(());
+        };
+        let Some(attachment) = view.attachments.get(view.selected) else {
+            return Ok(());
+        };
+        let message_id = view.message_id;
+        let attachment_id = attachment.id.clone();
+        let inspection = self
+            .backend
+            .mime()
+            .inspect_archive(message_id, &attachment_id, ArchiveLimits::default())
+            .await?;
+        if let Some(view) = &mut self.message_attachment_view {
+            view.text_preview = None;
+            view.archive_inspection = Some(inspection);
+        }
+        Ok(())
+    }
+
+    async fn preview_selected_attachment(&mut self) -> Result<()> {
+        const MAX_PREVIEW_BYTES: u64 = 256 * 1024;
+        let Some(view) = &self.message_attachment_view else {
+            return Ok(());
+        };
+        let Some(attachment) = view.attachments.get(view.selected) else {
+            return Ok(());
+        };
+        let media_type = attachment
+            .detected_media_type
+            .as_deref()
+            .or(attachment.declared_media_type.as_deref())
+            .unwrap_or("application/octet-stream");
+        let textual = media_type.starts_with("text/")
+            || matches!(
+                media_type,
+                "application/json" | "application/xml" | "application/ld+json"
+            );
+        if !textual {
+            self.status = Some(
+                "Only bounded text attachments are previewed in-process; export other files for an appropriate sandboxed viewer"
+                    .into(),
+            );
+            return Ok(());
+        }
+        if attachment.decoded_size > MAX_PREVIEW_BYTES {
+            self.status = Some("Text attachment is larger than the 256 KiB preview limit".into());
+            return Ok(());
+        }
+        let message_id = view.message_id;
+        let attachment_id = attachment.id.clone();
+        let mut bytes = Vec::with_capacity(attachment.decoded_size as usize);
+        self.backend
+            .mime()
+            .stream_attachment(message_id, &attachment_id, &mut bytes, MAX_PREVIEW_BYTES)
+            .await?;
+        if let Some(view) = &mut self.message_attachment_view {
+            view.archive_inspection = None;
+            view.text_preview = Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        Ok(())
+    }
+
+    async fn show_raw_message(&mut self) -> Result<()> {
+        let (message_id, return_screen) = match self.screen {
+            Screen::MessageAttachments => {
+                let Some(view) = &self.message_attachment_view else {
+                    return Ok(());
+                };
+                (view.message_id, Screen::MessageAttachments)
+            }
+            _ => {
+                let Some((message_id, _)) = self.selected_message_identity() else {
+                    return Ok(());
+                };
+                (message_id, self.screen)
+            }
+        };
+        let raw = self.backend.messages().raw(message_id).await?;
+        let truncated = raw.len() > RAW_VIEW_MAX_BYTES;
+        let shown = &raw[..raw.len().min(RAW_VIEW_MAX_BYTES)];
+        self.raw_message_view = Some(RawMessageView {
+            message_id,
+            text: String::from_utf8_lossy(shown).into_owned(),
+            truncated,
+            return_screen,
+        });
+        self.reset_reader_scroll();
+        self.screen = Screen::RawMessage;
+        Ok(())
+    }
+
+    fn begin_raw_message_export(&mut self) {
+        let Some(view) = &self.raw_message_view else {
+            return;
+        };
+        self.file_export_editor = Some(FileExportEditor {
+            message_id: view.message_id,
+            target: ExportTarget::RawMessage,
+            destination: default_export_destination(&format!("{}.eml", view.message_id))
+                .to_string_lossy()
+                .into_owned(),
+            return_screen: Screen::RawMessage,
+        });
+        self.screen = Screen::MessageExport;
+    }
+
+    async fn confirm_file_export(&mut self) -> Result<()> {
+        let Some(editor) = self.file_export_editor.take() else {
+            return Ok(());
+        };
+        if editor.destination.trim().is_empty() {
+            self.file_export_editor = Some(editor);
+            return Err(BackendError::InvalidInput(
+                "choose an explicit export destination".into(),
+            ));
+        }
+        let destination = match resolve_user_path(&editor.destination) {
+            Ok(destination) => destination,
+            Err(error) => {
+                self.file_export_editor = Some(editor);
+                return Err(error);
+            }
+        };
+        let result = match &editor.target {
+            ExportTarget::Attachment { attachment_id } => {
+                self.backend
+                    .mime()
+                    .export_attachment(
+                        editor.message_id,
+                        attachment_id,
+                        &destination,
+                        EXPORT_MAX_BYTES,
+                    )
+                    .await
+            }
+            ExportTarget::RawMessage => {
+                let raw = self.backend.messages().raw(editor.message_id).await?;
+                if raw.len() as u64 > EXPORT_MAX_BYTES {
+                    Err(BackendError::MessageTooLarge {
+                        actual: raw.len(),
+                        limit: EXPORT_MAX_BYTES as usize,
+                    })
+                } else {
+                    export_new_file(&destination, &raw)
+                        .await
+                        .map(|_| raw.len() as u64)
+                }
+            }
+        };
+        match result {
+            Ok(bytes) => {
+                self.screen = editor.return_screen;
+                self.status = Some(format!(
+                    "Exported {bytes} bytes to {}",
+                    destination.display()
+                ));
+                Ok(())
+            }
+            Err(error) => {
+                self.file_export_editor = Some(editor);
+                Err(error)
+            }
+        }
+    }
+
     async fn begin_reply(&mut self, audience: ReplyAudience) -> Result<()> {
         if self.screen != Screen::Reader {
             return Ok(());
@@ -2394,7 +3009,9 @@ impl MailApp {
             }
         };
         let recipient_summary = draft.content.to_addresses.join(", ");
-        self.compose_editor = Some(ComposeEditor::new(draft));
+        self.compose_return_screen = Screen::Reader;
+        self.compose_return_selected = self.selected;
+        self.compose_editor = Some(ComposeEditor::new(draft, ComposeMode::Reply));
         self.screen = Screen::Compose;
         self.status = Some(if self.smtp_accounts.contains_key(&account_id) {
             if resumed {
@@ -2407,6 +3024,241 @@ impl MailApp {
                 "Draft created for {recipient_summary}; configure the SMTP server under Accounts before sending"
             )
         });
+        Ok(())
+    }
+
+    async fn begin_new_message(&mut self) -> Result<()> {
+        if self.compose_editor.is_some() {
+            self.status = Some("Finish or close the current draft before starting another".into());
+            return Ok(());
+        }
+        self.compose_return_screen = self.screen;
+        self.compose_return_selected = self.selected;
+        self.compose_account_candidates = self
+            .accounts
+            .iter()
+            .filter(|account| account.kind == AccountKind::Imap && account.imap.is_some())
+            .map(|account| account.id)
+            .collect();
+        if self.compose_account_candidates.is_empty() {
+            self.status = Some("Connect a mail account before composing a message".into());
+            return Ok(());
+        }
+        if self.compose_account_candidates.len() == 1 {
+            return self
+                .create_new_message_for_account(self.compose_account_candidates[0])
+                .await;
+        }
+        self.selected = 0;
+        self.screen = Screen::ComposeAccount;
+        Ok(())
+    }
+
+    async fn choose_compose_account(&mut self) -> Result<()> {
+        let Some(account_id) = self.compose_account_candidates.get(self.selected).copied() else {
+            return Ok(());
+        };
+        self.create_new_message_for_account(account_id).await
+    }
+
+    async fn create_new_message_for_account(&mut self, account_id: AccountId) -> Result<()> {
+        let draft = self
+            .backend
+            .drafts()
+            .create(lizard_mail_backend::DraftContent {
+                account_id,
+                identity_id: None,
+                thread_id: ThreadId::new(),
+                parent_message_id: None,
+                to_addresses: Vec::new(),
+                cc_addresses: Vec::new(),
+                bcc_addresses: Vec::new(),
+                subject: String::new(),
+                body_text: String::new(),
+                body_html: None,
+                in_reply_to: None,
+                references: Vec::new(),
+            })
+            .await?;
+        self.compose_account_candidates.clear();
+        self.compose_editor = Some(ComposeEditor::new(draft, ComposeMode::New));
+        self.screen = Screen::Compose;
+        self.status = Some(if self.smtp_accounts.contains_key(&account_id) {
+            "New message draft created".into()
+        } else {
+            "Draft created; configure this account's SMTP server before sending".into()
+        });
+        Ok(())
+    }
+
+    async fn begin_forward(&mut self) -> Result<()> {
+        if self.screen != Screen::Reader {
+            return Ok(());
+        }
+        if self.reader_is_blocked() && !self.security_override {
+            self.status = Some(
+                "Review the security warning and press O before forwarding this message".into(),
+            );
+            return Ok(());
+        }
+        let Some(message) = self
+            .current_thread
+            .as_ref()
+            .and_then(|thread| thread.messages.last())
+        else {
+            self.status = Some("Wait for the message to finish loading before forwarding".into());
+            return Ok(());
+        };
+        let account_id = message
+            .instances
+            .first()
+            .map(|instance| instance.account_id)
+            .or_else(|| (self.accounts.len() == 1).then(|| self.accounts[0].id));
+        let Some(account_id) = account_id else {
+            self.status = Some("Could not determine which account should send this forward".into());
+            return Ok(());
+        };
+        let draft = self
+            .backend
+            .drafts()
+            .create_forward(account_id, message.summary.id, SendingLimits::default())
+            .await?;
+        self.compose_return_screen = Screen::Reader;
+        self.compose_return_selected = self.selected;
+        self.compose_editor = Some(ComposeEditor::new(draft, ComposeMode::Forward));
+        self.screen = Screen::Compose;
+        self.status = Some("Forward created with the original message attached".into());
+        Ok(())
+    }
+
+    fn open_compose_attachments(&mut self) {
+        if self.compose_editor.is_none() {
+            return;
+        }
+        self.compose_attachment_selected = 0;
+        self.screen = Screen::ComposeAttachments;
+    }
+
+    fn begin_compose_attachment_add(&mut self) {
+        if self.compose_editor.is_none() {
+            return;
+        }
+        self.compose_attachment_path = Some(String::new());
+        self.screen = Screen::ComposeAttachmentPath;
+    }
+
+    async fn add_compose_attachment(&mut self) -> Result<()> {
+        let Some(path_text) = self.compose_attachment_path.take() else {
+            return Ok(());
+        };
+        let path = match resolve_user_path(&path_text) {
+            Ok(path) => path,
+            Err(error) => {
+                self.compose_attachment_path = Some(path_text);
+                return Err(error);
+            }
+        };
+        let Some((draft_id, revision)) = self
+            .compose_editor
+            .as_ref()
+            .map(|editor| (editor.draft.id, editor.draft.revision))
+        else {
+            return Ok(());
+        };
+        let name = match path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+        {
+            Some(name) => name.to_owned(),
+            None => {
+                self.compose_attachment_path = Some(path_text);
+                return Err(BackendError::InvalidInput(
+                    "attachment path has no file name".into(),
+                ));
+            }
+        };
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(source) => {
+                self.compose_attachment_path = Some(path_text);
+                return Err(BackendError::Io {
+                    path: path.clone(),
+                    source,
+                });
+            }
+        };
+        let result = self
+            .backend
+            .drafts()
+            .add_attachment(
+                draft_id,
+                revision,
+                NewDraftAttachment {
+                    name,
+                    media_type: media_type_for_path(&path).into(),
+                    disposition: DraftAttachmentDisposition::Attachment,
+                    content_id: None,
+                },
+                &mut file,
+                SendingLimits::default(),
+            )
+            .await;
+        let draft = match result {
+            Ok(draft) => draft,
+            Err(error) => {
+                self.compose_attachment_path = Some(path_text);
+                return Err(error);
+            }
+        };
+        let Some(editor) = self.compose_editor.as_mut() else {
+            return Ok(());
+        };
+        editor.draft = draft;
+        self.compose_attachment_selected = editor.draft.attachments.len().saturating_sub(1);
+        self.screen = Screen::ComposeAttachments;
+        self.status = Some("Attachment added to the draft".into());
+        Ok(())
+    }
+
+    async fn remove_compose_attachment(&mut self) -> Result<()> {
+        let Some(editor) = self.compose_editor.as_mut() else {
+            return Ok(());
+        };
+        let Some(attachment) = editor
+            .draft
+            .attachments
+            .get(self.compose_attachment_selected)
+            .cloned()
+        else {
+            self.status = Some("This draft has no attachment to remove".into());
+            return Ok(());
+        };
+        editor.draft = self
+            .backend
+            .drafts()
+            .remove_attachment(editor.draft.id, editor.draft.revision, attachment.id)
+            .await?;
+        self.compose_attachment_selected = self
+            .compose_attachment_selected
+            .min(editor.draft.attachments.len().saturating_sub(1));
+        self.status = Some(format!("Removed {}", attachment.name));
+        Ok(())
+    }
+
+    async fn review_compose(&mut self) -> Result<()> {
+        self.save_compose_draft(false).await?;
+        let Some(editor) = &self.compose_editor else {
+            return Ok(());
+        };
+        if editor.draft.content.to_addresses.is_empty()
+            && editor.draft.content.cc_addresses.is_empty()
+            && editor.draft.content.bcc_addresses.is_empty()
+        {
+            self.status = Some("Add at least one recipient before reviewing the send".into());
+            return Ok(());
+        }
+        self.screen = Screen::ComposeReview;
         Ok(())
     }
 
@@ -2428,9 +3280,17 @@ impl MailApp {
                 return Err(error);
             }
         };
+        let bcc_addresses = match parse_recipient_list(&editor.bcc) {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                self.compose_editor = Some(editor);
+                return Err(error);
+            }
+        };
         let mut content = editor.draft.content.clone();
         content.to_addresses = to_addresses;
         content.cc_addresses = cc_addresses;
+        content.bcc_addresses = bcc_addresses;
         content.subject = editor.subject.clone();
         content.body_text = editor.body.clone();
         content.body_html = None;
@@ -2478,8 +3338,9 @@ impl MailApp {
         };
         self.pending_submission = Some(submission.id);
         self.last_submission_refresh = None;
-        self.screen = Screen::Reader;
-        self.status = Some("Reply queued for encrypted SMTP submission".into());
+        self.screen = self.compose_return_screen;
+        self.selected = self.compose_return_selected;
+        self.status = Some("Message queued for encrypted SMTP submission".into());
         Ok(())
     }
 
@@ -2532,6 +3393,475 @@ impl MailApp {
             }
         }
         self.clamp_selection();
+        Ok(())
+    }
+
+    async fn open_calendar_accounts(&mut self) -> Result<()> {
+        self.calendar_return_screen = self.screen;
+        self.calendar_return_selected = self.selected;
+        self.screen = Screen::CalendarAccounts;
+        self.selected = 0;
+        self.refresh_calendar_accounts().await
+    }
+
+    async fn refresh_calendar_accounts(&mut self) -> Result<()> {
+        self.calendar_accounts = self.backend.calendar_accounts().list().await?;
+        self.clamp_selection();
+        Ok(())
+    }
+
+    async fn refresh_calendars(&mut self) -> Result<()> {
+        self.calendar_collections = self
+            .backend
+            .calendars()
+            .list(self.current_calendar_account_id)
+            .await?;
+        self.clamp_selection();
+        Ok(())
+    }
+
+    async fn refresh_calendar_events(&mut self) -> Result<()> {
+        let Some(calendar_id) = self.current_calendar_id else {
+            self.calendar_events.clear();
+            return Ok(());
+        };
+        self.calendar_events = self
+            .backend
+            .calendars()
+            .list_events(CalendarEventFilter {
+                calendar_id,
+                page_size: 200,
+                cursor: None,
+            })
+            .await?
+            .items;
+        self.clamp_selection();
+        Ok(())
+    }
+
+    fn begin_new_calendar_account(&mut self) {
+        if self.calendar_task.is_some() {
+            self.status = Some("Wait for the current calendar operation to finish".into());
+            return;
+        }
+        self.calendar_account_editor = Some(CalendarAccountEditor::new());
+        self.screen = Screen::CalendarAccountEdit;
+    }
+
+    async fn begin_calendar_account_edit(&mut self) -> Result<()> {
+        if self.calendar_task.is_some() {
+            self.status = Some("Wait for the current calendar operation to finish".into());
+            return Ok(());
+        }
+        let Some(account) = self.calendar_accounts.get(self.selected).cloned() else {
+            return Ok(());
+        };
+        let authentication = match self
+            .backend
+            .credentials()
+            .resolve(&account.credential_ref)
+            .await?
+        {
+            ImapCredential::Password(_) => AccountAuthentication::Password,
+            ImapCredential::OAuth2 { .. } => AccountAuthentication::OAuthAccessToken,
+        };
+        let mut editor = CalendarAccountEditor::from_account(&account);
+        editor.authentication = authentication;
+        editor.original_authentication = Some(authentication);
+        self.calendar_account_editor = Some(editor);
+        self.screen = Screen::CalendarAccountEdit;
+        Ok(())
+    }
+
+    async fn save_calendar_account(&mut self) -> Result<()> {
+        let Some(mut editor) = self.calendar_account_editor.take() else {
+            return Ok(());
+        };
+        let name = editor.name.trim().to_owned();
+        let base_url = editor.base_url.trim().to_owned();
+        let username = editor.username.trim().to_owned();
+        if name.is_empty() || base_url.is_empty() || username.is_empty() {
+            self.status = Some("Calendar name, HTTPS CalDAV URL, and username are required".into());
+            self.calendar_account_editor = Some(editor);
+            return Ok(());
+        }
+        let parsed = match Url::parse(&base_url) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.status = Some(format!("CalDAV URL is invalid: {error}"));
+                self.calendar_account_editor = Some(editor);
+                return Ok(());
+            }
+        };
+        if parsed.scheme() != "https" || parsed.host_str().is_none() {
+            self.status = Some("CalDAV requires an absolute HTTPS URL".into());
+            self.calendar_account_editor = Some(editor);
+            return Ok(());
+        }
+        let authentication_changed = editor
+            .original_authentication
+            .is_some_and(|original| original != editor.authentication);
+        let needs_credential = editor.account_id.is_none()
+            || editor.credential_ref.is_none()
+            || authentication_changed;
+        if needs_credential && editor.secret.is_empty() {
+            self.status = Some(
+                match editor.authentication {
+                    AccountAuthentication::Password => {
+                        "Enter the calendar password or app password"
+                    }
+                    AccountAuthentication::OAuthAccessToken => "Enter a CalDAV OAuth access token",
+                }
+                .into(),
+            );
+            self.calendar_account_editor = Some(editor);
+            return Ok(());
+        }
+        let credential = (!editor.secret.is_empty()).then(|| {
+            editor
+                .authentication
+                .credential(std::mem::take(&mut *editor.secret))
+        });
+        let result: Result<CalendarAccount> = async {
+            if let Some(account_id) = editor.account_id {
+                let credential_ref = editor.credential_ref.clone().ok_or_else(|| {
+                    BackendError::InvalidInput(
+                        "calendar account has no credential reference".into(),
+                    )
+                })?;
+                let account = self
+                    .backend
+                    .calendar_accounts()
+                    .update(
+                        account_id,
+                        NewCalendarAccount {
+                            name,
+                            base_url,
+                            username,
+                            credential_ref,
+                        },
+                    )
+                    .await?;
+                if let Some(credential) = credential {
+                    self.backend
+                        .calendar_accounts()
+                        .set_credential(account.id, credential)
+                        .await
+                } else {
+                    Ok(account)
+                }
+            } else {
+                self.backend
+                    .calendar_accounts()
+                    .add_with_credential(
+                        name,
+                        base_url,
+                        username,
+                        credential.expect("new accounts require a credential"),
+                    )
+                    .await
+            }
+        }
+        .await;
+        match result {
+            Ok(account) => {
+                self.calendar_account_editor = None;
+                self.refresh_calendar_accounts().await?;
+                self.selected = self
+                    .calendar_accounts
+                    .iter()
+                    .position(|candidate| candidate.id == account.id)
+                    .unwrap_or(0);
+                self.screen = Screen::CalendarAccounts;
+                self.status = Some("Calendar account saved; press S to discover calendars".into());
+                Ok(())
+            }
+            Err(error) => {
+                editor.secret_entered = false;
+                self.calendar_account_editor = Some(editor);
+                Err(error)
+            }
+        }
+    }
+
+    async fn discover_calendar_account(&mut self) -> Result<()> {
+        if self.calendar_task.is_some() {
+            self.status = Some("A calendar operation is already running".into());
+            return Ok(());
+        }
+        let Some(account_id) = self
+            .calendar_accounts
+            .get(self.selected)
+            .map(|account| account.id)
+        else {
+            return Ok(());
+        };
+        let selected_account = self.selected;
+        let engine = self
+            .backend
+            .managed_caldav_engine(CalDavEngineConfig::default())?;
+        self.status = Some("Discovering CalDAV calendars…".into());
+        self.calendar_background_status = Some("Discovering CalDAV calendars…".into());
+        self.calendar_task = Some(CalendarTask {
+            handle: tokio::spawn(async move {
+                let report = engine.discover(account_id).await?;
+                Ok(CalendarTaskOutput::Discovery {
+                    account_id,
+                    selected_account,
+                    report,
+                })
+            }),
+        });
+        Ok(())
+    }
+
+    async fn open_selected_calendar_account(&mut self) -> Result<()> {
+        if self.calendar_task.is_some() {
+            self.status = Some("Wait for the current calendar operation to finish".into());
+            return Ok(());
+        }
+        let Some(account_id) = self
+            .calendar_accounts
+            .get(self.selected)
+            .map(|account| account.id)
+        else {
+            return Ok(());
+        };
+        self.current_calendar_account_id = Some(account_id);
+        self.calendar_account_list_selected = self.selected;
+        self.selected = 0;
+        self.screen = Screen::Calendars;
+        self.refresh_calendars().await?;
+        if self.calendar_collections.is_empty() {
+            self.status = Some("No calendars have been discovered; go back and press S".into());
+        }
+        Ok(())
+    }
+
+    async fn sync_selected_calendar(&mut self) -> Result<()> {
+        if self.calendar_task.is_some() {
+            self.status = Some("A calendar operation is already running".into());
+            return Ok(());
+        }
+        let Some(calendar_id) = self
+            .calendar_collections
+            .get(self.selected)
+            .map(|calendar| calendar.id)
+        else {
+            return Ok(());
+        };
+        let engine = self
+            .backend
+            .managed_caldav_engine(CalDavEngineConfig::default())?;
+        self.status = Some("Synchronizing calendar…".into());
+        self.calendar_background_status = Some("Synchronizing calendar…".into());
+        self.calendar_task = Some(CalendarTask {
+            handle: tokio::spawn(async move {
+                Ok(CalendarTaskOutput::Sync(
+                    engine.sync_calendar(calendar_id).await?,
+                ))
+            }),
+        });
+        Ok(())
+    }
+
+    async fn open_selected_calendar_events(&mut self) -> Result<()> {
+        let Some(calendar_id) = self
+            .calendar_collections
+            .get(self.selected)
+            .map(|calendar| calendar.id)
+        else {
+            return Ok(());
+        };
+        self.current_calendar_id = Some(calendar_id);
+        self.calendar_collection_list_selected = self.selected;
+        self.selected = 0;
+        self.screen = Screen::CalendarEvents;
+        self.refresh_calendar_events().await
+    }
+
+    fn begin_calendar_account_delete(&mut self) {
+        if self.calendar_task.is_some() {
+            self.status = Some("Wait for the current calendar operation to finish".into());
+            return;
+        }
+        if let Some(account_id) = self
+            .calendar_accounts
+            .get(self.selected)
+            .map(|account| account.id)
+        {
+            self.pending_calendar_account_delete = Some(account_id);
+            self.screen = Screen::CalendarAccountDeleteConfirm;
+        }
+    }
+
+    async fn confirm_calendar_account_delete(&mut self) -> Result<()> {
+        let Some(account_id) = self.pending_calendar_account_delete.take() else {
+            return Ok(());
+        };
+        self.backend.calendar_accounts().remove(account_id).await?;
+        self.current_calendar_account_id = None;
+        self.current_calendar_id = None;
+        self.calendar_collections.clear();
+        self.calendar_events.clear();
+        self.screen = Screen::CalendarAccounts;
+        self.refresh_calendar_accounts().await?;
+        self.status = Some("Calendar account and its local calendar cache were removed".into());
+        Ok(())
+    }
+
+    fn cancel_calendar_account_delete(&mut self) {
+        self.pending_calendar_account_delete = None;
+        self.screen = Screen::CalendarAccounts;
+    }
+
+    async fn begin_calendar_event(&mut self) -> Result<()> {
+        if self.screen != Screen::Reader {
+            return Ok(());
+        }
+        let Some(message_id) = self
+            .current_thread
+            .as_ref()
+            .and_then(|thread| thread.messages.last())
+            .map(|message| message.summary.id)
+        else {
+            self.status = Some("Wait for the message to finish loading".into());
+            return Ok(());
+        };
+        self.calendar_collections = self.backend.calendars().list(None).await?;
+        let Some(calendar_id) = self
+            .calendar_collections
+            .iter()
+            .find(|calendar| calendar.supports_events && calendar.writable)
+            .map(|calendar| calendar.id)
+        else {
+            self.status = Some(
+                "Configure and discover a writable CalDAV calendar before creating an event".into(),
+            );
+            return Ok(());
+        };
+        let draft = self
+            .backend
+            .calendars()
+            .draft_from_message(message_id)
+            .await?;
+        self.calendar_event_editor = Some(CalendarEventEditor {
+            starts_at: draft
+                .starts_at
+                .as_ref()
+                .map(format_calendar_moment)
+                .unwrap_or_default(),
+            ends_at: draft
+                .ends_at
+                .as_ref()
+                .map(format_calendar_moment)
+                .unwrap_or_default(),
+            location: draft.location.clone().unwrap_or_default(),
+            description: draft.description.clone().unwrap_or_default(),
+            draft,
+            calendar_id,
+            selected_field: CalendarEventField::Summary,
+            return_screen: Screen::Reader,
+            source_thread_id: self.current_thread.as_ref().map(|thread| thread.summary.id),
+        });
+        self.screen = Screen::CalendarEventEdit;
+        Ok(())
+    }
+
+    async fn save_calendar_event(&mut self) -> Result<()> {
+        if self.calendar_task.is_some() {
+            self.status = Some("A calendar operation is already running".into());
+            return Ok(());
+        }
+        let Some(mut editor) = self.calendar_event_editor.take() else {
+            return Ok(());
+        };
+        let summary = editor.draft.summary.trim().to_owned();
+        if summary.is_empty() {
+            self.status = Some("Calendar event summary is required".into());
+            self.calendar_event_editor = Some(editor);
+            return Ok(());
+        }
+        let starts_at = match parse_calendar_moment(&editor.starts_at) {
+            Ok(value) => value,
+            Err(error) => {
+                self.calendar_event_editor = Some(editor);
+                return Err(error);
+            }
+        };
+        let ends_at = match parse_calendar_moment(&editor.ends_at) {
+            Ok(value) => value,
+            Err(error) => {
+                self.calendar_event_editor = Some(editor);
+                return Err(error);
+            }
+        };
+        if starts_at.is_none() || ends_at.is_none() {
+            self.status = Some("Enter both the event start and end".into());
+            self.calendar_event_editor = Some(editor);
+            return Ok(());
+        }
+        editor.draft.summary = summary;
+        editor.draft.starts_at = starts_at;
+        editor.draft.ends_at = ends_at;
+        editor.draft.location = nonempty_value(&editor.location);
+        editor.draft.description = nonempty_value(&editor.description);
+        let return_screen = editor.return_screen;
+        let engine = match self
+            .backend
+            .managed_caldav_engine(CalDavEngineConfig::default())
+        {
+            Ok(engine) => engine,
+            Err(error) => {
+                self.calendar_event_editor = Some(editor);
+                return Err(error);
+            }
+        };
+        let calendar_id = editor.calendar_id;
+        let draft = editor.draft.clone();
+        let source_thread_id = editor.source_thread_id;
+        self.calendar_event_editor = Some(editor);
+        self.status = Some("Creating calendar event…".into());
+        self.calendar_background_status = Some("Creating calendar event…".into());
+        self.calendar_task = Some(CalendarTask {
+            handle: tokio::spawn(async move {
+                let event = engine.create_event(calendar_id, draft).await?;
+                Ok(CalendarTaskOutput::Event {
+                    event,
+                    return_screen,
+                    source_thread_id,
+                })
+            }),
+        });
+        Ok(())
+    }
+
+    async fn finish_calendar_event(&mut self, mark_done: bool) -> Result<()> {
+        let Some(completion) = self.calendar_event_completion.take() else {
+            return Ok(());
+        };
+        if mark_done {
+            if let Some(thread_id) = completion.thread_id {
+                self.backend
+                    .threads()
+                    .set_work_state(thread_id, ThreadWorkStatus::Done, None)
+                    .await?;
+                self.screen = completion.return_screen;
+                if self.screen == Screen::Reader {
+                    self.remove_current_reader_and_advance(thread_id).await?;
+                } else {
+                    self.refresh().await?;
+                }
+                self.status = Some("Event created and conversation marked done".into());
+                return Ok(());
+            }
+        }
+        self.screen = completion.return_screen;
+        self.status = Some(if mark_done {
+            "Event created; this item is not linked to a conversation".into()
+        } else {
+            "Event created; conversation left active".into()
+        });
         Ok(())
     }
 
@@ -2847,7 +4177,23 @@ impl MailApp {
     }
 
     fn move_editor_field(&mut self, delta: isize) {
-        if self.compose_editor.is_some() {
+        if let Some(editor) = &mut self.calendar_event_editor {
+            let index = CalendarEventField::ALL
+                .iter()
+                .position(|field| *field == editor.selected_field)
+                .unwrap_or(0);
+            let last = CalendarEventField::ALL.len().saturating_sub(1);
+            editor.selected_field =
+                CalendarEventField::ALL[index.saturating_add_signed(delta).min(last)];
+        } else if let Some(editor) = &mut self.calendar_account_editor {
+            let index = CalendarAccountField::ALL
+                .iter()
+                .position(|field| *field == editor.selected_field)
+                .unwrap_or(0);
+            let last = CalendarAccountField::ALL.len().saturating_sub(1);
+            editor.selected_field =
+                CalendarAccountField::ALL[index.saturating_add_signed(delta).min(last)];
+        } else if self.compose_editor.is_some() {
             self.move_compose_field(delta);
         } else if let Some(editor) = &mut self.contact_editor {
             let index = ContactField::ALL
@@ -2922,6 +4268,21 @@ impl MailApp {
     }
 
     fn toggle_editor_choice(&mut self) {
+        if let Some(editor) = &mut self.calendar_event_editor {
+            if editor.selected_field == CalendarEventField::Calendar {
+                cycle_event_calendar(editor, &self.calendar_collections, 1);
+            }
+            return;
+        }
+        if let Some(editor) = &mut self.calendar_account_editor {
+            if editor.selected_field == CalendarAccountField::Authentication {
+                editor.authentication = match editor.authentication {
+                    AccountAuthentication::Password => AccountAuthentication::OAuthAccessToken,
+                    AccountAuthentication::OAuthAccessToken => AccountAuthentication::Password,
+                };
+            }
+            return;
+        }
         let Some(editor) = &mut self.contact_editor else {
             self.toggle_account_choice();
             return;
@@ -2952,6 +4313,18 @@ impl MailApp {
     }
 
     fn edit_space(&mut self) {
+        if self
+            .calendar_event_editor
+            .as_ref()
+            .is_some_and(|editor| editor.selected_field == CalendarEventField::Calendar)
+            || self
+                .calendar_account_editor
+                .as_ref()
+                .is_some_and(|editor| editor.selected_field == CalendarAccountField::Authentication)
+        {
+            self.toggle_editor_choice();
+            return;
+        }
         if self.contact_editor.as_ref().is_some_and(|editor| {
             !matches!(
                 editor.selected_field,
@@ -2974,6 +4347,54 @@ impl MailApp {
     }
 
     fn edit_backspace(&mut self) {
+        if let Some(editor) = &mut self.file_export_editor {
+            editor.destination.pop();
+            return;
+        }
+        if let Some(path) = &mut self.compose_attachment_path {
+            path.pop();
+            return;
+        }
+        if let Some(editor) = &mut self.calendar_event_editor {
+            match editor.selected_field {
+                CalendarEventField::Summary => {
+                    editor.draft.summary.pop();
+                }
+                CalendarEventField::Start => {
+                    editor.starts_at.pop();
+                }
+                CalendarEventField::End => {
+                    editor.ends_at.pop();
+                }
+                CalendarEventField::Location => {
+                    editor.location.pop();
+                }
+                CalendarEventField::Description => {
+                    editor.description.pop();
+                }
+                CalendarEventField::Calendar => {}
+            }
+            return;
+        }
+        if let Some(editor) = &mut self.calendar_account_editor {
+            match editor.selected_field {
+                CalendarAccountField::Name => {
+                    editor.name.pop();
+                }
+                CalendarAccountField::BaseUrl => {
+                    editor.base_url.pop();
+                }
+                CalendarAccountField::Username => {
+                    editor.username.pop();
+                }
+                CalendarAccountField::Secret => {
+                    editor.secret.pop();
+                    editor.secret_entered = !editor.secret.is_empty();
+                }
+                CalendarAccountField::Authentication => {}
+            }
+            return;
+        }
         if let Some(editor) = &mut self.folder_delete_editor {
             editor.typed_name.pop();
             return;
@@ -2993,6 +4414,9 @@ impl MailApp {
                 }
                 ComposeField::Cc => {
                     editor.cc.pop();
+                }
+                ComposeField::Bcc => {
+                    editor.bcc.pop();
                 }
                 ComposeField::Subject => {
                     editor.subject.pop();
@@ -3059,6 +4483,69 @@ impl MailApp {
         if character.is_control() {
             return;
         }
+        if let Some(editor) = &mut self.file_export_editor {
+            if editor.destination.len() < 32 * 1024 {
+                editor.destination.push(character);
+            }
+            return;
+        }
+        if let Some(path) = &mut self.compose_attachment_path {
+            if path.len() < 32 * 1024 {
+                path.push(character);
+            }
+            return;
+        }
+        if let Some(editor) = &mut self.calendar_event_editor {
+            match editor.selected_field {
+                CalendarEventField::Summary if editor.draft.summary.len() < 8 * 1024 => {
+                    editor.draft.summary.push(character)
+                }
+                CalendarEventField::Start if editor.starts_at.len() < 64 => {
+                    editor.starts_at.push(character)
+                }
+                CalendarEventField::End if editor.ends_at.len() < 64 => {
+                    editor.ends_at.push(character)
+                }
+                CalendarEventField::Location if editor.location.len() < 8 * 1024 => {
+                    editor.location.push(character)
+                }
+                CalendarEventField::Description if editor.description.len() < 256 * 1024 => {
+                    editor.description.push(character)
+                }
+                CalendarEventField::Calendar
+                | CalendarEventField::Summary
+                | CalendarEventField::Start
+                | CalendarEventField::End
+                | CalendarEventField::Location
+                | CalendarEventField::Description => {}
+            }
+            return;
+        }
+        if let Some(editor) = &mut self.calendar_account_editor {
+            match editor.selected_field {
+                CalendarAccountField::Name if editor.name.len() < 512 => {
+                    editor.name.push(character)
+                }
+                CalendarAccountField::BaseUrl
+                    if editor.base_url.len() < 8 * 1024 && !character.is_whitespace() =>
+                {
+                    editor.base_url.push(character)
+                }
+                CalendarAccountField::Username if editor.username.len() < 2 * 1024 => {
+                    editor.username.push(character)
+                }
+                CalendarAccountField::Secret if editor.secret.len() < 16 * 1024 => {
+                    editor.secret.push(character);
+                    editor.secret_entered = true;
+                }
+                CalendarAccountField::Name
+                | CalendarAccountField::BaseUrl
+                | CalendarAccountField::Username
+                | CalendarAccountField::Authentication
+                | CalendarAccountField::Secret => {}
+            }
+            return;
+        }
         if let Some(editor) = &mut self.folder_delete_editor {
             if editor.typed_name.len() < 8 * 1024 {
                 editor.typed_name.push(character);
@@ -3081,6 +4568,7 @@ impl MailApp {
             match editor.selected_field {
                 ComposeField::To if editor.to.len() < 16 * 1024 => editor.to.push(character),
                 ComposeField::Cc if editor.cc.len() < 16 * 1024 => editor.cc.push(character),
+                ComposeField::Bcc if editor.bcc.len() < 16 * 1024 => editor.bcc.push(character),
                 ComposeField::Subject if editor.subject.len() < 998 => {
                     editor.subject.push(character)
                 }
@@ -3089,6 +4577,7 @@ impl MailApp {
                 }
                 ComposeField::To
                 | ComposeField::Cc
+                | ComposeField::Bcc
                 | ComposeField::Subject
                 | ComposeField::Body => {}
             }
@@ -3169,6 +4658,10 @@ impl MailApp {
         if self.search_editor.is_some()
             || self.folder_editor.is_some()
             || self.folder_delete_editor.is_some()
+            || self.file_export_editor.is_some()
+            || self.compose_attachment_path.is_some()
+            || self.calendar_account_editor.is_some()
+            || self.calendar_event_editor.is_some()
         {
             for character in value.chars() {
                 if !character.is_control() || character == '\t' {
@@ -3192,7 +4685,10 @@ impl MailApp {
                         }
                     }
                     ComposeField::Body if character == '\r' => {}
-                    ComposeField::To | ComposeField::Cc | ComposeField::Subject
+                    ComposeField::To
+                    | ComposeField::Cc
+                    | ComposeField::Bcc
+                    | ComposeField::Subject
                         if matches!(character, '\r' | '\n' | '\t') =>
                     {
                         if field != ComposeField::Subject {
@@ -3313,10 +4809,47 @@ impl MailApp {
                 self.folder_delete_editor = None;
                 self.screen = Screen::Folders;
             }
+            Screen::MessageAttachments => {
+                let return_screen = self
+                    .message_attachment_view
+                    .as_ref()
+                    .map_or(Screen::Reader, |view| view.return_screen);
+                self.message_attachment_view = None;
+                self.screen = return_screen;
+            }
+            Screen::MessageExport => {
+                let return_screen = self
+                    .file_export_editor
+                    .as_ref()
+                    .map_or(Screen::Reader, |editor| editor.return_screen);
+                self.file_export_editor = None;
+                self.screen = return_screen;
+            }
+            Screen::RawMessage => {
+                let return_screen = self
+                    .raw_message_view
+                    .as_ref()
+                    .map_or(Screen::Reader, |view| view.return_screen);
+                self.raw_message_view = None;
+                self.reset_reader_scroll();
+                self.screen = return_screen;
+            }
+            Screen::ComposeAccount => {
+                self.compose_account_candidates.clear();
+                self.screen = self.compose_return_screen;
+                self.selected = self.compose_return_selected;
+            }
+            Screen::ComposeAttachments => self.screen = Screen::Compose,
+            Screen::ComposeAttachmentPath => {
+                self.compose_attachment_path = None;
+                self.screen = Screen::ComposeAttachments;
+            }
+            Screen::ComposeReview => self.screen = Screen::Compose,
             Screen::Compose => {
                 self.save_compose_draft(false).await?;
                 self.compose_editor = None;
-                self.screen = Screen::Reader;
+                self.screen = self.compose_return_screen;
+                self.selected = self.compose_return_selected;
                 self.status = Some("Draft saved".into());
             }
             Screen::Reader | Screen::Contacts | Screen::Help | Screen::Accounts => {
@@ -3357,6 +4890,39 @@ impl MailApp {
                 self.screen = self.spam_explanation_return_screen;
             }
             Screen::AccountDeleteConfirm => self.cancel_account_delete(),
+            Screen::CalendarAccounts => {
+                self.screen = self.calendar_return_screen;
+                self.selected = self.calendar_return_selected;
+                self.refresh().await?;
+            }
+            Screen::CalendarAccountEdit => {
+                self.calendar_account_editor = None;
+                self.screen = Screen::CalendarAccounts;
+            }
+            Screen::CalendarAccountDeleteConfirm => self.cancel_calendar_account_delete(),
+            Screen::Calendars => {
+                self.screen = Screen::CalendarAccounts;
+                self.selected = self.calendar_account_list_selected;
+                self.refresh_calendar_accounts().await?;
+            }
+            Screen::CalendarEvents => {
+                self.screen = Screen::Calendars;
+                self.selected = self.calendar_collection_list_selected;
+                self.refresh_calendars().await?;
+            }
+            Screen::CalendarEventEdit => {
+                if self.calendar_task.is_some() {
+                    self.status = Some("Wait for the calendar event to finish saving".into());
+                    return Ok(());
+                }
+                let return_screen = self
+                    .calendar_event_editor
+                    .as_ref()
+                    .map_or(Screen::Reader, |editor| editor.return_screen);
+                self.calendar_event_editor = None;
+                self.screen = return_screen;
+            }
+            Screen::CalendarEventCreated => self.finish_calendar_event(false).await?,
             Screen::OnboardingEdit => {
                 self.onboarding_edit = None;
                 self.screen = Screen::Onboarding;
@@ -3874,10 +5440,40 @@ impl MailApp {
             }
             return;
         }
+        if self.screen == Screen::MessageAttachments {
+            let Some(view) = &mut self.message_attachment_view else {
+                return;
+            };
+            let selected = view
+                .selected
+                .saturating_add_signed(delta)
+                .min(view.attachments.len().saturating_sub(1));
+            if selected != view.selected {
+                view.selected = selected;
+                view.archive_inspection = None;
+                view.text_preview = None;
+            }
+            return;
+        }
+        if self.screen == Screen::ComposeAttachments {
+            let length = self
+                .compose_editor
+                .as_ref()
+                .map_or(0, |editor| editor.draft.attachments.len());
+            self.compose_attachment_selected = self
+                .compose_attachment_selected
+                .saturating_add_signed(delta)
+                .min(length.saturating_sub(1));
+            return;
+        }
         let length = match self.screen {
             Screen::Accounts => self.accounts.len(),
+            Screen::ComposeAccount => self.compose_account_candidates.len(),
             Screen::Onboarding => self.suggestions.len(),
             Screen::Contacts => self.contacts.len(),
+            Screen::CalendarAccounts => self.calendar_accounts.len(),
+            Screen::Calendars => self.calendar_collections.len(),
+            Screen::CalendarEvents => self.calendar_events.len(),
             Screen::Queue(_) => self.threads.len(),
             Screen::SearchResults => self.search_results.len(),
             Screen::Folders | Screen::FolderBind => self.folders.len(),
@@ -3963,7 +5559,10 @@ impl MailApp {
     }
 
     fn scroll_reader(&mut self, delta: isize) {
-        if matches!(self.screen, Screen::Reader | Screen::SpamExplanation) {
+        if matches!(
+            self.screen,
+            Screen::Reader | Screen::SpamExplanation | Screen::RawMessage
+        ) {
             self.reader_scroll = self
                 .reader_scroll
                 .saturating_add_signed(delta)
@@ -4101,8 +5700,12 @@ impl MailApp {
     fn clamp_selection(&mut self) {
         let length = match self.screen {
             Screen::Accounts => self.accounts.len(),
+            Screen::ComposeAccount => self.compose_account_candidates.len(),
             Screen::Onboarding => self.suggestions.len(),
             Screen::Contacts => self.contacts.len(),
+            Screen::CalendarAccounts => self.calendar_accounts.len(),
+            Screen::Calendars => self.calendar_collections.len(),
+            Screen::CalendarEvents => self.calendar_events.len(),
             Screen::Queue(_) => self.threads.len(),
             Screen::SearchResults => self.search_results.len(),
             Screen::Folders | Screen::FolderBind => self.folders.len(),
@@ -4156,6 +5759,9 @@ impl Drop for MailApp {
         if let Some(task) = self.account_sync_task.take() {
             // The isolated engine configures its child with kill_on_drop, so
             // aborting the supervisor task cannot orphan a network worker.
+            task.handle.abort();
+        }
+        if let Some(task) = self.calendar_task.take() {
             task.handle.abort();
         }
         self.cancel_reader_tasks();
@@ -4266,6 +5872,201 @@ fn cycle_relationship_kind(kind: &mut RelationshipKind) {
         RelationshipKind::AutomatedService => RelationshipKind::Other,
         RelationshipKind::Other => RelationshipKind::Person,
     };
+}
+
+fn safe_attachment_name(attachment: &Attachment) -> String {
+    let candidate = attachment
+        .name
+        .as_deref()
+        .and_then(|name| name.rsplit(['/', '\\']).next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !matches!(*name, "." | ".."))
+        .map(|name| {
+            name.chars()
+                .map(|character| {
+                    if character.is_control() || matches!(character, '/' | '\\') {
+                        '_'
+                    } else {
+                        character
+                    }
+                })
+                .collect::<String>()
+        });
+    candidate.unwrap_or_else(|| format!("attachment-{}.bin", attachment.ordinal + 1))
+}
+
+fn attachment_export_blocked(attachment: &Attachment) -> bool {
+    attachment
+        .detected_media_type
+        .iter()
+        .chain(attachment.declared_media_type.iter())
+        .any(|media_type| {
+            matches!(
+                media_type.to_ascii_lowercase().as_str(),
+                "application/x-dosexec"
+                    | "application/x-executable"
+                    | "application/x-msdownload"
+                    | "application/vnd.microsoft.portable-executable"
+            )
+        })
+}
+
+fn default_export_destination(name: &str) -> PathBuf {
+    let home = if cfg!(target_os = "windows") {
+        std::env::var_os("USERPROFILE").map(PathBuf::from)
+    } else {
+        std::env::var_os("HOME").map(PathBuf::from)
+    };
+    home.map(|home| home.join("Downloads"))
+        .filter(|downloads| downloads.is_dir())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(name)
+}
+
+fn resolve_user_path(value: &str) -> Result<PathBuf> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(BackendError::InvalidInput(
+            "choose an explicit file path".into(),
+        ));
+    }
+    let path = if let Some(relative) = value.strip_prefix("~/") {
+        let variable = if cfg!(target_os = "windows") {
+            "USERPROFILE"
+        } else {
+            "HOME"
+        };
+        let home = std::env::var_os(variable).ok_or_else(|| {
+            BackendError::InvalidInput("the home directory could not be determined".into())
+        })?;
+        PathBuf::from(home).join(relative)
+    } else {
+        PathBuf::from(value)
+    };
+    Ok(path)
+}
+
+async fn export_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+        .map_err(|source| BackendError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+    let result = async {
+        file.write_all(bytes).await?;
+        file.flush().await
+    }
+    .await;
+    if let Err(source) = result {
+        drop(file);
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(BackendError::Io {
+            path: path.to_owned(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+fn media_type_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("txt" | "log" | "md") => "text/plain",
+        Some("html" | "htm") => "text/html",
+        Some("csv") => "text/csv",
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("ics") => "text/calendar",
+        Some("eml") => "message/rfc822",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+fn cycle_event_calendar(
+    editor: &mut CalendarEventEditor,
+    calendars: &[CalendarCollection],
+    delta: isize,
+) {
+    let writable = calendars
+        .iter()
+        .filter(|calendar| calendar.supports_events && calendar.writable)
+        .collect::<Vec<_>>();
+    if writable.is_empty() {
+        return;
+    }
+    let current = writable
+        .iter()
+        .position(|calendar| calendar.id == editor.calendar_id)
+        .unwrap_or(0);
+    let length = isize::try_from(writable.len()).unwrap_or(isize::MAX);
+    let next =
+        usize::try_from((isize::try_from(current).unwrap_or_default() + delta).rem_euclid(length))
+            .unwrap_or_default();
+    editor.calendar_id = writable[next].id;
+}
+
+fn parse_calendar_moment(value: &str) -> Result<Option<CalendarMoment>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
+        return Ok(Some(CalendarMoment::Date { value: date }));
+    }
+    if let Ok(value) = DateTime::parse_from_rfc3339(value) {
+        return Ok(Some(CalendarMoment::Utc {
+            value: value.with_timezone(&Utc),
+        }));
+    }
+    if let Ok(value) = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%MZ") {
+        return Ok(Some(CalendarMoment::Utc {
+            value: DateTime::from_naive_utc_and_offset(value, Utc),
+        }));
+    }
+    if let Ok(value) = NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M") {
+        return Ok(Some(CalendarMoment::Floating { value }));
+    }
+    Err(BackendError::InvalidInput(format!(
+        "invalid calendar time {value:?}; use YYYY-MM-DD, YYYY-MM-DD HH:MM, or RFC 3339"
+    )))
+}
+
+fn format_calendar_moment(moment: &CalendarMoment) -> String {
+    match moment {
+        CalendarMoment::Date { value } => value.format("%Y-%m-%d").to_string(),
+        CalendarMoment::Utc { value } => value.to_rfc3339(),
+        CalendarMoment::Local { value, timezone } => {
+            format!("{} [{}]", value.format("%Y-%m-%d %H:%M"), timezone)
+        }
+        CalendarMoment::Floating { value } => value.format("%Y-%m-%d %H:%M").to_string(),
+    }
+}
+
+fn nonempty_value(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 #[cfg(test)]
@@ -4393,5 +6194,43 @@ mod tests {
             ["mx.provider.example"]
         );
         assert!(parse_trusted_authserv_ids("mx.example; dkim=pass").is_err());
+    }
+
+    #[test]
+    fn calendar_time_editor_preserves_date_floating_and_utc_forms() {
+        assert!(matches!(
+            parse_calendar_moment("2026-12-04").unwrap(),
+            Some(CalendarMoment::Date { .. })
+        ));
+        assert!(matches!(
+            parse_calendar_moment("2026-12-04 14:30").unwrap(),
+            Some(CalendarMoment::Floating { .. })
+        ));
+        assert!(matches!(
+            parse_calendar_moment("2026-12-04T14:30:00Z").unwrap(),
+            Some(CalendarMoment::Utc { .. })
+        ));
+        assert!(parse_calendar_moment("next Thursday afternoon").is_err());
+    }
+
+    #[test]
+    fn attachment_paths_do_not_control_names_or_executable_policy() {
+        let mut attachment = Attachment {
+            id: "attachment:0".into(),
+            ordinal: 0,
+            mime_part_id: 1,
+            name: Some("../../escape.txt".into()),
+            declared_media_type: Some("text/plain".into()),
+            detected_media_type: Some("text/plain".into()),
+            decoded_size: 4,
+            inline: false,
+            content_id: None,
+            decode_state: lizard_mail_backend::MimeDecodeState::Complete,
+        };
+        assert_eq!(safe_attachment_name(&attachment), "escape.txt");
+        assert!(!attachment_export_blocked(&attachment));
+        attachment.detected_media_type = Some("application/x-dosexec".into());
+        assert!(attachment_export_blocked(&attachment));
+        assert_eq!(media_type_for_path(Path::new("event.ics")), "text/calendar");
     }
 }
