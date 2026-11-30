@@ -503,6 +503,7 @@ impl OpenPgp {
         }
         drop(rows);
         transaction.commit().await?;
+        drop(connection);
         self.default_provider(account_id).await
     }
 

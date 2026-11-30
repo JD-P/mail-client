@@ -18,9 +18,9 @@ not implemented merely because it is described there.
 - Make Actionable Once for a Cold conversation without creating a contact. Its
   authorization is local-only and excluded from server metadata synchronization.
 - New inbound mail reactivates Done and Waiting conversations.
-- First-account contact suggestions, limited to twenty candidates from the
+- Per-account contact onboarding, limited to twenty candidates from the
   previous six months of inbound and outbound correspondence, with durable
-  accept/dismiss decisions.
+  accept/dismiss decisions, Skip, rerun, policy editing, and a final review.
 - First-run IMAP account connection with TLS/STARTTLS, password/app-password or
   access-token credentials, masked and zeroized secret entry, secure credential
   storage, asynchronous isolated header-first synchronization, and default
@@ -36,14 +36,15 @@ not implemented merely because it is described there.
   the backend's durable credential-cleanup path.
 - A default platform profile directory, with explicit `--profile` and legacy
   positional overrides for portable and recovery profiles.
-- Suggested-contact editing for contact-owned name, relationship kind, and
-  Action/FYI placement.
+- Suggested-contact editing for contact-owned name, relationship kind,
+  Action/FYI placement, notifications, and remote-content policy.
 - Existing contacts can be edited from the Contacts list: contact-owned name,
   multiple addresses, relationship kind, Action/FYI obligation permission,
   notifications, and remote-content policy are all persisted through the
   backend relationship model.
-- Terminal queue navigation, conversation reader, Contacts list, contextual
-  help, Done, Waiting, one-day Snooze, and Make Actionable Once.
+- Terminal queue navigation, conversation reader, Contacts list, scrollable
+  contextual help, Done, Waiting, exact local date/time Snooze with presets,
+  and Make Actionable Once.
 - Local Gmail-style search with mixed-result identity cues: Warm rows remain
   red, Cold rows blue, and Spam rows amber instead of inheriting one search
   palette.
@@ -73,13 +74,15 @@ not implemented merely because it is described there.
   parsed absolute HTTP(S) destinations, Enter delegates the selected canonical
   destination to the platform default browser, and interstitial/restricted
   message views expose no openable links.
-- A hierarchical-ready folder browser with message-level folder results,
+- A delimiter-aware hierarchical folder browser with message-level results,
   reader-to-folder-to-folder-list Escape navigation, and six durable global
   folder shortcuts on 5, 6, 7, 8, 9, and 0. Binding is the reversible `b` then
   digit operation and replaces the old slot without confirmation.
 - Local and remote folder creation, rename, and deletion from the terminal.
   Remote mutations run in the disposable isolated IMAP worker; deletion
-  requires typing the exact folder name before it can reach the server.
+  requires typing the exact folder name before it can reach the server. IMAP
+  subscription state is displayed and can be toggled through the same isolated
+  worker.
 - Cross-client IMAP keyword synchronization for Done, Waiting, Snooze, Mute,
   Priority, and manual known-sender Action/FYI overrides. State is imported
   before local defaults are published, changes use the durable conflict-aware
@@ -120,42 +123,40 @@ not implemented merely because it is described there.
   no event is published until the user supplies its times, chooses a writable
   calendar, and saves it. After creation, the client explicitly asks whether
   the source conversation should now be marked Done.
+- Existing CalDAV events have detail, update, and delete flows; server deletion
+  remains an explicit confirmed operation.
+- Account-scoped user tags have CRUD and per-message toggling screens. Their
+  bounded private IMAP keywords synchronize across capable clients but cannot
+  affect trust, Spam classification, or Actionable Once authorization.
+- Saved-search CRUD and execution are wired, including saving the current query
+  from search results.
+- Warm Action can be viewed chronologically, grouped by sender, or ordered by
+  priority. The preference is durable and never changes security
+  classification.
+- Drafts, Outbox, and Sent screens expose draft resume/delete and durable
+  submission retry/cancel state.
+- Spam supports Rescue, explanation, recoverable Trash, confirmed Delete Now,
+  confirmed Empty Spam, and configurable 7/30/90-day or disabled retention.
+  The queue shows the next deletion date and expiry work runs in the background.
+- Contacts expose address history, deterministic merge, vCard import/export,
+  sender-profile navigation, and accepted/retired OpenPGP certificate bindings.
+- Filter, heuristic, and similar-mail rule management is wired. Filter and
+  heuristic edits require a side-effect-free corpus/sample preview followed by
+  a second confirmation, and expose enable/disable, delete, replay, affected
+  counts, pending-content/decryption counts, rich evidence traces, and precise
+  last-application undo where applicable.
+- Encryption settings expose the encrypted-search disk-copy choice, software
+  key generation/import, existing GnuPG registration, YubiKey registration,
+  public-certificate import, default-provider selection, and provider removal.
+- Storage settings expose offline/body-retention policies, per-account quotas,
+  integrity audit, lossless EML/Mbox/Maildir import/export, and profile backup
+  excluding rebuildable search state.
+- Appearance settings expose palette, row density, key hints, Action layout,
+  Standard/Vim/Emacs navigation presets, and a shell-free external editor.
+  Composer temporary files are create-new, owner-only on Unix, bounded, and
+  removed after the editor returns.
 
-## Partially implemented
+## Deliberately deferred
 
-- Automatic onboarding currently begins only for the first configured account
-  when the profile has no contacts. Per-new-account launch, Skip, rerun, and a
-  final onboarding review remain to be wired into the terminal client.
-- Suggested-contact editing exposes the highest-value relationship controls;
-  notification and remote-content policy remain at defaults during onboarding
-  but can be changed immediately from the ordinary Contacts editor.
-- Snooze currently offers a one-day shortcut; a date/time picker is pending.
-- The reader exposes the core work-state actions plus Reply, Reply All, Forward,
-  attachment/source inspection, calendar-event proposal, physical folder
-  movement, Trash, sender-contact creation, and malicious-mail reporting.
-  Profile navigation remains backed elsewhere but is not wired into this
-  terminal surface.
-- Folder creation, rename, deletion, browsing, and shortcuts are wired. IMAP
-  subscription management and a dedicated hierarchy picker remain pending.
-
-## Not yet wired into the terminal client
-
-- User-created tag synchronization through private IMAP keywords. Portable
-  workflow fields are implemented; the general tag CRUD model and terminal
-  tag-management screen remain pending.
 - JMAP account transport. It is specified as deferred work and is not part of
   the current implementation phase.
-- Sender grouping and priority variants of Warm — Action.
-- Spam Empty Spam, irreversible delete-now, and retention display. Recoverable
-  Trash, Rescue, malicious classification, and explanation are wired.
-- Dedicated Drafts, Outbox, and Sent screens. Composition, explicit draft save,
-  send review, SMTP queueing, retry status, and Sent reconciliation are wired.
-- Existing-event detail/update/delete screens. Account management, discovery,
-  collection sync, cached event lists, and mail-derived event creation are
-  wired.
-- Contact address history, OpenPGP key binding, contact import/export, and merge.
-- Filter/heuristic editors and rules overview. Similar-mail rule creation and
-  preview are wired; listing, disabling, and deleting those rules still need a
-  management screen.
-- Saved views and tags.
-- Encryption/key, storage/offline, appearance, and keybinding screens.

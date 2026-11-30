@@ -1,9 +1,9 @@
 use crate::backend::{insert_event, COLD_PREDICATE, SPAM_PREDICATE, WARM_PREDICATE};
 use crate::{
-    Backend, BackendError, CompositionKind, InboxClass, MessageComposition, MessageId, MessageSort,
-    Page, ReplyAudience, Result, RouteOverrideSource, SimilarityRuleId, Thread, ThreadFilter,
-    ThreadId, ThreadMembership, ThreadSenderTrust, ThreadSummary, ThreadWorkState,
-    ThreadWorkStatus, ThreadingSource, WarmRoute, WorkflowView,
+    Backend, BackendError, CompositionKind, InboxClass, MessageComposition, MessageId,
+    MessagePriority, MessageSort, Page, ReplyAudience, Result, RouteOverrideSource,
+    SimilarityRuleId, Thread, ThreadFilter, ThreadId, ThreadMembership, ThreadSenderTrust,
+    ThreadSummary, ThreadWorkState, ThreadWorkStatus, ThreadingSource, WarmRoute, WorkflowView,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use lizard_verified_kernel::{thread_candidate_allowed, TrustState};
@@ -816,13 +816,14 @@ async fn load_summaries_on(
     let sql = format!(
         r#"WITH selected(thread_id, ordinal) AS (VALUES {selected_values}),
         message_rollup AS (
-            SELECT m.thread_id, m.id, m.received_at, m.preview,
+            SELECT m.thread_id, m.id, m.received_at, m.preview, m.priority,
                 m.from_address, m.from_name,
                 COUNT(*) OVER (PARTITION BY m.thread_id) AS message_count,
                 SUM(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END)
                     OVER (PARTITION BY m.thread_id) AS unread_count,
                 SUM(CASE WHEN m.is_starred = 1 THEN 1 ELSE 0 END)
                     OVER (PARTITION BY m.thread_id) AS starred_count,
+                MIN(m.received_at) OVER (PARTITION BY m.thread_id) AS earliest_received_at,
                 ROW_NUMBER() OVER (
                     PARTITION BY m.thread_id
                     ORDER BY m.received_at DESC, m.id DESC
@@ -831,9 +832,9 @@ async fn load_summaries_on(
             JOIN selected s ON s.thread_id = m.thread_id
         )
         SELECT s.thread_id, t.subject, t.normalized_subject, t.sender_trust,
-            mr.message_count, mr.unread_count, mr.starred_count,
+            mr.message_count, mr.unread_count, mr.starred_count, mr.earliest_received_at,
             t.openpgp_encryption_required,
-            mr.id, mr.received_at, mr.preview, mr.from_address, mr.from_name,
+            mr.id, mr.received_at, mr.preview, mr.priority, mr.from_address, mr.from_name,
             COALESCE(tws.status, 'active'), tws.snoozed_until,
             COALESCE(tws.actionable_once, 0), tws.route_override,
             tws.route_override_source, tws.route_override_rule_id,
@@ -861,30 +862,32 @@ async fn load_summaries_on(
             message_count: nonnegative_u64(row.get(4)?, "thread message count")?,
             unread_count: nonnegative_u64(row.get(5)?, "thread unread count")?,
             starred_count: nonnegative_u64(row.get(6)?, "thread starred count")?,
-            openpgp_encryption_required: row.get(7)?,
-            latest_message_id: parse_message_id(row.get(8)?)?,
-            latest_received_at: row.get(9)?,
-            latest_preview: row.get(10)?,
-            latest_from_address: row.get(11)?,
-            latest_from_name: row.get(12)?,
+            earliest_received_at: row.get(7)?,
+            openpgp_encryption_required: row.get(8)?,
+            latest_message_id: parse_message_id(row.get(9)?)?,
+            latest_received_at: row.get(10)?,
+            latest_preview: row.get(11)?,
+            latest_priority: parse_message_priority(&row.get::<String>(12)?)?,
+            latest_from_address: row.get(13)?,
+            latest_from_name: row.get(14)?,
             participants: Vec::new(),
             work_state: ThreadWorkState {
-                status: parse_work_status(&row.get::<String>(13)?)?,
-                snoozed_until: row.get(14)?,
-                actionable_once: row.get(15)?,
+                status: parse_work_status(&row.get::<String>(15)?)?,
+                snoozed_until: row.get(16)?,
+                actionable_once: row.get(17)?,
                 route_override: row
-                    .get::<Option<String>>(16)?
+                    .get::<Option<String>>(18)?
                     .map(|value| parse_warm_route(&value))
                     .transpose()?,
                 route_override_source: row
-                    .get::<Option<String>>(17)?
+                    .get::<Option<String>>(19)?
                     .map(|value| parse_route_source(&value))
                     .transpose()?,
                 route_override_rule_id: row
-                    .get::<Option<String>>(18)?
+                    .get::<Option<String>>(20)?
                     .map(|value| parse_similarity_rule_id(&value))
                     .transpose()?,
-                updated_at: row.get(19)?,
+                updated_at: row.get(21)?,
             },
         });
     }
@@ -1079,6 +1082,17 @@ fn parse_work_status(value: &str) -> Result<ThreadWorkStatus> {
         _ => Err(BackendError::InvalidInput(
             "database contains invalid thread work state".into(),
         )),
+    }
+}
+
+fn parse_message_priority(value: &str) -> Result<MessagePriority> {
+    match value {
+        "low" => Ok(MessagePriority::Low),
+        "normal" => Ok(MessagePriority::Normal),
+        "high" => Ok(MessagePriority::High),
+        _ => Err(BackendError::InvalidInput(format!(
+            "invalid message priority in database: {value:?}"
+        ))),
     }
 }
 

@@ -1292,6 +1292,8 @@ async fn first_account_opens_address_first_contact_onboarding() {
     assert!(text.contains("friend@example.test claims to be Friendly Name"));
 
     app.dispatch(AppCommand::OnboardingAccept).await.unwrap();
+    assert_eq!(app.screen, Screen::OnboardingReview);
+    app.dispatch(AppCommand::OnboardingFinish).await.unwrap();
     assert_eq!(app.screen, Screen::Queue(WorkflowView::WarmAction));
     assert_eq!(app.threads.len(), 1);
 }
@@ -1443,6 +1445,7 @@ async fn html_worker_failure_uses_safe_plain_text_in_the_reader() {
 
     let mut app = MailApp::open(backend).await.unwrap();
     app.dispatch(AppCommand::OnboardingAccept).await.unwrap();
+    app.dispatch(AppCommand::OnboardingFinish).await.unwrap();
     app.dispatch(AppCommand::Open).await.unwrap();
     assert_eq!(app.screen, Screen::Reader);
     wait_for_reader_metadata(&mut app).await;

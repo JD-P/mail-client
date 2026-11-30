@@ -5,7 +5,8 @@
 
 use crate::backend::insert_event;
 use crate::{
-    AccountId, Backend, BackendError, FolderId, MessageId, RemoteMessageIdentity, Result, ThreadId,
+    AccountId, Backend, BackendError, FolderId, MessageId, RemoteMessageIdentity, Result, TagId,
+    ThreadId,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -183,7 +184,7 @@ async fn stage_message_instances_on(
 ) -> Result<()> {
     let mut rows = connection
         .query(
-            r#"SELECT mi.folder_id, mi.uid_validity, mi.imap_uid,
+            r#"SELECT mi.folder_id, mi.account_id, mi.uid_validity, mi.imap_uid,
                 ims.custom_keywords_supported
             FROM message_instances mi
             JOIN imap_mailbox_state ims ON ims.folder_id = mi.folder_id
@@ -196,14 +197,37 @@ async fn stage_message_instances_on(
     while let Some(row) = rows.next().await? {
         instances.push((
             parse_folder_id(row.get(0)?)?,
-            row.get::<i64>(1)?,
+            AccountId::from_str(&row.get::<String>(1)?).map_err(|_| {
+                BackendError::InvalidInput("database contains invalid tag account ID".into())
+            })?,
             row.get::<i64>(2)?,
-            row.get::<Option<bool>>(3)?,
+            row.get::<i64>(3)?,
+            row.get::<Option<bool>>(4)?,
         ));
     }
     drop(rows);
-    let desired_json = serde_json::to_string(&desired)?;
-    for (folder_id, uid_validity, uid, supported) in instances {
+    let mut rows = connection
+        .query(
+            r#"SELECT t.account_id, t.imap_keyword
+            FROM message_user_tags mt
+            JOIN user_tags t ON t.id = mt.tag_id
+            WHERE mt.message_id = ?1
+            ORDER BY t.account_id, t.imap_keyword"#,
+            (message_id.to_string(),),
+        )
+        .await?;
+    let mut tag_keywords = BTreeMap::<AccountId, Vec<String>>::new();
+    while let Some(row) = rows.next().await? {
+        let account_id = AccountId::from_str(&row.get::<String>(0)?).map_err(|_| {
+            BackendError::InvalidInput("database contains invalid tag account ID".into())
+        })?;
+        tag_keywords
+            .entry(account_id)
+            .or_default()
+            .push(row.get(1)?);
+    }
+    drop(rows);
+    for (folder_id, account_id, uid_validity, uid, supported) in instances {
         if supported == Some(false) {
             connection
                 .execute(
@@ -213,6 +237,9 @@ async fn stage_message_instances_on(
                 .await?;
             continue;
         }
+        let mut instance_desired = desired.clone();
+        instance_desired.extend(tag_keywords.get(&account_id).cloned().unwrap_or_default());
+        let desired_json = serde_json::to_string(&canonical_keywords(instance_desired))?;
         connection
             .execute(
                 r#"INSERT INTO portable_keyword_projection(
@@ -229,7 +256,7 @@ async fn stage_message_instances_on(
                     folder_id.to_string(),
                     uid_validity,
                     uid,
-                    desired_json.clone(),
+                    desired_json,
                     now,
                 ],
             )
@@ -274,9 +301,9 @@ pub(crate) async fn reconcile_remote_on(
     }
     drop(pending);
 
-    import_message_state_on(connection, message_id).await?;
+    let message_changed = import_message_state_on(connection, message_id, now).await?;
     let changed = import_thread_state_on(connection, thread_id, now).await?;
-    if !changed {
+    if !changed && !message_changed {
         return Ok(None);
     }
     Ok(Some(
@@ -341,10 +368,14 @@ pub(crate) async fn reconcile_ingested_on(
     Ok(event)
 }
 
-async fn import_message_state_on(connection: &Connection, message_id: MessageId) -> Result<()> {
+async fn import_message_state_on(
+    connection: &Connection,
+    message_id: MessageId,
+    now: i64,
+) -> Result<bool> {
     let keyword_sets = supported_keyword_sets_on(connection, message_id).await?;
     if keyword_sets.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let all = keyword_sets.into_iter().flatten().collect::<HashSet<_>>();
     let muted = has_keyword(&all, MUTE);
@@ -369,7 +400,140 @@ async fn import_message_state_on(connection: &Connection, message_id: MessageId)
             )
             .await?;
     }
-    Ok(())
+    let tags_changed = import_user_tags_on(connection, message_id, now).await?;
+    if tags_changed {
+        crate::backend::enqueue_search_on(connection, message_id).await?;
+    }
+    Ok(tags_changed)
+}
+
+async fn import_user_tags_on(
+    connection: &Connection,
+    message_id: MessageId,
+    now: i64,
+) -> Result<bool> {
+    let mut rows = connection
+        .query(
+            r#"SELECT mi.account_id, mi.flags_json
+            FROM message_instances mi
+            JOIN imap_mailbox_state ims ON ims.folder_id = mi.folder_id
+            WHERE mi.message_id = ?1 AND ims.custom_keywords_supported = 1
+            ORDER BY mi.account_id, mi.folder_id, mi.uid_validity, mi.imap_uid"#,
+            (message_id.to_string(),),
+        )
+        .await?;
+    let mut remote = BTreeMap::<AccountId, BTreeSet<String>>::new();
+    while let Some(row) = rows.next().await? {
+        let account_id = AccountId::from_str(&row.get::<String>(0)?).map_err(|_| {
+            BackendError::InvalidInput("database contains invalid tag account ID".into())
+        })?;
+        let flags: Vec<String> = serde_json::from_str(&row.get::<String>(1)?)?;
+        let names = remote.entry(account_id).or_default();
+        for flag in flags {
+            if let Some(name) = crate::tags::name_from_keyword(&flag) {
+                names.insert(name);
+            }
+        }
+    }
+    drop(rows);
+    let mut changed = false;
+    for (account_id, names) in remote {
+        let mut count_rows = connection
+            .query(
+                "SELECT count(*) FROM user_tags WHERE account_id = ?1",
+                (account_id.to_string(),),
+            )
+            .await?;
+        let mut tag_count = count_rows
+            .next()
+            .await?
+            .ok_or_else(|| BackendError::InvalidInput("tag count returned no row".into()))?
+            .get::<i64>(0)?;
+        drop(count_rows);
+        if tag_count < 0 {
+            return Err(BackendError::InvalidInput(
+                "database contains an invalid tag count".into(),
+            ));
+        }
+        let mut current_rows = connection
+            .query(
+                r#"SELECT t.id, t.name
+                FROM message_user_tags mt
+                JOIN user_tags t ON t.id = mt.tag_id
+                WHERE mt.message_id = ?1 AND t.account_id = ?2"#,
+                (message_id.to_string(), account_id.to_string()),
+            )
+            .await?;
+        let mut current = Vec::new();
+        while let Some(row) = current_rows.next().await? {
+            current.push((
+                TagId::from_str(&row.get::<String>(0)?).map_err(|_| {
+                    BackendError::InvalidInput("database contains invalid tag ID".into())
+                })?,
+                row.get::<String>(1)?,
+            ));
+        }
+        drop(current_rows);
+        for (tag_id, name) in current {
+            if !names
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(&name))
+            {
+                changed |= connection
+                    .execute(
+                        "DELETE FROM message_user_tags WHERE message_id = ?1 AND tag_id = ?2",
+                        (message_id.to_string(), tag_id.to_string()),
+                    )
+                    .await?
+                    > 0;
+            }
+        }
+        for name in names {
+            let mut tag_rows = connection
+                .query(
+                    "SELECT id FROM user_tags WHERE account_id = ?1 AND name = ?2 COLLATE NOCASE",
+                    (account_id.to_string(), name.clone()),
+                )
+                .await?;
+            let tag_id = tag_rows
+                .next()
+                .await?
+                .map(|row| row.get::<String>(0))
+                .transpose()?;
+            drop(tag_rows);
+            let tag_id = if let Some(tag_id) = tag_id {
+                tag_id
+            } else {
+                if tag_count as u64 >= crate::tags::MAX_TAGS_PER_ACCOUNT {
+                    continue;
+                }
+                let tag_id = TagId::new().to_string();
+                connection
+                    .execute(
+                        r#"INSERT INTO user_tags(id, account_id, name, imap_keyword, created_at, updated_at)
+                        VALUES (?1, ?2, ?3, ?4, ?5, ?5)"#,
+                        (
+                            tag_id.clone(),
+                            account_id.to_string(),
+                            name.clone(),
+                            crate::tags::keyword_for_name(&name),
+                            now,
+                        ),
+                    )
+                    .await?;
+                tag_count += 1;
+                tag_id
+            };
+            changed |= connection
+                .execute(
+                    "INSERT OR IGNORE INTO message_user_tags(message_id, tag_id, created_at) VALUES (?1, ?2, ?3)",
+                    (message_id.to_string(), tag_id, now),
+                )
+                .await?
+                > 0;
+        }
+    }
+    Ok(changed)
 }
 
 async fn import_thread_state_on(

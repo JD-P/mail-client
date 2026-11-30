@@ -209,6 +209,9 @@ pub struct ImapMailboxSyncState {
     pub permanent_flags: Vec<String>,
     #[serde(default)]
     pub custom_keywords_supported: Option<bool>,
+    /// `None` means the server did not provide a usable LSUB result.
+    #[serde(default)]
+    pub subscribed: Option<bool>,
     pub selectable: bool,
     pub remote_present: bool,
     pub uid_validity: Option<u32>,
@@ -438,7 +441,7 @@ impl ImapAccountEngine {
         let connection = self.backend.inner.connection.lock().await;
         let mut rows = connection
             .query(
-                "SELECT f.id, f.remote_name, s.delimiter, s.attributes_json, s.permanent_flags_json, s.custom_keywords_supported, s.selectable, s.remote_present, f.uid_validity, f.uid_next, s.highest_modseq, s.exists_count, s.completeness, s.last_attempt_at, s.last_success_at, s.last_error FROM folders f JOIN imap_mailbox_state s ON s.folder_id = f.id WHERE f.account_id = ?1 ORDER BY f.remote_name, f.id",
+                "SELECT f.id, f.remote_name, s.delimiter, s.attributes_json, s.permanent_flags_json, s.custom_keywords_supported, s.subscribed, s.selectable, s.remote_present, f.uid_validity, f.uid_next, s.highest_modseq, s.exists_count, s.completeness, s.last_attempt_at, s.last_success_at, s.last_error FROM folders f JOIN imap_mailbox_state s ON s.folder_id = f.id WHERE f.account_id = ?1 ORDER BY f.remote_name, f.id",
                 (account_id.to_string(),),
             )
             .await?;
@@ -453,19 +456,20 @@ impl ImapAccountEngine {
                 attributes: serde_json::from_str(&row.get::<String>(3)?)?,
                 permanent_flags: serde_json::from_str(&row.get::<String>(4)?)?,
                 custom_keywords_supported: row.get(5)?,
-                selectable: row.get(6)?,
-                remote_present: row.get(7)?,
-                uid_validity: database_u32(row.get(8)?, "folders.uid_validity")?,
-                uid_next: database_u32(row.get(9)?, "folders.uid_next")?,
+                subscribed: row.get(6)?,
+                selectable: row.get(7)?,
+                remote_present: row.get(8)?,
+                uid_validity: database_u32(row.get(9)?, "folders.uid_validity")?,
+                uid_next: database_u32(row.get(10)?, "folders.uid_next")?,
                 highest_mod_sequence: database_u64(
-                    row.get(10)?,
+                    row.get(11)?,
                     "imap_mailbox_state.highest_modseq",
                 )?,
-                exists_count: database_u32(row.get(11)?, "imap_mailbox_state.exists_count")?,
-                completeness: parse_completeness(&row.get::<String>(12)?)?,
-                last_attempt_at: row.get(13)?,
-                last_success_at: row.get(14)?,
-                last_error: row.get(15)?,
+                exists_count: database_u32(row.get(12)?, "imap_mailbox_state.exists_count")?,
+                completeness: parse_completeness(&row.get::<String>(13)?)?,
+                last_attempt_at: row.get(14)?,
+                last_success_at: row.get(15)?,
+                last_error: row.get(16)?,
             });
         }
         Ok(states)
@@ -561,6 +565,53 @@ impl ImapAccountEngine {
         .await;
         let _ = timeout(self.config.command_timeout, session.logout()).await;
         result.map_err(|_| BackendError::Imap("deleting the remote mailbox timed out".into()))?
+    }
+
+    pub async fn set_mailbox_subscription(
+        &self,
+        account_id: AccountId,
+        folder_id: FolderId,
+        subscribed: bool,
+    ) -> Result<()> {
+        self.require_folder_account(account_id, folder_id).await?;
+        let folder = self.backend.folders().get(folder_id).await?;
+        let remote_name = folder.remote_name.ok_or_else(|| {
+            BackendError::InvalidInput("remote folder has no server mailbox name".into())
+        })?;
+        let account = self.load_imap_account(account_id).await?;
+        let (mut session, _) = self.connect_and_authenticate(&account).await?;
+        let result = timeout(self.config.command_timeout, async {
+            if subscribed {
+                session.subscribe(&remote_name).await
+            } else {
+                session.unsubscribe(&remote_name).await
+            }
+        })
+        .await;
+        let _ = timeout(self.config.command_timeout, session.logout()).await;
+        result
+            .map_err(|_| BackendError::Imap("changing the mailbox subscription timed out".into()))?
+            .map_err(imap_error)?;
+        let now = Utc::now().timestamp();
+        let mut connection = self.backend.inner.connection.lock().await;
+        let transaction = connection.transaction().await?;
+        transaction
+            .execute(
+                "UPDATE imap_mailbox_state SET subscribed = ?1 WHERE folder_id = ?2",
+                (subscribed, folder_id.to_string()),
+            )
+            .await?;
+        let event = insert_event(
+            &transaction,
+            now,
+            "imap_mailbox_subscription_changed",
+            folder_id.to_string(),
+            serde_json::json!({"folder_id": folder_id, "account_id": account_id, "subscribed": subscribed}),
+        )
+        .await?;
+        transaction.commit().await?;
+        let _ = self.backend.inner.events.send(event);
+        Ok(())
     }
 
     async fn require_folder_account(
@@ -1640,6 +1691,21 @@ impl ImapAccountEngine {
                 .await
         })
         .await?;
+        let subscribed = command_timeout(self.config.command_timeout, "LSUB", async {
+            session
+                .lsub(None, Some("\"*\""))
+                .await?
+                .try_collect::<Vec<_>>()
+                .await
+        })
+        .await
+        .ok()
+        .map(|names| {
+            names
+                .into_iter()
+                .map(|name| name.name().to_ascii_lowercase())
+                .collect::<HashSet<_>>()
+        });
         let mailboxes = names
             .iter()
             .map(|name| DiscoveredMailbox {
@@ -1647,6 +1713,9 @@ impl ImapAccountEngine {
                 remote_name: name.name().to_owned(),
                 delimiter: name.delimiter().map(str::to_owned),
                 attributes: name.attributes().iter().map(attribute_name).collect(),
+                subscribed: subscribed
+                    .as_ref()
+                    .map(|values| values.contains(&name.name().to_ascii_lowercase())),
                 selectable: !name
                     .attributes()
                     .iter()
@@ -1733,11 +1802,12 @@ impl ImapAccountEngine {
             };
             transaction
                 .execute(
-                    "INSERT INTO imap_mailbox_state(folder_id, delimiter, attributes_json, selectable, remote_present) VALUES (?1, ?2, ?3, ?4, 1) ON CONFLICT(folder_id) DO UPDATE SET delimiter = excluded.delimiter, attributes_json = excluded.attributes_json, selectable = excluded.selectable, remote_present = 1",
+                    "INSERT INTO imap_mailbox_state(folder_id, delimiter, attributes_json, subscribed, selectable, remote_present) VALUES (?1, ?2, ?3, ?4, ?5, 1) ON CONFLICT(folder_id) DO UPDATE SET delimiter = excluded.delimiter, attributes_json = excluded.attributes_json, subscribed = excluded.subscribed, selectable = excluded.selectable, remote_present = 1",
                     turso::params![
                         mailbox.folder_id.to_string(),
                         mailbox.delimiter.clone(),
                         serde_json::to_string(&mailbox.attributes)?,
+                        mailbox.subscribed,
                         mailbox.selectable,
                     ],
                 )
@@ -2508,6 +2578,7 @@ struct DiscoveredMailbox {
     remote_name: String,
     delimiter: Option<String>,
     attributes: Vec<String>,
+    subscribed: Option<bool>,
     selectable: bool,
 }
 

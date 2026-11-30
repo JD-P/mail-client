@@ -7,15 +7,18 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use lizard_mail_backend::{Backend, BackendConfig, WorkflowView};
-use lizard_mail_tui::app::{AppCommand, MailApp, Screen};
+use lizard_mail_tui::app::{AppCommand, KeybindingPreset, MailApp, Screen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use std::error::Error;
 use std::ffi::OsString;
 use std::io;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 #[tokio::main]
@@ -65,7 +68,22 @@ async fn run(
             continue;
         }
         let command = match event::read()? {
-            Event::Key(key) if key.kind == KeyEventKind::Press => command_for(app.screen, key),
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press
+                    && app.screen == Screen::Compose
+                    && matches!(key.code, KeyCode::Char('e' | 'E'))
+                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                if let Err(error) = edit_compose_with_external_editor(terminal, app).await {
+                    app.status = Some(format!("External editor failed: {error}"));
+                }
+                None
+            }
+            Event::Key(key) if key.kind == KeyEventKind::Press => command_for_with_preset(
+                app.screen,
+                key,
+                app.management.preferences.keybinding_preset,
+            ),
             Event::Paste(value)
                 if matches!(
                     app.screen,
@@ -80,6 +98,15 @@ async fn run(
                         | Screen::FolderDeleteConfirm
                         | Screen::CalendarAccountEdit
                         | Screen::CalendarEventEdit
+                        | Screen::SnoozeEdit
+                        | Screen::TagEdit
+                        | Screen::SavedViewEdit
+                        | Screen::FilterRuleEdit
+                        | Screen::HeuristicEdit
+                        | Screen::ContactTransfer
+                        | Screen::OpenPgpKeyEdit
+                        | Screen::StorageTransfer
+                        | Screen::ExternalEditorEdit
                 ) =>
             {
                 Some(AppCommand::EditPaste(Zeroizing::new(value)))
@@ -100,6 +127,143 @@ async fn run(
     Ok(())
 }
 
+static EXTERNAL_EDITOR_NONCE: AtomicU64 = AtomicU64::new(0);
+
+async fn edit_compose_with_external_editor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut MailApp,
+) -> io::Result<()> {
+    const MAX_EXTERNAL_BODY_BYTES: u64 = 10 * 1024 * 1024;
+    let Some(editor_path) = app.management.preferences.external_editor.as_deref() else {
+        app.status = Some("Configure an external editor under P → Appearance first".into());
+        return Ok(());
+    };
+    let Some(compose) = app.compose_editor.as_ref() else {
+        return Ok(());
+    };
+    let mut path = std::env::temp_dir();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    path.push(format!(
+        "lizard-mail-compose-{}-{timestamp}-{}.txt",
+        std::process::id(),
+        EXTERNAL_EDITOR_NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    if let Err(error) = file
+        .write_all(compose.body.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
+    drop(file);
+
+    disable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    )?;
+    let process_result = Command::new(editor_path).arg(&path).status();
+    let restore_result = (|| -> io::Result<()> {
+        execute!(
+            terminal.backend_mut(),
+            EnterAlternateScreen,
+            EnableBracketedPaste
+        )?;
+        enable_raw_mode()?;
+        terminal.clear()?;
+        Ok(())
+    })();
+    if let Err(error) = restore_result {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
+    let status = match process_result {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+    };
+    if !status.success() {
+        let _ = std::fs::remove_file(&path);
+        return Err(io::Error::other(format!(
+            "editor exited with status {status}"
+        )));
+    }
+    let body_result = async {
+        let metadata = tokio::fs::metadata(&path).await?;
+        if metadata.len() > MAX_EXTERNAL_BODY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "edited message exceeds the 10 MiB composer limit",
+            ));
+        }
+        tokio::fs::read_to_string(&path).await
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&path).await;
+    let body = body_result?;
+    if let Some(compose) = &mut app.compose_editor {
+        compose.body = body;
+    }
+    app.status = Some("Message body updated from the external editor".into());
+    Ok(())
+}
+
+fn command_for_with_preset(
+    screen: Screen,
+    key: KeyEvent,
+    preset: KeybindingPreset,
+) -> Option<AppCommand> {
+    if preset == KeybindingPreset::Emacs && emacs_navigation_screen(screen) {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('n' | 'N'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+                return Some(AppCommand::Next);
+            }
+            (KeyCode::Char('p' | 'P'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+                return Some(AppCommand::Previous);
+            }
+            _ => {}
+        }
+    }
+    command_for(screen, key)
+}
+
+fn emacs_navigation_screen(screen: Screen) -> bool {
+    matches!(
+        screen,
+        Screen::Queue(_)
+            | Screen::Accounts
+            | Screen::Contacts
+            | Screen::Folders
+            | Screen::FolderMessages
+            | Screen::SearchResults
+            | Screen::SavedViews
+            | Screen::Tags
+            | Screen::MessageTags
+            | Screen::Rules
+            | Screen::CalendarAccounts
+            | Screen::Calendars
+            | Screen::CalendarEvents
+            | Screen::OutgoingDrafts
+            | Screen::OutgoingOutbox
+            | Screen::OutgoingSent
+    )
+}
+
 fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
     if matches!(key.code, KeyCode::Char('c' | 'C')) && key.modifiers.contains(KeyModifiers::CONTROL)
     {
@@ -109,6 +273,325 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
         return match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => Some(AppCommand::SearchCancel),
             (KeyCode::Enter, _) => Some(AppCommand::SearchSubmit),
+            (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditCharacter(character))
+            }
+            _ => None,
+        };
+    }
+    if screen == Screen::Help {
+        return match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::ReaderScrollDown),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::ReaderScrollUp),
+            KeyCode::PageDown | KeyCode::Char(' ') => Some(AppCommand::ReaderPageDown),
+            KeyCode::PageUp => Some(AppCommand::ReaderPageUp),
+            KeyCode::Home | KeyCode::Char('g') => Some(AppCommand::ReaderScrollTop),
+            KeyCode::End | KeyCode::Char('G') => Some(AppCommand::ReaderScrollBottom),
+            _ => None,
+        };
+    }
+    if matches!(
+        screen,
+        Screen::TagEdit | Screen::SnoozeEdit | Screen::ContactTransfer
+    ) {
+        return match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => Some(AppCommand::Back),
+            (KeyCode::Enter, _) if screen == Screen::TagEdit => Some(AppCommand::TagSave),
+            (KeyCode::Enter, _) if screen == Screen::SnoozeEdit => Some(AppCommand::SnoozeConfirm),
+            (KeyCode::Enter, _) => Some(AppCommand::ContactTransferConfirm),
+            (KeyCode::Char(' '), _) if screen == Screen::ContactTransfer => {
+                Some(AppCommand::ContactTransferToggle)
+            }
+            (KeyCode::Char('t' | 'T'), _) if screen == Screen::SnoozeEdit => {
+                Some(AppCommand::SnoozePresetDays(1))
+            }
+            (KeyCode::Char('w' | 'W'), _) if screen == Screen::SnoozeEdit => {
+                Some(AppCommand::SnoozePresetDays(7))
+            }
+            (KeyCode::Char('m' | 'M'), _) if screen == Screen::SnoozeEdit => {
+                Some(AppCommand::SnoozePresetDays(30))
+            }
+            (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditCharacter(character))
+            }
+            _ => None,
+        };
+    }
+    if screen == Screen::SavedViewEdit {
+        return match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => Some(AppCommand::Back),
+            (KeyCode::Tab | KeyCode::Down, _) => Some(AppCommand::EditNextField),
+            (KeyCode::BackTab | KeyCode::Up, _) => Some(AppCommand::EditPreviousField),
+            (KeyCode::Enter, _) => Some(AppCommand::SavedViewSave),
+            (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditCharacter(character))
+            }
+            _ => None,
+        };
+    }
+    if matches!(screen, Screen::FilterRuleEdit | Screen::HeuristicEdit) {
+        return match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => Some(AppCommand::Back),
+            (KeyCode::Tab | KeyCode::Down, _) => Some(AppCommand::EditNextField),
+            (KeyCode::BackTab | KeyCode::Up, _) => Some(AppCommand::EditPreviousField),
+            (KeyCode::Char('s' | 'S'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(AppCommand::RuleSave)
+            }
+            (KeyCode::Char(' '), _) => Some(AppCommand::EditSpace),
+            (KeyCode::Enter, _) if screen == Screen::HeuristicEdit => {
+                Some(AppCommand::EditCharacter('\n'))
+            }
+            (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditCharacter(character))
+            }
+            _ => None,
+        };
+    }
+    if screen == Screen::OnboardingReview {
+        return match key.code {
+            KeyCode::Enter => Some(AppCommand::OnboardingFinish),
+            KeyCode::Char('r' | 'R') => Some(AppCommand::OnboardingRerun),
+            KeyCode::Esc => Some(AppCommand::OnboardingFinish),
+            _ => None,
+        };
+    }
+    if matches!(
+        screen,
+        Screen::OutgoingDrafts | Screen::OutgoingOutbox | Screen::OutgoingSent
+    ) {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Char('d') if screen == Screen::OutgoingDrafts => {
+                Some(AppCommand::OutgoingDrafts)
+            }
+            KeyCode::Char('d') => Some(AppCommand::OutgoingDrafts),
+            KeyCode::Char('o') => Some(AppCommand::OutgoingOutbox),
+            KeyCode::Char('s') => Some(AppCommand::OutgoingSent),
+            KeyCode::Enter if screen == Screen::OutgoingDrafts => Some(AppCommand::OutgoingResume),
+            KeyCode::Char('x') if screen == Screen::OutgoingDrafts => {
+                Some(AppCommand::OutgoingDeleteDraft)
+            }
+            KeyCode::Char('r') if screen == Screen::OutgoingOutbox => {
+                Some(AppCommand::OutgoingRetry)
+            }
+            KeyCode::Char('c') if screen == Screen::OutgoingOutbox => {
+                Some(AppCommand::OutgoingCancel)
+            }
+            _ => None,
+        };
+    }
+    if screen == Screen::SavedViews {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Enter => Some(AppCommand::Open),
+            KeyCode::Char('n' | 'N') => Some(AppCommand::SavedViewNew),
+            KeyCode::Char('e' | 'E') => Some(AppCommand::SavedViewEdit),
+            KeyCode::Char('d') => Some(AppCommand::SavedViewDelete),
+            _ => None,
+        };
+    }
+    if screen == Screen::Tags {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Char('n' | 'N') => Some(AppCommand::TagNew),
+            KeyCode::Enter | KeyCode::Char('r' | 'R') => Some(AppCommand::TagRename),
+            KeyCode::Char('d') => Some(AppCommand::TagDelete),
+            _ => None,
+        };
+    }
+    if screen == Screen::MessageTags {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Enter | KeyCode::Char(' ') => Some(AppCommand::MessageTagToggle),
+            _ => None,
+        };
+    }
+    if screen == Screen::ContactHistory {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            _ => None,
+        };
+    }
+    if screen == Screen::ContactMerge {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Enter => Some(AppCommand::ContactMergeConfirm),
+            _ => None,
+        };
+    }
+    if screen == Screen::ContactKeys {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Char('a' | 'A') => Some(AppCommand::ContactKeyAccept),
+            KeyCode::Char('r' | 'R') => Some(AppCommand::ContactKeyRetire),
+            _ => None,
+        };
+    }
+    if matches!(screen, Screen::SpamDeleteConfirm | Screen::SpamEmptyConfirm) {
+        return match key.code {
+            KeyCode::Char('y' | 'Y') if screen == Screen::SpamDeleteConfirm => {
+                Some(AppCommand::SpamConfirmDeleteNow)
+            }
+            KeyCode::Char('y' | 'Y') => Some(AppCommand::SpamConfirmEmpty),
+            KeyCode::Esc | KeyCode::Char('n' | 'N') => Some(AppCommand::Back),
+            _ => None,
+        };
+    }
+    if screen == Screen::MessageEvidence {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::ReaderScrollDown),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::ReaderScrollUp),
+            KeyCode::PageDown => Some(AppCommand::ReaderPageDown),
+            KeyCode::PageUp => Some(AppCommand::ReaderPageUp),
+            _ => None,
+        };
+    }
+    if screen == Screen::CalendarEventDetail {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::ReaderScrollDown),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::ReaderScrollUp),
+            KeyCode::Char('e' | 'E') => Some(AppCommand::CalendarEventEditExisting),
+            KeyCode::Char('d') => Some(AppCommand::CalendarEventDelete),
+            _ => None,
+        };
+    }
+    if screen == Screen::CalendarEventDeleteConfirm {
+        return match key.code {
+            KeyCode::Char('y' | 'Y') => Some(AppCommand::CalendarEventConfirmDelete),
+            KeyCode::Esc | KeyCode::Char('n' | 'N') => Some(AppCommand::Back),
+            _ => None,
+        };
+    }
+    if screen == Screen::Rules {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Tab => Some(AppCommand::RuleCycleTab),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Char('n' | 'N') => Some(AppCommand::RuleNew),
+            KeyCode::Enter | KeyCode::Char('e' | 'E') => Some(AppCommand::RuleEdit),
+            KeyCode::Char(' ') => Some(AppCommand::RuleToggle),
+            KeyCode::Char('d') => Some(AppCommand::RuleDelete),
+            KeyCode::Char('r' | 'R') => Some(AppCommand::RuleReplay),
+            KeyCode::Char('u' | 'U') => Some(AppCommand::RuleUndo),
+            _ => None,
+        };
+    }
+    if screen == Screen::Settings {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Enter => Some(AppCommand::SettingsOpen),
+            _ => None,
+        };
+    }
+    if screen == Screen::EncryptionSettings {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Char('e' | 'E') => Some(AppCommand::EncryptionToggleSearch),
+            KeyCode::Char('g') => Some(AppCommand::OpenPgpGenerateKey),
+            KeyCode::Char('i') => Some(AppCommand::OpenPgpImportSecretKey),
+            KeyCode::Char('n') => Some(AppCommand::OpenPgpRegisterGnuPg),
+            KeyCode::Char('y' | 'Y') => Some(AppCommand::OpenPgpRegisterYubiKey),
+            KeyCode::Char('p' | 'P') => Some(AppCommand::OpenPgpImportPublicCertificate),
+            KeyCode::Enter => Some(AppCommand::OpenPgpSetDefaultProvider),
+            KeyCode::Char('d') => Some(AppCommand::OpenPgpDeleteProvider),
+            _ => None,
+        };
+    }
+    if screen == Screen::OpenPgpKeyEdit {
+        return match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => Some(AppCommand::Back),
+            (KeyCode::Tab | KeyCode::Down, _) => Some(AppCommand::EditNextField),
+            (KeyCode::BackTab | KeyCode::Up, _) => Some(AppCommand::EditPreviousField),
+            (KeyCode::Char('s' | 'S'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(AppCommand::OpenPgpSaveKey)
+            }
+            (KeyCode::Char(' '), _) => Some(AppCommand::EditSpace),
+            (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditCharacter(character))
+            }
+            _ => None,
+        };
+    }
+    if screen == Screen::OpenPgpProviderDeleteConfirm {
+        return match key.code {
+            KeyCode::Char('y' | 'Y') => Some(AppCommand::OpenPgpConfirmDeleteProvider),
+            KeyCode::Esc | KeyCode::Char('n' | 'N') => Some(AppCommand::Back),
+            _ => None,
+        };
+    }
+    if screen == Screen::StorageSettings {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Char('o' | 'O') => Some(AppCommand::StorageCycleOffline),
+            KeyCode::Char('r' | 'R') => Some(AppCommand::StorageCycleRetention),
+            KeyCode::Char('s' | 'S') => Some(AppCommand::StorageCycleSpamRetention),
+            KeyCode::Char('a' | 'A') => Some(AppCommand::StorageAudit),
+            KeyCode::Char('b' | 'B') => Some(AppCommand::StorageBeginBackup),
+            KeyCode::Char('e' | 'E') => Some(AppCommand::StorageBeginExport),
+            KeyCode::Char('i' | 'I') => Some(AppCommand::StorageBeginImport),
+            KeyCode::Char('q' | 'Q') => Some(AppCommand::StorageBeginQuota),
+            _ => None,
+        };
+    }
+    if screen == Screen::StorageTransfer {
+        return match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => Some(AppCommand::Back),
+            (KeyCode::Enter, _) => Some(AppCommand::StorageConfirmTransfer),
+            (KeyCode::Char('f' | 'F'), KeyModifiers::CONTROL) => {
+                Some(AppCommand::StorageCycleTransferFormat)
+            }
+            (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditCharacter(character))
+            }
+            _ => None,
+        };
+    }
+    if screen == Screen::AppearanceSettings {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Char('p' | 'P') => Some(AppCommand::AppearanceCyclePalette),
+            KeyCode::Char('c' | 'C') => Some(AppCommand::AppearanceToggleCompact),
+            KeyCode::Char('h' | 'H') => Some(AppCommand::AppearanceToggleHints),
+            KeyCode::Char('l' | 'L') => Some(AppCommand::ActionCycleLayout),
+            KeyCode::Char('k' | 'K') => Some(AppCommand::AppearanceCycleKeybindings),
+            KeyCode::Char('e' | 'E') => Some(AppCommand::AppearanceEditExternalEditor),
+            _ => None,
+        };
+    }
+    if screen == Screen::ExternalEditorEdit {
+        return match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => Some(AppCommand::Back),
+            (KeyCode::Enter, _) => Some(AppCommand::AppearanceSaveExternalEditor),
             (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
             (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                 Some(AppCommand::EditCharacter(character))
@@ -295,6 +778,7 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::Esc => Some(AppCommand::Back),
             KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
             KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Enter => Some(AppCommand::CalendarEventOpen),
             _ => None,
         };
     }
@@ -328,6 +812,12 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             }
             (KeyCode::Char('k' | 'K'), KeyModifiers::CONTROL) => {
                 Some(AppCommand::OnboardingCycleKind)
+            }
+            (KeyCode::Char('n' | 'N'), KeyModifiers::CONTROL) => {
+                Some(AppCommand::OnboardingToggleNotify)
+            }
+            (KeyCode::Char('o' | 'O'), KeyModifiers::CONTROL) => {
+                Some(AppCommand::OnboardingCycleRemoteContent)
             }
             (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                 Some(AppCommand::EditCharacter(character))
@@ -438,6 +928,7 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::Enter | KeyCode::Char('e' | 'E') => Some(AppCommand::AccountEdit),
             KeyCode::Char('s' | 'S') => Some(AppCommand::AccountSync),
             KeyCode::Char('d') => Some(AppCommand::AccountDelete),
+            KeyCode::Char('o' | 'O') => Some(AppCommand::OnboardingRerun),
             KeyCode::Char('?') => Some(AppCommand::Help),
             _ => None,
         };
@@ -450,6 +941,10 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
             KeyCode::Char('n' | 'N') => Some(AppCommand::ContactNew),
             KeyCode::Enter | KeyCode::Char('e' | 'E') => Some(AppCommand::ContactEdit),
+            KeyCode::Char('h' | 'H') => Some(AppCommand::ContactHistory),
+            KeyCode::Char('K') => Some(AppCommand::ContactKeys),
+            KeyCode::Char('m' | 'M') => Some(AppCommand::ContactMerge),
+            KeyCode::Char('v' | 'V') => Some(AppCommand::ContactTransfer),
             KeyCode::Char('?') => Some(AppCommand::Help),
             _ => None,
         };
@@ -465,6 +960,7 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::Char('n' | 'N') => Some(AppCommand::FolderNew),
             KeyCode::Char('r' | 'R') => Some(AppCommand::FolderRename),
             KeyCode::Char('d') => Some(AppCommand::FolderDelete),
+            KeyCode::Char('s' | 'S') => Some(AppCommand::FolderToggleSubscription),
             KeyCode::Char('5') => Some(AppCommand::FolderOpenShortcut(5)),
             KeyCode::Char('6') => Some(AppCommand::FolderOpenShortcut(6)),
             KeyCode::Char('7') => Some(AppCommand::FolderOpenShortcut(7)),
@@ -516,9 +1012,12 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::Char('t') => Some(AppCommand::ShowAttachments),
             KeyCode::Char('V') => Some(AppCommand::ShowRawMessage),
             KeyCode::Char('v') => Some(AppCommand::CalendarEventFromMessage),
+            KeyCode::Char('i') => Some(AppCommand::MessageEvidence),
+            KeyCode::Char('T') => Some(AppCommand::MessageTags),
             KeyCode::Char('m') => Some(AppCommand::MessageMoveStart),
             KeyCode::Delete | KeyCode::Char('x') => Some(AppCommand::TrashMessage),
             KeyCode::Char('c') => Some(AppCommand::ContactAddSender),
+            KeyCode::Char('p') => Some(AppCommand::ContactProfile),
             KeyCode::Char('!') => Some(AppCommand::ReportMalicious),
             KeyCode::Char('e') => Some(AppCommand::ExplainSpam),
             KeyCode::Char('h') => Some(AppCommand::RescueSpam),
@@ -555,12 +1054,18 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
         KeyCode::Char('C') | KeyCode::Char('c') => Some(AppCommand::Contacts),
         KeyCode::Char('A') => Some(AppCommand::Accounts),
         KeyCode::Char('K') => Some(AppCommand::Calendars),
+        KeyCode::Char('O') if screen != Screen::Reader => Some(AppCommand::OutgoingDrafts),
+        KeyCode::Char('V') if screen != Screen::Reader => Some(AppCommand::SavedViews),
+        KeyCode::Char('T') if screen != Screen::Reader => Some(AppCommand::Tags),
+        KeyCode::Char('R') if screen != Screen::Reader => Some(AppCommand::Rules),
+        KeyCode::Char('P') => Some(AppCommand::Settings),
         KeyCode::Char('n') if screen != Screen::Onboarding => Some(AppCommand::ComposeNew),
         KeyCode::Char('?') => Some(AppCommand::Help),
         KeyCode::Char('d') => Some(AppCommand::MarkDone),
         KeyCode::Char('u') => Some(AppCommand::Reopen),
         KeyCode::Char('w') => Some(AppCommand::MarkWaiting),
-        KeyCode::Char('s') => Some(AppCommand::SnoozeOneDay),
+        KeyCode::Char('s') if screen == Screen::Onboarding => Some(AppCommand::OnboardingSkip),
+        KeyCode::Char('s') => Some(AppCommand::SnoozeStart),
         KeyCode::Char('/') => Some(AppCommand::SearchStart),
         KeyCode::Char('a') => Some(AppCommand::MakeActionableOnce),
         KeyCode::Char('>') => Some(AppCommand::MoveToFyi),
@@ -578,10 +1083,17 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
         KeyCode::Char('r') if screen == Screen::Queue(WorkflowView::SpamQuarantine) => {
             Some(AppCommand::RescueSpam)
         }
-        KeyCode::Char('O') => Some(AppCommand::RestrictedOpen),
+        KeyCode::Char('O') if screen == Screen::Reader => Some(AppCommand::RestrictedOpen),
         KeyCode::Char('y') if screen == Screen::Onboarding => Some(AppCommand::OnboardingAccept),
         KeyCode::Char('n') if screen == Screen::Onboarding => Some(AppCommand::OnboardingDismiss),
         KeyCode::Char('e') if screen == Screen::Onboarding => Some(AppCommand::OnboardingEdit),
+        KeyCode::Char('S') if screen == Screen::SearchResults => Some(AppCommand::SearchSave),
+        KeyCode::Char('X') if screen == Screen::Queue(WorkflowView::SpamQuarantine) => {
+            Some(AppCommand::SpamDeleteNow)
+        }
+        KeyCode::Char('E') if screen == Screen::Queue(WorkflowView::SpamQuarantine) => {
+            Some(AppCommand::SpamEmpty)
+        }
         _ => None,
     }
 }
@@ -876,7 +1388,7 @@ mod tests {
         ));
         assert!(matches!(
             command_for(Screen::Queue(WorkflowView::WarmAction), key('s')),
-            Some(AppCommand::SnoozeOneDay)
+            Some(AppCommand::SnoozeStart)
         ));
         assert!(matches!(
             command_for(
@@ -933,6 +1445,40 @@ mod tests {
                 KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)
             ),
             Some(AppCommand::TrashMessage)
+        ));
+    }
+
+    #[test]
+    fn management_shortcuts_and_emacs_navigation_are_reachable() {
+        let key = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
+        let queue = Screen::Queue(WorkflowView::WarmAction);
+        assert!(matches!(
+            command_for(queue, key('O')),
+            Some(AppCommand::OutgoingDrafts)
+        ));
+        assert!(matches!(
+            command_for(queue, key('V')),
+            Some(AppCommand::SavedViews)
+        ));
+        assert!(matches!(
+            command_for(queue, key('T')),
+            Some(AppCommand::Tags)
+        ));
+        assert!(matches!(
+            command_for(queue, key('R')),
+            Some(AppCommand::Rules)
+        ));
+        assert!(matches!(
+            command_for(queue, key('P')),
+            Some(AppCommand::Settings)
+        ));
+        assert!(matches!(
+            command_for_with_preset(
+                Screen::Tags,
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+                KeybindingPreset::Emacs,
+            ),
+            Some(AppCommand::Next)
         ));
     }
 }

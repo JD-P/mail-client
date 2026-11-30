@@ -1,20 +1,28 @@
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use lizard_mail_backend::{
-    Account, AccountId, AccountKind, ArchiveInspection, ArchiveLimits, Attachment, Backend,
-    BackendError, CalDavEngineConfig, CalendarAccount, CalendarAccountId, CalendarCollection,
-    CalendarDiscoveryReport, CalendarEvent, CalendarEventDraft, CalendarEventFilter, CalendarId,
-    CalendarMoment, CalendarSyncReport, Contact, ContactAddress, ContactId, ContactRelationship,
-    ContactSuggestion, Draft, DraftAttachmentDisposition, FindingPresentation, FindingSeverity,
-    Folder, FolderId, FolderKind, ImapAccountEngineConfig, ImapAccountSyncReport,
-    ImapAccountSyncState, ImapCredential, ImapMailboxSyncState, ImapSecurity, InboxClass, Message,
-    MessageContentAvailability, MessageFilter, MessageId, MessageInstance, MessageSummary,
-    MimeStructure, NewAccount, NewCalendarAccount, NewContact, NewContactRelationship,
-    NewDraftAttachment, NewFolder, RelationshipKind, RemoteContentPolicy, ReplyAudience, Result,
-    SearchRequest, SecretValue, SendingLimits, SimilarityPreview, SmtpAccount, SmtpAuthMethod,
-    SmtpEngineConfig, SmtpSecurity, SmtpSettings, SubmissionId, SubmissionStatus, Thread,
-    ThreadFilter, ThreadId, ThreadSummary, ThreadWorkStatus, UserClassification, WarmRoute,
+    Account, AccountBodyPolicy, AccountId, AccountKind, ArchiveInspection, ArchiveLimits,
+    Attachment, Backend, BackendError, BodyRetentionPolicy, CalDavEngineConfig, CalendarAccount,
+    CalendarAccountId, CalendarCollection, CalendarDiscoveryReport, CalendarEvent,
+    CalendarEventDraft, CalendarEventFilter, CalendarEventId, CalendarId, CalendarMoment,
+    CalendarSyncReport, Contact, ContactAddress, ContactAddressHistoryEntry, ContactId,
+    ContactRelationship, ContactSuggestion, Draft, DraftAttachmentDisposition, FilterAction,
+    FilterCondition, FilterRule, FilterRuleEvaluation, FilterRuleId, FindingPresentation,
+    FindingSeverity, Folder, FolderId, FolderKind, Heuristic, HeuristicEvaluation, HeuristicId,
+    HeuristicSourceKind, ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState,
+    ImapCredential, ImapMailboxSyncState, ImapSecurity, InboxClass, IntegrityAuditOptions,
+    MailExportFormat, MailSelection, MailTransferLimits, Message, MessageContentAvailability,
+    MessageFilter, MessageId, MessageInstance, MessagePriority, MessageSummary, MimeStructure,
+    NewAccount, NewCalendarAccount, NewContact, NewContactRelationship, NewDraftAttachment,
+    NewFilterRule, NewFolder, NewHeuristic, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
+    OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource, OpenPgpSearchPolicy,
+    OpenPgpSearchStatus, OpenPgpSecretKeyProvider, RelationshipKind, RemoteContentPolicy,
+    ReplyAudience, Result, SavedSearch, SavedSearchId, SearchRequest, SecretValue, SendingLimits,
+    SimilarityPreview, SimilarityRule, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
+    SmtpSettings, Submission, SubmissionId, SubmissionStatus, TagId, Thread, ThreadFilter,
+    ThreadId, ThreadSummary, ThreadWorkStatus, UserClassification, UserTag, WarmRoute,
     WorkflowView, DEFAULT_SIMILARITY_CUTOFF_MILLIS,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
@@ -44,9 +52,11 @@ pub enum Screen {
     AccountDeleteConfirm,
     Onboarding,
     OnboardingEdit,
+    OnboardingReview,
     SimilarityPreview,
     Queue(WorkflowView),
     Reader,
+    MessageEvidence,
     MessageAttachments,
     MessageExport,
     RawMessage,
@@ -55,6 +65,9 @@ pub enum Screen {
     ComposeAttachments,
     ComposeAttachmentPath,
     ComposeReview,
+    OutgoingDrafts,
+    OutgoingOutbox,
+    OutgoingSent,
     SearchInput,
     SearchResults,
     Folders,
@@ -63,16 +76,41 @@ pub enum Screen {
     MessageMove,
     FolderEdit,
     FolderDeleteConfirm,
+    SnoozeEdit,
+    Tags,
+    TagEdit,
+    MessageTags,
+    SavedViews,
+    SavedViewEdit,
     Contacts,
     ContactEdit,
+    ContactHistory,
+    ContactMerge,
+    ContactKeys,
+    ContactTransfer,
     SpamExplanation,
+    SpamDeleteConfirm,
+    SpamEmptyConfirm,
     CalendarAccounts,
     CalendarAccountEdit,
     CalendarAccountDeleteConfirm,
     Calendars,
     CalendarEvents,
+    CalendarEventDetail,
+    CalendarEventDeleteConfirm,
     CalendarEventEdit,
     CalendarEventCreated,
+    Rules,
+    FilterRuleEdit,
+    HeuristicEdit,
+    Settings,
+    EncryptionSettings,
+    OpenPgpKeyEdit,
+    OpenPgpProviderDeleteConfirm,
+    StorageSettings,
+    StorageTransfer,
+    AppearanceSettings,
+    ExternalEditorEdit,
     Help,
 }
 
@@ -415,6 +453,7 @@ impl CalendarEventField {
 }
 
 pub struct CalendarEventEditor {
+    pub event_id: Option<CalendarEventId>,
     pub draft: CalendarEventDraft,
     pub calendar_id: CalendarId,
     pub starts_at: String,
@@ -428,8 +467,211 @@ pub struct CalendarEventEditor {
 
 pub struct CalendarEventCompletion {
     pub summary: String,
+    pub updated: bool,
     pub thread_id: Option<ThreadId>,
     pub return_screen: Screen,
+}
+
+pub struct SnoozeEditor {
+    pub thread_id: ThreadId,
+    pub value: String,
+    pub return_screen: Screen,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionLayout {
+    #[default]
+    Chronological,
+    Sender,
+    Priority,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaletteChoice {
+    #[default]
+    Standard,
+    HighContrast,
+    Monochrome,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeybindingPreset {
+    #[default]
+    Standard,
+    Vim,
+    Emacs,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TuiPreferences {
+    #[serde(default)]
+    pub action_layout: ActionLayout,
+    #[serde(default)]
+    pub palette: PaletteChoice,
+    #[serde(default)]
+    pub compact_rows: bool,
+    #[serde(default)]
+    pub key_hints: bool,
+    #[serde(default)]
+    pub external_editor: Option<String>,
+    #[serde(default)]
+    pub keybinding_preset: KeybindingPreset,
+    #[serde(default = "default_spam_retention_days")]
+    pub spam_retention_days: u32,
+}
+
+impl Default for TuiPreferences {
+    fn default() -> Self {
+        Self {
+            action_layout: ActionLayout::Chronological,
+            palette: PaletteChoice::Standard,
+            compact_rows: false,
+            key_hints: true,
+            external_editor: None,
+            keybinding_preset: KeybindingPreset::Standard,
+            spam_retention_days: default_spam_retention_days(),
+        }
+    }
+}
+
+const fn default_spam_retention_days() -> u32 {
+    30
+}
+
+pub struct TagEditor {
+    pub tag_id: Option<TagId>,
+    pub account_id: AccountId,
+    pub name: String,
+    pub return_screen: Screen,
+}
+
+pub struct SavedViewEditor {
+    pub id: Option<SavedSearchId>,
+    pub name: String,
+    pub query: String,
+    pub selected_field: usize,
+}
+
+pub struct FilterEditor {
+    pub id: Option<FilterRuleId>,
+    pub name: String,
+    pub priority: String,
+    pub enabled: bool,
+    /// Semicolon-separated declarative checks; parsed into the backend's
+    /// finite FilterCondition vocabulary on save.
+    pub conditions: String,
+    /// Semicolon-separated organization actions; never arbitrary code.
+    pub actions: String,
+    pub selected_field: usize,
+    pub preview: Option<RulePreviewDisplay>,
+}
+
+pub struct HeuristicEditor {
+    pub id: Option<HeuristicId>,
+    pub name: String,
+    pub enabled: bool,
+    pub source: String,
+    pub selected_field: usize,
+    pub preview: Option<RulePreviewDisplay>,
+}
+
+pub struct RulePreviewDisplay {
+    pub summary: String,
+    pub samples: Vec<String>,
+}
+
+pub struct ContactTransferEditor {
+    pub path: String,
+    pub exporting: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenPgpKeyEditorMode {
+    GenerateSoftware,
+    ImportSoftware,
+    RegisterGnuPg,
+    RegisterYubiKey,
+    ImportPublicCertificate,
+}
+
+pub struct OpenPgpKeyEditor {
+    pub mode: OpenPgpKeyEditorMode,
+    pub account_index: usize,
+    pub value: String,
+    pub auxiliary: String,
+    pub gnu_pg_home: String,
+    pub selected_field: usize,
+    pub passphrase_entered: bool,
+    passphrase: Zeroizing<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageTransferMode {
+    BackupProfile,
+    ExportMail,
+    ImportMail,
+    SetAccountQuota,
+}
+
+pub struct StorageTransferEditor {
+    pub mode: StorageTransferMode,
+    pub format: MailExportFormat,
+    pub account_id: Option<AccountId>,
+    pub value: String,
+}
+
+#[derive(Default)]
+pub struct ManagementState {
+    pub drafts: Vec<Draft>,
+    pub submissions: Vec<Submission>,
+    pub tags: Vec<UserTag>,
+    pub message_tags: HashSet<TagId>,
+    pub tag_editor: Option<TagEditor>,
+    pub tag_return_screen: Screen,
+    pub tag_message_id: Option<MessageId>,
+    pub saved_views: Vec<SavedSearch>,
+    pub saved_view_editor: Option<SavedViewEditor>,
+    pub saved_view_return_screen: Screen,
+    pub filter_rules: Vec<FilterRule>,
+    pub heuristics: Vec<Heuristic>,
+    pub similarity_rules: Vec<SimilarityRule>,
+    pub rule_tab: usize,
+    pub filter_editor: Option<FilterEditor>,
+    pub heuristic_editor: Option<HeuristicEditor>,
+    pub contact_history: Vec<ContactAddressHistoryEntry>,
+    pub active_contact_id: Option<ContactId>,
+    pub merge_target: Option<ContactId>,
+    pub contact_certificates: Vec<OpenPgpCertificate>,
+    pub contact_transfer: Option<ContactTransferEditor>,
+    pub selected_calendar_event: Option<CalendarEvent>,
+    pub pending_calendar_event_delete: Option<CalendarEventId>,
+    pub snooze_editor: Option<SnoozeEditor>,
+    pub onboarding_review: Option<lizard_mail_backend::OnboardingReview>,
+    pub openpgp_search: Option<OpenPgpSearchStatus>,
+    pub openpgp_providers: Vec<OpenPgpSecretKeyProvider>,
+    pub openpgp_key_editor: Option<OpenPgpKeyEditor>,
+    pub pending_openpgp_provider_delete: Option<(AccountId, String)>,
+    pub body_policies: HashMap<AccountId, AccountBodyPolicy>,
+    pub storage_usage: Option<lizard_mail_backend::StorageUsage>,
+    pub storage_audit: Option<lizard_mail_backend::IntegrityAuditReport>,
+    pub storage_quotas: HashMap<AccountId, lizard_mail_backend::AccountStorageQuota>,
+    pub storage_transfer: Option<StorageTransferEditor>,
+    pub pending_spam_message: Option<MessageId>,
+    pub heuristic_evaluations: Vec<HeuristicEvaluation>,
+    pub filter_evaluations: Vec<FilterRuleEvaluation>,
+    pub spam_return_screen: Screen,
+    pub preferences: TuiPreferences,
+    pub settings_return_screen: Screen,
+    pub external_editor_value: Option<String>,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self::Queue(WorkflowView::WarmAction)
+    }
 }
 
 struct SmtpWorkerTask {
@@ -455,11 +697,17 @@ enum CalendarTaskOutput {
         event: CalendarEvent,
         return_screen: Screen,
         source_thread_id: Option<ThreadId>,
+        updated: bool,
     },
 }
 
 struct CalendarTask {
     handle: JoinHandle<Result<CalendarTaskOutput>>,
+}
+
+struct SpamRetentionReport {
+    deleted_messages: u64,
+    accounts: HashSet<AccountId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -625,9 +873,22 @@ pub enum AppCommand {
     ComposeSend,
     ComposeConfirmSend,
     ComposeNewline,
+    OutgoingDrafts,
+    OutgoingOutbox,
+    OutgoingSent,
+    OutgoingResume,
+    OutgoingDeleteDraft,
+    OutgoingRetry,
+    OutgoingCancel,
     SearchStart,
     SearchSubmit,
     SearchCancel,
+    SearchSave,
+    SavedViews,
+    SavedViewNew,
+    SavedViewEdit,
+    SavedViewSave,
+    SavedViewDelete,
     Folders,
     FolderOpenShortcut(u8),
     FolderBeginBind,
@@ -637,12 +898,17 @@ pub enum AppCommand {
     FolderSave,
     FolderDelete,
     FolderConfirmDelete,
+    FolderToggleSubscription,
     MessageMoveStart,
     MessageMoveConfirm,
     TrashMessage,
     ReportMalicious,
     RescueSpam,
     ExplainSpam,
+    SpamDeleteNow,
+    SpamConfirmDeleteNow,
+    SpamEmpty,
+    SpamConfirmEmpty,
     Open,
     Back,
     WarmAction,
@@ -653,12 +919,21 @@ pub enum AppCommand {
     Snoozed,
     Done,
     Contacts,
+    Tags,
+    TagNew,
+    TagRename,
+    TagSave,
+    TagDelete,
+    MessageTags,
+    MessageTagToggle,
     Accounts,
     Help,
     MarkDone,
     Reopen,
     MarkWaiting,
-    SnoozeOneDay,
+    SnoozeStart,
+    SnoozeConfirm,
+    SnoozePresetDays(i64),
     MakeActionableOnce,
     MoveToAction,
     MoveToFyi,
@@ -674,6 +949,11 @@ pub enum AppCommand {
     OnboardingSaveEdit,
     OnboardingToggleRoute,
     OnboardingCycleKind,
+    OnboardingToggleNotify,
+    OnboardingCycleRemoteContent,
+    OnboardingSkip,
+    OnboardingFinish,
+    OnboardingRerun,
     AccountNew,
     AccountEdit,
     AccountSave,
@@ -682,9 +962,19 @@ pub enum AppCommand {
     AccountConfirmDelete,
     AccountCancelDelete,
     ContactEdit,
+    ContactProfile,
     ContactNew,
     ContactAddSender,
     ContactSave,
+    ContactHistory,
+    ContactKeys,
+    ContactKeyAccept,
+    ContactKeyRetire,
+    ContactMerge,
+    ContactMergeConfirm,
+    ContactTransfer,
+    ContactTransferToggle,
+    ContactTransferConfirm,
     Calendars,
     CalendarAccountNew,
     CalendarAccountEdit,
@@ -696,10 +986,53 @@ pub enum AppCommand {
     CalendarOpenAccount,
     CalendarSync,
     CalendarOpenEvents,
+    CalendarEventOpen,
+    CalendarEventEditExisting,
+    CalendarEventDelete,
+    CalendarEventConfirmDelete,
     CalendarEventFromMessage,
     CalendarEventSave,
     CalendarEventMarkDone,
     CalendarEventKeepOpen,
+    MessageEvidence,
+    Rules,
+    RuleCycleTab,
+    RuleNew,
+    RuleEdit,
+    RuleSave,
+    RuleToggle,
+    RuleDelete,
+    RuleReplay,
+    RuleUndo,
+    Settings,
+    SettingsOpen,
+    EncryptionToggleSearch,
+    OpenPgpGenerateKey,
+    OpenPgpImportSecretKey,
+    OpenPgpRegisterGnuPg,
+    OpenPgpRegisterYubiKey,
+    OpenPgpImportPublicCertificate,
+    OpenPgpSaveKey,
+    OpenPgpSetDefaultProvider,
+    OpenPgpDeleteProvider,
+    OpenPgpConfirmDeleteProvider,
+    StorageCycleOffline,
+    StorageCycleRetention,
+    StorageCycleSpamRetention,
+    StorageAudit,
+    StorageBeginBackup,
+    StorageBeginExport,
+    StorageBeginImport,
+    StorageBeginQuota,
+    StorageCycleTransferFormat,
+    StorageConfirmTransfer,
+    AppearanceCyclePalette,
+    AppearanceToggleCompact,
+    AppearanceToggleHints,
+    AppearanceCycleKeybindings,
+    AppearanceEditExternalEditor,
+    AppearanceSaveExternalEditor,
+    ActionCycleLayout,
     EditNextField,
     EditPreviousField,
     EditToggleChoice,
@@ -778,6 +1111,7 @@ pub struct MailApp {
     calendar_collection_list_selected: usize,
     calendar_task: Option<CalendarTask>,
     pub calendar_background_status: Option<String>,
+    pub management: ManagementState,
     pub contact_names: HashMap<String, String>,
     pub status: Option<String>,
     pub background_status: Option<String>,
@@ -804,6 +1138,8 @@ pub struct MailApp {
     last_auto_sync: Option<Instant>,
     last_sync_progress_refresh: Option<Instant>,
     smtp_worker: Option<SmtpWorkerTask>,
+    spam_retention_task: Option<JoinHandle<Result<SpamRetentionReport>>>,
+    last_spam_retention: Option<Instant>,
     pending_submission: Option<SubmissionId>,
     last_submission_refresh: Option<Instant>,
     pub quit: bool,
@@ -820,25 +1156,47 @@ impl MailApp {
             .into_iter()
             .map(|relationship| (relationship.contact_id, relationship))
             .collect();
-        let onboarding_account = accounts.first().map(|account| account.id);
-        let suggestions = if contacts.is_empty() {
-            if let Some(account_id) = onboarding_account {
-                backend
-                    .onboarding()
-                    .contact_suggestions(
-                        account_id,
-                        (Utc::now() - Duration::days(183)).timestamp(),
-                        20,
-                    )
-                    .await?
-            } else {
-                Vec::new()
+        let mut onboarding_account = None;
+        for account in &accounts {
+            if backend
+                .onboarding()
+                .state(account.id)
+                .await?
+                .completed_at
+                .is_none()
+            {
+                onboarding_account = Some(account.id);
+                break;
             }
+        }
+        let suggestions = if let Some(account_id) = onboarding_account {
+            backend
+                .onboarding()
+                .contact_suggestions(
+                    account_id,
+                    (Utc::now() - Duration::days(183)).timestamp(),
+                    20,
+                )
+                .await?
         } else {
             Vec::new()
         };
+        let mut initial_onboarding_review = None;
+        if let Some(account_id) = onboarding_account {
+            if suggestions.is_empty() {
+                let review = backend.onboarding().review(account_id).await?;
+                if review.accepted_contacts > 0 || review.dismissed_senders > 0 {
+                    initial_onboarding_review = Some(review);
+                } else {
+                    backend.onboarding().complete(account_id, false).await?;
+                    onboarding_account = None;
+                }
+            }
+        }
         let screen = if accounts.is_empty() {
             Screen::AccountEdit
+        } else if initial_onboarding_review.is_some() {
+            Screen::OnboardingReview
         } else if suggestions.is_empty() {
             Screen::Queue(WorkflowView::WarmAction)
         } else {
@@ -865,6 +1223,11 @@ impl MailApp {
             cancellation: smtp_cancellation,
             handle: tokio::spawn(async move { smtp_engine.run(worker_cancellation).await }),
         };
+        let preferences = backend
+            .preferences()
+            .get::<TuiPreferences>("tui.preferences")
+            .await?
+            .unwrap_or_default();
         let mut app = Self {
             backend,
             screen,
@@ -934,6 +1297,11 @@ impl MailApp {
             calendar_collection_list_selected: 0,
             calendar_task: None,
             calendar_background_status: None,
+            management: ManagementState {
+                preferences,
+                onboarding_review: initial_onboarding_review,
+                ..ManagementState::default()
+            },
             contact_names: HashMap::new(),
             status: None,
             background_status: None,
@@ -960,6 +1328,8 @@ impl MailApp {
             last_auto_sync: None,
             last_sync_progress_refresh: None,
             smtp_worker: Some(smtp_worker),
+            spam_retention_task: None,
+            last_spam_retention: None,
             pending_submission: None,
             last_submission_refresh: None,
             quit: false,
@@ -984,6 +1354,7 @@ impl MailApp {
                     })
                     .await?
                     .items;
+                self.apply_action_layout();
                 self.clamp_selection();
             }
             Screen::Contacts => {
@@ -1007,6 +1378,14 @@ impl MailApp {
             Screen::CalendarAccounts => self.refresh_calendar_accounts().await?,
             Screen::Calendars => self.refresh_calendars().await?,
             Screen::CalendarEvents => self.refresh_calendar_events().await?,
+            Screen::OutgoingDrafts | Screen::OutgoingOutbox | Screen::OutgoingSent => {
+                self.refresh_outgoing().await?;
+            }
+            Screen::Tags => self.refresh_tags().await?,
+            Screen::SavedViews => self.refresh_saved_views().await?,
+            Screen::Rules => self.refresh_rules().await?,
+            Screen::EncryptionSettings => self.refresh_encryption_settings().await?,
+            Screen::StorageSettings => self.refresh_storage_settings().await?,
             Screen::Compose
             | Screen::ComposeAccount
             | Screen::ComposeAttachments
@@ -1027,10 +1406,32 @@ impl MailApp {
             | Screen::CalendarAccountDeleteConfirm
             | Screen::CalendarEventEdit
             | Screen::CalendarEventCreated
+            | Screen::CalendarEventDetail
+            | Screen::CalendarEventDeleteConfirm
             | Screen::Onboarding
             | Screen::OnboardingEdit
+            | Screen::OnboardingReview
             | Screen::ContactEdit
+            | Screen::ContactHistory
+            | Screen::ContactMerge
+            | Screen::ContactKeys
+            | Screen::ContactTransfer
             | Screen::SimilarityPreview
+            | Screen::MessageEvidence
+            | Screen::SnoozeEdit
+            | Screen::TagEdit
+            | Screen::MessageTags
+            | Screen::SavedViewEdit
+            | Screen::FilterRuleEdit
+            | Screen::HeuristicEdit
+            | Screen::SpamDeleteConfirm
+            | Screen::SpamEmptyConfirm
+            | Screen::Settings
+            | Screen::AppearanceSettings
+            | Screen::OpenPgpKeyEdit
+            | Screen::OpenPgpProviderDeleteConfirm
+            | Screen::StorageTransfer
+            | Screen::ExternalEditorEdit
             | Screen::Help => {}
         }
         Ok(())
@@ -1081,9 +1482,22 @@ impl MailApp {
             AppCommand::ComposeSend => self.review_compose().await?,
             AppCommand::ComposeConfirmSend => self.send_compose().await?,
             AppCommand::ComposeNewline => self.compose_newline(),
+            AppCommand::OutgoingDrafts => self.open_outgoing(Screen::OutgoingDrafts).await?,
+            AppCommand::OutgoingOutbox => self.open_outgoing(Screen::OutgoingOutbox).await?,
+            AppCommand::OutgoingSent => self.open_outgoing(Screen::OutgoingSent).await?,
+            AppCommand::OutgoingResume => self.resume_selected_draft().await?,
+            AppCommand::OutgoingDeleteDraft => self.delete_selected_draft().await?,
+            AppCommand::OutgoingRetry => self.retry_selected_submission().await?,
+            AppCommand::OutgoingCancel => self.cancel_selected_submission().await?,
             AppCommand::SearchStart => self.begin_search(),
             AppCommand::SearchSubmit => self.submit_search().await?,
             AppCommand::SearchCancel => self.cancel_search().await?,
+            AppCommand::SearchSave => self.begin_save_search(),
+            AppCommand::SavedViews => self.open_saved_views().await?,
+            AppCommand::SavedViewNew => self.begin_new_saved_view(),
+            AppCommand::SavedViewEdit => self.begin_edit_saved_view(),
+            AppCommand::SavedViewSave => self.save_saved_view().await?,
+            AppCommand::SavedViewDelete => self.delete_saved_view().await?,
             AppCommand::Folders => self.open_folders().await?,
             AppCommand::FolderOpenShortcut(digit) => self.open_folder_shortcut(digit).await?,
             AppCommand::FolderBeginBind => self.begin_folder_bind(),
@@ -1093,12 +1507,17 @@ impl MailApp {
             AppCommand::FolderSave => self.save_folder().await?,
             AppCommand::FolderDelete => self.begin_folder_delete(),
             AppCommand::FolderConfirmDelete => self.confirm_folder_delete().await?,
+            AppCommand::FolderToggleSubscription => self.toggle_folder_subscription().await?,
             AppCommand::MessageMoveStart => self.begin_message_move().await?,
             AppCommand::MessageMoveConfirm => self.confirm_message_move().await?,
             AppCommand::TrashMessage => self.trash_selected_message().await?,
             AppCommand::ReportMalicious => self.report_selected_malicious().await?,
             AppCommand::RescueSpam => self.rescue_selected_spam().await?,
             AppCommand::ExplainSpam => self.explain_selected_spam().await?,
+            AppCommand::SpamDeleteNow => self.begin_spam_delete(),
+            AppCommand::SpamConfirmDeleteNow => self.confirm_spam_delete().await?,
+            AppCommand::SpamEmpty => self.begin_empty_spam(),
+            AppCommand::SpamConfirmEmpty => self.confirm_empty_spam().await?,
             AppCommand::Back => self.go_back().await?,
             AppCommand::Open => self.open_selected().await?,
             AppCommand::WarmAction => self.switch_queue(WorkflowView::WarmAction).await?,
@@ -1115,10 +1534,18 @@ impl MailApp {
                 self.selected = 0;
                 self.refresh().await?;
             }
+            AppCommand::Tags => self.open_tags().await?,
+            AppCommand::TagNew => self.begin_new_tag(),
+            AppCommand::TagRename => self.begin_tag_rename(),
+            AppCommand::TagSave => self.save_tag().await?,
+            AppCommand::TagDelete => self.delete_tag().await?,
+            AppCommand::MessageTags => self.open_message_tags().await?,
+            AppCommand::MessageTagToggle => self.toggle_message_tag().await?,
             AppCommand::Accounts => self.open_accounts().await?,
             AppCommand::Help => {
                 self.previous_screen = self.screen;
                 self.screen = Screen::Help;
+                self.reset_reader_scroll();
             }
             AppCommand::MarkDone => self.set_selected_work_state(ThreadWorkStatus::Done).await?,
             AppCommand::Reopen => {
@@ -1129,7 +1556,9 @@ impl MailApp {
                 self.set_selected_work_state(ThreadWorkStatus::Waiting)
                     .await?
             }
-            AppCommand::SnoozeOneDay => self.snooze_selected().await?,
+            AppCommand::SnoozeStart => self.begin_snooze(),
+            AppCommand::SnoozeConfirm => self.confirm_snooze().await?,
+            AppCommand::SnoozePresetDays(days) => self.confirm_snooze_days(days).await?,
             AppCommand::MakeActionableOnce => self.make_actionable_once().await?,
             AppCommand::MoveToAction => self.move_selected_route(WarmRoute::Action).await?,
             AppCommand::MoveToFyi => self.move_selected_route(WarmRoute::Fyi).await?,
@@ -1153,6 +1582,11 @@ impl MailApp {
             }
             AppCommand::OnboardingToggleRoute => self.toggle_onboarding_route(),
             AppCommand::OnboardingCycleKind => self.cycle_onboarding_kind(),
+            AppCommand::OnboardingToggleNotify => self.toggle_onboarding_notify(),
+            AppCommand::OnboardingCycleRemoteContent => self.cycle_onboarding_remote_content(),
+            AppCommand::OnboardingSkip => self.skip_onboarding().await?,
+            AppCommand::OnboardingFinish => self.finish_onboarding().await?,
+            AppCommand::OnboardingRerun => self.rerun_onboarding().await?,
             AppCommand::AccountNew => self.begin_new_account(),
             AppCommand::AccountEdit => self.begin_selected_account_edit().await?,
             AppCommand::AccountSave => self.save_account().await?,
@@ -1161,9 +1595,25 @@ impl MailApp {
             AppCommand::AccountConfirmDelete => self.confirm_account_delete().await?,
             AppCommand::AccountCancelDelete => self.cancel_account_delete(),
             AppCommand::ContactEdit => self.begin_selected_contact_edit().await?,
+            AppCommand::ContactProfile => self.open_sender_profile().await?,
             AppCommand::ContactNew => self.begin_new_contact(),
             AppCommand::ContactAddSender => self.begin_sender_contact().await?,
             AppCommand::ContactSave => self.save_contact().await?,
+            AppCommand::ContactHistory => self.open_contact_history().await?,
+            AppCommand::ContactKeys => self.open_contact_keys().await?,
+            AppCommand::ContactKeyAccept => {
+                self.set_selected_contact_key(OpenPgpBindingState::Accepted)
+                    .await?
+            }
+            AppCommand::ContactKeyRetire => {
+                self.set_selected_contact_key(OpenPgpBindingState::Retired)
+                    .await?
+            }
+            AppCommand::ContactMerge => self.begin_contact_merge(),
+            AppCommand::ContactMergeConfirm => self.confirm_contact_merge().await?,
+            AppCommand::ContactTransfer => self.begin_contact_transfer(),
+            AppCommand::ContactTransferToggle => self.toggle_contact_transfer(),
+            AppCommand::ContactTransferConfirm => self.confirm_contact_transfer().await?,
             AppCommand::Calendars => self.open_calendar_accounts().await?,
             AppCommand::CalendarAccountNew => self.begin_new_calendar_account(),
             AppCommand::CalendarAccountEdit => self.begin_calendar_account_edit().await?,
@@ -1177,10 +1627,73 @@ impl MailApp {
             AppCommand::CalendarOpenAccount => self.open_selected_calendar_account().await?,
             AppCommand::CalendarSync => self.sync_selected_calendar().await?,
             AppCommand::CalendarOpenEvents => self.open_selected_calendar_events().await?,
+            AppCommand::CalendarEventOpen => self.open_calendar_event_detail(),
+            AppCommand::CalendarEventEditExisting => self.begin_existing_calendar_event().await?,
+            AppCommand::CalendarEventDelete => self.begin_calendar_event_delete(),
+            AppCommand::CalendarEventConfirmDelete => self.confirm_calendar_event_delete().await?,
             AppCommand::CalendarEventFromMessage => self.begin_calendar_event().await?,
             AppCommand::CalendarEventSave => self.save_calendar_event().await?,
             AppCommand::CalendarEventMarkDone => self.finish_calendar_event(true).await?,
             AppCommand::CalendarEventKeepOpen => self.finish_calendar_event(false).await?,
+            AppCommand::MessageEvidence => self.open_message_evidence().await?,
+            AppCommand::Rules => self.open_rules().await?,
+            AppCommand::RuleCycleTab => self.cycle_rule_tab(),
+            AppCommand::RuleNew => self.begin_new_rule(),
+            AppCommand::RuleEdit => self.begin_edit_rule(),
+            AppCommand::RuleSave => self.save_rule().await?,
+            AppCommand::RuleToggle => self.toggle_rule().await?,
+            AppCommand::RuleDelete => self.delete_rule().await?,
+            AppCommand::RuleReplay => self.replay_rule().await?,
+            AppCommand::RuleUndo => self.undo_rule().await?,
+            AppCommand::Settings => self.open_settings(),
+            AppCommand::SettingsOpen => self.open_selected_setting().await?,
+            AppCommand::EncryptionToggleSearch => self.toggle_encrypted_search().await?,
+            AppCommand::OpenPgpGenerateKey => {
+                self.begin_openpgp_key(OpenPgpKeyEditorMode::GenerateSoftware)
+            }
+            AppCommand::OpenPgpImportSecretKey => {
+                self.begin_openpgp_key(OpenPgpKeyEditorMode::ImportSoftware)
+            }
+            AppCommand::OpenPgpRegisterGnuPg => {
+                self.begin_openpgp_key(OpenPgpKeyEditorMode::RegisterGnuPg)
+            }
+            AppCommand::OpenPgpRegisterYubiKey => {
+                self.begin_openpgp_key(OpenPgpKeyEditorMode::RegisterYubiKey)
+            }
+            AppCommand::OpenPgpImportPublicCertificate => {
+                self.begin_openpgp_key(OpenPgpKeyEditorMode::ImportPublicCertificate)
+            }
+            AppCommand::OpenPgpSaveKey => self.save_openpgp_key().await?,
+            AppCommand::OpenPgpSetDefaultProvider => self.set_default_openpgp_provider().await?,
+            AppCommand::OpenPgpDeleteProvider => self.begin_delete_openpgp_provider(),
+            AppCommand::OpenPgpConfirmDeleteProvider => {
+                self.confirm_delete_openpgp_provider().await?
+            }
+            AppCommand::StorageCycleOffline => self.cycle_storage_offline().await?,
+            AppCommand::StorageCycleRetention => self.cycle_storage_retention().await?,
+            AppCommand::StorageCycleSpamRetention => self.cycle_spam_retention().await?,
+            AppCommand::StorageAudit => self.run_storage_audit().await?,
+            AppCommand::StorageBeginBackup => {
+                self.begin_storage_transfer(StorageTransferMode::BackupProfile)
+            }
+            AppCommand::StorageBeginExport => {
+                self.begin_storage_transfer(StorageTransferMode::ExportMail)
+            }
+            AppCommand::StorageBeginImport => {
+                self.begin_storage_transfer(StorageTransferMode::ImportMail)
+            }
+            AppCommand::StorageBeginQuota => {
+                self.begin_storage_transfer(StorageTransferMode::SetAccountQuota)
+            }
+            AppCommand::StorageCycleTransferFormat => self.cycle_storage_transfer_format(),
+            AppCommand::StorageConfirmTransfer => self.confirm_storage_transfer().await?,
+            AppCommand::AppearanceCyclePalette => self.cycle_palette().await?,
+            AppCommand::AppearanceToggleCompact => self.toggle_compact_rows().await?,
+            AppCommand::AppearanceToggleHints => self.toggle_key_hints().await?,
+            AppCommand::AppearanceCycleKeybindings => self.cycle_keybinding_preset().await?,
+            AppCommand::AppearanceEditExternalEditor => self.begin_external_editor_edit(),
+            AppCommand::AppearanceSaveExternalEditor => self.save_external_editor().await?,
+            AppCommand::ActionCycleLayout => self.cycle_action_layout().await?,
             AppCommand::EditNextField => self.move_editor_field(1),
             AppCommand::EditPreviousField => self.move_editor_field(-1),
             AppCommand::EditToggleChoice => self.toggle_editor_choice(),
@@ -1203,8 +1716,64 @@ impl MailApp {
         self.refresh_running_sync_progress(Instant::now()).await?;
         self.collect_finished_sync().await?;
         self.collect_finished_calendar_task().await?;
+        self.collect_spam_retention().await?;
+        self.schedule_spam_retention(Instant::now());
         self.schedule_auto_sync(Instant::now());
         self.start_next_queued_sync()
+    }
+
+    async fn collect_spam_retention(&mut self) -> Result<()> {
+        let Some(task) = self.spam_retention_task.take() else {
+            return Ok(());
+        };
+        if !task.is_finished() {
+            self.spam_retention_task = Some(task);
+            return Ok(());
+        }
+        match task.await {
+            Ok(Ok(report)) => {
+                for account_id in report.accounts {
+                    self.enqueue_sync(account_id, false, false);
+                }
+                if report.deleted_messages > 0 {
+                    self.status = Some(format!(
+                        "Spam retention permanently deleted {} expired message(s)",
+                        report.deleted_messages
+                    ));
+                    if self.screen == Screen::Queue(WorkflowView::SpamQuarantine) {
+                        self.refresh().await?;
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                self.status = Some(format!("Spam retention could not run: {error}"));
+            }
+            Err(error) if error.is_cancelled() => {}
+            Err(error) => {
+                self.status = Some(format!("Spam retention stopped unexpectedly: {error}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn schedule_spam_retention(&mut self, now: Instant) {
+        let days = self.management.preferences.spam_retention_days;
+        if days == 0
+            || self.spam_retention_task.is_some()
+            || self
+                .last_spam_retention
+                .is_some_and(|last| now.duration_since(last) < StdDuration::from_secs(60 * 60))
+        {
+            return;
+        }
+        self.last_spam_retention = Some(now);
+        let backend = self.backend.clone();
+        let cutoff = Utc::now()
+            .timestamp()
+            .saturating_sub(i64::from(days) * 86_400);
+        self.spam_retention_task = Some(tokio::spawn(async move {
+            purge_expired_spam(backend, cutoff).await
+        }));
     }
 
     async fn collect_finished_calendar_task(&mut self) -> Result<()> {
@@ -1254,17 +1823,26 @@ impl MailApp {
                 event,
                 return_screen,
                 source_thread_id,
+                updated,
             })) => {
+                if updated {
+                    self.management.selected_calendar_event = Some(event.clone());
+                }
                 self.calendar_event_editor = None;
                 if self.screen == Screen::CalendarEventEdit {
                     self.screen = Screen::CalendarEventCreated;
                 }
                 self.calendar_event_completion = Some(CalendarEventCompletion {
                     summary: event.summary.unwrap_or_else(|| "(untitled)".into()),
+                    updated,
                     thread_id: source_thread_id,
                     return_screen,
                 });
-                self.status = Some("Calendar event created".into());
+                self.status = Some(if updated {
+                    "Calendar event updated".into()
+                } else {
+                    "Calendar event created".into()
+                });
             }
             Ok(Err(error)) => {
                 self.status = Some(format!("Calendar operation failed: {error}"));
@@ -1986,6 +2564,40 @@ impl MailApp {
         Ok(())
     }
 
+    async fn toggle_folder_subscription(&mut self) -> Result<()> {
+        if self.account_sync_task.is_some() {
+            self.status = Some("Wait for account synchronization to finish".into());
+            return Ok(());
+        }
+        let Some(folder) = self.folders.get(self.selected).cloned() else {
+            return Ok(());
+        };
+        let Some(account_id) = folder.account_id else {
+            self.status = Some("Local folders do not have IMAP subscriptions".into());
+            return Ok(());
+        };
+        if folder.kind != FolderKind::Remote {
+            self.status = Some("Only server folders can be subscribed or unsubscribed".into());
+            return Ok(());
+        }
+        let subscribed = !self
+            .folder_states
+            .get(&folder.id)
+            .and_then(|state| state.subscribed)
+            .unwrap_or(false);
+        self.backend
+            .managed_imap_account_engine(ImapAccountEngineConfig::default())?
+            .set_mailbox_subscription(account_id, folder.id, subscribed)
+            .await?;
+        self.refresh_folders().await?;
+        self.status = Some(if subscribed {
+            "Subscribed to server folder".into()
+        } else {
+            "Unsubscribed from server folder; local cache is retained".into()
+        });
+        Ok(())
+    }
+
     fn begin_new_folder(&mut self) {
         let selected = self.folders.get(self.selected);
         let (account_id, kind) = selected
@@ -2480,6 +3092,80 @@ impl MailApp {
         Ok(())
     }
 
+    fn begin_spam_delete(&mut self) {
+        let Some((message_id, _)) = self.selected_message_identity() else {
+            return;
+        };
+        self.management.pending_spam_message = Some(message_id);
+        self.management.spam_return_screen = self.screen;
+        self.screen = Screen::SpamDeleteConfirm;
+    }
+
+    async fn confirm_spam_delete(&mut self) -> Result<()> {
+        let Some(message_id) = self.management.pending_spam_message.take() else {
+            return Ok(());
+        };
+        self.permanently_delete_message(message_id).await?;
+        self.screen = self.management.spam_return_screen;
+        self.status = Some("Permanent deletion queued; this cannot be undone".into());
+        self.refresh().await
+    }
+
+    fn begin_empty_spam(&mut self) {
+        self.management.spam_return_screen = self.screen;
+        self.screen = Screen::SpamEmptyConfirm;
+    }
+
+    async fn confirm_empty_spam(&mut self) -> Result<()> {
+        let mut cursor = None;
+        let mut ids = Vec::new();
+        loop {
+            let page = self
+                .backend
+                .messages()
+                .list(MessageFilter {
+                    inbox_class: Some(InboxClass::Spam),
+                    page_size: 200,
+                    cursor: cursor.clone(),
+                    ..MessageFilter::default()
+                })
+                .await?;
+            ids.extend(page.items.into_iter().map(|message| message.id));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let count = ids.len();
+        for message_id in ids {
+            self.permanently_delete_message(message_id).await?;
+        }
+        self.screen = Screen::Queue(WorkflowView::SpamQuarantine);
+        self.status = Some(format!(
+            "Permanent deletion queued for {count} spam message(s); this cannot be undone"
+        ));
+        self.refresh().await
+    }
+
+    async fn permanently_delete_message(&mut self, message_id: MessageId) -> Result<()> {
+        let message = self.backend.messages().get(message_id).await?;
+        if message.instances.is_empty() {
+            return self.backend.messages().delete_local_only(message_id).await;
+        }
+        let mut accounts = HashSet::new();
+        for instance in message.instances {
+            self.backend
+                .imap_mutations()
+                .delete(message_id, instance.folder_id)
+                .await?;
+            accounts.insert(instance.account_id);
+        }
+        for account_id in accounts {
+            self.enqueue_sync(account_id, false, false);
+        }
+        Ok(())
+    }
+
     async fn remove_selected_result_and_advance(
         &mut self,
         thread_id: ThreadId,
@@ -2513,6 +3199,36 @@ impl MailApp {
         let relationship = self.backend.contacts().relationship(contact.id).await?;
         self.contact_editor = Some(ContactEditor::new(contact, relationship));
         self.contact_return_screen = Screen::Contacts;
+        self.contact_source_thread_id = None;
+        self.screen = Screen::ContactEdit;
+        Ok(())
+    }
+
+    async fn open_sender_profile(&mut self) -> Result<()> {
+        let Some((message_id, _)) = self.selected_message_identity() else {
+            return Ok(());
+        };
+        let message = self.backend.messages().get(message_id).await?;
+        let Some(address) = message.summary.from_address.as_deref() else {
+            self.status = Some("This message has no usable From address".into());
+            return Ok(());
+        };
+        let Some(contact) = self
+            .contacts
+            .iter()
+            .find(|contact| {
+                contact
+                    .addresses
+                    .iter()
+                    .any(|candidate| candidate.address.eq_ignore_ascii_case(address))
+            })
+            .cloned()
+        else {
+            return self.begin_sender_contact().await;
+        };
+        let relationship = self.backend.contacts().relationship(contact.id).await?;
+        self.contact_editor = Some(ContactEditor::new(contact, relationship));
+        self.contact_return_screen = self.screen;
         self.contact_source_thread_id = None;
         self.screen = Screen::ContactEdit;
         Ok(())
@@ -2633,10 +3349,204 @@ impl MailApp {
                 self.refresh().await?;
             }
         } else {
-            self.screen = Screen::Contacts;
+            self.screen = self.contact_return_screen;
             self.status = Some("Contact and future-mail workflow updated".into());
         }
         Ok(())
+    }
+
+    async fn open_contact_history(&mut self) -> Result<()> {
+        let Some(contact) = self.selected_contact().cloned() else {
+            return Ok(());
+        };
+        self.management.active_contact_id = Some(contact.id);
+        self.management.contact_history =
+            self.backend.contacts().address_history(contact.id).await?;
+        self.screen = Screen::ContactHistory;
+        self.selected = 0;
+        Ok(())
+    }
+
+    async fn open_contact_keys(&mut self) -> Result<()> {
+        let contact = if self.screen == Screen::ContactKeys {
+            match self.management.active_contact_id {
+                Some(id) => self.backend.contacts().get(id).await?,
+                None => return Ok(()),
+            }
+        } else {
+            let Some(contact) = self.selected_contact().cloned() else {
+                return Ok(());
+            };
+            contact
+        };
+        self.management.active_contact_id = Some(contact.id);
+        let mut certificates = HashMap::<String, OpenPgpCertificate>::new();
+        for address in &contact.addresses {
+            for certificate in self
+                .backend
+                .openpgp()
+                .certificates_for_address(&address.address)
+                .await?
+            {
+                certificates
+                    .entry(certificate.fingerprint.clone())
+                    .or_insert(certificate);
+            }
+        }
+        self.management.contact_certificates = certificates.into_values().collect();
+        self.management
+            .contact_certificates
+            .sort_by(|left, right| left.fingerprint.cmp(&right.fingerprint));
+        self.screen = Screen::ContactKeys;
+        self.selected = 0;
+        Ok(())
+    }
+
+    async fn set_selected_contact_key(&mut self, state: OpenPgpBindingState) -> Result<()> {
+        let (Some(contact_id), Some(certificate)) = (
+            self.management.active_contact_id,
+            self.management
+                .contact_certificates
+                .get(self.selected)
+                .cloned(),
+        ) else {
+            return Ok(());
+        };
+        let contact = self.backend.contacts().get(contact_id).await?;
+        for address in &contact.addresses {
+            self.backend
+                .openpgp()
+                .set_binding(
+                    &address.address,
+                    &certificate.fingerprint,
+                    state,
+                    OpenPgpCertificateSource::Manual,
+                )
+                .await?;
+        }
+        self.status = Some(format!(
+            "Certificate {} marked {state:?} for all contact addresses",
+            certificate.fingerprint
+        ));
+        self.open_contact_keys().await
+    }
+
+    fn begin_contact_merge(&mut self) {
+        let Some(source_id) = self.selected_contact().map(|contact| contact.id) else {
+            return;
+        };
+        self.management.merge_target = Some(source_id);
+        self.screen = Screen::ContactMerge;
+        self.selected = self
+            .contacts
+            .iter()
+            .position(|contact| contact.id != source_id)
+            .unwrap_or(0);
+    }
+
+    async fn confirm_contact_merge(&mut self) -> Result<()> {
+        let (Some(source_id), Some(target_id)) = (
+            self.management.merge_target.take(),
+            self.contacts.get(self.selected).map(|contact| contact.id),
+        ) else {
+            return Ok(());
+        };
+        if source_id == target_id {
+            self.status = Some("Choose a different contact as the merge destination".into());
+            self.management.merge_target = Some(source_id);
+            return Ok(());
+        }
+        self.backend.contacts().merge(target_id, source_id).await?;
+        self.screen = Screen::Contacts;
+        self.refresh_contacts().await?;
+        self.selected = self
+            .contacts
+            .iter()
+            .position(|contact| contact.id == target_id)
+            .unwrap_or(0);
+        self.status =
+            Some("Contacts merged; destination identity and policy were preserved".into());
+        Ok(())
+    }
+
+    fn begin_contact_transfer(&mut self) {
+        self.management.contact_transfer = Some(ContactTransferEditor {
+            path: String::new(),
+            exporting: true,
+        });
+        self.screen = Screen::ContactTransfer;
+    }
+
+    fn toggle_contact_transfer(&mut self) {
+        if let Some(editor) = &mut self.management.contact_transfer {
+            editor.exporting = !editor.exporting;
+        }
+    }
+
+    async fn confirm_contact_transfer(&mut self) -> Result<()> {
+        let Some(editor) = self.management.contact_transfer.take() else {
+            return Ok(());
+        };
+        let path = PathBuf::from(editor.path.trim());
+        if path.as_os_str().is_empty() {
+            self.status = Some("Enter a vCard file path".into());
+            self.management.contact_transfer = Some(editor);
+            return Ok(());
+        }
+        if editor.exporting {
+            let bytes = self.backend.contacts().export_vcards().await?;
+            let mut options = tokio::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            let mut file = options
+                .open(&path)
+                .await
+                .map_err(|source| BackendError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            file.write_all(&bytes)
+                .await
+                .map_err(|source| BackendError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            file.sync_all().await.map_err(|source| BackendError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            self.status = Some(format!("Contacts exported to {}", path.display()));
+        } else {
+            let metadata = tokio::fs::metadata(&path)
+                .await
+                .map_err(|source| BackendError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            if metadata.len() > 16 * 1024 * 1024 {
+                self.management.contact_transfer = Some(editor);
+                return Err(BackendError::InvalidInput(
+                    "vCard import exceeds the 16 MiB limit".into(),
+                ));
+            }
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(|source| BackendError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            let report = self
+                .backend
+                .contacts()
+                .import_vcards(&bytes, Some(path.display().to_string()))
+                .await?;
+            self.status = Some(format!(
+                "Imported {} contact(s); skipped {} duplicate(s)",
+                report.imported.len(),
+                report.skipped_duplicate_contacts
+            ));
+        }
+        self.screen = Screen::Contacts;
+        self.refresh_contacts().await
     }
 
     async fn open_accounts(&mut self) -> Result<()> {
@@ -3369,6 +4279,1379 @@ impl MailApp {
         editor.selected_field = ComposeField::ALL[index.saturating_add_signed(delta).min(last)];
     }
 
+    async fn open_outgoing(&mut self, screen: Screen) -> Result<()> {
+        if !matches!(
+            self.screen,
+            Screen::OutgoingDrafts | Screen::OutgoingOutbox | Screen::OutgoingSent
+        ) {
+            self.previous_screen = self.screen;
+        }
+        self.screen = screen;
+        self.selected = 0;
+        self.refresh_outgoing().await
+    }
+
+    async fn refresh_outgoing(&mut self) -> Result<()> {
+        self.management.drafts = self.backend.drafts().list().await?;
+        self.management
+            .drafts
+            .retain(|draft| draft.status == lizard_mail_backend::DraftStatus::Editing);
+        self.management.submissions = self.backend.outbox().list().await?;
+        self.clamp_selection();
+        Ok(())
+    }
+
+    async fn resume_selected_draft(&mut self) -> Result<()> {
+        let Some(draft) = self.management.drafts.get(self.selected).cloned() else {
+            return Ok(());
+        };
+        if draft.status != lizard_mail_backend::DraftStatus::Editing {
+            self.status = Some("Only an editing draft can be resumed".into());
+            return Ok(());
+        }
+        self.compose_return_screen = Screen::OutgoingDrafts;
+        self.compose_return_selected = self.selected;
+        let mode = if draft.content.parent_message_id.is_some() {
+            ComposeMode::Reply
+        } else {
+            ComposeMode::New
+        };
+        self.compose_editor = Some(ComposeEditor::new(draft, mode));
+        self.screen = Screen::Compose;
+        Ok(())
+    }
+
+    async fn delete_selected_draft(&mut self) -> Result<()> {
+        let Some(draft) = self.management.drafts.get(self.selected).cloned() else {
+            return Ok(());
+        };
+        self.backend
+            .drafts()
+            .delete(draft.id, draft.revision)
+            .await?;
+        self.status = Some("Draft permanently deleted".into());
+        self.refresh_outgoing().await
+    }
+
+    fn visible_submissions(&self, sent: bool) -> Vec<&Submission> {
+        self.management
+            .submissions
+            .iter()
+            .filter(|submission| (submission.status == SubmissionStatus::Sent) == sent)
+            .collect()
+    }
+
+    async fn retry_selected_submission(&mut self) -> Result<()> {
+        let id = self
+            .visible_submissions(false)
+            .get(self.selected)
+            .map(|submission| submission.id);
+        if let Some(id) = id {
+            self.backend.outbox().retry(id).await?;
+            self.status = Some("Submission queued for retry".into());
+            self.refresh_outgoing().await?;
+        }
+        Ok(())
+    }
+
+    async fn cancel_selected_submission(&mut self) -> Result<()> {
+        let id = self
+            .visible_submissions(false)
+            .get(self.selected)
+            .map(|submission| submission.id);
+        if let Some(id) = id {
+            self.backend.outbox().cancel(id).await?;
+            self.status = Some("Submission cancelled".into());
+            self.refresh_outgoing().await?;
+        }
+        Ok(())
+    }
+
+    async fn open_saved_views(&mut self) -> Result<()> {
+        self.previous_screen = self.screen;
+        self.screen = Screen::SavedViews;
+        self.selected = 0;
+        self.refresh_saved_views().await
+    }
+
+    async fn refresh_saved_views(&mut self) -> Result<()> {
+        self.management.saved_views = self.backend.saved_searches().list().await?;
+        self.clamp_selection();
+        Ok(())
+    }
+
+    fn begin_save_search(&mut self) {
+        if self.search_query.trim().is_empty() {
+            self.status = Some("Run a search before saving it as a view".into());
+            return;
+        }
+        self.management.saved_view_editor = Some(SavedViewEditor {
+            id: None,
+            name: String::new(),
+            query: self.search_query.clone(),
+            selected_field: 0,
+        });
+        self.management.saved_view_return_screen = self.screen;
+        self.screen = Screen::SavedViewEdit;
+    }
+
+    fn begin_new_saved_view(&mut self) {
+        self.management.saved_view_editor = Some(SavedViewEditor {
+            id: None,
+            name: String::new(),
+            query: String::new(),
+            selected_field: 0,
+        });
+        self.management.saved_view_return_screen = self.screen;
+        self.screen = Screen::SavedViewEdit;
+    }
+
+    fn begin_edit_saved_view(&mut self) {
+        let Some(view) = self.management.saved_views.get(self.selected).cloned() else {
+            return;
+        };
+        self.management.saved_view_editor = Some(SavedViewEditor {
+            id: Some(view.id),
+            name: view.name,
+            query: view.query,
+            selected_field: 0,
+        });
+        self.management.saved_view_return_screen = self.screen;
+        self.screen = Screen::SavedViewEdit;
+    }
+
+    async fn save_saved_view(&mut self) -> Result<()> {
+        let Some(editor) = self.management.saved_view_editor.take() else {
+            return Ok(());
+        };
+        if editor.name.trim().is_empty() || editor.query.trim().is_empty() {
+            self.status = Some("A saved view needs both a name and query".into());
+            self.management.saved_view_editor = Some(editor);
+            return Ok(());
+        }
+        let value = NewSavedSearch {
+            name: editor.name.trim().to_owned(),
+            query: editor.query.trim().to_owned(),
+        };
+        if let Some(id) = editor.id {
+            self.backend.saved_searches().update(id, value).await?;
+        } else {
+            self.backend.saved_searches().add(value).await?;
+        }
+        self.screen = Screen::SavedViews;
+        self.status = Some("Saved view updated".into());
+        self.refresh_saved_views().await
+    }
+
+    async fn delete_saved_view(&mut self) -> Result<()> {
+        let Some(id) = self
+            .management
+            .saved_views
+            .get(self.selected)
+            .map(|view| view.id)
+        else {
+            return Ok(());
+        };
+        self.backend.saved_searches().remove(id).await?;
+        self.status = Some("Saved view removed; no mail was changed".into());
+        self.refresh_saved_views().await
+    }
+
+    async fn open_tags(&mut self) -> Result<()> {
+        self.previous_screen = self.screen;
+        self.screen = Screen::Tags;
+        self.selected = 0;
+        self.refresh_tags().await
+    }
+
+    async fn refresh_tags(&mut self) -> Result<()> {
+        self.management.tags = self.backend.tags().list(None).await?;
+        self.clamp_selection();
+        Ok(())
+    }
+
+    fn begin_new_tag(&mut self) {
+        let Some(account_id) = self.accounts.first().map(|account| account.id) else {
+            self.status = Some("Add a mail account before creating an account-scoped tag".into());
+            return;
+        };
+        self.management.tag_editor = Some(TagEditor {
+            tag_id: None,
+            account_id,
+            name: String::new(),
+            return_screen: self.screen,
+        });
+        self.screen = Screen::TagEdit;
+    }
+
+    fn begin_tag_rename(&mut self) {
+        let Some(tag) = self.management.tags.get(self.selected).cloned() else {
+            return;
+        };
+        self.management.tag_editor = Some(TagEditor {
+            tag_id: Some(tag.id),
+            account_id: tag.account_id,
+            name: tag.name,
+            return_screen: self.screen,
+        });
+        self.screen = Screen::TagEdit;
+    }
+
+    async fn save_tag(&mut self) -> Result<()> {
+        let Some(editor) = self.management.tag_editor.take() else {
+            return Ok(());
+        };
+        if editor.name.trim().is_empty() {
+            self.status = Some("Tag name cannot be empty".into());
+            self.management.tag_editor = Some(editor);
+            return Ok(());
+        }
+        let saved = if let Some(id) = editor.tag_id {
+            self.backend.tags().rename(id, editor.name).await?
+        } else {
+            self.backend
+                .tags()
+                .add(NewUserTag {
+                    account_id: editor.account_id,
+                    name: editor.name,
+                })
+                .await?
+        };
+        let return_screen = editor.return_screen;
+        self.refresh_tags().await?;
+        self.selected = self
+            .management
+            .tags
+            .iter()
+            .position(|tag| tag.id == saved.id)
+            .unwrap_or(0);
+        self.screen = return_screen;
+        self.status = Some("Tag saved".into());
+        Ok(())
+    }
+
+    async fn delete_tag(&mut self) -> Result<()> {
+        let Some(id) = self.management.tags.get(self.selected).map(|tag| tag.id) else {
+            return Ok(());
+        };
+        self.backend.tags().remove(id).await?;
+        self.status = Some("Tag removed from local and synchronized message state".into());
+        self.refresh_tags().await
+    }
+
+    async fn open_message_tags(&mut self) -> Result<()> {
+        let Some((message_id, _)) = self.selected_message_identity() else {
+            return Ok(());
+        };
+        let message = self.backend.messages().get(message_id).await?;
+        let accounts = message
+            .instances
+            .iter()
+            .map(|instance| instance.account_id)
+            .collect::<HashSet<_>>();
+        self.management.tags = self
+            .backend
+            .tags()
+            .list(None)
+            .await?
+            .into_iter()
+            .filter(|tag| accounts.contains(&tag.account_id))
+            .collect();
+        self.management.message_tags = self
+            .backend
+            .tags()
+            .for_message(message_id)
+            .await?
+            .into_iter()
+            .map(|tag| tag.id)
+            .collect();
+        self.management.tag_message_id = Some(message_id);
+        self.management.tag_return_screen = self.screen;
+        self.screen = Screen::MessageTags;
+        self.selected = 0;
+        Ok(())
+    }
+
+    async fn toggle_message_tag(&mut self) -> Result<()> {
+        let (Some(message_id), Some(tag)) = (
+            self.management.tag_message_id,
+            self.management.tags.get(self.selected).cloned(),
+        ) else {
+            return Ok(());
+        };
+        let present = !self.management.message_tags.contains(&tag.id);
+        self.backend
+            .tags()
+            .set_for_message(message_id, tag.id, present)
+            .await?;
+        if present {
+            self.management.message_tags.insert(tag.id);
+        } else {
+            self.management.message_tags.remove(&tag.id);
+        }
+        self.status = Some(if present {
+            format!("Applied tag {}", tag.name)
+        } else {
+            format!("Removed tag {}", tag.name)
+        });
+        Ok(())
+    }
+
+    async fn open_rules(&mut self) -> Result<()> {
+        self.previous_screen = self.screen;
+        self.screen = Screen::Rules;
+        self.selected = 0;
+        self.refresh_rules().await
+    }
+
+    async fn refresh_rules(&mut self) -> Result<()> {
+        self.management.filter_rules = self.backend.filter_rules().list().await?;
+        self.management.heuristics = self.backend.heuristics().list().await?;
+        self.management.similarity_rules = self.backend.similarity_rules().list().await?;
+        self.clamp_selection();
+        Ok(())
+    }
+
+    fn cycle_rule_tab(&mut self) {
+        self.management.rule_tab = (self.management.rule_tab + 1) % 3;
+        self.selected = 0;
+    }
+
+    fn begin_new_rule(&mut self) {
+        match self.management.rule_tab {
+            0 => {
+                self.management.filter_editor = Some(FilterEditor {
+                    id: None,
+                    name: String::new(),
+                    priority: "100".into(),
+                    enabled: true,
+                    conditions: String::new(),
+                    actions: String::new(),
+                    selected_field: 0,
+                    preview: None,
+                });
+                self.screen = Screen::FilterRuleEdit;
+            }
+            1 => {
+                self.management.heuristic_editor = Some(HeuristicEditor {
+                    id: None,
+                    name: String::new(),
+                    enabled: true,
+                    source: "# Lizard Rules (compiled, not Python)\n".into(),
+                    selected_field: 0,
+                    preview: None,
+                });
+                self.screen = Screen::HeuristicEdit;
+            }
+            _ => {
+                self.status = Some(
+                    "Similarity rules are created from a message after a visible match preview"
+                        .into(),
+                );
+            }
+        }
+    }
+
+    fn begin_edit_rule(&mut self) {
+        match self.management.rule_tab {
+            0 => {
+                let Some(rule) = self.management.filter_rules.get(self.selected) else {
+                    return;
+                };
+                self.management.filter_editor = Some(FilterEditor {
+                    id: Some(rule.id),
+                    name: rule.name.clone(),
+                    priority: rule.priority.to_string(),
+                    enabled: rule.enabled,
+                    conditions: format_filter_conditions(&rule.conditions),
+                    actions: format_filter_actions(&rule.actions, &self.folders),
+                    selected_field: 0,
+                    preview: None,
+                });
+                self.screen = Screen::FilterRuleEdit;
+            }
+            1 => {
+                let Some(rule) = self.management.heuristics.get(self.selected) else {
+                    return;
+                };
+                self.management.heuristic_editor = Some(HeuristicEditor {
+                    id: Some(rule.id),
+                    name: rule.name.clone(),
+                    enabled: rule.enabled,
+                    source: rule.source.clone(),
+                    selected_field: 0,
+                    preview: None,
+                });
+                self.screen = Screen::HeuristicEdit;
+            }
+            _ => {
+                self.status = Some(
+                    "Similarity rules are deliberately immutable; remove one and create a new preview to change it"
+                        .into(),
+                );
+            }
+        }
+    }
+
+    async fn save_rule(&mut self) -> Result<()> {
+        match self.screen {
+            Screen::FilterRuleEdit => {
+                let Some(mut editor) = self.management.filter_editor.take() else {
+                    return Ok(());
+                };
+                let priority = match editor.priority.trim().parse::<i32>() {
+                    Ok(value) => value,
+                    Err(_) => {
+                        self.status = Some("Filter priority must be a whole number".into());
+                        self.management.filter_editor = Some(editor);
+                        return Ok(());
+                    }
+                };
+                let conditions = match parse_filter_conditions(
+                    &editor.conditions,
+                    &self.accounts,
+                    &self.folders,
+                ) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.status = Some(error.to_string());
+                        self.management.filter_editor = Some(editor);
+                        return Ok(());
+                    }
+                };
+                let actions = match parse_filter_actions(&editor.actions, &self.folders) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.status = Some(error.to_string());
+                        self.management.filter_editor = Some(editor);
+                        return Ok(());
+                    }
+                };
+                if editor.name.trim().is_empty() || actions.is_empty() {
+                    self.status = Some("A filter needs a name and at least one action".into());
+                    self.management.filter_editor = Some(editor);
+                    return Ok(());
+                }
+                let candidate = NewFilterRule {
+                    name: editor.name.trim().to_owned(),
+                    priority,
+                    enabled: editor.enabled,
+                    conditions,
+                    actions,
+                };
+                if editor.preview.is_none() {
+                    let preview = self.backend.filter_rules().preview(&candidate).await?;
+                    let sample_ids = preview
+                        .samples
+                        .iter()
+                        .map(|sample| sample.message_id)
+                        .collect::<Vec<_>>();
+                    let labels = self.preview_message_labels(&sample_ids).await?;
+                    editor.preview = Some(RulePreviewDisplay {
+                        summary: format!(
+                            "{} match · {} placement changes · {} need content · {} need decryption",
+                            preview.matching_messages,
+                            preview.affected_messages,
+                            preview.pending_content_messages,
+                            preview.pending_decryption_messages
+                        ),
+                        samples: preview
+                            .samples
+                            .iter()
+                            .take(6)
+                            .map(|sample| {
+                                format!(
+                                    "{} — {:?}{}",
+                                    labels
+                                        .get(&sample.message_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| sample.message_id.to_string()),
+                                    sample.status,
+                                    if sample.would_change {
+                                        " · placement changes"
+                                    } else {
+                                        ""
+                                    }
+                                )
+                            })
+                            .collect(),
+                    });
+                    self.management.filter_editor = Some(editor);
+                    self.status = Some(
+                        "Preview ready below; press Ctrl-S again to save this exact rule".into(),
+                    );
+                    return Ok(());
+                }
+                if let Some(id) = editor.id {
+                    self.backend.filter_rules().update(id, candidate).await?;
+                } else {
+                    self.backend.filter_rules().add(candidate).await?;
+                }
+                self.status = Some("Rule saved; press r to replay it over existing mail".into());
+            }
+            Screen::HeuristicEdit => {
+                let Some(mut editor) = self.management.heuristic_editor.take() else {
+                    return Ok(());
+                };
+                if editor.name.trim().is_empty() || editor.source.trim().is_empty() {
+                    self.status = Some("A heuristic needs a name and source".into());
+                    self.management.heuristic_editor = Some(editor);
+                    return Ok(());
+                }
+                let candidate = NewHeuristic {
+                    name: editor.name.trim().to_owned(),
+                    source: editor.source.clone(),
+                    source_kind: HeuristicSourceKind::User,
+                    enabled: editor.enabled,
+                };
+                if editor.preview.is_none() {
+                    let preview = self.backend.heuristics().preview(&candidate, &[]).await?;
+                    let sample_ids = preview
+                        .samples
+                        .iter()
+                        .map(|sample| sample.message_id)
+                        .collect::<Vec<_>>();
+                    let labels = self.preview_message_labels(&sample_ids).await?;
+                    editor.preview = Some(RulePreviewDisplay {
+                        summary: format!(
+                            "{} evaluated · {} affected · {} findings · {} need content · {} need decryption · {} failed",
+                            preview.evaluated_messages,
+                            preview.affected_messages,
+                            preview.finding_count,
+                            preview.pending_content_messages,
+                            preview.pending_decryption_messages,
+                            preview.failed_messages
+                        ),
+                        samples: preview
+                            .samples
+                            .iter()
+                            .take(6)
+                            .map(|sample| {
+                                let finding_codes = sample
+                                    .findings
+                                    .iter()
+                                    .take(3)
+                                    .map(|finding| finding.code.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                format!(
+                                    "{} — {:?}{}",
+                                    labels
+                                        .get(&sample.message_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| sample.message_id.to_string()),
+                                    sample.status,
+                                    if finding_codes.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" · {finding_codes}")
+                                    }
+                                )
+                            })
+                            .collect(),
+                    });
+                    self.management.heuristic_editor = Some(editor);
+                    self.status = Some(
+                        "Preview ready below; press Ctrl-S again to save this exact heuristic"
+                            .into(),
+                    );
+                    return Ok(());
+                }
+                if let Some(id) = editor.id {
+                    self.backend.heuristics().update(id, candidate).await?;
+                } else {
+                    self.backend.heuristics().add(candidate).await?;
+                }
+                self.status = Some(
+                    "Heuristic saved; versioned findings will re-evaluate in the background".into(),
+                );
+            }
+            _ => return Ok(()),
+        }
+        self.screen = Screen::Rules;
+        self.refresh_rules().await
+    }
+
+    async fn preview_message_labels(
+        &self,
+        message_ids: &[MessageId],
+    ) -> Result<HashMap<MessageId, String>> {
+        if message_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut labels = HashMap::new();
+        for message_id in message_ids.iter().copied() {
+            let message = self.backend.messages().get(message_id).await?;
+            let sender = message
+                .summary
+                .from_address
+                .as_deref()
+                .unwrap_or("unknown sender");
+            let subject = message.summary.subject.as_deref().unwrap_or("(no subject)");
+            labels.insert(message.summary.id, format!("{sender} · {subject}"));
+        }
+        Ok(labels)
+    }
+
+    async fn toggle_rule(&mut self) -> Result<()> {
+        match self.management.rule_tab {
+            0 => {
+                let Some(rule) = self.management.filter_rules.get(self.selected).cloned() else {
+                    return Ok(());
+                };
+                self.backend
+                    .filter_rules()
+                    .update(
+                        rule.id,
+                        NewFilterRule {
+                            name: rule.name,
+                            priority: rule.priority,
+                            enabled: !rule.enabled,
+                            conditions: rule.conditions,
+                            actions: rule.actions,
+                        },
+                    )
+                    .await?;
+            }
+            1 => {
+                let Some(rule) = self.management.heuristics.get(self.selected).cloned() else {
+                    return Ok(());
+                };
+                self.backend
+                    .heuristics()
+                    .update(
+                        rule.id,
+                        NewHeuristic {
+                            name: rule.name,
+                            source: rule.source,
+                            source_kind: rule.source_kind,
+                            enabled: !rule.enabled,
+                        },
+                    )
+                    .await?;
+            }
+            _ => {
+                self.status = Some(
+                    "Similarity rules cannot be toggled: remove and recreate after preview".into(),
+                );
+                return Ok(());
+            }
+        }
+        self.status = Some("Rule state updated".into());
+        self.refresh_rules().await
+    }
+
+    async fn delete_rule(&mut self) -> Result<()> {
+        match self.management.rule_tab {
+            0 => {
+                if let Some(id) = self
+                    .management
+                    .filter_rules
+                    .get(self.selected)
+                    .map(|r| r.id)
+                {
+                    self.backend.filter_rules().remove(id).await?;
+                }
+            }
+            1 => {
+                if let Some(id) = self.management.heuristics.get(self.selected).map(|r| r.id) {
+                    self.backend.heuristics().remove(id).await?;
+                }
+            }
+            _ => {
+                if let Some(id) = self
+                    .management
+                    .similarity_rules
+                    .get(self.selected)
+                    .map(|r| r.id)
+                {
+                    self.backend.similarity_rules().remove(id).await?;
+                }
+            }
+        }
+        self.status = Some("Rule removed".into());
+        self.refresh_rules().await
+    }
+
+    async fn replay_rule(&mut self) -> Result<()> {
+        if self.management.rule_tab != 0 {
+            self.status = Some(
+                "Only organization filters need explicit retroactive replay; heuristics re-evaluate when their version changes"
+                    .into(),
+            );
+            return Ok(());
+        }
+        let Some(id) = self
+            .management
+            .filter_rules
+            .get(self.selected)
+            .map(|rule| rule.id)
+        else {
+            return Ok(());
+        };
+        let report = self.backend.filter_rules().replay(id).await?;
+        self.status = Some(format!(
+            "Replay: {} matched; {} newly changed; {} already applied; {} need content; {} need decryption",
+            report.matching_messages,
+            report.newly_applied_messages,
+            report.already_applied_messages,
+            report.pending_content_messages,
+            report.pending_decryption_messages
+        ));
+        Ok(())
+    }
+
+    async fn undo_rule(&mut self) -> Result<()> {
+        if self.management.rule_tab != 0 {
+            self.status =
+                Some("Undo applies to a filter's most recent still-active application".into());
+            return Ok(());
+        }
+        let Some(rule) = self.management.filter_rules.get(self.selected).cloned() else {
+            return Ok(());
+        };
+        let Some(application) = self
+            .backend
+            .filter_rules()
+            .latest_active_application(rule.id)
+            .await?
+        else {
+            self.status = Some("This filter has no applied change left to undo".into());
+            return Ok(());
+        };
+        self.backend
+            .filter_rules()
+            .undo(
+                application.rule_id,
+                application.rule_revision,
+                application.message_id,
+            )
+            .await?;
+        self.status = Some("Undid the filter's most recent active placement change".into());
+        Ok(())
+    }
+
+    fn open_settings(&mut self) {
+        self.management.settings_return_screen = self.screen;
+        self.previous_screen = self.screen;
+        self.screen = Screen::Settings;
+        self.selected = 0;
+    }
+
+    async fn open_selected_setting(&mut self) -> Result<()> {
+        let setting = self.selected_setting_index();
+        self.selected = 0;
+        match setting {
+            0 => {
+                self.screen = Screen::EncryptionSettings;
+                self.refresh_encryption_settings().await
+            }
+            1 => {
+                self.screen = Screen::StorageSettings;
+                self.refresh_storage_settings().await
+            }
+            _ => {
+                self.screen = Screen::AppearanceSettings;
+                Ok(())
+            }
+        }
+    }
+
+    fn selected_setting_index(&self) -> usize {
+        self.selected.min(2)
+    }
+
+    async fn refresh_encryption_settings(&mut self) -> Result<()> {
+        self.management.openpgp_search = Some(self.backend.openpgp().search_status().await?);
+        self.management.openpgp_providers.clear();
+        for account in &self.accounts {
+            self.management
+                .openpgp_providers
+                .extend(self.backend.openpgp().providers(account.id).await?);
+        }
+        self.clamp_selection();
+        Ok(())
+    }
+
+    async fn toggle_encrypted_search(&mut self) -> Result<()> {
+        let enabled = !matches!(
+            self.management
+                .openpgp_search
+                .as_ref()
+                .map(|status| status.policy),
+            Some(OpenPgpSearchPolicy::Enabled)
+        );
+        self.management.openpgp_search =
+            Some(self.backend.openpgp().set_encrypted_search(enabled).await?);
+        self.status = Some(if enabled {
+            "Encrypted-mail search enabled; decrypted searchable copies may be stored on disk"
+                .into()
+        } else {
+            "Encrypted-mail search disabled; persistent decrypted derivatives were removed".into()
+        });
+        Ok(())
+    }
+
+    fn begin_openpgp_key(&mut self, mode: OpenPgpKeyEditorMode) {
+        if self.accounts.is_empty() && mode != OpenPgpKeyEditorMode::ImportPublicCertificate {
+            self.status =
+                Some("Add a mail account before configuring a private-key provider".into());
+            return;
+        }
+        self.management.openpgp_key_editor = Some(OpenPgpKeyEditor {
+            mode,
+            account_index: 0,
+            value: String::new(),
+            auxiliary: String::new(),
+            gnu_pg_home: String::new(),
+            selected_field: if mode == OpenPgpKeyEditorMode::ImportPublicCertificate {
+                1
+            } else {
+                0
+            },
+            passphrase_entered: false,
+            passphrase: Zeroizing::new(String::new()),
+        });
+        self.screen = Screen::OpenPgpKeyEdit;
+    }
+
+    async fn save_openpgp_key(&mut self) -> Result<()> {
+        let Some(mut editor) = self.management.openpgp_key_editor.take() else {
+            return Ok(());
+        };
+        let account_id = self
+            .accounts
+            .get(editor.account_index)
+            .map(|account| account.id);
+        let value = editor.value.trim().to_owned();
+        let home = nonempty_value(&editor.gnu_pg_home).map(PathBuf::from);
+        let result = match editor.mode {
+            OpenPgpKeyEditorMode::GenerateSoftware => {
+                let Some(account_id) = account_id else {
+                    self.management.openpgp_key_editor = Some(editor);
+                    return Ok(());
+                };
+                self.backend
+                    .openpgp()
+                    .generate_software_key(account_id, &value)
+                    .await
+                    .map(|_| {
+                        "Generated a modern OpenPGP identity and stored it in the credential vault"
+                            .to_owned()
+                    })
+            }
+            OpenPgpKeyEditorMode::ImportSoftware => {
+                let Some(account_id) = account_id else {
+                    self.management.openpgp_key_editor = Some(editor);
+                    return Ok(());
+                };
+                let bytes = match read_bounded_key_file(&value).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.management.openpgp_key_editor = Some(editor);
+                        return Err(error);
+                    }
+                };
+                let passphrase = SecretValue::new(std::mem::take(&mut *editor.passphrase));
+                self.backend
+                    .openpgp()
+                    .import_software_secret_key(account_id, bytes, passphrase)
+                    .await
+                    .map(|_| "Imported the secret key into the credential vault".to_owned())
+            }
+            OpenPgpKeyEditorMode::RegisterGnuPg => {
+                let Some(account_id) = account_id else {
+                    self.management.openpgp_key_editor = Some(editor);
+                    return Ok(());
+                };
+                self.backend
+                    .openpgp()
+                    .register_gnupg_key(account_id, &value, home)
+                    .await
+                    .map(|_| {
+                        "Registered the existing GnuPG-owned key without copying it".to_owned()
+                    })
+            }
+            OpenPgpKeyEditorMode::RegisterYubiKey => {
+                let Some(account_id) = account_id else {
+                    self.management.openpgp_key_editor = Some(editor);
+                    return Ok(());
+                };
+                self.backend
+                    .openpgp()
+                    .register_yubikey(account_id, &value, editor.auxiliary.trim(), home)
+                    .await
+                    .map(|_| {
+                        "Registered the YubiKey; PIN handling remains with gpg-agent/scdaemon"
+                            .to_owned()
+                    })
+            }
+            OpenPgpKeyEditorMode::ImportPublicCertificate => {
+                let bytes = match read_bounded_key_file(&value).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.management.openpgp_key_editor = Some(editor);
+                        return Err(error);
+                    }
+                };
+                self.backend
+                    .openpgp()
+                    .import_public_certificate(&bytes, OpenPgpCertificateSource::Manual)
+                    .await
+                    .map(|certificate| {
+                        format!("Imported public certificate {}", certificate.fingerprint)
+                    })
+            }
+        };
+        match result {
+            Ok(status) => {
+                self.screen = Screen::EncryptionSettings;
+                self.status = Some(status);
+                self.refresh_encryption_settings().await
+            }
+            Err(error) => {
+                editor.passphrase_entered = false;
+                self.management.openpgp_key_editor = Some(editor);
+                Err(error)
+            }
+        }
+    }
+
+    async fn set_default_openpgp_provider(&mut self) -> Result<()> {
+        let Some(provider) = self
+            .management
+            .openpgp_providers
+            .get(self.selected)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        self.backend
+            .openpgp()
+            .set_default_provider(provider.account_id, &provider.fingerprint)
+            .await?;
+        self.status = Some(format!(
+            "{} is now the default OpenPGP provider",
+            provider.fingerprint
+        ));
+        self.refresh_encryption_settings().await
+    }
+
+    fn begin_delete_openpgp_provider(&mut self) {
+        let Some(provider) = self.management.openpgp_providers.get(self.selected) else {
+            return;
+        };
+        self.management.pending_openpgp_provider_delete =
+            Some((provider.account_id, provider.fingerprint.clone()));
+        self.screen = Screen::OpenPgpProviderDeleteConfirm;
+    }
+
+    async fn confirm_delete_openpgp_provider(&mut self) -> Result<()> {
+        let Some((account_id, fingerprint)) =
+            self.management.pending_openpgp_provider_delete.take()
+        else {
+            return Ok(());
+        };
+        self.backend
+            .openpgp()
+            .remove_provider(account_id, &fingerprint)
+            .await?;
+        self.screen = Screen::EncryptionSettings;
+        self.status = Some(
+            "OpenPGP provider removed; externally owned GnuPG/YubiKey material was not deleted"
+                .into(),
+        );
+        self.refresh_encryption_settings().await
+    }
+
+    async fn refresh_storage_settings(&mut self) -> Result<()> {
+        self.management.storage_usage = Some(self.backend.storage().usage().await?);
+        self.management.body_policies.clear();
+        self.management.storage_quotas.clear();
+        for account in &self.accounts {
+            self.management.body_policies.insert(
+                account.id,
+                self.backend
+                    .data_lifecycle()
+                    .body_policy(account.id)
+                    .await?,
+            );
+            self.management.storage_quotas.insert(
+                account.id,
+                self.backend.storage().account_quota(account.id).await?,
+            );
+        }
+        self.clamp_selection();
+        Ok(())
+    }
+
+    async fn cycle_storage_offline(&mut self) -> Result<()> {
+        let Some(account_id) = self.accounts.get(self.selected).map(|account| account.id) else {
+            return Ok(());
+        };
+        let mut policy = self
+            .management
+            .body_policies
+            .get(&account_id)
+            .cloned()
+            .unwrap_or_else(|| AccountBodyPolicy::local_mirror(account_id));
+        policy.offline = match policy.offline {
+            OfflineDownloadPolicy::All => OfflineDownloadPolicy::RecentDays { days: 30 },
+            OfflineDownloadPolicy::RecentDays { .. }
+            | OfflineDownloadPolicy::SelectedFolders { .. } => OfflineDownloadPolicy::OnDemand,
+            OfflineDownloadPolicy::OnDemand => OfflineDownloadPolicy::All,
+        };
+        let policy = self
+            .backend
+            .data_lifecycle()
+            .set_body_policy(policy)
+            .await?;
+        self.management.body_policies.insert(account_id, policy);
+        self.status = Some(
+            "Offline policy changed; synchronization will apply it without deleting canonical server mail"
+                .into(),
+        );
+        Ok(())
+    }
+
+    async fn cycle_storage_retention(&mut self) -> Result<()> {
+        let Some(account_id) = self.accounts.get(self.selected).map(|account| account.id) else {
+            return Ok(());
+        };
+        let mut policy = self
+            .management
+            .body_policies
+            .get(&account_id)
+            .cloned()
+            .unwrap_or_else(|| AccountBodyPolicy::local_mirror(account_id));
+        policy.retention = match policy.retention {
+            BodyRetentionPolicy::KeepAll => BodyRetentionPolicy::EvictRemoteAfterDays { days: 90 },
+            BodyRetentionPolicy::EvictRemoteAfterDays { days: 90 } => {
+                BodyRetentionPolicy::EvictRemoteAfterDays { days: 30 }
+            }
+            BodyRetentionPolicy::EvictRemoteAfterDays { .. } => BodyRetentionPolicy::KeepAll,
+        };
+        let policy = self
+            .backend
+            .data_lifecycle()
+            .set_body_policy(policy)
+            .await?;
+        self.management.body_policies.insert(account_id, policy);
+        self.status = Some(
+            "Body-cache retention changed; pinned, local-only, and unrecoverable mail remains protected"
+                .into(),
+        );
+        Ok(())
+    }
+
+    async fn cycle_spam_retention(&mut self) -> Result<()> {
+        self.management.preferences.spam_retention_days =
+            match self.management.preferences.spam_retention_days {
+                7 => 30,
+                30 => 90,
+                90 => 0,
+                _ => 7,
+            };
+        self.last_spam_retention = None;
+        self.persist_tui_preferences().await?;
+        self.status = Some(if self.management.preferences.spam_retention_days == 0 {
+            "Automatic Spam deletion disabled; Empty Spam and Delete Now remain available".into()
+        } else {
+            format!(
+                "Spam will be permanently deleted after {} days",
+                self.management.preferences.spam_retention_days
+            )
+        });
+        Ok(())
+    }
+
+    async fn run_storage_audit(&mut self) -> Result<()> {
+        self.status = Some("Auditing database, blobs, and search projection…".into());
+        let report = self
+            .backend
+            .storage()
+            .audit(IntegrityAuditOptions::default())
+            .await?;
+        self.status = Some(format!(
+            "Integrity audit complete: {} issue{}{}",
+            report.issues.len(),
+            if report.issues.len() == 1 { "" } else { "s" },
+            if report.omitted_issues == 0 {
+                String::new()
+            } else {
+                format!(", {} omitted", report.omitted_issues)
+            }
+        ));
+        self.management.storage_usage = Some(report.usage.clone());
+        self.management.storage_audit = Some(report);
+        Ok(())
+    }
+
+    fn begin_storage_transfer(&mut self, mode: StorageTransferMode) {
+        let account_id = self.accounts.get(self.selected).map(|account| account.id);
+        if mode == StorageTransferMode::SetAccountQuota && account_id.is_none() {
+            self.status = Some("Select an account before setting its storage quota".into());
+            return;
+        }
+        let value = if mode == StorageTransferMode::SetAccountQuota {
+            account_id
+                .and_then(|id| self.management.storage_quotas.get(&id))
+                .and_then(|quota| quota.max_bytes)
+                .map(|bytes| bytes.to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.management.storage_transfer = Some(StorageTransferEditor {
+            mode,
+            format: MailExportFormat::Mbox,
+            account_id,
+            value,
+        });
+        self.screen = Screen::StorageTransfer;
+    }
+
+    fn cycle_storage_transfer_format(&mut self) {
+        if let Some(editor) = &mut self.management.storage_transfer {
+            editor.format = match editor.format {
+                MailExportFormat::Mbox => MailExportFormat::Maildir,
+                MailExportFormat::Maildir => MailExportFormat::EmlDirectory,
+                MailExportFormat::EmlDirectory => MailExportFormat::Mbox,
+            };
+        }
+    }
+
+    async fn confirm_storage_transfer(&mut self) -> Result<()> {
+        let Some(editor) = self.management.storage_transfer.take() else {
+            return Ok(());
+        };
+        let value = editor.value.trim().to_owned();
+        let result: Result<String> = match editor.mode {
+            StorageTransferMode::SetAccountQuota => {
+                let Some(account_id) = editor.account_id else {
+                    self.management.storage_transfer = Some(editor);
+                    return Ok(());
+                };
+                async {
+                    let max_bytes = if value.is_empty() || value.eq_ignore_ascii_case("unlimited") {
+                        None
+                    } else {
+                        Some(parse_rule_bytes(&value)?)
+                    };
+                    let quota = self
+                        .backend
+                        .storage()
+                        .set_account_quota(account_id, max_bytes)
+                        .await?;
+                    Ok(format!(
+                        "Account storage quota set to {}",
+                        quota
+                            .max_bytes
+                            .map(format_storage_bytes)
+                            .unwrap_or_else(|| "unlimited".into())
+                    ))
+                }
+                .await
+            }
+            StorageTransferMode::BackupProfile => {
+                async {
+                    let path = absolute_transfer_path(&value)?;
+                    let report = self.backend.data_lifecycle().backup_profile(path).await?;
+                    Ok(format!(
+                        "Profile backup wrote {} files ({}) without rebuildable search state",
+                        report.files,
+                        format_storage_bytes(report.bytes)
+                    ))
+                }
+                .await
+            }
+            StorageTransferMode::ExportMail => {
+                async {
+                    let path = absolute_transfer_path(&value)?;
+                    let report = self
+                        .backend
+                        .data_lifecycle()
+                        .export_mail(
+                            MailSelection::All,
+                            editor.format.clone(),
+                            path,
+                            MailTransferLimits::default(),
+                        )
+                        .await?;
+                    Ok(format!(
+                        "Exported {} messages ({}) losslessly",
+                        report.messages,
+                        format_storage_bytes(report.raw_bytes)
+                    ))
+                }
+                .await
+            }
+            StorageTransferMode::ImportMail => {
+                async {
+                    let path = absolute_transfer_path(&value)?;
+                    let report = self
+                        .backend
+                        .data_lifecycle()
+                        .import_mail(
+                            path,
+                            editor.format.clone(),
+                            None,
+                            MailTransferLimits::default(),
+                        )
+                        .await?;
+                    Ok(format!(
+                        "Imported {} messages ({}) without changing RFC 5322 bytes",
+                        report.messages.len(),
+                        format_storage_bytes(report.raw_bytes)
+                    ))
+                }
+                .await
+            }
+        };
+        match result {
+            Ok(status) => {
+                self.screen = Screen::StorageSettings;
+                self.status = Some(status);
+                self.refresh_storage_settings().await
+            }
+            Err(error) => {
+                self.management.storage_transfer = Some(editor);
+                Err(error)
+            }
+        }
+    }
+
+    async fn persist_tui_preferences(&self) -> Result<()> {
+        self.backend
+            .preferences()
+            .set("tui.preferences", &self.management.preferences)
+            .await
+    }
+
+    async fn cycle_palette(&mut self) -> Result<()> {
+        self.management.preferences.palette = match self.management.preferences.palette {
+            PaletteChoice::Standard => PaletteChoice::HighContrast,
+            PaletteChoice::HighContrast => PaletteChoice::Monochrome,
+            PaletteChoice::Monochrome => PaletteChoice::Standard,
+        };
+        self.persist_tui_preferences().await?;
+        self.status = Some("Palette preference saved".into());
+        Ok(())
+    }
+
+    async fn toggle_compact_rows(&mut self) -> Result<()> {
+        self.management.preferences.compact_rows = !self.management.preferences.compact_rows;
+        self.persist_tui_preferences().await?;
+        self.status = Some("Message-row density preference saved".into());
+        Ok(())
+    }
+
+    async fn toggle_key_hints(&mut self) -> Result<()> {
+        self.management.preferences.key_hints = !self.management.preferences.key_hints;
+        self.persist_tui_preferences().await?;
+        self.status = Some("Key-hint preference saved".into());
+        Ok(())
+    }
+
+    async fn cycle_keybinding_preset(&mut self) -> Result<()> {
+        self.management.preferences.keybinding_preset =
+            match self.management.preferences.keybinding_preset {
+                KeybindingPreset::Standard => KeybindingPreset::Vim,
+                KeybindingPreset::Vim => KeybindingPreset::Emacs,
+                KeybindingPreset::Emacs => KeybindingPreset::Standard,
+            };
+        self.persist_tui_preferences().await?;
+        self.status =
+            Some("Keybinding preset saved; safety-critical confirmations remain fixed".into());
+        Ok(())
+    }
+
+    fn begin_external_editor_edit(&mut self) {
+        self.management.external_editor_value = Some(
+            self.management
+                .preferences
+                .external_editor
+                .clone()
+                .unwrap_or_default(),
+        );
+        self.screen = Screen::ExternalEditorEdit;
+    }
+
+    async fn save_external_editor(&mut self) -> Result<()> {
+        let Some(value) = self.management.external_editor_value.take() else {
+            return Ok(());
+        };
+        let value = value.trim();
+        self.management.preferences.external_editor = if value.is_empty() {
+            None
+        } else {
+            let path = PathBuf::from(value);
+            if !path.is_absolute() {
+                self.status = Some("External editor must be an absolute executable path".into());
+                self.management.external_editor_value = Some(value.to_owned());
+                return Ok(());
+            }
+            Some(value.to_owned())
+        };
+        self.persist_tui_preferences().await?;
+        self.screen = Screen::AppearanceSettings;
+        self.status =
+            Some("External editor preference saved; Ctrl-E opens it from the composer".into());
+        Ok(())
+    }
+
+    async fn cycle_action_layout(&mut self) -> Result<()> {
+        self.management.preferences.action_layout = match self.management.preferences.action_layout
+        {
+            ActionLayout::Chronological => ActionLayout::Sender,
+            ActionLayout::Sender => ActionLayout::Priority,
+            ActionLayout::Priority => ActionLayout::Chronological,
+        };
+        self.persist_tui_preferences().await?;
+        if self.screen == Screen::Queue(WorkflowView::WarmAction) {
+            self.apply_action_layout();
+            self.clamp_selection();
+        }
+        self.status = Some("Action inbox layout changed".into());
+        Ok(())
+    }
+
+    fn apply_action_layout(&mut self) {
+        if self.screen != Screen::Queue(WorkflowView::WarmAction) {
+            return;
+        }
+        match self.management.preferences.action_layout {
+            ActionLayout::Chronological => {}
+            ActionLayout::Sender => self.threads.sort_by(|left, right| {
+                work_tier(left)
+                    .cmp(&work_tier(right))
+                    .then_with(|| {
+                        left.latest_from_address
+                            .as_deref()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                            .cmp(
+                                &right
+                                    .latest_from_address
+                                    .as_deref()
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase(),
+                            )
+                    })
+                    .then_with(|| right.latest_received_at.cmp(&left.latest_received_at))
+            }),
+            ActionLayout::Priority => self.threads.sort_by(|left, right| {
+                work_tier(left)
+                    .cmp(&work_tier(right))
+                    .then_with(|| {
+                        priority_tier(right.latest_priority)
+                            .cmp(&priority_tier(left.latest_priority))
+                    })
+                    .then_with(|| right.latest_received_at.cmp(&left.latest_received_at))
+            }),
+        }
+    }
+
     async fn refresh_accounts(&mut self) -> Result<()> {
         self.accounts = self.backend.accounts().list().await?;
         self.account_states.clear();
@@ -3680,6 +5963,82 @@ impl MailApp {
         self.refresh_calendar_events().await
     }
 
+    fn open_calendar_event_detail(&mut self) {
+        let Some(event) = self.calendar_events.get(self.selected).cloned() else {
+            return;
+        };
+        self.management.selected_calendar_event = Some(event);
+        self.screen = Screen::CalendarEventDetail;
+        self.reset_reader_scroll();
+    }
+
+    async fn begin_existing_calendar_event(&mut self) -> Result<()> {
+        let Some(event) = self.management.selected_calendar_event.clone() else {
+            return Ok(());
+        };
+        self.calendar_collections = self.backend.calendars().list(None).await?;
+        self.calendar_event_editor = Some(CalendarEventEditor {
+            event_id: Some(event.id),
+            calendar_id: event.calendar_id,
+            starts_at: event
+                .starts_at
+                .as_ref()
+                .map(format_calendar_moment)
+                .unwrap_or_default(),
+            ends_at: event
+                .ends_at
+                .as_ref()
+                .map(format_calendar_moment)
+                .unwrap_or_default(),
+            location: event.location.clone().unwrap_or_default(),
+            description: event.description.clone().unwrap_or_default(),
+            draft: CalendarEventDraft {
+                uid: Some(event.uid.clone()),
+                summary: event.summary.clone().unwrap_or_default(),
+                description: event.description.clone(),
+                location: event.location.clone(),
+                starts_at: event.starts_at.clone(),
+                ends_at: event.ends_at.clone(),
+                attendees: event.attendees.clone(),
+                status: event.status.clone(),
+                source_message_id: event.source_message_id,
+            },
+            selected_field: CalendarEventField::Summary,
+            return_screen: Screen::CalendarEventDetail,
+            source_thread_id: None,
+        });
+        self.screen = Screen::CalendarEventEdit;
+        Ok(())
+    }
+
+    fn begin_calendar_event_delete(&mut self) {
+        let Some(id) = self
+            .management
+            .selected_calendar_event
+            .as_ref()
+            .map(|event| event.id)
+        else {
+            return;
+        };
+        self.management.pending_calendar_event_delete = Some(id);
+        self.screen = Screen::CalendarEventDeleteConfirm;
+    }
+
+    async fn confirm_calendar_event_delete(&mut self) -> Result<()> {
+        let Some(id) = self.management.pending_calendar_event_delete.take() else {
+            return Ok(());
+        };
+        self.backend
+            .managed_caldav_engine(CalDavEngineConfig::default())?
+            .delete_event(id)
+            .await?;
+        self.management.selected_calendar_event = None;
+        self.screen = Screen::CalendarEvents;
+        self.refresh_calendar_events().await?;
+        self.status = Some("Calendar event deleted from the server".into());
+        Ok(())
+    }
+
     fn begin_calendar_account_delete(&mut self) {
         if self.calendar_task.is_some() {
             self.status = Some("Wait for the current calendar operation to finish".into());
@@ -3746,6 +6105,7 @@ impl MailApp {
             .draft_from_message(message_id)
             .await?;
         self.calendar_event_editor = Some(CalendarEventEditor {
+            event_id: None,
             starts_at: draft
                 .starts_at
                 .as_ref()
@@ -3818,18 +6178,28 @@ impl MailApp {
             }
         };
         let calendar_id = editor.calendar_id;
+        let event_id = editor.event_id;
         let draft = editor.draft.clone();
         let source_thread_id = editor.source_thread_id;
         self.calendar_event_editor = Some(editor);
-        self.status = Some("Creating calendar event…".into());
-        self.calendar_background_status = Some("Creating calendar event…".into());
+        self.status = Some(if event_id.is_some() {
+            "Updating calendar event…".into()
+        } else {
+            "Creating calendar event…".into()
+        });
+        self.calendar_background_status = self.status.clone();
         self.calendar_task = Some(CalendarTask {
             handle: tokio::spawn(async move {
-                let event = engine.create_event(calendar_id, draft).await?;
+                let event = if let Some(event_id) = event_id {
+                    engine.update_event(event_id, draft).await?
+                } else {
+                    engine.create_event(calendar_id, draft).await?
+                };
                 Ok(CalendarTaskOutput::Event {
                     event,
                     return_screen,
                     source_thread_id,
+                    updated: event_id.is_some(),
                 })
             }),
         });
@@ -3839,6 +6209,11 @@ impl MailApp {
     async fn finish_calendar_event(&mut self, mark_done: bool) -> Result<()> {
         let Some(completion) = self.calendar_event_completion.take() else {
             return Ok(());
+        };
+        let operation = if completion.updated {
+            "updated"
+        } else {
+            "created"
         };
         if mark_done {
             if let Some(thread_id) = completion.thread_id {
@@ -3852,15 +6227,15 @@ impl MailApp {
                 } else {
                     self.refresh().await?;
                 }
-                self.status = Some("Event created and conversation marked done".into());
+                self.status = Some(format!("Event {operation} and conversation marked done"));
                 return Ok(());
             }
         }
         self.screen = completion.return_screen;
         self.status = Some(if mark_done {
-            "Event created; this item is not linked to a conversation".into()
+            format!("Event {operation}; this item is not linked to a conversation")
         } else {
-            "Event created; conversation left active".into()
+            format!("Event {operation}; conversation left active")
         });
         Ok(())
     }
@@ -3970,7 +6345,7 @@ impl MailApp {
             self.account_editor = Some(editor);
             return Ok(());
         }
-        let first_account = self.accounts.is_empty();
+        let new_account = editor.account_id.is_none();
         let value = NewAccount {
             name,
             kind: AccountKind::Imap,
@@ -4089,7 +6464,7 @@ impl MailApp {
             self.selected = index;
         }
         self.status = Some("Account saved; starting isolated synchronization…".into());
-        self.enqueue_sync(saved.id, true, first_account);
+        self.enqueue_sync(saved.id, true, new_account);
         if let Err(error) = self.start_next_queued_sync() {
             self.status = Some(format!(
                 "Account saved, but synchronization could not start: {error}"
@@ -4120,21 +6495,21 @@ impl MailApp {
     async fn begin_contact_onboarding(&mut self, account_id: AccountId) -> Result<()> {
         self.onboarding_account = Some(account_id);
         self.contacts = self.backend.contacts().list().await?;
-        self.suggestions = if self.contacts.is_empty() {
-            self.backend
-                .onboarding()
-                .contact_suggestions(
-                    account_id,
-                    (Utc::now() - Duration::days(183)).timestamp(),
-                    20,
-                )
-                .await?
-        } else {
-            Vec::new()
-        };
+        self.suggestions = self
+            .backend
+            .onboarding()
+            .contact_suggestions(
+                account_id,
+                (Utc::now() - Duration::days(183)).timestamp(),
+                20,
+            )
+            .await?;
         self.selected = 0;
         if self.suggestions.is_empty() {
-            self.switch_queue(WorkflowView::WarmAction).await
+            self.management.onboarding_review =
+                Some(self.backend.onboarding().review(account_id).await?);
+            self.screen = Screen::OnboardingReview;
+            Ok(())
         } else {
             self.screen = Screen::Onboarding;
             Ok(())
@@ -4177,7 +6552,28 @@ impl MailApp {
     }
 
     fn move_editor_field(&mut self, delta: isize) {
-        if let Some(editor) = &mut self.calendar_event_editor {
+        if self.screen == Screen::OpenPgpKeyEdit {
+            if let Some(editor) = &mut self.management.openpgp_key_editor {
+                editor.selected_field = editor.selected_field.saturating_add_signed(delta).min(4);
+                if editor.mode == OpenPgpKeyEditorMode::ImportPublicCertificate
+                    && editor.selected_field == 0
+                {
+                    editor.selected_field = if delta < 0 { 4 } else { 1 };
+                }
+            }
+        } else if self.screen == Screen::SavedViewEdit {
+            if let Some(editor) = &mut self.management.saved_view_editor {
+                editor.selected_field = editor.selected_field.saturating_add_signed(delta).min(1);
+            }
+        } else if self.screen == Screen::FilterRuleEdit {
+            if let Some(editor) = &mut self.management.filter_editor {
+                editor.selected_field = editor.selected_field.saturating_add_signed(delta).min(4);
+            }
+        } else if self.screen == Screen::HeuristicEdit {
+            if let Some(editor) = &mut self.management.heuristic_editor {
+                editor.selected_field = editor.selected_field.saturating_add_signed(delta).min(2);
+            }
+        } else if let Some(editor) = &mut self.calendar_event_editor {
             let index = CalendarEventField::ALL
                 .iter()
                 .position(|field| *field == editor.selected_field)
@@ -4313,6 +6709,38 @@ impl MailApp {
     }
 
     fn edit_space(&mut self) {
+        if self.screen == Screen::OpenPgpKeyEdit
+            && self
+                .management
+                .openpgp_key_editor
+                .as_ref()
+                .is_some_and(|editor| editor.selected_field == 0)
+        {
+            if let Some(editor) = &mut self.management.openpgp_key_editor {
+                if !self.accounts.is_empty() {
+                    editor.account_index = (editor.account_index + 1) % self.accounts.len();
+                }
+            }
+            return;
+        }
+        if self.screen == Screen::FilterRuleEdit {
+            if let Some(editor) = &mut self.management.filter_editor {
+                if editor.selected_field == 2 {
+                    editor.enabled = !editor.enabled;
+                    editor.preview = None;
+                    return;
+                }
+            }
+        }
+        if self.screen == Screen::HeuristicEdit {
+            if let Some(editor) = &mut self.management.heuristic_editor {
+                if editor.selected_field == 1 {
+                    editor.enabled = !editor.enabled;
+                    editor.preview = None;
+                    return;
+                }
+            }
+        }
         if self
             .calendar_event_editor
             .as_ref()
@@ -4347,6 +6775,102 @@ impl MailApp {
     }
 
     fn edit_backspace(&mut self) {
+        match self.screen {
+            Screen::TagEdit => {
+                if let Some(editor) = &mut self.management.tag_editor {
+                    editor.name.pop();
+                }
+                return;
+            }
+            Screen::SnoozeEdit => {
+                if let Some(editor) = &mut self.management.snooze_editor {
+                    editor.value.pop();
+                }
+                return;
+            }
+            Screen::ContactTransfer => {
+                if let Some(editor) = &mut self.management.contact_transfer {
+                    editor.path.pop();
+                }
+                return;
+            }
+            Screen::SavedViewEdit => {
+                if let Some(editor) = &mut self.management.saved_view_editor {
+                    if editor.selected_field == 0 {
+                        editor.name.pop();
+                    } else {
+                        editor.query.pop();
+                    }
+                }
+                return;
+            }
+            Screen::FilterRuleEdit => {
+                if let Some(editor) = &mut self.management.filter_editor {
+                    editor.preview = None;
+                    match editor.selected_field {
+                        0 => {
+                            editor.name.pop();
+                        }
+                        1 => {
+                            editor.priority.pop();
+                        }
+                        3 => {
+                            editor.conditions.pop();
+                        }
+                        4 => {
+                            editor.actions.pop();
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            Screen::HeuristicEdit => {
+                if let Some(editor) = &mut self.management.heuristic_editor {
+                    editor.preview = None;
+                    if editor.selected_field == 0 {
+                        editor.name.pop();
+                    } else if editor.selected_field == 2 {
+                        editor.source.pop();
+                    }
+                }
+                return;
+            }
+            Screen::OpenPgpKeyEdit => {
+                if let Some(editor) = &mut self.management.openpgp_key_editor {
+                    match editor.selected_field {
+                        1 => {
+                            editor.value.pop();
+                        }
+                        2 => {
+                            editor.auxiliary.pop();
+                        }
+                        3 => {
+                            editor.gnu_pg_home.pop();
+                        }
+                        4 => {
+                            editor.passphrase.pop();
+                            editor.passphrase_entered = !editor.passphrase.is_empty();
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            Screen::StorageTransfer => {
+                if let Some(editor) = &mut self.management.storage_transfer {
+                    editor.value.pop();
+                }
+                return;
+            }
+            Screen::ExternalEditorEdit => {
+                if let Some(value) = &mut self.management.external_editor_value {
+                    value.pop();
+                }
+                return;
+            }
+            _ => {}
+        }
         if let Some(editor) = &mut self.file_export_editor {
             editor.destination.pop();
             return;
@@ -4480,8 +7004,118 @@ impl MailApp {
     }
 
     fn edit_character(&mut self, character: char) {
+        if self.screen == Screen::HeuristicEdit && character == '\n' {
+            if let Some(editor) = &mut self.management.heuristic_editor {
+                editor.preview = None;
+                if editor.selected_field == 2 && editor.source.len() < 256 * 1024 {
+                    editor.source.push('\n');
+                }
+            }
+            return;
+        }
         if character.is_control() {
             return;
+        }
+        match self.screen {
+            Screen::TagEdit => {
+                if let Some(editor) = &mut self.management.tag_editor {
+                    if editor.name.len() < 64 {
+                        editor.name.push(character);
+                    }
+                }
+                return;
+            }
+            Screen::SnoozeEdit => {
+                if let Some(editor) = &mut self.management.snooze_editor {
+                    if editor.value.len() < 32 {
+                        editor.value.push(character);
+                    }
+                }
+                return;
+            }
+            Screen::ContactTransfer => {
+                if let Some(editor) = &mut self.management.contact_transfer {
+                    if editor.path.len() < 32 * 1024 {
+                        editor.path.push(character);
+                    }
+                }
+                return;
+            }
+            Screen::SavedViewEdit => {
+                if let Some(editor) = &mut self.management.saved_view_editor {
+                    if editor.selected_field == 0 && editor.name.len() < 512 {
+                        editor.name.push(character);
+                    } else if editor.selected_field == 1 && editor.query.len() < 8 * 1024 {
+                        editor.query.push(character);
+                    }
+                }
+                return;
+            }
+            Screen::FilterRuleEdit => {
+                if let Some(editor) = &mut self.management.filter_editor {
+                    editor.preview = None;
+                    match editor.selected_field {
+                        0 if editor.name.len() < 512 => editor.name.push(character),
+                        1 if editor.priority.len() < 12
+                            && (character.is_ascii_digit()
+                                || (character == '-' && editor.priority.is_empty())) =>
+                        {
+                            editor.priority.push(character)
+                        }
+                        3 if editor.conditions.len() < 64 * 1024 => {
+                            editor.conditions.push(character)
+                        }
+                        4 if editor.actions.len() < 64 * 1024 => editor.actions.push(character),
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            Screen::HeuristicEdit => {
+                if let Some(editor) = &mut self.management.heuristic_editor {
+                    editor.preview = None;
+                    if editor.selected_field == 0 && editor.name.len() < 512 {
+                        editor.name.push(character);
+                    } else if editor.selected_field == 2 && editor.source.len() < 256 * 1024 {
+                        editor.source.push(character);
+                    }
+                }
+                return;
+            }
+            Screen::OpenPgpKeyEdit => {
+                if let Some(editor) = &mut self.management.openpgp_key_editor {
+                    match editor.selected_field {
+                        1 if editor.value.len() < 32 * 1024 => editor.value.push(character),
+                        2 if editor.auxiliary.len() < 512 => editor.auxiliary.push(character),
+                        3 if editor.gnu_pg_home.len() < 32 * 1024 => {
+                            editor.gnu_pg_home.push(character)
+                        }
+                        4 if editor.passphrase.len() < 16 * 1024 => {
+                            editor.passphrase.push(character);
+                            editor.passphrase_entered = true;
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            Screen::StorageTransfer => {
+                if let Some(editor) = &mut self.management.storage_transfer {
+                    if editor.value.len() < 32 * 1024 {
+                        editor.value.push(character);
+                    }
+                }
+                return;
+            }
+            Screen::ExternalEditorEdit => {
+                if let Some(value) = &mut self.management.external_editor_value {
+                    if value.len() < 32 * 1024 {
+                        value.push(character);
+                    }
+                }
+                return;
+            }
+            _ => {}
         }
         if let Some(editor) = &mut self.file_export_editor {
             if editor.destination.len() < 32 * 1024 {
@@ -4655,7 +7289,29 @@ impl MailApp {
     }
 
     fn edit_paste(&mut self, value: &str) {
-        if self.search_editor.is_some()
+        if self.screen == Screen::HeuristicEdit {
+            for character in value.chars() {
+                match character {
+                    '\r' => {}
+                    '\n' => self.edit_character('\n'),
+                    '\t' => self.edit_character(' '),
+                    _ if !character.is_control() => self.edit_character(character),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if matches!(
+            self.screen,
+            Screen::TagEdit
+                | Screen::SnoozeEdit
+                | Screen::ContactTransfer
+                | Screen::SavedViewEdit
+                | Screen::FilterRuleEdit
+                | Screen::OpenPgpKeyEdit
+                | Screen::StorageTransfer
+                | Screen::ExternalEditorEdit
+        ) || self.search_editor.is_some()
             || self.folder_editor.is_some()
             || self.folder_delete_editor.is_some()
             || self.file_export_editor.is_some()
@@ -4773,6 +7429,13 @@ impl MailApp {
                     self.start_reader_load(result.thread_id);
                 }
             }
+            Screen::SavedViews => {
+                if let Some(view) = self.management.saved_views.get(self.selected).cloned() {
+                    self.search_return_screen = Screen::SavedViews;
+                    self.search_return_selected = self.selected;
+                    self.execute_search(view.query).await?;
+                }
+            }
             Screen::Onboarding => self.begin_suggestion_edit(),
             Screen::Accounts => self.begin_selected_account_edit().await?,
             Screen::Contacts => self.begin_selected_contact_edit().await?,
@@ -4852,6 +7515,82 @@ impl MailApp {
                 self.selected = self.compose_return_selected;
                 self.status = Some("Draft saved".into());
             }
+            Screen::OutgoingDrafts | Screen::OutgoingOutbox | Screen::OutgoingSent => {
+                self.screen = self.previous_screen;
+                self.selected = 0;
+                self.refresh().await?;
+            }
+            Screen::MessageEvidence => {
+                self.screen = Screen::Reader;
+                self.reset_reader_scroll();
+            }
+            Screen::SnoozeEdit => {
+                if let Some(editor) = self.management.snooze_editor.take() {
+                    self.screen = editor.return_screen;
+                }
+            }
+            Screen::Tags => {
+                self.screen = self.previous_screen;
+                self.refresh().await?;
+            }
+            Screen::TagEdit => {
+                let return_screen = self
+                    .management
+                    .tag_editor
+                    .take()
+                    .map(|editor| editor.return_screen)
+                    .unwrap_or(Screen::Tags);
+                self.screen = return_screen;
+            }
+            Screen::MessageTags => {
+                self.screen = self.management.tag_return_screen;
+                self.management.tag_message_id = None;
+                self.management.message_tags.clear();
+            }
+            Screen::SavedViews => {
+                self.screen = self.previous_screen;
+                self.refresh().await?;
+            }
+            Screen::SavedViewEdit => {
+                self.management.saved_view_editor = None;
+                self.screen = self.management.saved_view_return_screen;
+            }
+            Screen::Rules => {
+                self.screen = self.previous_screen;
+                self.refresh().await?;
+            }
+            Screen::FilterRuleEdit => {
+                self.management.filter_editor = None;
+                self.screen = Screen::Rules;
+            }
+            Screen::HeuristicEdit => {
+                self.management.heuristic_editor = None;
+                self.screen = Screen::Rules;
+            }
+            Screen::Settings => {
+                self.screen = self.management.settings_return_screen;
+                self.refresh().await?;
+            }
+            Screen::EncryptionSettings | Screen::StorageSettings | Screen::AppearanceSettings => {
+                self.screen = Screen::Settings;
+                self.selected = 0;
+            }
+            Screen::OpenPgpKeyEdit => {
+                self.management.openpgp_key_editor = None;
+                self.screen = Screen::EncryptionSettings;
+            }
+            Screen::OpenPgpProviderDeleteConfirm => {
+                self.management.pending_openpgp_provider_delete = None;
+                self.screen = Screen::EncryptionSettings;
+            }
+            Screen::StorageTransfer => {
+                self.management.storage_transfer = None;
+                self.screen = Screen::StorageSettings;
+            }
+            Screen::ExternalEditorEdit => {
+                self.management.external_editor_value = None;
+                self.screen = Screen::AppearanceSettings;
+            }
             Screen::Reader | Screen::Contacts | Screen::Help | Screen::Accounts => {
                 if self.screen == Screen::Reader {
                     self.cancel_reader_tasks();
@@ -4876,6 +7615,17 @@ impl MailApp {
                     self.refresh_contacts().await?;
                 }
             }
+            Screen::ContactHistory | Screen::ContactMerge | Screen::ContactKeys => {
+                self.screen = Screen::Contacts;
+                self.management.active_contact_id = None;
+                self.management.merge_target = None;
+                self.selected = 0;
+                self.refresh_contacts().await?;
+            }
+            Screen::ContactTransfer => {
+                self.management.contact_transfer = None;
+                self.screen = Screen::Contacts;
+            }
             Screen::MessageMove => {
                 let return_screen = self
                     .message_move_editor
@@ -4888,6 +7638,10 @@ impl MailApp {
                 self.spam_explanation = None;
                 self.reset_reader_scroll();
                 self.screen = self.spam_explanation_return_screen;
+            }
+            Screen::SpamDeleteConfirm | Screen::SpamEmptyConfirm => {
+                self.management.pending_spam_message = None;
+                self.screen = self.management.spam_return_screen;
             }
             Screen::AccountDeleteConfirm => self.cancel_account_delete(),
             Screen::CalendarAccounts => {
@@ -4909,6 +7663,15 @@ impl MailApp {
                 self.screen = Screen::Calendars;
                 self.selected = self.calendar_collection_list_selected;
                 self.refresh_calendars().await?;
+            }
+            Screen::CalendarEventDetail => {
+                self.management.selected_calendar_event = None;
+                self.screen = Screen::CalendarEvents;
+                self.reset_reader_scroll();
+            }
+            Screen::CalendarEventDeleteConfirm => {
+                self.management.pending_calendar_event_delete = None;
+                self.screen = Screen::CalendarEventDetail;
             }
             Screen::CalendarEventEdit => {
                 if self.calendar_task.is_some() {
@@ -4981,27 +7744,79 @@ impl MailApp {
         Ok(())
     }
 
-    async fn snooze_selected(&mut self) -> Result<()> {
+    fn begin_snooze(&mut self) {
         let id = match self.screen {
             Screen::Reader => self.current_thread.as_ref().map(|thread| thread.summary.id),
             Screen::Queue(_) => self.selected_thread().map(|thread| thread.id),
             _ => None,
         };
-        if let Some(id) = id {
-            let until = (Utc::now() + Duration::days(1)).timestamp();
-            self.backend
-                .threads()
-                .set_work_state(id, ThreadWorkStatus::Snoozed, Some(until))
-                .await?;
-            self.status = Some("Conversation snoozed for one day".into());
-            if self.screen == Screen::Reader {
-                self.cancel_reader_tasks();
-                self.screen = self.previous_screen;
-                self.current_thread = None;
-                self.clear_reader_html();
+        let Some(thread_id) = id else { return };
+        let tomorrow = (Local::now() + Duration::days(1))
+            .date_naive()
+            .and_hms_opt(9, 0, 0)
+            .expect("09:00 is valid");
+        self.management.snooze_editor = Some(SnoozeEditor {
+            thread_id,
+            value: tomorrow.format("%Y-%m-%d %H:%M").to_string(),
+            return_screen: self.screen,
+        });
+        self.screen = Screen::SnoozeEdit;
+    }
+
+    async fn confirm_snooze(&mut self) -> Result<()> {
+        let Some(editor) = self.management.snooze_editor.take() else {
+            return Ok(());
+        };
+        let naive = match NaiveDateTime::parse_from_str(editor.value.trim(), "%Y-%m-%d %H:%M") {
+            Ok(value) => value,
+            Err(_) => {
+                self.status = Some("Use a local date and time like 2026-12-01 09:00".into());
+                self.management.snooze_editor = Some(editor);
+                return Ok(());
             }
-            self.refresh().await?;
+        };
+        let Some(local) = Local.from_local_datetime(&naive).single() else {
+            self.status = Some(
+                "That local time is ambiguous or does not exist because of a clock change".into(),
+            );
+            self.management.snooze_editor = Some(editor);
+            return Ok(());
+        };
+        if local <= Local::now() {
+            self.status = Some("Snooze time must be in the future".into());
+            self.management.snooze_editor = Some(editor);
+            return Ok(());
         }
+        self.apply_snooze(editor, local.timestamp()).await
+    }
+
+    async fn confirm_snooze_days(&mut self, days: i64) -> Result<()> {
+        let Some(editor) = self.management.snooze_editor.take() else {
+            return Ok(());
+        };
+        let until = (Utc::now() + Duration::days(days.max(1))).timestamp();
+        self.apply_snooze(editor, until).await
+    }
+
+    async fn apply_snooze(&mut self, editor: SnoozeEditor, until: i64) -> Result<()> {
+        self.backend
+            .threads()
+            .set_work_state(editor.thread_id, ThreadWorkStatus::Snoozed, Some(until))
+            .await?;
+        let was_reader = editor.return_screen == Screen::Reader;
+        self.status = Some(format!(
+            "Conversation snoozed until {}",
+            format_app_timestamp(until)
+        ));
+        if was_reader {
+            self.cancel_reader_tasks();
+            self.screen = self.previous_screen;
+            self.current_thread = None;
+            self.clear_reader_html();
+        } else {
+            self.screen = editor.return_screen;
+        }
+        self.refresh().await?;
         Ok(())
     }
 
@@ -5322,6 +8137,24 @@ impl MailApp {
         self.screen = Screen::OnboardingEdit;
     }
 
+    async fn open_message_evidence(&mut self) -> Result<()> {
+        let Some(message_id) = self
+            .current_thread
+            .as_ref()
+            .and_then(|thread| thread.messages.last())
+            .map(|message| message.summary.id)
+        else {
+            return Ok(());
+        };
+        self.management.heuristic_evaluations =
+            self.backend.heuristics().evaluations(message_id).await?;
+        self.management.filter_evaluations =
+            self.backend.filter_rules().evaluations(message_id).await?;
+        self.screen = Screen::MessageEvidence;
+        self.reset_reader_scroll();
+        Ok(())
+    }
+
     async fn accept_suggestion(&mut self, edit: Option<OnboardingEdit>) -> Result<()> {
         let Some(account_id) = self.onboarding_account else {
             return Ok(());
@@ -5382,8 +8215,15 @@ impl MailApp {
     async fn finish_onboarding_step(&mut self) -> Result<()> {
         self.onboarding_edit = None;
         if self.suggestions.is_empty() {
-            self.status = Some("Contact bootstrap complete".into());
-            self.switch_queue(WorkflowView::WarmAction).await
+            if let Some(account_id) = self.onboarding_account {
+                self.management.onboarding_review =
+                    Some(self.backend.onboarding().review(account_id).await?);
+                self.screen = Screen::OnboardingReview;
+                self.selected = 0;
+                Ok(())
+            } else {
+                self.switch_queue(WorkflowView::WarmAction).await
+            }
         } else {
             self.screen = Screen::Onboarding;
             self.clamp_selection();
@@ -5408,6 +8248,54 @@ impl MailApp {
         if let Some(edit) = &mut self.onboarding_edit {
             cycle_relationship_kind(&mut edit.relationship.kind);
         }
+    }
+
+    fn toggle_onboarding_notify(&mut self) {
+        if let Some(edit) = &mut self.onboarding_edit {
+            edit.relationship.notify = !edit.relationship.notify;
+        }
+    }
+
+    fn cycle_onboarding_remote_content(&mut self) {
+        if let Some(edit) = &mut self.onboarding_edit {
+            edit.relationship.remote_content = match edit.relationship.remote_content {
+                RemoteContentPolicy::Ask => RemoteContentPolicy::Allow,
+                RemoteContentPolicy::Allow => RemoteContentPolicy::Block,
+                RemoteContentPolicy::Block => RemoteContentPolicy::Ask,
+            };
+        }
+    }
+
+    async fn skip_onboarding(&mut self) -> Result<()> {
+        let Some(account_id) = self.onboarding_account else {
+            return Ok(());
+        };
+        self.backend.onboarding().complete(account_id, true).await?;
+        self.suggestions.clear();
+        self.management.onboarding_review = None;
+        self.status = Some("Contact suggestions skipped; you can rerun them from Accounts".into());
+        self.switch_queue(WorkflowView::WarmAction).await
+    }
+
+    async fn finish_onboarding(&mut self) -> Result<()> {
+        let Some(account_id) = self.onboarding_account else {
+            return self.switch_queue(WorkflowView::WarmAction).await;
+        };
+        self.backend
+            .onboarding()
+            .complete(account_id, false)
+            .await?;
+        self.management.onboarding_review = None;
+        self.status = Some("Contact bootstrap complete".into());
+        self.switch_queue(WorkflowView::WarmAction).await
+    }
+
+    async fn rerun_onboarding(&mut self) -> Result<()> {
+        let Some(account_id) = self.selected_account().map(|account| account.id) else {
+            return Ok(());
+        };
+        self.backend.onboarding().reset(account_id).await?;
+        self.begin_contact_onboarding(account_id).await
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -5478,6 +8366,22 @@ impl MailApp {
             Screen::SearchResults => self.search_results.len(),
             Screen::Folders | Screen::FolderBind => self.folders.len(),
             Screen::FolderMessages => self.folder_messages.len(),
+            Screen::OutgoingDrafts => self.management.drafts.len(),
+            Screen::OutgoingOutbox => self.visible_submissions(false).len(),
+            Screen::OutgoingSent => self.visible_submissions(true).len(),
+            Screen::Tags | Screen::MessageTags => self.management.tags.len(),
+            Screen::SavedViews => self.management.saved_views.len(),
+            Screen::ContactHistory => self.management.contact_history.len(),
+            Screen::ContactMerge => self.contacts.len(),
+            Screen::ContactKeys => self.management.contact_certificates.len(),
+            Screen::Rules => match self.management.rule_tab {
+                0 => self.management.filter_rules.len(),
+                1 => self.management.heuristics.len(),
+                _ => self.management.similarity_rules.len(),
+            },
+            Screen::Settings => 3,
+            Screen::StorageSettings => self.accounts.len(),
+            Screen::EncryptionSettings => self.management.openpgp_providers.len(),
             Screen::MessageMove => self
                 .message_move_editor
                 .as_ref()
@@ -5561,7 +8465,12 @@ impl MailApp {
     fn scroll_reader(&mut self, delta: isize) {
         if matches!(
             self.screen,
-            Screen::Reader | Screen::SpamExplanation | Screen::RawMessage
+            Screen::Reader
+                | Screen::SpamExplanation
+                | Screen::RawMessage
+                | Screen::MessageEvidence
+                | Screen::CalendarEventDetail
+                | Screen::Help
         ) {
             self.reader_scroll = self
                 .reader_scroll
@@ -5710,6 +8619,22 @@ impl MailApp {
             Screen::SearchResults => self.search_results.len(),
             Screen::Folders | Screen::FolderBind => self.folders.len(),
             Screen::FolderMessages => self.folder_messages.len(),
+            Screen::OutgoingDrafts => self.management.drafts.len(),
+            Screen::OutgoingOutbox => self.visible_submissions(false).len(),
+            Screen::OutgoingSent => self.visible_submissions(true).len(),
+            Screen::Tags | Screen::MessageTags => self.management.tags.len(),
+            Screen::SavedViews => self.management.saved_views.len(),
+            Screen::ContactHistory => self.management.contact_history.len(),
+            Screen::ContactMerge => self.contacts.len(),
+            Screen::ContactKeys => self.management.contact_certificates.len(),
+            Screen::Rules => match self.management.rule_tab {
+                0 => self.management.filter_rules.len(),
+                1 => self.management.heuristics.len(),
+                _ => self.management.similarity_rules.len(),
+            },
+            Screen::Settings => 3,
+            Screen::StorageSettings => self.accounts.len(),
+            Screen::EncryptionSettings => self.management.openpgp_providers.len(),
             Screen::MessageMove => self
                 .message_move_editor
                 .as_ref()
@@ -5764,9 +8689,92 @@ impl Drop for MailApp {
         if let Some(task) = self.calendar_task.take() {
             task.handle.abort();
         }
+        if let Some(task) = self.spam_retention_task.take() {
+            task.abort();
+        }
         self.cancel_reader_tasks();
         self.clear_reader_html();
     }
+}
+
+async fn purge_expired_spam(backend: Backend, cutoff: i64) -> Result<SpamRetentionReport> {
+    let mut cursor = None;
+    let mut expired = Vec::new();
+    loop {
+        let page = backend
+            .messages()
+            .list(MessageFilter {
+                inbox_class: Some(InboxClass::Spam),
+                page_size: 200,
+                cursor: cursor.clone(),
+                ..MessageFilter::default()
+            })
+            .await?;
+        expired.extend(
+            page.items
+                .into_iter()
+                .filter(|message| message.received_at <= cutoff)
+                .map(|message| message.id),
+        );
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let mut accounts = HashSet::new();
+    let mut deleted_messages = 0u64;
+    for message_id in expired {
+        let message = backend.messages().get(message_id).await?;
+        if message.instances.is_empty() {
+            backend.messages().delete_local_only(message_id).await?;
+        } else {
+            for instance in message.instances {
+                backend
+                    .imap_mutations()
+                    .delete(message_id, instance.folder_id)
+                    .await?;
+                accounts.insert(instance.account_id);
+            }
+        }
+        deleted_messages = deleted_messages.saturating_add(1);
+    }
+    Ok(SpamRetentionReport {
+        deleted_messages,
+        accounts,
+    })
+}
+
+async fn read_bounded_key_file(value: &str) -> Result<Vec<u8>> {
+    const MAX_KEY_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    let path = PathBuf::from(value.trim());
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return Err(BackendError::InvalidInput(
+            "OpenPGP key imports require an absolute file path".into(),
+        ));
+    }
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|source| BackendError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_KEY_FILE_BYTES {
+        return Err(BackendError::InvalidInput(format!(
+            "OpenPGP key file must contain 1 to {MAX_KEY_FILE_BYTES} bytes"
+        )));
+    }
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|source| BackendError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    if bytes.len() as u64 != metadata.len() {
+        return Err(BackendError::InvalidInput(
+            "OpenPGP key file changed while it was being read".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn browser_url(value: &str) -> Option<String> {
@@ -6067,6 +9075,311 @@ fn format_calendar_moment(moment: &CalendarMoment) -> String {
 fn nonempty_value(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn work_tier(summary: &ThreadSummary) -> u8 {
+    u8::from(summary.work_state.status == ThreadWorkStatus::Done)
+}
+
+fn priority_tier(priority: MessagePriority) -> u8 {
+    match priority {
+        MessagePriority::Low => 0,
+        MessagePriority::Normal => 1,
+        MessagePriority::High => 2,
+    }
+}
+
+fn format_app_timestamp(timestamp: i64) -> String {
+    DateTime::<Utc>::from_timestamp(timestamp, 0)
+        .map(|value| {
+            value
+                .with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "invalid time".into())
+}
+
+fn absolute_transfer_path(value: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(value.trim());
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return Err(BackendError::InvalidInput(
+            "Backup, import, and export paths must be absolute".into(),
+        ));
+    }
+    Ok(path)
+}
+
+fn format_storage_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let bytes_f = bytes as f64;
+    if bytes_f >= GIB {
+        format!("{:.1} GiB", bytes_f / GIB)
+    } else if bytes_f >= MIB {
+        format!("{:.1} MiB", bytes_f / MIB)
+    } else if bytes_f >= KIB {
+        format!("{:.1} KiB", bytes_f / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn split_rule_parts(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+}
+
+fn rule_assignment<'a>(part: &'a str, operator: &str) -> Option<(&'a str, &'a str)> {
+    let (left, right) = part.split_once(operator)?;
+    Some((left.trim(), right.trim()))
+}
+
+fn parse_filter_conditions(
+    source: &str,
+    accounts: &[Account],
+    folders: &[Folder],
+) -> Result<Vec<FilterCondition>> {
+    let mut conditions = Vec::new();
+    for part in split_rule_parts(source) {
+        let condition = if let Some((key, value)) = rule_assignment(part, "~") {
+            match key.to_ascii_lowercase().as_str() {
+                "subject" => FilterCondition::SubjectContains {
+                    value: required_rule_value(key, value)?,
+                },
+                "body" => FilterCondition::BodyContains {
+                    value: required_rule_value(key, value)?,
+                },
+                _ => return Err(rule_syntax_error(part)),
+            }
+        } else if let Some((key, value)) = rule_assignment(part, "=") {
+            match key.to_ascii_lowercase().as_str() {
+                "from" | "sender" => FilterCondition::SenderAddressEquals {
+                    value: required_rule_value(key, value)?,
+                },
+                "domain" => FilterCondition::SenderDomainEquals {
+                    value: required_rule_value(key, value)?,
+                },
+                "attachment" => FilterCondition::HasAttachment {
+                    value: parse_rule_bool(value)?,
+                },
+                "type" => FilterCondition::AttachmentDeclaredType {
+                    value: required_rule_value(key, value)?,
+                },
+                "min" => FilterCondition::SizeAtLeast {
+                    bytes: parse_rule_bytes(value)?,
+                },
+                "max" => FilterCondition::SizeAtMost {
+                    bytes: parse_rule_bytes(value)?,
+                },
+                "to" => FilterCondition::DeliveredTo {
+                    address: required_rule_value(key, value)?,
+                },
+                "account" => FilterCondition::Account {
+                    id: resolve_account(value, accounts)?,
+                },
+                "folder" => FilterCondition::DeliveryFolder {
+                    id: resolve_folder(value, folders)?,
+                },
+                _ => return Err(rule_syntax_error(part)),
+            }
+        } else {
+            return Err(rule_syntax_error(part));
+        };
+        conditions.push(condition);
+    }
+    Ok(conditions)
+}
+
+fn parse_filter_actions(source: &str, folders: &[Folder]) -> Result<Vec<FilterAction>> {
+    let mut actions = Vec::new();
+    for part in split_rule_parts(source) {
+        if part.eq_ignore_ascii_case("stop") {
+            actions.push(FilterAction::Stop);
+            continue;
+        }
+        let Some((key, value)) = rule_assignment(part, "=") else {
+            return Err(rule_syntax_error(part));
+        };
+        let action = match key.to_ascii_lowercase().as_str() {
+            "add" => FilterAction::AddToLocalFolder {
+                folder_id: resolve_folder(value, folders)?,
+            },
+            "remove" => FilterAction::RemoveFromLocalFolder {
+                folder_id: resolve_folder(value, folders)?,
+            },
+            "move" => FilterAction::MoveToLocalFolder {
+                folder_id: resolve_folder(value, folders)?,
+            },
+            "move-remote" => {
+                let Some((source, destination)) = value.split_once("->") else {
+                    return Err(BackendError::InvalidInput(
+                        "move-remote requires source -> destination".into(),
+                    ));
+                };
+                FilterAction::MoveToRemoteFolder {
+                    source_folder_id: resolve_folder(source.trim(), folders)?,
+                    destination_folder_id: resolve_folder(destination.trim(), folders)?,
+                }
+            }
+            "trash" => FilterAction::TrashRemote {
+                source_folder_id: resolve_folder(value, folders)?,
+            },
+            "delete" => FilterAction::DeleteRemote {
+                source_folder_id: resolve_folder(value, folders)?,
+            },
+            _ => return Err(rule_syntax_error(part)),
+        };
+        actions.push(action);
+    }
+    Ok(actions)
+}
+
+fn required_rule_value(key: &str, value: &str) -> Result<String> {
+    if value.is_empty() {
+        Err(BackendError::InvalidInput(format!("{key} needs a value")))
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
+fn parse_rule_bool(value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" => Ok(true),
+        "false" | "no" | "0" => Ok(false),
+        _ => Err(BackendError::InvalidInput(
+            "attachment must be true or false".into(),
+        )),
+    }
+}
+
+fn parse_rule_bytes(value: &str) -> Result<u64> {
+    let value = value.trim().to_ascii_lowercase();
+    let (number, multiplier) = if let Some(number) = value.strip_suffix("gib") {
+        (number, 1024_u64 * 1024 * 1024)
+    } else if let Some(number) = value.strip_suffix("gb") {
+        (number, 1_000_000_000)
+    } else if let Some(number) = value.strip_suffix("mib") {
+        (number, 1024_u64 * 1024)
+    } else if let Some(number) = value.strip_suffix("kib") {
+        (number, 1024)
+    } else if let Some(number) = value.strip_suffix("mb") {
+        (number, 1_000_000)
+    } else if let Some(number) = value.strip_suffix("kb") {
+        (number, 1_000)
+    } else {
+        (value.as_str(), 1)
+    };
+    number
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(multiplier))
+        .ok_or_else(|| BackendError::InvalidInput("invalid or oversized byte count".into()))
+}
+
+fn resolve_account(value: &str, accounts: &[Account]) -> Result<AccountId> {
+    if let Ok(id) = value.trim().parse::<AccountId>() {
+        if accounts.iter().any(|account| account.id == id) {
+            return Ok(id);
+        }
+    }
+    accounts
+        .iter()
+        .find(|account| account.name.eq_ignore_ascii_case(value.trim()))
+        .map(|account| account.id)
+        .ok_or_else(|| BackendError::InvalidInput(format!("unknown account {value:?}")))
+}
+
+fn resolve_folder(value: &str, folders: &[Folder]) -> Result<FolderId> {
+    if let Ok(id) = value.trim().parse::<FolderId>() {
+        if folders.iter().any(|folder| folder.id == id) {
+            return Ok(id);
+        }
+    }
+    let matches = folders
+        .iter()
+        .filter(|folder| folder.name.eq_ignore_ascii_case(value.trim()))
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [folder] => Ok(folder.id),
+        [] => Err(BackendError::InvalidInput(format!(
+            "unknown folder {value:?}"
+        ))),
+        _ => Err(BackendError::InvalidInput(format!(
+            "folder name {value:?} is ambiguous; use its UUID"
+        ))),
+    }
+}
+
+fn rule_syntax_error(part: &str) -> BackendError {
+    BackendError::InvalidInput(format!(
+        "unrecognized rule clause {part:?}; use the examples shown in the editor"
+    ))
+}
+
+fn folder_rule_name(id: FolderId, folders: &[Folder]) -> String {
+    folders
+        .iter()
+        .find(|folder| folder.id == id)
+        .map(|folder| folder.name.clone())
+        .unwrap_or_else(|| id.to_string())
+}
+
+fn format_filter_conditions(conditions: &[FilterCondition]) -> String {
+    conditions
+        .iter()
+        .map(|condition| match condition {
+            FilterCondition::SenderAddressEquals { value } => format!("from={value}"),
+            FilterCondition::SenderDomainEquals { value } => format!("domain={value}"),
+            FilterCondition::SubjectContains { value } => format!("subject~{value}"),
+            FilterCondition::BodyContains { value } => format!("body~{value}"),
+            FilterCondition::HasAttachment { value } => format!("attachment={value}"),
+            FilterCondition::AttachmentDeclaredType { value } => format!("type={value}"),
+            FilterCondition::SizeAtLeast { bytes } => format!("min={bytes}"),
+            FilterCondition::SizeAtMost { bytes } => format!("max={bytes}"),
+            FilterCondition::DeliveredTo { address } => format!("to={address}"),
+            FilterCondition::Account { id } => format!("account={id}"),
+            FilterCondition::DeliveryFolder { id } => format!("folder={id}"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn format_filter_actions(actions: &[FilterAction], folders: &[Folder]) -> String {
+    actions
+        .iter()
+        .map(|action| match action {
+            FilterAction::AddToLocalFolder { folder_id } => {
+                format!("add={}", folder_rule_name(*folder_id, folders))
+            }
+            FilterAction::RemoveFromLocalFolder { folder_id } => {
+                format!("remove={}", folder_rule_name(*folder_id, folders))
+            }
+            FilterAction::MoveToLocalFolder { folder_id } => {
+                format!("move={}", folder_rule_name(*folder_id, folders))
+            }
+            FilterAction::MoveToRemoteFolder {
+                source_folder_id,
+                destination_folder_id,
+            } => format!(
+                "move-remote={}->{}",
+                folder_rule_name(*source_folder_id, folders),
+                folder_rule_name(*destination_folder_id, folders)
+            ),
+            FilterAction::TrashRemote { source_folder_id } => {
+                format!("trash={}", folder_rule_name(*source_folder_id, folders))
+            }
+            FilterAction::DeleteRemote { source_folder_id } => {
+                format!("delete={}", folder_rule_name(*source_folder_id, folders))
+            }
+            FilterAction::Stop => "stop".into(),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[cfg(test)]

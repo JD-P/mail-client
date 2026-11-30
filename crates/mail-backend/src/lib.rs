@@ -31,6 +31,7 @@ mod onboarding;
 mod openpgp;
 mod organization;
 mod portable_state;
+mod preferences;
 mod query;
 mod schema;
 mod search_index;
@@ -40,6 +41,7 @@ mod similarity;
 mod smtp;
 mod spam;
 mod storage;
+mod tags;
 mod thread;
 mod types;
 mod worker_path;
@@ -56,7 +58,7 @@ pub use id::{
     AccountId, AccountIdentityId, CalendarAccountId, CalendarEventId, CalendarId, ContactId,
     DraftAttachmentId, DraftId, FilterRuleId, FindingId, FolderId, HeuristicId,
     ImapMutationConflictId, ImapMutationId, MessageId, SavedSearchId, SimilarityRuleId,
-    SubmissionId, ThreadId,
+    SubmissionId, TagId, ThreadId,
 };
 pub use identity::AccountIdentities;
 pub use imap::imap_fetch_message;
@@ -73,6 +75,7 @@ pub use mime_api::{Mime, SandboxedDocumentExtractor};
 pub use onboarding::Onboarding;
 pub use openpgp::OpenPgp;
 pub use organization::SavedSearches;
+pub use preferences::Preferences;
 pub use query::{parse_query, QueryExpr, QueryParseError, QueryTerm};
 pub use sending::{Drafts, Outbox, Sending};
 pub use similarity::SimilarityRules;
@@ -82,6 +85,7 @@ pub use storage::{
     AccountStorageQuota, IntegrityAuditOptions, IntegrityAuditReport, IntegrityIssue,
     IntegrityIssueKind, IntegritySeverity, Storage, StorageLimits, StorageUsage,
 };
+pub use tags::Tags;
 pub use thread::Threads;
 pub use types::*;
 

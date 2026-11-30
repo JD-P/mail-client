@@ -189,6 +189,32 @@ impl IsolatedImapAccountEngine {
         }
     }
 
+    pub async fn set_mailbox_subscription(
+        &self,
+        account_id: AccountId,
+        folder_id: FolderId,
+        subscribed: bool,
+    ) -> Result<()> {
+        let cursor = self.backend.current_change_cursor().await?;
+        let outcome = self
+            .execute(
+                account_id,
+                WorkerOperation::SetMailboxSubscription {
+                    folder_id,
+                    subscribed,
+                },
+            )
+            .await;
+        self.backend.publish_worker_changes(cursor).await?;
+        match outcome {
+            Ok(WorkerResult::Done) => Ok(()),
+            Ok(_) => Err(BackendError::Imap(
+                "isolated IMAP worker returned the wrong result type".into(),
+            )),
+            Err(error) => Err(error.into_backend_error()),
+        }
+    }
+
     pub async fn sync_once(&self, account_id: AccountId) -> Result<ImapAccountSyncReport> {
         let cursor = self.backend.current_change_cursor().await?;
         let outcome = self.execute(account_id, WorkerOperation::SyncOnce).await;
@@ -666,6 +692,10 @@ enum WorkerOperation {
     DeleteMailbox {
         folder_id: FolderId,
     },
+    SetMailboxSubscription {
+        folder_id: FolderId,
+        subscribed: bool,
+    },
     WaitForChange,
 }
 
@@ -992,6 +1022,13 @@ async fn run_worker_request(mut request: WorkerRequest) -> Result<WorkerResult> 
             .map(WorkerResult::Folder),
         WorkerOperation::DeleteMailbox { folder_id } => engine
             .delete_mailbox(request.account_id, folder_id)
+            .await
+            .map(|()| WorkerResult::Done),
+        WorkerOperation::SetMailboxSubscription {
+            folder_id,
+            subscribed,
+        } => engine
+            .set_mailbox_subscription(request.account_id, folder_id, subscribed)
             .await
             .map(|()| WorkerResult::Done),
         WorkerOperation::WaitForChange => engine

@@ -359,6 +359,25 @@ pub struct FolderShortcut {
     pub folder_id: FolderId,
 }
 
+/// A user-authored, account-scoped label. The stable private IMAP keyword is
+/// derived from the name so another Lizard installation can reconstruct the
+/// label without trusting any ordinary message header.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UserTag {
+    pub id: crate::TagId,
+    pub account_id: AccountId,
+    pub name: String,
+    pub imap_keyword: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NewUserTag {
+    pub account_id: AccountId,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RemoteMessageIdentity {
     pub account_id: AccountId,
@@ -904,8 +923,16 @@ pub struct ThreadSummary {
     pub unread_count: u64,
     pub starred_count: u64,
     pub latest_message_id: MessageId,
+    /// Oldest message receipt time still represented by this conversation.
+    /// This lets quarantine views show the next exact retention deadline.
+    #[serde(default)]
+    pub earliest_received_at: i64,
     pub latest_received_at: i64,
     pub latest_preview: String,
+    /// Priority of the newest message, for deterministic priority-oriented
+    /// conversation views without loading every message body.
+    #[serde(default)]
+    pub latest_priority: MessagePriority,
     /// Immutable trust boundary established when the thread was created.
     /// Unknown senders cannot enter a known-origin conversation; known/self
     /// senders may continue an older cold conversation without upgrading it.
@@ -1834,6 +1861,24 @@ pub struct NewContact {
     pub addresses: Vec<ContactAddress>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactAddressHistoryKind {
+    Added,
+    Removed,
+    AcceptedNameChanged,
+    Merged,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ContactAddressHistoryEntry {
+    pub contact_id: ContactId,
+    pub address: String,
+    pub accepted_name: Option<String>,
+    pub kind: ContactAddressHistoryKind,
+    pub occurred_at: i64,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContactProvenanceKind {
@@ -1971,6 +2016,22 @@ pub struct ContactSuggestion {
     /// are explanations, never identity or security assertions.
     #[serde(default)]
     pub suggestion_reasons: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OnboardingAccountState {
+    pub account_id: AccountId,
+    pub completed_at: Option<i64>,
+    pub skipped: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OnboardingReview {
+    pub account_id: AccountId,
+    pub accepted_contacts: u64,
+    pub dismissed_senders: u64,
+    pub action_contacts: u64,
+    pub fyi_contacts: u64,
 }
 
 pub const DEFAULT_SIMILARITY_CUTOFF_MILLIS: u16 = 550;

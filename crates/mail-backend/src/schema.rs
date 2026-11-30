@@ -11,7 +11,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 version INTEGER NOT NULL
             );
             INSERT INTO schema_meta(version)
-                SELECT 27 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
+                SELECT 28 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
 
             CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY,
@@ -303,6 +303,36 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 PRIMARY KEY(message_id, folder_id)
             );
 
+            CREATE TABLE IF NOT EXISTS user_tags (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                name TEXT NOT NULL COLLATE NOCASE,
+                imap_keyword TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(account_id, name),
+                UNIQUE(account_id, imap_keyword)
+            );
+
+            CREATE TABLE IF NOT EXISTS message_user_tags (
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                tag_id TEXT NOT NULL REFERENCES user_tags(id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY(message_id, tag_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS client_preferences (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS onboarding_account_state (
+                account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                completed_at INTEGER,
+                skipped INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE TABLE IF NOT EXISTS attachments (
                 message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
                 ordinal INTEGER NOT NULL,
@@ -374,6 +404,17 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
                 address TEXT PRIMARY KEY COLLATE NOCASE,
                 accepted_name TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS contact_address_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+                address TEXT NOT NULL COLLATE NOCASE,
+                accepted_name TEXT,
+                kind TEXT NOT NULL CHECK(kind IN (
+                    'added', 'removed', 'accepted_name_changed', 'merged'
+                )),
+                occurred_at INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS contact_relationships (
@@ -531,6 +572,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 attributes_json TEXT NOT NULL DEFAULT '[]',
                 permanent_flags_json TEXT NOT NULL DEFAULT '[]',
                 custom_keywords_supported INTEGER,
+                subscribed INTEGER,
                 selectable INTEGER NOT NULL DEFAULT 1,
                 remote_present INTEGER NOT NULL DEFAULT 1,
                 highest_modseq INTEGER,
@@ -802,6 +844,8 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 ON imap_mutation_conflicts(mutation_id, resolved_at, created_at);
             CREATE INDEX IF NOT EXISTS portable_keyword_projection_folder
                 ON portable_keyword_projection(folder_id, updated_at, message_id);
+            CREATE INDEX IF NOT EXISTS message_user_tags_tag
+                ON message_user_tags(tag_id, message_id);
             CREATE TRIGGER IF NOT EXISTS portable_keyword_projection_instance_delete
             AFTER DELETE ON message_instances
             BEGIN
@@ -1633,7 +1677,71 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             .await?;
         version = 27;
     }
-    if version != 27 {
+    if version == 27 {
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS user_tags (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL COLLATE NOCASE,
+                    imap_keyword TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(account_id, name),
+                    UNIQUE(account_id, imap_keyword)
+                );
+                CREATE TABLE IF NOT EXISTS message_user_tags (
+                    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    tag_id TEXT NOT NULL REFERENCES user_tags(id) ON DELETE CASCADE,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY(message_id, tag_id)
+                );
+                CREATE TABLE IF NOT EXISTS contact_address_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+                    address TEXT NOT NULL COLLATE NOCASE,
+                    accepted_name TEXT,
+                    kind TEXT NOT NULL CHECK(kind IN (
+                        'added', 'removed', 'accepted_name_changed', 'merged'
+                    )),
+                    occurred_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS client_preferences (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS onboarding_account_state (
+                    account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                    completed_at INTEGER,
+                    skipped INTEGER NOT NULL DEFAULT 0
+                );
+                "#,
+            )
+            .await?;
+        let mut rows = connection
+            .query("PRAGMA table_info(imap_mailbox_state)", ())
+            .await?;
+        let mut has_subscribed = false;
+        while let Some(row) = rows.next().await? {
+            has_subscribed |= row.get::<String>(1)? == "subscribed";
+        }
+        drop(rows);
+        if !has_subscribed {
+            connection
+                .execute(
+                    "ALTER TABLE imap_mailbox_state ADD COLUMN subscribed INTEGER",
+                    (),
+                )
+                .await?;
+        }
+        connection
+            .execute("UPDATE schema_meta SET version = 28", ())
+            .await?;
+        version = 28;
+    }
+    if version != 28 {
         return Err(crate::BackendError::InvalidInput(format!(
             "unsupported database schema version {version}"
         )));
@@ -1663,6 +1771,8 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 ON openpgp_secret_key_providers(account_id, kind, fingerprint);
             CREATE INDEX IF NOT EXISTS account_identities_account
                 ON account_identities(account_id, is_default DESC, created_at, id);
+            CREATE INDEX IF NOT EXISTS contact_address_history_contact
+                ON contact_address_history(contact_id, occurred_at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS filter_rule_evaluations_message
                 ON filter_rule_evaluations(message_id, rule_id);
             CREATE UNIQUE INDEX IF NOT EXISTS account_identities_one_default
@@ -1986,7 +2096,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 27);
+        assert_eq!(row.get::<i64>(0).unwrap(), 28);
         assert_eq!(row.get::<String>(1).unwrap(), r#"{"received_at":123}"#);
         drop(rows);
 
@@ -2029,7 +2139,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            27
+            28
         );
         drop(rows);
 
@@ -2166,7 +2276,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 27);
+        assert_eq!(row.get::<i64>(0).unwrap(), 28);
         assert_eq!(row.get::<String>(1).unwrap(), "CaseSensitive@example.test");
         assert!(row.get::<bool>(2).unwrap());
         assert!(row.get::<bool>(3).unwrap());
@@ -2215,7 +2325,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 27);
+        assert_eq!(row.get::<i64>(0).unwrap(), 28);
         assert_eq!(row.get::<String>(1).unwrap(), "action");
         assert_eq!(row.get::<String>(2).unwrap(), "manual");
         assert_eq!(row.get::<Option<String>>(3).unwrap(), None);
@@ -2271,7 +2381,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            27
+            28
         );
         drop(rows);
         let mut rows = connection
@@ -2333,7 +2443,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 27);
+        assert_eq!(row.get::<i64>(0).unwrap(), 28);
         assert_eq!(row.get::<String>(1).unwrap(), "folder-one");
     }
 
@@ -2391,7 +2501,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 27);
+        assert_eq!(row.get::<i64>(0).unwrap(), 28);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
     }
 
@@ -2485,7 +2595,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            27
+            28
         );
     }
 }

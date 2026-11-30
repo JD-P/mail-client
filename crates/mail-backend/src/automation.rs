@@ -1058,6 +1058,36 @@ impl FilterRules {
         Ok(values)
     }
 
+    /// Return the newest application for one rule which has not already been
+    /// undone. This is the safe unit exposed by management UIs: undo always
+    /// restores one captured prior placement, never guesses at a bulk inverse.
+    pub async fn latest_active_application(
+        &self,
+        rule_id: FilterRuleId,
+    ) -> Result<Option<FilterRuleApplication>> {
+        let connection = self.0.inner.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT applications.rule_id, applications.rule_revision, applications.message_id, versions.conditions_json, applications.actions_json, applications.prior_state_json, applications.applied_at, applications.undone_at FROM filter_rule_applications applications JOIN filter_rule_versions versions ON versions.rule_id = applications.rule_id AND versions.revision = applications.rule_revision WHERE applications.rule_id = ?1 AND applications.undone_at IS NULL ORDER BY applications.applied_at DESC, applications.message_id DESC LIMIT 1",
+                (rule_id.to_string(),),
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let prior: FilterPriorState = serde_json::from_str(&row.get::<String>(5)?)?;
+        Ok(Some(FilterRuleApplication {
+            rule_id: parse_id(row.get::<String>(0)?, "filter rule")?,
+            rule_revision: database_u32(row.get(1)?, "filter rule revision")?,
+            message_id: parse_id(row.get::<String>(2)?, "message")?,
+            conditions: serde_json::from_str(&row.get::<String>(3)?)?,
+            actions: serde_json::from_str(&row.get::<String>(4)?)?,
+            applied_at: row.get(6)?,
+            remote_mutation_ids: prior.remote_mutation_ids,
+            undone_at: row.get(7)?,
+        }))
+    }
+
     async fn apply_rule(
         &self,
         rule: &FilterRule,

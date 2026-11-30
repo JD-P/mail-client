@@ -237,6 +237,132 @@ impl Onboarding {
             .await
     }
 
+    pub async fn state(&self, account_id: AccountId) -> Result<crate::OnboardingAccountState> {
+        self.0.accounts().get(account_id).await?;
+        let connection = self.0.inner.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT completed_at, skipped FROM onboarding_account_state WHERE account_id = ?1",
+                (account_id.to_string(),),
+            )
+            .await?;
+        Ok(rows
+            .next()
+            .await?
+            .map(|row| {
+                Ok::<_, BackendError>(crate::OnboardingAccountState {
+                    account_id,
+                    completed_at: row.get(0)?,
+                    skipped: row.get(1)?,
+                })
+            })
+            .transpose()?
+            .unwrap_or(crate::OnboardingAccountState {
+                account_id,
+                completed_at: None,
+                skipped: false,
+            }))
+    }
+
+    pub async fn complete(
+        &self,
+        account_id: AccountId,
+        skipped: bool,
+    ) -> Result<crate::OnboardingAccountState> {
+        self.0.accounts().get(account_id).await?;
+        let now = Utc::now().timestamp();
+        let mut connection = self.0.inner.connection.lock().await;
+        let transaction = connection.transaction().await?;
+        transaction
+            .execute(
+                r#"INSERT INTO onboarding_account_state(account_id, completed_at, skipped)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    completed_at = excluded.completed_at,
+                    skipped = excluded.skipped"#,
+                (account_id.to_string(), now, skipped),
+            )
+            .await?;
+        let event = insert_event(
+            &transaction,
+            now,
+            "onboarding_completed",
+            account_id.to_string(),
+            json!({"account_id": account_id, "skipped": skipped}),
+        )
+        .await?;
+        transaction.commit().await?;
+        drop(connection);
+        let _ = self.0.inner.events.send(event);
+        self.state(account_id).await
+    }
+
+    /// Rerunning onboarding reconsiders prior dismissals. Existing accepted
+    /// contacts remain contacts and are therefore naturally excluded.
+    pub async fn reset(&self, account_id: AccountId) -> Result<()> {
+        self.0.accounts().get(account_id).await?;
+        let now = Utc::now().timestamp();
+        let mut connection = self.0.inner.connection.lock().await;
+        let transaction = connection.transaction().await?;
+        transaction
+            .execute(
+                "DELETE FROM onboarding_contact_decisions WHERE account_id = ?1",
+                (account_id.to_string(),),
+            )
+            .await?;
+        transaction
+            .execute(
+                "DELETE FROM onboarding_account_state WHERE account_id = ?1",
+                (account_id.to_string(),),
+            )
+            .await?;
+        let event = insert_event(
+            &transaction,
+            now,
+            "onboarding_reset",
+            account_id.to_string(),
+            json!({"account_id": account_id}),
+        )
+        .await?;
+        transaction.commit().await?;
+        let _ = self.0.inner.events.send(event);
+        Ok(())
+    }
+
+    pub async fn review(&self, account_id: AccountId) -> Result<crate::OnboardingReview> {
+        self.0.accounts().get(account_id).await?;
+        let connection = self.0.inner.connection.lock().await;
+        let mut rows = connection
+            .query(
+                r#"SELECT
+                    COALESCE(SUM(CASE WHEN o.decision = 'accepted' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN o.decision = 'dismissed' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN o.decision = 'accepted' AND cr.warm_route = 'action' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN o.decision = 'accepted' AND cr.warm_route = 'fyi' THEN 1 ELSE 0 END), 0)
+                FROM onboarding_contact_decisions o
+                LEFT JOIN contact_addresses ca ON ca.address = o.address COLLATE NOCASE
+                LEFT JOIN contact_relationships cr ON cr.contact_id = ca.contact_id
+                WHERE o.account_id = ?1"#,
+                (account_id.to_string(),),
+            )
+            .await?;
+        let row = rows.next().await?.ok_or_else(|| {
+            BackendError::InvalidInput("onboarding review returned no row".into())
+        })?;
+        let count = |index| -> Result<u64> {
+            u64::try_from(row.get::<i64>(index)?).map_err(|_| {
+                BackendError::InvalidInput("onboarding review count is invalid".into())
+            })
+        };
+        Ok(crate::OnboardingReview {
+            account_id,
+            accepted_contacts: count(0)?,
+            dismissed_senders: count(1)?,
+            action_contacts: count(2)?,
+            fyi_contacts: count(3)?,
+        })
+    }
+
     async fn record_decision(
         &self,
         account_id: AccountId,

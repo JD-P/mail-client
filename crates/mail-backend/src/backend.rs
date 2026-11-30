@@ -1048,6 +1048,14 @@ impl Backend {
         crate::SavedSearches::new(self.clone())
     }
 
+    pub fn tags(&self) -> crate::Tags {
+        crate::Tags::new(self.clone())
+    }
+
+    pub fn preferences(&self) -> crate::Preferences {
+        crate::Preferences::new(self.clone())
+    }
+
     pub fn similarity_rules(&self) -> crate::SimilarityRules {
         crate::SimilarityRules::new(self.clone())
     }
@@ -4099,6 +4107,69 @@ impl Messages {
         self.set_local_folder_membership(id, folder_id, false).await
     }
 
+    /// Irreversibly remove a message which has no remote IMAP instance. Mail
+    /// with a server copy must instead use the UIDVALIDITY-anchored IMAP
+    /// delete mutation so a stale client can never expunge the wrong UID.
+    pub async fn delete_local_only(&self, id: MessageId) -> Result<()> {
+        let _search_guard = self.0.inner.search_sync.write().await;
+        let now = Utc::now().timestamp();
+        let mut connection = self.0.inner.connection.lock().await;
+        let transaction = connection.transaction().await?;
+        let mut rows = transaction
+            .query(
+                "SELECT thread_id, EXISTS(SELECT 1 FROM message_instances WHERE message_id = ?1) FROM messages WHERE id = ?1",
+                (id.to_string(),),
+            )
+            .await?;
+        let row = rows.next().await?.ok_or_else(|| not_found("message", id))?;
+        let thread_id = row.get::<Option<String>>(0)?;
+        let has_remote = row.get::<bool>(1)?;
+        drop(rows);
+        if has_remote {
+            transaction.rollback().await?;
+            return Err(BackendError::Conflict(
+                "a remotely stored message requires an exact IMAP delete mutation".into(),
+            ));
+        }
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO search_index_delete_queue(message_id) VALUES (?1)",
+                (id.to_string(),),
+            )
+            .await?;
+        transaction
+            .execute("DELETE FROM messages WHERE id = ?1", (id.to_string(),))
+            .await?;
+        if let Some(thread_id) = thread_id {
+            transaction
+                .execute(
+                    "UPDATE threads SET updated_at = (SELECT MAX(received_at) FROM messages WHERE thread_id = ?1) WHERE id = ?1 AND EXISTS (SELECT 1 FROM messages WHERE thread_id = ?1)",
+                    (thread_id.clone(),),
+                )
+                .await?;
+            transaction
+                .execute(
+                    "DELETE FROM threads WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = ?1)",
+                    (thread_id,),
+                )
+                .await?;
+        }
+        let event = insert_event(
+            &transaction,
+            now,
+            "local_message_permanently_deleted",
+            id.to_string(),
+            json!({"message_id": id}),
+        )
+        .await?;
+        transaction.commit().await?;
+        drop(connection);
+        let _ = tokio::fs::remove_file(self.0.partial_download_path(id)).await;
+        self.0.flush_search_projection().await?;
+        let _ = self.0.inner.events.send(event);
+        Ok(())
+    }
+
     async fn set_local_folder_membership(
         &self,
         id: MessageId,
@@ -4361,6 +4432,8 @@ impl Contacts {
                     ),
                 )
                 .await?;
+            insert_contact_history_on(&transaction, value.id, address, "added", value.created_at)
+                .await?;
         }
         let mut affected = HashSet::new();
         for address in &value.addresses {
@@ -4606,6 +4679,23 @@ impl Contacts {
         let now = Utc::now().timestamp();
         let mut connection = self.0.inner.connection.lock().await;
         let transaction = connection.transaction().await?;
+        let mut previous_rows = transaction
+            .query(
+                "SELECT address, accepted_name FROM contact_addresses WHERE contact_id = ?1",
+                (id.to_string(),),
+            )
+            .await?;
+        let mut previous_addresses = HashMap::new();
+        while let Some(row) = previous_rows.next().await? {
+            previous_addresses.insert(
+                row.get::<String>(0)?,
+                ContactAddress {
+                    address: row.get(0)?,
+                    accepted_name: row.get(1)?,
+                },
+            );
+        }
+        drop(previous_rows);
         let mut affected = HashSet::new();
         let mut rows = transaction
             .query(
@@ -4645,6 +4735,22 @@ impl Contacts {
                     ),
                 )
                 .await?;
+            match previous_addresses.remove(&address.address) {
+                None => {
+                    insert_contact_history_on(&transaction, id, address, "added", now).await?;
+                }
+                Some(previous) if previous.accepted_name != address.accepted_name => {
+                    insert_contact_history_on(
+                        &transaction,
+                        id,
+                        address,
+                        "accepted_name_changed",
+                        now,
+                    )
+                    .await?;
+                }
+                Some(_) => {}
+            }
             let mut rows = transaction
                 .query(
                     "SELECT id FROM messages WHERE from_address = ?1 COLLATE NOCASE",
@@ -4654,6 +4760,9 @@ impl Contacts {
             while let Some(row) = rows.next().await? {
                 affected.insert(parse_id::<MessageId>(row.get(0)?, "message")?);
             }
+        }
+        for address in previous_addresses.values() {
+            insert_contact_history_on(&transaction, id, address, "removed", now).await?;
         }
         for message_id in affected {
             enqueue_search_on(&transaction, message_id).await?;
@@ -4672,6 +4781,120 @@ impl Contacts {
         let _ = self.0.inner.events.send(event);
         self.0.schedule_heuristic_reevaluation();
         self.get(id).await
+    }
+
+    pub async fn address_history(
+        &self,
+        id: ContactId,
+    ) -> Result<Vec<crate::ContactAddressHistoryEntry>> {
+        self.get(id).await?;
+        let connection = self.0.inner.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT address, accepted_name, kind, occurred_at FROM contact_address_history WHERE contact_id = ?1 ORDER BY occurred_at DESC, id DESC",
+                (id.to_string(),),
+            )
+            .await?;
+        let mut values = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let kind = match row.get::<String>(2)?.as_str() {
+                "added" => crate::ContactAddressHistoryKind::Added,
+                "removed" => crate::ContactAddressHistoryKind::Removed,
+                "accepted_name_changed" => crate::ContactAddressHistoryKind::AcceptedNameChanged,
+                "merged" => crate::ContactAddressHistoryKind::Merged,
+                _ => {
+                    return Err(BackendError::InvalidInput(
+                        "database contains an invalid contact history kind".into(),
+                    ));
+                }
+            };
+            values.push(crate::ContactAddressHistoryEntry {
+                contact_id: id,
+                address: row.get(0)?,
+                accepted_name: row.get(1)?,
+                kind,
+                occurred_at: row.get(3)?,
+            });
+        }
+        Ok(values)
+    }
+
+    /// Merge `source_id` into `target_id`. The target's user-authored display
+    /// name and relationship policy win; all source addresses, identity
+    /// history, and address-bound OpenPGP certificates remain attached.
+    pub async fn merge(&self, target_id: ContactId, source_id: ContactId) -> Result<Contact> {
+        if target_id == source_id {
+            return Err(BackendError::InvalidInput(
+                "a contact cannot be merged with itself".into(),
+            ));
+        }
+        let source = self.get(source_id).await?;
+        self.get(target_id).await?;
+        let now = Utc::now().timestamp();
+        let _search_guard = self.0.inner.search_sync.write().await;
+        let mut connection = self.0.inner.connection.lock().await;
+        let transaction = connection.transaction().await?;
+        transaction
+            .execute(
+                "UPDATE contact_address_history SET contact_id = ?1 WHERE contact_id = ?2",
+                (target_id.to_string(), source_id.to_string()),
+            )
+            .await?;
+        transaction
+            .execute(
+                "UPDATE contact_addresses SET contact_id = ?1 WHERE contact_id = ?2",
+                (target_id.to_string(), source_id.to_string()),
+            )
+            .await?;
+        for address in &source.addresses {
+            insert_contact_history_on(&transaction, target_id, address, "merged", now).await?;
+        }
+        transaction
+            .execute(
+                "UPDATE contacts SET updated_at = ?1 WHERE id = ?2",
+                (now, target_id.to_string()),
+            )
+            .await?;
+        if transaction
+            .execute(
+                "DELETE FROM contacts WHERE id = ?1",
+                (source_id.to_string(),),
+            )
+            .await?
+            != 1
+        {
+            transaction.rollback().await?;
+            return Err(not_found("contact", source_id));
+        }
+        let mut affected = HashSet::new();
+        for address in &source.addresses {
+            let mut rows = transaction
+                .query(
+                    "SELECT id FROM messages WHERE from_address = ?1 COLLATE NOCASE",
+                    (address.address.clone(),),
+                )
+                .await?;
+            while let Some(row) = rows.next().await? {
+                affected.insert(parse_id::<MessageId>(row.get(0)?, "message")?);
+            }
+        }
+        for message_id in affected {
+            enqueue_search_on(&transaction, message_id).await?;
+        }
+        let event = insert_event(
+            &transaction,
+            now,
+            "contacts_merged",
+            target_id.to_string(),
+            json!({"target_contact_id": target_id, "source_contact_id": source_id}),
+        )
+        .await?;
+        transaction.commit().await?;
+        drop(connection);
+        self.0.flush_search_projection().await?;
+        let _ = self.0.inner.events.send(event);
+        self.0.schedule_heuristic_reevaluation();
+        self.get(target_id).await
     }
 
     pub async fn import_vcards(
@@ -5620,7 +5843,7 @@ async fn load_queued_search_documents(
                 JOIN folders f ON f.id = lm.folder_id
                 WHERE lm.message_id IN ({placeholders})"#
             ),
-            params_from_iter(parameters),
+            params_from_iter(parameters.clone()),
         )
         .await?;
     while let Some(row) = rows.next().await? {
@@ -5632,6 +5855,26 @@ async fn load_queued_search_documents(
             if let Some(remote_name) = row.get::<Option<String>>(3)? {
                 document.folder_lookups.push(remote_name);
             }
+        }
+    }
+    drop(rows);
+    let mut rows = connection
+        .query(
+            format!(
+                r#"SELECT mt.message_id, t.id, t.name
+                FROM message_user_tags mt
+                JOIN user_tags t ON t.id = mt.tag_id
+                WHERE mt.message_id IN ({placeholders})"#
+            ),
+            params_from_iter(parameters),
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        let id: String = row.get(0)?;
+        if let Some(position) = positions.get(&id).copied() {
+            let document = &mut queued[position].document;
+            document.folder_lookups.push(row.get(1)?);
+            document.folder_lookups.push(row.get(2)?);
         }
     }
     for item in &mut queued {
@@ -6707,6 +6950,32 @@ fn escape_vcard(value: &str) -> String {
         .replace('\r', "")
         .replace(',', "\\,")
         .replace(';', "\\;")
+}
+
+async fn insert_contact_history_on(
+    connection: &Connection,
+    contact_id: ContactId,
+    address: &ContactAddress,
+    kind: &'static str,
+    occurred_at: i64,
+) -> Result<()> {
+    debug_assert!(matches!(
+        kind,
+        "added" | "removed" | "accepted_name_changed" | "merged"
+    ));
+    connection
+        .execute(
+            "INSERT INTO contact_address_history(contact_id, address, accepted_name, kind, occurred_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            turso::params![
+                contact_id.to_string(),
+                address.address.clone(),
+                address.accepted_name.clone(),
+                kind,
+                occurred_at,
+            ],
+        )
+        .await?;
+    Ok(())
 }
 
 fn require_nonempty(label: &str, value: &str) -> Result<()> {

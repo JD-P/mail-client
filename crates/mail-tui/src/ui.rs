@@ -1,6 +1,7 @@
 use crate::app::{
     AccountAuthentication, AccountField, CalendarAccountField, CalendarEventField, ComposeField,
-    ComposeMode, ContactField, ExportTarget, FolderEditorMode, MailApp, Screen,
+    ComposeMode, ContactField, ExportTarget, FolderEditorMode, MailApp, OpenPgpKeyEditorMode,
+    PaletteChoice, Screen, StorageTransferMode,
 };
 use crate::{LinkKind, LinkReference, RenderedPage};
 use chrono::{DateTime, Datelike, Local, Utc};
@@ -49,9 +50,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &MailApp) {
         Screen::AccountDeleteConfirm => draw_account_delete_confirm(frame, app, areas[1]),
         Screen::Onboarding => draw_onboarding(frame, app, areas[1]),
         Screen::OnboardingEdit => draw_onboarding_edit(frame, app, areas[1]),
+        Screen::OnboardingReview => draw_onboarding_review(frame, app, areas[1]),
         Screen::SimilarityPreview => draw_similarity_preview(frame, app, areas[1]),
         Screen::Queue(_) => draw_queue(frame, app, areas[1]),
         Screen::Reader => draw_reader(frame, app, areas[1]),
+        Screen::MessageEvidence => draw_message_evidence(frame, app, areas[1]),
         Screen::MessageAttachments => draw_message_attachments(frame, app, areas[1]),
         Screen::MessageExport => draw_message_export(frame, app, areas[1]),
         Screen::RawMessage => draw_raw_message(frame, app, areas[1]),
@@ -60,6 +63,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &MailApp) {
         Screen::ComposeAttachments => draw_compose_attachments(frame, app, areas[1]),
         Screen::ComposeAttachmentPath => draw_compose_attachment_path(frame, app, areas[1]),
         Screen::ComposeReview => draw_compose_review(frame, app, areas[1]),
+        Screen::OutgoingDrafts | Screen::OutgoingOutbox | Screen::OutgoingSent => {
+            draw_outgoing(frame, app, areas[1])
+        }
         Screen::SearchInput => draw_search_input(frame, app, areas[1]),
         Screen::SearchResults => draw_search_results(frame, app, areas[1]),
         Screen::Folders | Screen::FolderBind => draw_folders(frame, app, areas[1]),
@@ -67,9 +73,22 @@ pub fn draw(frame: &mut Frame<'_>, app: &MailApp) {
         Screen::MessageMove => draw_message_move(frame, app, areas[1]),
         Screen::FolderEdit => draw_folder_editor(frame, app, areas[1]),
         Screen::FolderDeleteConfirm => draw_folder_delete_confirm(frame, app, areas[1]),
+        Screen::SnoozeEdit => draw_snooze_editor(frame, app, areas[1]),
+        Screen::Tags => draw_tags(frame, app, areas[1]),
+        Screen::TagEdit => draw_tag_editor(frame, app, areas[1]),
+        Screen::MessageTags => draw_message_tags(frame, app, areas[1]),
+        Screen::SavedViews => draw_saved_views(frame, app, areas[1]),
+        Screen::SavedViewEdit => draw_saved_view_editor(frame, app, areas[1]),
         Screen::Contacts => draw_contacts(frame, app, areas[1]),
         Screen::ContactEdit => draw_contact_editor(frame, app, areas[1]),
+        Screen::ContactHistory => draw_contact_history(frame, app, areas[1]),
+        Screen::ContactMerge => draw_contact_merge(frame, app, areas[1]),
+        Screen::ContactKeys => draw_contact_keys(frame, app, areas[1]),
+        Screen::ContactTransfer => draw_contact_transfer(frame, app, areas[1]),
         Screen::SpamExplanation => draw_spam_explanation(frame, app, areas[1]),
+        Screen::SpamDeleteConfirm | Screen::SpamEmptyConfirm => {
+            draw_spam_confirmation(frame, app, areas[1])
+        }
         Screen::CalendarAccounts => draw_calendar_accounts(frame, app, areas[1]),
         Screen::CalendarAccountEdit => draw_calendar_account_editor(frame, app, areas[1]),
         Screen::CalendarAccountDeleteConfirm => {
@@ -77,9 +96,26 @@ pub fn draw(frame: &mut Frame<'_>, app: &MailApp) {
         }
         Screen::Calendars => draw_calendars(frame, app, areas[1]),
         Screen::CalendarEvents => draw_calendar_events(frame, app, areas[1]),
+        Screen::CalendarEventDetail => draw_calendar_event_detail(frame, app, areas[1]),
+        Screen::CalendarEventDeleteConfirm => {
+            draw_calendar_event_delete_confirm(frame, app, areas[1])
+        }
         Screen::CalendarEventEdit => draw_calendar_event_editor(frame, app, areas[1]),
         Screen::CalendarEventCreated => draw_calendar_event_created(frame, app, areas[1]),
-        Screen::Help => draw_help(frame, areas[1]),
+        Screen::Rules => draw_rules(frame, app, areas[1]),
+        Screen::FilterRuleEdit => draw_filter_editor(frame, app, areas[1]),
+        Screen::HeuristicEdit => draw_heuristic_editor(frame, app, areas[1]),
+        Screen::Settings => draw_settings(frame, app, areas[1]),
+        Screen::EncryptionSettings => draw_encryption_settings(frame, app, areas[1]),
+        Screen::OpenPgpKeyEdit => draw_openpgp_key_editor(frame, app, areas[1]),
+        Screen::OpenPgpProviderDeleteConfirm => {
+            draw_openpgp_provider_delete_confirm(frame, app, areas[1])
+        }
+        Screen::StorageSettings => draw_storage_settings(frame, app, areas[1]),
+        Screen::StorageTransfer => draw_storage_transfer(frame, app, areas[1]),
+        Screen::AppearanceSettings => draw_appearance_settings(frame, app, areas[1]),
+        Screen::ExternalEditorEdit => draw_external_editor_editor(frame, app, areas[1]),
+        Screen::Help => draw_help(frame, app, areas[1]),
     }
     draw_footer(frame, app, areas[2]);
 }
@@ -111,9 +147,7 @@ fn primary_navigation() -> Line<'static> {
         Span::styled("3", Style::default().fg(COLD).add_modifier(Modifier::BOLD)),
         Span::raw(" Cold  "),
         Span::styled("4", Style::default().fg(SPAM).add_modifier(Modifier::BOLD)),
-        Span::raw(
-            " Spam  n New  F Folders  L Later  / Search  C Contacts  A Accounts  K Calendar  ? Help",
-        ),
+        Span::raw(" Spam  n New  F Folders  L Later  / Search  C Contacts  O Outgoing  ? Help"),
     ])
 }
 
@@ -132,6 +166,9 @@ fn header_navigation(app: &MailApp) -> Text<'static> {
         shortcuts.push(Span::raw(" "));
         shortcuts.push(Span::raw(folder_shortcut_label(app, digit)));
     }
+    shortcuts.push(Span::raw(
+        "   A Accounts  K Calendar  V Views  T Tags  R Rules  P Settings",
+    ));
     Text::from(vec![primary_navigation(), Line::from(shortcuts)])
 }
 
@@ -491,19 +528,37 @@ fn draw_queue(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             let unread = if thread.unread_count > 0 { "●" } else { " " };
             let subject = thread.subject.as_deref().unwrap_or("(no subject)");
             let subject = safe_single_line_text(subject);
-            let state = match thread.work_state.status {
+            let priority = match thread.latest_priority {
+                lizard_mail_backend::MessagePriority::High => " [HIGH]",
+                lizard_mail_backend::MessagePriority::Low => " [low]",
+                lizard_mail_backend::MessagePriority::Normal => "",
+            };
+            let work_state = match thread.work_state.status {
                 ThreadWorkStatus::Active => "",
                 ThreadWorkStatus::Waiting => " [waiting]",
                 ThreadWorkStatus::Snoozed => " [snoozed]",
                 ThreadWorkStatus::Done => " [done]",
             };
+            let retention = if workflow == WorkflowView::SpamQuarantine
+                && app.management.preferences.spam_retention_days > 0
+            {
+                format!(
+                    " [next auto-delete {}]",
+                    format_queue_timestamp(thread.earliest_received_at.saturating_add(
+                        i64::from(app.management.preferences.spam_retention_days) * 86_400,
+                    ),)
+                )
+            } else {
+                String::new()
+            };
+            let state = format!("{priority}{work_state}{retention}");
             let done = tiered && thread.work_state.status == ThreadWorkStatus::Done;
             let row_accent = if done { Color::DarkGray } else { accent(app) };
             let received = format_queue_timestamp(thread.latest_received_at);
             let address = thread.latest_from_address.as_deref();
             let item = if let Some(contact) = address.and_then(|address| app.contact_name(address))
             {
-                ListItem::new(Line::from(vec![
+                let mut lines = vec![Line::from(vec![
                     Span::styled(format!("{unread} "), Style::default().fg(row_accent)),
                     Span::styled(
                         format!("{received}  "),
@@ -514,7 +569,14 @@ fn draw_queue(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(format!("  {subject}{state}")),
-                ]))
+                ])];
+                if !app.management.preferences.compact_rows && !thread.latest_preview.is_empty() {
+                    lines.push(Line::styled(
+                        format!("  {}", safe_single_line_text(&thread.latest_preview)),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                ListItem::new(Text::from(lines))
             } else {
                 // Unknown identities get the entire author field. The address
                 // is wrapped, never truncated, so padding and deceptive domain
@@ -557,6 +619,12 @@ fn draw_queue(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                     ),
                     Span::raw(format!("{subject}{state}")),
                 ]));
+                if !app.management.preferences.compact_rows && !thread.latest_preview.is_empty() {
+                    lines.push(Line::styled(
+                        format!("  {}", safe_single_line_text(&thread.latest_preview)),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
                 ListItem::new(Text::from(lines))
             };
             if done {
@@ -587,10 +655,22 @@ fn draw_queue(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         state.select(Some(app.selected.saturating_add(1)));
     }
     let title = match workflow {
-        WorkflowView::WarmAction => {
-            format!("ACTION · {active_count} active · {done_count} done")
-        }
+        WorkflowView::WarmAction => format!(
+            "ACTION · {:?} · {active_count} active · {done_count} done",
+            app.management.preferences.action_layout
+        ),
         WorkflowView::WarmFyi => format!("FYI · {active_count} active · {done_count} done"),
+        WorkflowView::SpamQuarantine if app.management.preferences.spam_retention_days == 0 => {
+            format!(
+                "{} conversations · automatic deletion off · X delete now · E empty",
+                app.threads.len()
+            )
+        }
+        WorkflowView::SpamQuarantine => format!(
+            "{} conversations · delete after {} days · X delete now · E empty",
+            app.threads.len(),
+            app.management.preferences.spam_retention_days
+        ),
         _ => format!("{} conversations", app.threads.len()),
     };
     frame.render_stateful_widget(
@@ -1300,6 +1380,20 @@ fn draw_folders(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         .folders
         .iter()
         .map(|folder| {
+            let hierarchy_name = app.folder_states.get(&folder.id).and_then(|state| {
+                let delimiter = state.delimiter.as_deref()?;
+                if delimiter.is_empty() {
+                    return None;
+                }
+                let parts = state.remote_name.split(delimiter).collect::<Vec<_>>();
+                (parts.len() > 1).then(|| {
+                    format!(
+                        "{}└ {}",
+                        "  ".repeat(parts.len().saturating_sub(2)),
+                        parts.last().copied().unwrap_or(&state.remote_name)
+                    )
+                })
+            });
             let account = folder
                 .account_id
                 .and_then(|id| app.accounts.iter().find(|account| account.id == id))
@@ -1320,16 +1414,30 @@ fn draw_folders(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                 .get(&folder.id)
                 .is_some_and(|state| !state.selectable || !state.remote_present);
             let suffix = if unavailable { " · unavailable" } else { "" };
+            let subscription = app
+                .folder_states
+                .get(&folder.id)
+                .and_then(|state| state.subscribed)
+                .map_or("", |subscribed| {
+                    if subscribed {
+                        " · subscribed"
+                    } else {
+                        " · not subscribed"
+                    }
+                });
             ListItem::new(Text::from(vec![
                 Line::from(vec![
                     Span::styled(
-                        safe_single_line_text(&folder.name),
+                        safe_single_line_text(hierarchy_name.as_deref().unwrap_or(&folder.name)),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(shortcut, Style::default().fg(Color::Gray)),
                 ]),
                 Line::styled(
-                    format!("  {account}{count}{suffix}"),
+                    format!(
+                        "  {account} · {}{count}{subscription}{suffix}",
+                        safe_single_line_text(&folder.name)
+                    ),
                     Style::default().fg(Color::DarkGray),
                 ),
             ]))
@@ -4004,52 +4112,73 @@ fn calendar_moment_text(moment: &CalendarMoment) -> String {
 }
 
 fn draw_calendar_event_created(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
-    let summary = app
-        .calendar_event_completion
-        .as_ref()
+    let completion = app.calendar_event_completion.as_ref();
+    let summary = completion
         .map(|completion| safe_single_line_text(&completion.summary))
         .unwrap_or_else(|| "event".into());
-    frame.render_widget(
-        Paragraph::new(Text::from(vec![
-            Line::styled(
-                format!("Created calendar event: {summary}"),
-                Style::default().fg(FYI_HINT).add_modifier(Modifier::BOLD),
+    let updated = completion.is_some_and(|completion| completion.updated);
+    let linked = completion
+        .and_then(|completion| completion.thread_id)
+        .is_some();
+    let mut lines = vec![
+        Line::styled(
+            format!(
+                "{} calendar event: {summary}",
+                if updated { "Updated" } else { "Created" }
             ),
-            Line::raw(""),
+            Style::default().fg(FYI_HINT).add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(""),
+    ];
+    if linked {
+        lines.extend([
             Line::raw("Does creating this event resolve the obligation in the email?"),
             Line::raw(""),
             Line::styled(
                 "Y / Enter — mark the conversation done     N / Esc — leave it active",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-        ]))
-        .block(
-            Block::default()
-                .title("Calendar event created")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(FYI_HINT)),
-        )
-        .wrap(Wrap { trim: false }),
+        ]);
+    } else {
+        lines.push(Line::styled(
+            "Enter / Esc — return to the event",
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(
+                Block::default()
+                    .title(if updated {
+                        "Calendar event updated"
+                    } else {
+                        "Calendar event created"
+                    })
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(FYI_HINT)),
+            )
+            .wrap(Wrap { trim: false }),
         area,
     );
 }
 
-fn draw_help(frame: &mut Frame<'_>, area: Rect) {
+fn draw_help(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     let text = Text::from(vec![
         Line::styled("Global", Style::default().add_modifier(Modifier::BOLD)),
         Line::raw(
             "1 Warm Action · 2 Warm FYI · 3 Cold · 4 Spam · L Waiting · Z Snoozed · D Done",
         ),
         Line::raw(
-            "n New message · / Search · C Contacts · A Accounts · K Calendar · ? Help · q Quit",
+            "n New · / Search · C Contacts · A Accounts · K Calendar · F Folders · ? Help · q Quit",
         ),
-        Line::raw("F Folders · 5/6/7/8/9/0 Open assigned folders"),
+        Line::raw("O Outgoing · V Saved views · T Tags · R Rules · P Settings"),
+        Line::raw("5/6/7/8/9/0 Open assigned folders"),
         Line::raw(""),
         Line::styled(
             "Queues and reader",
             Style::default().add_modifier(Modifier::BOLD),
         ),
-        Line::raw("Queue: j/k Move · Enter Open · d Done · w Waiting · s Snooze one day · / Search"),
+        Line::raw("Queue: j/k Move · Enter Open · d Done · w Waiting · s Snooze · / Search"),
         Line::raw(
             "Reader: ↑/↓ Previous/next email · j/k Scroll · PgUp/PgDn Page · g/G Top/bottom",
         ),
@@ -4058,7 +4187,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
             "r Reply · R Reply all · F Forward · t Attachments · V Raw source · v Calendar event",
         ),
         Line::raw(
-            "Composer: Ctrl-A attachments · Ctrl-S save · Ctrl-D review send · Esc save/close",
+            "Composer: Ctrl-A attachments · Ctrl-E external editor · Ctrl-S save · Ctrl-D review send",
         ),
         Line::raw(
             "a Make Cold conversation actionable once · O Read through security warning with restrictions",
@@ -4068,12 +4197,13 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         ),
         Line::raw("m Move to folder · x/Delete Move to Trash · ! Report malicious"),
         Line::raw("Cold: c Add sender to Contacts · Spam: r/h Rescue · e Explain"),
+        Line::raw("Spam: X delete now · E empty spam; retention is configured under P → Storage"),
         Line::raw(""),
         Line::styled(
             "Onboarding",
             Style::default().add_modifier(Modifier::BOLD),
         ),
-        Line::raw("y Accept suggestion · n Reject · e Edit"),
+        Line::raw("y Accept · n Reject · e Edit · s Skip · final review: r rerun or Enter finish"),
         Line::raw(
             "Edit: type name · Ctrl-R Action/FYI · Ctrl-K relationship kind · Enter Save",
         ),
@@ -4082,25 +4212,38 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
             "Accounts",
             Style::default().add_modifier(Modifier::BOLD),
         ),
-        Line::raw("N New · Enter/E Edit · S Synchronize · d Remove"),
+        Line::raw("N New · Enter/E Edit · S Synchronize · o rerun onboarding · d Remove"),
         Line::raw(
             "Editor: ↑/↓ or Tab fields · Space toggle choices · Ctrl-S save · Esc cancel",
         ),
         Line::raw(""),
         Line::styled("Contacts", Style::default().add_modifier(Modifier::BOLD)),
-        Line::raw("n New contact · Enter/E Edit selected contact"),
+        Line::raw("n New · Enter/E Edit · h address history · K OpenPGP keys · m merge · v vCard"),
         Line::raw(
             "Editor: change name/addresses · Space cycles policy choices · Ctrl-S save",
         ),
         Line::raw(""),
         Line::styled("Folders", Style::default().add_modifier(Modifier::BOLD)),
-        Line::raw("Enter Open · b then 5–0 bind shortcut · n New · r Rename · d Delete"),
+        Line::raw("Enter Open · b then 5–0 bind · n New · r Rename · d Delete · s subscribe/unsubscribe"),
         Line::raw("Esc returns from a message to its folder, then to the folder list"),
         Line::raw(""),
         Line::styled("Calendar", Style::default().add_modifier(Modifier::BOLD)),
         Line::raw("K Accounts · N add · E edit · S discover · Enter calendars · d remove"),
         Line::raw("Calendar: S sync · Enter cached events · Reader v proposes an event"),
+        Line::raw("Events: Enter detail · e update · d delete"),
+        Line::raw(""),
+        Line::styled("Organization", Style::default().add_modifier(Modifier::BOLD)),
+        Line::raw("T Tags: n new · Enter/r rename · d delete; Reader T toggles message tags"),
+        Line::raw("V Saved views: Enter run · n new · e edit · d delete; Search results S saves"),
+        Line::raw("R Rules: Tab family · n new · e edit · Space enable · r replay · u undo · d delete"),
+        Line::raw(""),
+        Line::styled("Outgoing and settings", Style::default().add_modifier(Modifier::BOLD)),
+        Line::raw("O Drafts · d/o/s switch Drafts/Outbox/Sent · resume, retry, cancel, or delete"),
+        Line::raw("P Settings: OpenPGP keys/encrypted search, storage/backup/import/export, appearance"),
+        Line::raw("Help itself scrolls with j/k, PgUp/PgDn, and g/G."),
     ]);
+    let scroll = app
+        .update_reader_scroll_bounds(text.lines.len(), usize::from(area.height.saturating_sub(2)));
     frame.render_widget(
         Paragraph::new(text)
             .block(
@@ -4108,9 +4251,1111 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
                     .title("Contextual commands")
                     .borders(Borders::ALL),
             )
+            .wrap(Wrap { trim: false })
+            .scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+        area,
+    );
+}
+
+fn draw_onboarding_review(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let lines = if let Some(review) = app.management.onboarding_review {
+        vec![
+            Line::styled("Your starting relationships are ready", Style::default().add_modifier(Modifier::BOLD)),
+            Line::raw(""),
+            Line::raw(format!("Accepted contacts: {}", review.accepted_contacts)),
+            Line::raw(format!("  Action: {}", review.action_contacts)),
+            Line::raw(format!("  FYI: {}", review.fyi_contacts)),
+            Line::raw(format!("Dismissed suggestions: {}", review.dismissed_senders)),
+            Line::raw(""),
+            Line::raw("Nothing here changes sender trust without your explicit choice. You can edit every relationship later from Contacts."),
+        ]
+    } else {
+        vec![Line::raw("No onboarding review is available.")]
+    };
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title("Onboarding review")
+                    .borders(Borders::ALL),
+            )
             .wrap(Wrap { trim: false }),
         area,
     );
+}
+
+fn draw_message_evidence(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let Some(message) = app
+        .current_thread
+        .as_ref()
+        .and_then(|thread| thread.messages.last())
+    else {
+        frame.render_widget(Paragraph::new("No message evidence is loaded"), area);
+        return;
+    };
+    let mut lines = vec![
+        Line::styled(
+            "Authentication and security evidence",
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(format!(
+            "Visible From: {}",
+            safe_single_line_text(
+                message
+                    .summary
+                    .from_address
+                    .as_deref()
+                    .unwrap_or("(missing)")
+            )
+        )),
+        Line::raw(format!("DKIM: {:?}", message.dkim)),
+        Line::raw(format!(
+            "Trusted delivery authentication: {:?}",
+            message.delivery_authentication
+        )),
+        Line::raw(format!("OpenPGP: {:?}", message.openpgp)),
+        Line::raw(""),
+    ];
+    if message.findings.is_empty() {
+        lines.push(Line::raw("No stored heuristic findings."));
+    } else {
+        for finding in &message.findings {
+            lines.push(Line::raw(format!(
+                "{:?}: {}",
+                finding.severity,
+                safe_single_line_text(&finding.code)
+            )));
+            if let Some(text) = finding.text.as_deref() {
+                lines.push(Line::styled(
+                    format!("  {}", safe_single_line_text(text)),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            lines.push(Line::styled(
+                format!(
+                    "  Evidence: {}",
+                    safe_single_line_text(&finding.evidence.to_string())
+                ),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+    }
+    if !app.management.heuristic_evaluations.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            "Heuristic explanation traces",
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        for evaluation in &app.management.heuristic_evaluations {
+            lines.push(Line::raw(format!(
+                "{:?} · heuristic {} v{} · evidence {}",
+                evaluation.status,
+                evaluation.heuristic_id,
+                evaluation.heuristic_version,
+                safe_single_line_text(&evaluation.evidence_revision)
+            )));
+            if let Some(detail) = evaluation.detail.as_deref() {
+                lines.push(Line::styled(
+                    format!("  {}", safe_single_line_text(detail)),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            for step in &evaluation.trace {
+                lines.push(Line::styled(
+                    format!(
+                        "  {}. {}: {}",
+                        step.sequence,
+                        safe_single_line_text(&step.kind),
+                        safe_single_line_text(&step.detail)
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+        }
+    }
+    if !app.management.filter_evaluations.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            "Filter explanation traces",
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        for evaluation in &app.management.filter_evaluations {
+            lines.push(Line::raw(format!(
+                "{:?} · rule {} revision {}",
+                evaluation.status, evaluation.rule_id, evaluation.rule_revision
+            )));
+            for step in &evaluation.trace {
+                lines.push(Line::styled(
+                    format!(
+                        "  check {}: {:?} — {}",
+                        step.index + 1,
+                        step.status,
+                        safe_single_line_text(&step.detail)
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title("Evidence (inspectable; serious findings remain intrusive)")
+                    .borders(Borders::ALL),
+            )
+            .wrap(Wrap { trim: false })
+            .scroll((app.reader_scroll.min(u16::MAX as usize) as u16, 0)),
+        area,
+    );
+}
+
+fn draw_outgoing(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let (title, items) = match app.screen {
+        Screen::OutgoingDrafts => (
+            "Drafts",
+            app.management
+                .drafts
+                .iter()
+                .filter(|draft| draft.status == lizard_mail_backend::DraftStatus::Editing)
+                .map(|draft| {
+                    ListItem::new(Text::from(vec![
+                        Line::styled(
+                            safe_single_line_text(if draft.content.subject.is_empty() {
+                                "(no subject)"
+                            } else {
+                                &draft.content.subject
+                            }),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Line::styled(
+                            format!(
+                                "  To: {} · updated {}",
+                                safe_single_line_text(&draft.content.to_addresses.join(", ")),
+                                format_full_timestamp(draft.updated_at)
+                            ),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ]))
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Screen::OutgoingSent => (
+            "Sent submissions",
+            app.management
+                .submissions
+                .iter()
+                .filter(|submission| {
+                    submission.status == lizard_mail_backend::SubmissionStatus::Sent
+                })
+                .map(submission_item)
+                .collect::<Vec<_>>(),
+        ),
+        _ => (
+            "Outbox",
+            app.management
+                .submissions
+                .iter()
+                .filter(|submission| {
+                    submission.status != lizard_mail_backend::SubmissionStatus::Sent
+                })
+                .map(submission_item)
+                .collect::<Vec<_>>(),
+        ),
+    };
+    let mut state = ListState::default().with_selected((!items.is_empty()).then_some(app.selected));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .title(format!("{title} · d drafts · o outbox · s sent"))
+                    .borders(Borders::ALL),
+            )
+            .highlight_style(Style::default().bg(Color::Gray).fg(Color::Black))
+            .highlight_symbol("› "),
+        area,
+        &mut state,
+    );
+}
+
+fn submission_item(submission: &lizard_mail_backend::Submission) -> ListItem<'static> {
+    ListItem::new(Text::from(vec![
+        Line::styled(
+            format!(
+                "{:?} · {}",
+                submission.status,
+                safe_single_line_text(&submission.rfc_message_id)
+            ),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            format!(
+                "  attempts {}{}",
+                submission.attempts,
+                submission
+                    .last_error
+                    .as_deref()
+                    .map(|error| format!(" · {}", safe_single_line_text(error)))
+                    .unwrap_or_default()
+            ),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]))
+}
+
+fn draw_snooze_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let value = app
+        .management
+        .snooze_editor
+        .as_ref()
+        .map(|editor| editor.value.as_str())
+        .unwrap_or_default();
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            Line::raw("Choose when this obligation should return to Action/FYI."),
+            Line::raw(""),
+            Line::styled(
+                format!("Local date and time: {value}"),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Line::raw(""),
+            Line::raw("Enter accepts YYYY-MM-DD HH:MM · T tomorrow · W next week · M next month"),
+        ]))
+        .block(Block::default().title("Snooze").borders(Borders::ALL)),
+        area,
+    );
+}
+
+fn draw_tags(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let items = app
+        .management
+        .tags
+        .iter()
+        .map(|tag| {
+            let account = app
+                .accounts
+                .iter()
+                .find(|account| account.id == tag.account_id)
+                .map(|account| account.name.as_str())
+                .unwrap_or("missing account");
+            ListItem::new(Text::from(vec![
+                Line::styled(
+                    safe_single_line_text(&tag.name),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    format!(
+                        "  {} · IMAP keyword {}",
+                        safe_single_line_text(account),
+                        safe_single_line_text(&tag.imap_keyword)
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    draw_management_list(
+        frame,
+        area,
+        items,
+        app.selected,
+        "Tags · private keywords synchronize between capable clients",
+    );
+}
+
+fn draw_tag_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let name = app
+        .management
+        .tag_editor
+        .as_ref()
+        .map(|editor| editor.name.as_str())
+        .unwrap_or_default();
+    frame.render_widget(
+        Paragraph::new(format!("Tag name: {}", safe_single_line_text(name)))
+            .block(Block::default().title("Tag editor").borders(Borders::ALL)),
+        area,
+    );
+}
+
+fn draw_message_tags(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let items = app
+        .management
+        .tags
+        .iter()
+        .map(|tag| {
+            ListItem::new(format!(
+                "{} {}",
+                if app.management.message_tags.contains(&tag.id) {
+                    "[x]"
+                } else {
+                    "[ ]"
+                },
+                safe_single_line_text(&tag.name)
+            ))
+        })
+        .collect::<Vec<_>>();
+    draw_management_list(
+        frame,
+        area,
+        items,
+        app.selected,
+        "Message tags · Enter toggles",
+    );
+}
+
+fn draw_saved_views(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let items = app
+        .management
+        .saved_views
+        .iter()
+        .map(|view| {
+            ListItem::new(Text::from(vec![
+                Line::styled(
+                    safe_single_line_text(&view.name),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    format!("  {}", safe_single_line_text(&view.query)),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    draw_management_list(frame, area, items, app.selected, "Saved views");
+}
+
+fn draw_saved_view_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let Some(editor) = app.management.saved_view_editor.as_ref() else {
+        frame.render_widget(Paragraph::new("No saved view is being edited"), area);
+        return;
+    };
+    let items = vec![
+        ListItem::new(format!("Name: {}", safe_single_line_text(&editor.name))),
+        ListItem::new(format!("Query: {}", safe_single_line_text(&editor.query))),
+    ];
+    draw_management_list(
+        frame,
+        area,
+        items,
+        editor.selected_field,
+        "Saved view editor",
+    );
+}
+
+fn draw_contact_history(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let items = app
+        .management
+        .contact_history
+        .iter()
+        .map(|entry| {
+            ListItem::new(Text::from(vec![
+                Line::styled(
+                    format!(
+                        "{:?} · {}",
+                        entry.kind,
+                        safe_single_line_text(&entry.address)
+                    ),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    format!(
+                        "  accepted name: {} · {}",
+                        entry
+                            .accepted_name
+                            .as_deref()
+                            .map(safe_single_line_text)
+                            .unwrap_or_else(|| "(none)".into()),
+                        format_full_timestamp(entry.occurred_at)
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    draw_management_list(frame, area, items, app.selected, "Contact address history");
+}
+
+fn draw_contact_merge(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let items = app
+        .contacts
+        .iter()
+        .map(|contact| {
+            ListItem::new(format!(
+                "{}  <{}>",
+                safe_single_line_text(&contact.display_name),
+                safe_single_line_text(
+                    &contact
+                        .addresses
+                        .iter()
+                        .map(|address| address.address.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            ))
+        })
+        .collect::<Vec<_>>();
+    draw_management_list(
+        frame,
+        area,
+        items,
+        app.selected,
+        "Merge selected contact into the original · Enter confirms",
+    );
+}
+
+fn draw_contact_keys(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let items = app
+        .management
+        .contact_certificates
+        .iter()
+        .map(|certificate| {
+            let states = certificate
+                .bindings
+                .iter()
+                .map(|binding| format!("{}: {:?}", binding.address, binding.state))
+                .collect::<Vec<_>>()
+                .join(", ");
+            ListItem::new(Text::from(vec![
+                Line::styled(
+                    safe_single_line_text(&certificate.fingerprint),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    format!(
+                        "  {} · sign {} · encrypt {}",
+                        safe_single_line_text(&states),
+                        certificate.signing_capable,
+                        certificate.encryption_capable
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    draw_management_list(
+        frame,
+        area,
+        items,
+        app.selected,
+        "OpenPGP certificates for this contact",
+    );
+}
+
+fn draw_contact_transfer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let Some(editor) = app.management.contact_transfer.as_ref() else {
+        frame.render_widget(Paragraph::new("No contact transfer is active"), area);
+        return;
+    };
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            Line::raw(if editor.exporting {
+                "Export all contacts as vCard"
+            } else {
+                "Import contacts from vCard"
+            }),
+            Line::raw(""),
+            Line::styled(
+                format!("Path: {}", safe_single_line_text(&editor.path)),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Line::raw(""),
+            Line::raw("Space switches import/export. Export never overwrites an existing file."),
+        ]))
+        .block(
+            Block::default()
+                .title("Contact import/export")
+                .borders(Borders::ALL),
+        ),
+        area,
+    );
+}
+
+fn draw_spam_confirmation(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let text = if app.screen == Screen::SpamEmptyConfirm {
+        "Permanently delete every message currently classified as Spam? This cannot be undone. Press y to delete or Esc to cancel."
+    } else {
+        "Permanently delete this Spam message now? This bypasses Trash and cannot be undone. Press y to delete or Esc to cancel."
+    };
+    frame.render_widget(
+        Paragraph::new(text)
+            .style(Style::default().fg(DANGER).add_modifier(Modifier::BOLD))
+            .block(
+                Block::default()
+                    .title("Irreversible deletion")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(DANGER)),
+            )
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_calendar_event_detail(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let Some(event) = app.management.selected_calendar_event.as_ref() else {
+        frame.render_widget(Paragraph::new("No calendar event is selected"), area);
+        return;
+    };
+    let text = Text::from(vec![
+        Line::styled(
+            safe_single_line_text(event.summary.as_deref().unwrap_or("(untitled)")),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(format!(
+            "Starts: {}",
+            event
+                .starts_at
+                .as_ref()
+                .map(format_calendar_moment_ui)
+                .unwrap_or_else(|| "(not specified)".into())
+        )),
+        Line::raw(format!(
+            "Ends: {}",
+            event
+                .ends_at
+                .as_ref()
+                .map(format_calendar_moment_ui)
+                .unwrap_or_else(|| "(not specified)".into())
+        )),
+        Line::raw(format!(
+            "Location: {}",
+            safe_single_line_text(event.location.as_deref().unwrap_or("(none)"))
+        )),
+        Line::raw(format!(
+            "Organizer: {}",
+            safe_single_line_text(event.organizer.as_deref().unwrap_or("(none)"))
+        )),
+        Line::raw(""),
+        Line::raw(safe_text(event.description.as_deref().unwrap_or(""))),
+    ]);
+    frame.render_widget(
+        Paragraph::new(text)
+            .block(
+                Block::default()
+                    .title("Calendar event")
+                    .borders(Borders::ALL),
+            )
+            .wrap(Wrap { trim: false })
+            .scroll((app.reader_scroll.min(u16::MAX as usize) as u16, 0)),
+        area,
+    );
+}
+
+fn draw_calendar_event_delete_confirm(frame: &mut Frame<'_>, _app: &MailApp, area: Rect) {
+    frame.render_widget(
+        Paragraph::new(
+            "Delete this event from the CalDAV server? Press y to delete or Esc to cancel.",
+        )
+        .style(Style::default().fg(DANGER).add_modifier(Modifier::BOLD))
+        .block(
+            Block::default()
+                .title("Delete calendar event")
+                .borders(Borders::ALL),
+        ),
+        area,
+    );
+}
+
+fn draw_rules(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let (title, items) = match app.management.rule_tab {
+        0 => (
+            "Filters",
+            app.management
+                .filter_rules
+                .iter()
+                .map(|rule| {
+                    ListItem::new(Text::from(vec![
+                        Line::styled(
+                            format!(
+                                "{}{}",
+                                if rule.enabled { "" } else { "[disabled] " },
+                                safe_single_line_text(&rule.name)
+                            ),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Line::styled(
+                            format!(
+                                "  priority {} · revision {} · {} checks · {} actions",
+                                rule.priority,
+                                rule.revision,
+                                rule.conditions.len(),
+                                rule.actions.len()
+                            ),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ]))
+                })
+                .collect::<Vec<_>>(),
+        ),
+        1 => (
+            "Heuristics",
+            app.management
+                .heuristics
+                .iter()
+                .map(|rule| {
+                    ListItem::new(Text::from(vec![
+                        Line::styled(
+                            format!(
+                                "{}{}",
+                                if rule.enabled { "" } else { "[disabled] " },
+                                safe_single_line_text(&rule.name)
+                            ),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Line::styled(
+                            format!(
+                                "  {:?} · version {} · at most {} steps",
+                                rule.source_kind, rule.version, rule.maximum_steps
+                            ),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ]))
+                })
+                .collect::<Vec<_>>(),
+        ),
+        _ => (
+            "Similar-mail routing",
+            app.management
+                .similarity_rules
+                .iter()
+                .map(|rule| {
+                    ListItem::new(Text::from(vec![
+                        Line::styled(
+                            safe_single_line_text(&rule.name),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Line::styled(
+                            format!(
+                                "  {} · {:?} · cutoff {:.0}%",
+                                safe_single_line_text(&rule.sender_address),
+                                rule.route,
+                                f32::from(rule.cutoff_millis) / 10.0
+                            ),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ]))
+                })
+                .collect::<Vec<_>>(),
+        ),
+    };
+    draw_management_list(
+        frame,
+        area,
+        items,
+        app.selected,
+        &format!("Rules · Tab: {title}"),
+    );
+}
+
+fn draw_filter_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let Some(editor) = app.management.filter_editor.as_ref() else {
+        frame.render_widget(Paragraph::new("No filter is being edited"), area);
+        return;
+    };
+    let mut items = vec![
+        ListItem::new(format!("Name: {}", safe_single_line_text(&editor.name))),
+        ListItem::new(format!(
+            "Priority: {}",
+            safe_single_line_text(&editor.priority)
+        )),
+        ListItem::new(format!("Enabled: {}", editor.enabled)),
+        ListItem::new(format!(
+            "Checks: {}",
+            safe_single_line_text(&editor.conditions)
+        )),
+        ListItem::new(format!(
+            "Actions: {}",
+            safe_single_line_text(&editor.actions)
+        )),
+    ];
+    if let Some(preview) = &editor.preview {
+        items.push(ListItem::new(""));
+        items.push(ListItem::new(Line::styled(
+            format!("Preview: {}", safe_single_line_text(&preview.summary)),
+            Style::default().fg(FYI_HINT).add_modifier(Modifier::BOLD),
+        )));
+        items.extend(
+            preview
+                .samples
+                .iter()
+                .map(|sample| ListItem::new(format!("  {}", safe_single_line_text(sample)))),
+        );
+    }
+    draw_management_list(frame, area, items, editor.selected_field, "Filter editor · checks: from=; domain=; subject~; body~; attachment=true; min= · actions: add=; move=; move-remote=A->B; trash=; delete=; stop");
+}
+
+fn draw_heuristic_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let Some(editor) = app.management.heuristic_editor.as_ref() else {
+        frame.render_widget(Paragraph::new("No heuristic is being edited"), area);
+        return;
+    };
+    let mut items = vec![
+        ListItem::new(format!("Name: {}", safe_single_line_text(&editor.name))),
+        ListItem::new(format!("Enabled: {}", editor.enabled)),
+        ListItem::new(Text::from(vec![
+            Line::raw("Source:"),
+            Line::raw(safe_text(&editor.source)),
+        ])),
+    ];
+    if let Some(preview) = &editor.preview {
+        items.push(ListItem::new(""));
+        items.push(ListItem::new(Line::styled(
+            format!("Preview: {}", safe_single_line_text(&preview.summary)),
+            Style::default().fg(FYI_HINT).add_modifier(Modifier::BOLD),
+        )));
+        items.extend(
+            preview
+                .samples
+                .iter()
+                .map(|sample| ListItem::new(format!("  {}", safe_single_line_text(sample)))),
+        );
+    }
+    draw_management_list(
+        frame,
+        area,
+        items,
+        editor.selected_field,
+        "Restricted Lizard Rules source · compiled and bounded; never Python execution",
+    );
+}
+
+fn draw_settings(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let items = vec![
+        ListItem::new(Text::from(vec![
+            Line::styled(
+                "Encryption and keys",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                "  OpenPGP search policy and certificate/key providers",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])),
+        ListItem::new(Text::from(vec![
+            Line::styled(
+                "Storage and offline mail",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                "  Local-copy policy, retention, quotas, and integrity audit",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])),
+        ListItem::new(Text::from(vec![
+            Line::styled(
+                "Appearance and interaction",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                "  Palette, row density, hints, and Action layout",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])),
+    ];
+    draw_management_list(frame, area, items, app.selected, "Settings");
+}
+
+fn draw_encryption_settings(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let status = app.management.openpgp_search.as_ref();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(7), Constraint::Min(4)])
+        .split(area);
+    frame.render_widget(Paragraph::new(Text::from(vec![
+        Line::styled("Search encrypted mail", Style::default().add_modifier(Modifier::BOLD)),
+        Line::raw(format!("Policy: {:?}", status.map(|status| status.policy).unwrap_or_default())),
+        Line::raw(format!("Encrypted messages: {} · indexed decrypted copies: {}", status.map(|status| status.encrypted_messages).unwrap_or(0), status.map(|status| status.indexed_messages).unwrap_or(0))),
+        Line::raw(""),
+        Line::raw("Enabling this stores decrypted searchable copies on disk. Message rendering and filter decisions never depend on those copies."),
+    ])).block(Block::default().title("Encryption and keys · e toggles encrypted search").borders(Borders::ALL)).wrap(Wrap { trim: false }), chunks[0]);
+    let items = app
+        .management
+        .openpgp_providers
+        .iter()
+        .map(|provider| {
+            let account = app
+                .accounts
+                .iter()
+                .find(|account| account.id == provider.account_id)
+                .map(|account| account.name.as_str())
+                .unwrap_or("missing account");
+            ListItem::new(Text::from(vec![
+                Line::styled(
+                    format!(
+                        "{}{}",
+                        if provider.is_default { "★ " } else { "  " },
+                        safe_single_line_text(&provider.fingerprint)
+                    ),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    format!(
+                        "  {} · {:?}{}{}",
+                        safe_single_line_text(account),
+                        provider.kind,
+                        provider
+                            .card_serial
+                            .as_deref()
+                            .map(|serial| format!(" · card {}", safe_single_line_text(serial)))
+                            .unwrap_or_default(),
+                        provider
+                            .gnu_pg_home
+                            .as_ref()
+                            .map(|home| format!(
+                                " · {}",
+                                safe_single_line_text(&home.to_string_lossy())
+                            ))
+                            .unwrap_or_default()
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    draw_management_list(frame, chunks[1], items, app.selected, "Private-key providers · Enter default · g generate · i import secret · n GnuPG · y YubiKey · p public cert · d remove");
+}
+
+fn draw_openpgp_key_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let Some(editor) = app.management.openpgp_key_editor.as_ref() else {
+        frame.render_widget(Paragraph::new("No OpenPGP key operation is active"), area);
+        return;
+    };
+    let account = app
+        .accounts
+        .get(editor.account_index)
+        .map(|account| account.name.as_str())
+        .unwrap_or("not applicable");
+    let (value_label, aux_label) = match editor.mode {
+        OpenPgpKeyEditorMode::GenerateSoftware => ("User ID (usually Name <email>)", "Unused"),
+        OpenPgpKeyEditorMode::ImportSoftware => ("Absolute secret-key file path", "Unused"),
+        OpenPgpKeyEditorMode::RegisterGnuPg => ("Primary fingerprint", "Unused"),
+        OpenPgpKeyEditorMode::RegisterYubiKey => ("Primary fingerprint", "OpenPGP card serial"),
+        OpenPgpKeyEditorMode::ImportPublicCertificate => {
+            ("Absolute public-certificate file path", "Unused")
+        }
+    };
+    let items = vec![
+        ListItem::new(format!("Account: {}", safe_single_line_text(account))),
+        ListItem::new(format!(
+            "{value_label}: {}",
+            safe_single_line_text(&editor.value)
+        )),
+        ListItem::new(format!(
+            "{aux_label}: {}",
+            safe_single_line_text(&editor.auxiliary)
+        )),
+        ListItem::new(format!(
+            "GnuPG home (optional): {}",
+            safe_single_line_text(&editor.gnu_pg_home)
+        )),
+        ListItem::new(format!(
+            "Secret-key passphrase: {}",
+            if editor.passphrase_entered {
+                "entered — hidden"
+            } else {
+                "empty"
+            }
+        )),
+    ];
+    draw_management_list(
+        frame,
+        area,
+        items,
+        editor.selected_field,
+        &format!(
+            "OpenPGP {:?} · Space cycles account · Ctrl-S applies",
+            editor.mode
+        ),
+    );
+}
+
+fn draw_openpgp_provider_delete_confirm(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let fingerprint = app
+        .management
+        .pending_openpgp_provider_delete
+        .as_ref()
+        .map(|(_, fingerprint)| fingerprint.as_str())
+        .unwrap_or("unknown");
+    frame.render_widget(Paragraph::new(format!("Remove OpenPGP provider {}? A software provider's credential-vault copy is deleted; GnuPG and YubiKey material remains externally owned. Press y to remove or Esc to cancel.", safe_single_line_text(fingerprint))).style(Style::default().fg(DANGER).add_modifier(Modifier::BOLD)).block(Block::default().title("Remove key provider").borders(Borders::ALL).border_style(Style::default().fg(DANGER))).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_storage_settings(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let usage = app.management.storage_usage.as_ref();
+    let mut lines = vec![
+        Line::styled(
+            format!(
+                "Profile use: {}",
+                format_bytes(usage.map(|usage| usage.total_bytes).unwrap_or(0))
+            ),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(format!(
+            "Database {} · blobs {} · search {} · partial downloads {}",
+            format_bytes(usage.map(|usage| usage.database_bytes).unwrap_or(0)),
+            format_bytes(usage.map(|usage| usage.blob_bytes).unwrap_or(0)),
+            format_bytes(usage.map(|usage| usage.search_index_bytes).unwrap_or(0)),
+            format_bytes(usage.map(|usage| usage.partial_download_bytes).unwrap_or(0))
+        )),
+        Line::raw(if app.management.preferences.spam_retention_days == 0 {
+            "Spam retention: keep until manually deleted".into()
+        } else {
+            format!(
+                "Spam retention: permanently delete after {} days",
+                app.management.preferences.spam_retention_days
+            )
+        }),
+        Line::raw(""),
+    ];
+    for account in &app.accounts {
+        let policy = app.management.body_policies.get(&account.id);
+        lines.push(Line::styled(
+            safe_single_line_text(&account.name),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::raw(format!(
+            "  Offline: {:?} · retention: {:?}",
+            policy.map(|policy| &policy.offline),
+            policy.map(|policy| &policy.retention)
+        )));
+    }
+    if let Some(audit) = app.management.storage_audit.as_ref() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!(
+                "Last audit: {} · {} issues",
+                if audit.healthy {
+                    "healthy"
+                } else {
+                    "attention needed"
+                },
+                audit.issues.len()
+            ),
+            Style::default().fg(if audit.healthy { Color::Green } else { DANGER }),
+        ));
+        for issue in audit.issues.iter().take(10) {
+            lines.push(Line::raw(format!(
+                "  {:?}: {}",
+                issue.kind,
+                safe_single_line_text(&issue.detail)
+            )));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).block(Block::default().title("Storage and offline mail · j/k account · o offline · r retention · a audit").borders(Borders::ALL)).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_storage_transfer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let Some(editor) = app.management.storage_transfer.as_ref() else {
+        frame.render_widget(Paragraph::new("No storage operation is active"), area);
+        return;
+    };
+    let (label, explanation) = match editor.mode {
+        StorageTransferMode::BackupProfile => (
+            "New backup directory",
+            "Copies the profile database and canonical blobs, excludes rebuildable Tantivy state, and never overwrites an existing path.",
+        ),
+        StorageTransferMode::ExportMail => (
+            "New export destination",
+            "Exports every message losslessly. Mbox is one file; Maildir and EML use a new directory. Existing paths are never overwritten.",
+        ),
+        StorageTransferMode::ImportMail => (
+            "Existing import source",
+            "Imports exact RFC 5322 messages from Mbox, Maildir, or an EML directory into local mail.",
+        ),
+        StorageTransferMode::SetAccountQuota => (
+            "Maximum bytes",
+            "Enter bytes or a suffix such as 10GiB/500MiB; leave empty or type unlimited to remove the growth limit. Lowering a quota never deletes mail.",
+        ),
+    };
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            Line::styled(
+                format!("{:?}", editor.mode),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Line::raw(""),
+            Line::raw(explanation),
+            Line::raw(""),
+            Line::styled(
+                format!("{label}: {}", safe_single_line_text(&editor.value)),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Line::raw(format!(
+                "Format: {:?}  (press Ctrl-F to cycle)",
+                editor.format
+            )),
+        ]))
+        .block(
+            Block::default()
+                .title("Storage operation")
+                .borders(Borders::ALL),
+        )
+        .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_appearance_settings(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let preferences = &app.management.preferences;
+    frame.render_widget(Paragraph::new(Text::from(vec![
+        Line::raw(format!("Palette: {:?}", preferences.palette)),
+        Line::raw(format!("Compact message rows: {}", preferences.compact_rows)),
+        Line::raw(format!("Footer key hints: {}", preferences.key_hints)),
+        Line::raw(format!("Action layout: {:?}", preferences.action_layout)),
+        Line::raw(format!("Keybindings: {:?}", preferences.keybinding_preset)),
+        Line::raw(format!("External editor: {}", preferences.external_editor.as_deref().map(safe_single_line_text).unwrap_or_else(|| "built-in composer only".into()))),
+        Line::raw(""),
+        Line::raw("p palette · c compact rows · h hints · l Action layout · k keybinding preset · e external editor"),
+    ])).block(Block::default().title("Appearance and interaction").borders(Borders::ALL)), area);
+}
+
+fn draw_external_editor_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let value = app
+        .management
+        .external_editor_value
+        .as_deref()
+        .unwrap_or_default();
+    frame.render_widget(Paragraph::new(Text::from(vec![
+        Line::raw("Enter an absolute executable path. Lizard invokes it directly without a shell and passes one private temporary text file."),
+        Line::raw(""),
+        Line::styled(format!("Editor: {}", safe_single_line_text(value)), Style::default().add_modifier(Modifier::BOLD)),
+        Line::raw(""),
+        Line::raw("Leave empty to use only the built-in composer."),
+    ])).block(Block::default().title("External editor").borders(Borders::ALL)).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_management_list<'a>(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    items: Vec<ListItem<'a>>,
+    selected: usize,
+    title: &str,
+) {
+    let mut state = ListState::default().with_selected((!items.is_empty()).then_some(selected));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .title(title.to_owned())
+                    .borders(Borders::ALL),
+            )
+            .highlight_style(Style::default().bg(Color::Gray).fg(Color::Black))
+            .highlight_symbol("› "),
+        area,
+        &mut state,
+    );
+}
+
+fn format_calendar_moment_ui(moment: &CalendarMoment) -> String {
+    match moment {
+        CalendarMoment::Date { value } => value.format("%Y-%m-%d").to_string(),
+        CalendarMoment::Utc { value } => value
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M %:z")
+            .to_string(),
+        CalendarMoment::Local { value, timezone } => {
+            format!("{} ({timezone})", value.format("%Y-%m-%d %H:%M"))
+        }
+        CalendarMoment::Floating { value } => value.format("%Y-%m-%d %H:%M").to_string(),
+    }
 }
 
 fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
@@ -4120,6 +5365,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             "↑/↓ or Tab fields · type value · Space toggle · Ctrl-S save · Esc cancel"
         }
         Screen::AccountDeleteConfirm => "y remove account · n/Esc cancel",
+        Screen::OnboardingReview => "Enter finish onboarding · r review suggestions again",
         Screen::SimilarityPreview => {
             "j/k inspect matches · y/Enter save rule · + stricter · - broader · n/Esc cancel"
         }
@@ -4155,8 +5401,9 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             "↑/↓ previous/next · j/k scroll · Tab links · Enter open · r reply · < Action · Esc back"
         }
         Screen::Reader => {
-            "↑/↓ next · j/k scroll · Tab links · r reply · F forward · t files · V source · v event"
+            "↑/↓ next · j/k scroll · Tab links · r reply · F forward · p sender profile · i evidence · T tags"
         }
+        Screen::MessageEvidence => "j/k scroll · Esc back",
         Screen::MessageAttachments => {
             "j/k choose · p text preview · i safe ZIP inspect · Enter/e export · V raw · Esc"
         }
@@ -4166,11 +5413,14 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         }
         Screen::ComposeAccount => "j/k choose sending account · Enter select · Esc cancel",
         Screen::Compose => {
-            "Tab fields · Ctrl-A attachments · Ctrl-S save · Ctrl-D review send · Esc save/close"
+            "Tab fields · Ctrl-A attachments · Ctrl-E editor · Ctrl-S save · Ctrl-D review · Esc save/close"
         }
         Screen::ComposeAttachments => "j/k choose · n/Enter add file · d remove · Esc composer",
         Screen::ComposeAttachmentPath => "type local file path · Enter add · Esc cancel",
         Screen::ComposeReview => "y/Enter queue send · n/Esc return to editor",
+        Screen::OutgoingDrafts => "j/k move · Enter resume · x delete draft · d/o/s switch · Esc back",
+        Screen::OutgoingOutbox => "j/k move · r retry · c cancel · d/o/s switch · Esc back",
+        Screen::OutgoingSent => "j/k move · d/o/s switch · Esc back",
         Screen::SearchInput => "type query · Enter search · Esc cancel",
         Screen::SearchResults => {
             "j/k move · Enter open exact match · m folder · x trash · / edit query · Esc back"
@@ -4185,17 +5435,28 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Screen::MessageMove => "j/k choose destination · Enter move · Esc cancel",
         Screen::FolderEdit => "type folder name · Enter save · Esc cancel",
         Screen::FolderDeleteConfirm => "type exact folder name · Enter delete · Esc cancel",
+        Screen::SnoozeEdit => "type local date/time · Enter snooze · T/W/M presets · Esc cancel",
+        Screen::Tags => "j/k move · n new · r rename · d delete · Esc back",
+        Screen::TagEdit => "type tag name · Enter save · Esc cancel",
+        Screen::MessageTags => "j/k move · Enter toggle tag · Esc back",
+        Screen::SavedViews => "j/k move · Enter run · n new · e edit · d delete · Esc back",
+        Screen::SavedViewEdit => "Tab fields · type value · Enter save · Esc cancel",
         Screen::Onboarding => "j/k move · y accept · n reject · e edit · Enter inspect/edit",
         Screen::OnboardingEdit => {
-            "type name · Ctrl-R route · Ctrl-K kind · Enter save · Esc cancel"
+            "type name · Ctrl-R route · Ctrl-K kind · Ctrl-N notify · Ctrl-O remote images · Enter save"
         }
         Screen::Contacts => "j/k move · n new · Enter/e edit contact · Esc back",
         Screen::ContactEdit => {
             "↑/↓ or Tab fields · type value · Space toggle · Ctrl-S save · Esc cancel"
         }
+        Screen::ContactHistory => "j/k move · Esc contact list",
+        Screen::ContactMerge => "j/k choose duplicate · Enter merge · Esc cancel",
+        Screen::ContactKeys => "j/k move · a accept key · r retire key · Esc contacts",
+        Screen::ContactTransfer => "type path · Space import/export · Enter run · Esc cancel",
         Screen::SpamExplanation => {
             "j/k scroll · PgUp/PgDn page · Esc back · evidence is local and does not contact sender"
         }
+        Screen::SpamDeleteConfirm | Screen::SpamEmptyConfirm => "y permanently delete · Esc cancel",
         Screen::CalendarAccounts => {
             "j/k move · n new · e edit · S discover · Enter calendars · d remove · Esc back"
         }
@@ -4204,12 +5465,24 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         }
         Screen::CalendarAccountDeleteConfirm => "y remove local account · n/Esc cancel",
         Screen::Calendars => "j/k move · S synchronize · Enter cached events · Esc accounts",
-        Screen::CalendarEvents => "j/k move · Esc calendars",
+        Screen::CalendarEvents => "j/k move · Enter details · Esc calendars",
+        Screen::CalendarEventDetail => "j/k scroll · e edit · d delete · Esc events",
+        Screen::CalendarEventDeleteConfirm => "y delete event · Esc cancel",
         Screen::CalendarEventEdit => {
             "Tab fields · Left/Right choose calendar · Ctrl-S create event · Esc cancel"
         }
         Screen::CalendarEventCreated => "y/Enter mark conversation done · n/Esc leave active",
-        Screen::Help => "Esc back",
+        Screen::Rules => "Tab rule family · j/k move · n new · e edit · Space enable · d delete · r replay · u undo",
+        Screen::FilterRuleEdit | Screen::HeuristicEdit => "Tab fields · type · Space toggle enabled · Ctrl-S preview/confirm save · Esc cancel",
+        Screen::Settings => "j/k move · Enter open · Esc back",
+        Screen::EncryptionSettings => "j/k provider · Enter default · e encrypted search · g/i/n/y/p add key · d remove · Esc",
+        Screen::OpenPgpKeyEdit => "Tab fields · Space account · Ctrl-S apply · Esc cancel",
+        Screen::OpenPgpProviderDeleteConfirm => "y remove provider · Esc cancel",
+        Screen::StorageSettings => "j/k account · o offline · r body retention · s spam · q quota · b backup · e export · i import · a audit",
+        Screen::StorageTransfer => "type value/path · Ctrl-F format · Enter run · Esc cancel",
+        Screen::AppearanceSettings => "p palette · c compact · h hints · l Action layout · k keybindings · e editor · Esc",
+        Screen::ExternalEditorEdit => "type absolute editor path · Enter save · Esc cancel",
+        Screen::Help => "j/k scroll · PgUp/PgDn page · g/G top/bottom · Esc back",
     };
     let mut statuses = Vec::new();
     if let Some(status) = app.background_status.as_deref() {
@@ -4224,7 +5497,11 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     if let Some(status) = app.status.as_deref() {
         statuses.push(safe_single_line_text(status));
     }
-    let mut lines = vec![Line::raw(commands)];
+    let mut lines = if app.management.preferences.key_hints {
+        vec![Line::raw(commands)]
+    } else {
+        vec![Line::raw("? shows contextual commands")]
+    };
     if !statuses.is_empty() {
         lines.push(Line::raw(statuses.join("  │  ")));
     }
@@ -4275,7 +5552,7 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 fn accent(app: &MailApp) -> Color {
-    match app.screen {
+    let base = match app.screen {
         Screen::Queue(workflow) => accent_for_workflow(workflow),
         Screen::Onboarding | Screen::OnboardingEdit => COLD,
         Screen::Reader => app
@@ -4295,7 +5572,10 @@ fn accent(app: &MailApp) -> Color {
         | Screen::ComposeReview => WARM,
         Screen::MessageAttachments | Screen::MessageExport | Screen::RawMessage => Color::Gray,
         Screen::SearchInput | Screen::SearchResults => Color::Gray,
-        Screen::FolderDeleteConfirm => DANGER,
+        Screen::FolderDeleteConfirm
+        | Screen::SpamDeleteConfirm
+        | Screen::SpamEmptyConfirm
+        | Screen::CalendarEventDeleteConfirm => DANGER,
         Screen::Folders
         | Screen::FolderBind
         | Screen::FolderMessages
@@ -4312,6 +5592,16 @@ fn accent(app: &MailApp) -> Color {
         Screen::SimilarityPreview => WARM,
         Screen::SpamExplanation => SPAM,
         _ => Color::Gray,
+    };
+    match app.management.preferences.palette {
+        PaletteChoice::Standard => base,
+        PaletteChoice::HighContrast => match base {
+            WARM | DANGER => Color::LightRed,
+            COLD => Color::LightBlue,
+            SPAM | FYI_HINT => Color::LightYellow,
+            _ => Color::White,
+        },
+        PaletteChoice::Monochrome => Color::White,
     }
 }
 
@@ -4331,6 +5621,7 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::AccountDeleteConfirm => "ACCOUNT / CONFIRM REMOVAL",
         Screen::Onboarding => "ONBOARDING / CONTACT SUGGESTIONS",
         Screen::OnboardingEdit => "ONBOARDING / EDIT RELATIONSHIP",
+        Screen::OnboardingReview => "ONBOARDING / REVIEW",
         Screen::SimilarityPreview => "WARM / SIMILAR-MAIL PREVIEW",
         Screen::Queue(WorkflowView::WarmAction) => "WARM / ACTION",
         Screen::Queue(WorkflowView::WarmFyi) => "WARM / FYI",
@@ -4355,6 +5646,7 @@ fn screen_title(app: &MailApp) -> &'static str {
                 })
                 .unwrap_or("CONVERSATION"),
         },
+        Screen::MessageEvidence => "MESSAGE / SECURITY EVIDENCE",
         Screen::MessageAttachments => "MESSAGE / ATTACHMENTS",
         Screen::MessageExport => "MESSAGE / SAFE EXPORT",
         Screen::RawMessage => "MESSAGE / RAW SOURCE",
@@ -4367,6 +5659,9 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::ComposeAttachments => "COMPOSE / ATTACHMENTS",
         Screen::ComposeAttachmentPath => "COMPOSE / ADD ATTACHMENT",
         Screen::ComposeReview => "COMPOSE / SEND REVIEW",
+        Screen::OutgoingDrafts => "OUTGOING / DRAFTS",
+        Screen::OutgoingOutbox => "OUTGOING / OUTBOX",
+        Screen::OutgoingSent => "OUTGOING / SENT",
         Screen::SearchInput => "SEARCH / QUERY",
         Screen::SearchResults => "SEARCH / RESULTS",
         Screen::Folders => "FOLDERS",
@@ -4375,6 +5670,12 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::MessageMove => "MESSAGE / MOVE TO FOLDER",
         Screen::FolderEdit => "FOLDERS / EDIT",
         Screen::FolderDeleteConfirm => "FOLDERS / CONFIRM DELETION",
+        Screen::SnoozeEdit => "LATER / SNOOZE",
+        Screen::Tags => "ORGANIZE / TAGS",
+        Screen::TagEdit => "ORGANIZE / TAG EDITOR",
+        Screen::MessageTags => "MESSAGE / TAGS",
+        Screen::SavedViews => "SEARCH / SAVED VIEWS",
+        Screen::SavedViewEdit => "SEARCH / SAVED VIEW EDITOR",
         Screen::Contacts => "CONTACTS",
         Screen::ContactEdit => {
             if app
@@ -4387,14 +5688,33 @@ fn screen_title(app: &MailApp) -> &'static str {
                 "CONTACTS / EDIT RELATIONSHIP"
             }
         }
+        Screen::ContactHistory => "CONTACTS / ADDRESS HISTORY",
+        Screen::ContactMerge => "CONTACTS / MERGE",
+        Screen::ContactKeys => "CONTACTS / OPENPGP KEYS",
+        Screen::ContactTransfer => "CONTACTS / IMPORT OR EXPORT",
         Screen::SpamExplanation => "SPAM / CLASSIFICATION EVIDENCE",
+        Screen::SpamDeleteConfirm => "SPAM / DELETE NOW",
+        Screen::SpamEmptyConfirm => "SPAM / EMPTY QUARANTINE",
         Screen::CalendarAccounts => "CALENDAR / ACCOUNTS",
         Screen::CalendarAccountEdit => "CALENDAR / ACCOUNT CONNECTION",
         Screen::CalendarAccountDeleteConfirm => "CALENDAR / CONFIRM REMOVAL",
         Screen::Calendars => "CALENDAR / COLLECTIONS",
         Screen::CalendarEvents => "CALENDAR / EVENTS",
+        Screen::CalendarEventDetail => "CALENDAR / EVENT",
+        Screen::CalendarEventDeleteConfirm => "CALENDAR / DELETE EVENT",
         Screen::CalendarEventEdit => "CALENDAR / EVENT PROPOSAL",
         Screen::CalendarEventCreated => "CALENDAR / EVENT CREATED",
+        Screen::Rules => "RULES / OVERVIEW",
+        Screen::FilterRuleEdit => "RULES / FILTER EDITOR",
+        Screen::HeuristicEdit => "RULES / HEURISTIC EDITOR",
+        Screen::Settings => "SETTINGS",
+        Screen::EncryptionSettings => "SETTINGS / ENCRYPTION AND KEYS",
+        Screen::OpenPgpKeyEdit => "SETTINGS / OPENPGP KEY",
+        Screen::OpenPgpProviderDeleteConfirm => "SETTINGS / REMOVE OPENPGP PROVIDER",
+        Screen::StorageSettings => "SETTINGS / STORAGE AND OFFLINE MAIL",
+        Screen::StorageTransfer => "SETTINGS / STORAGE OPERATION",
+        Screen::AppearanceSettings => "SETTINGS / APPEARANCE",
+        Screen::ExternalEditorEdit => "SETTINGS / EXTERNAL EDITOR",
         Screen::Help => "HELP",
     }
 }
