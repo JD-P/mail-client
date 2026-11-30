@@ -4,7 +4,9 @@ use lizard_mail_backend::{
     IngestMessage, NewAccount, NewContact, NewFolder, RemoteMessageIdentity, SmtpAuthMethod,
     SmtpSecurity, SmtpSettings, ThreadWorkStatus, WarmRoute, WorkflowView,
 };
-use lizard_mail_tui::app::{AppCommand, CalendarAccountField, ComposeMode, MailApp, Screen};
+use lizard_mail_tui::app::{
+    AppCommand, CalendarAccountField, ComposeMode, MailApp, Screen, WarmListMode,
+};
 use lizard_mail_tui::{HtmlRenderIsolationConfig, IsolatedHtmlRenderer, Limits};
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -21,6 +23,200 @@ async fn wait_for_reader_metadata(app: &mut MailApp) {
     })
     .await
     .expect("reader metadata should load without blocking the UI");
+}
+
+#[tokio::test]
+async fn warm_people_view_groups_contacts_and_round_trips_the_selected_person() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    backend
+        .accounts()
+        .add(NewAccount {
+            name: "Local".into(),
+            kind: AccountKind::Local,
+            credential_ref: None,
+            imap: None,
+        })
+        .await
+        .unwrap();
+    backend
+        .contacts()
+        .add(NewContact {
+            display_name: "Alice".into(),
+            addresses: vec![
+                ContactAddress {
+                    address: "alice@example.test".into(),
+                    accepted_name: Some("Alice".into()),
+                },
+                ContactAddress {
+                    address: "alice@work.test".into(),
+                    accepted_name: Some("Alice at work".into()),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    backend
+        .contacts()
+        .add(NewContact {
+            display_name: "Bob".into(),
+            addresses: vec![ContactAddress {
+                address: "bob@example.test".into(),
+                accepted_name: Some("Bob".into()),
+            }],
+        })
+        .await
+        .unwrap();
+    for (address, subject, received_at) in [
+        ("alice@example.test", "Alice older", 100),
+        ("bob@example.test", "Bob update", 200),
+        ("alice@work.test", "Alice newest", 300),
+    ] {
+        let mut request = IngestMessage::local(
+            format!(
+                "From: {address}\r\nTo: reader@example.test\r\nMessage-ID: <{received_at}@people.test>\r\nSubject: {subject}\r\n\r\nBody for {subject}\r\n"
+            )
+            .into_bytes(),
+        );
+        request.received_at = Some(received_at);
+        backend.ingest(request).await.unwrap();
+    }
+
+    let mut app = MailApp::open(backend).await.unwrap();
+    assert_eq!(app.screen, Screen::Queue(WorkflowView::WarmAction));
+    app.dispatch(AppCommand::ToggleWarmListMode).await.unwrap();
+    assert_eq!(app.warm_list_mode(), WarmListMode::People);
+    let people = app.people_rows();
+    assert_eq!(people.len(), 2);
+    assert_eq!(people[0].display_name, "Alice");
+    assert_eq!(people[0].item_count, 2);
+    assert_eq!(people[1].display_name, "Bob");
+
+    let terminal_backend = TestBackend::new(120, 32);
+    let mut terminal = Terminal::new(terminal_backend).unwrap();
+    terminal
+        .draw(|frame| lizard_mail_tui::ui::draw(frame, &app))
+        .unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(screen.contains("WARM / ACTION / PEOPLE"));
+    assert!(screen.contains("2 conversations"));
+    assert!(screen.contains("Alice newest"));
+
+    app.dispatch(AppCommand::Open).await.unwrap();
+    assert_eq!(app.people_contact().unwrap().display_name, "Alice");
+    assert_eq!(app.visible_threads().len(), 2);
+    app.dispatch(AppCommand::Back).await.unwrap();
+    assert!(app.people_contact().is_none());
+    assert_eq!(app.selected, 0);
+
+    app.dispatch(AppCommand::WarmFyi).await.unwrap();
+    assert_eq!(app.warm_list_mode(), WarmListMode::People);
+}
+
+#[tokio::test]
+async fn folder_people_view_is_an_explicit_warm_only_projection() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    backend
+        .accounts()
+        .add(NewAccount {
+            name: "Local".into(),
+            kind: AccountKind::Local,
+            credential_ref: None,
+            imap: None,
+        })
+        .await
+        .unwrap();
+    backend
+        .contacts()
+        .add(NewContact {
+            display_name: "Alice".into(),
+            addresses: vec![ContactAddress {
+                address: "alice@example.test".into(),
+                accepted_name: Some("Alice".into()),
+            }],
+        })
+        .await
+        .unwrap();
+    let folder = backend
+        .folders()
+        .add(NewFolder {
+            account_id: None,
+            name: "Mixed project".into(),
+            kind: FolderKind::Local,
+            remote_name: None,
+        })
+        .await
+        .unwrap();
+    let warm = backend
+        .ingest(IngestMessage::local(
+            b"From: Alice <alice@example.test>\r\nTo: reader@example.test\r\nMessage-ID: <warm-folder@example.test>\r\nSubject: Known update\r\n\r\nHello\r\n",
+        ))
+        .await
+        .unwrap();
+    let cold = backend
+        .ingest(IngestMessage::local(
+            b"From: Unknown <unknown@example.test>\r\nTo: reader@example.test\r\nMessage-ID: <cold-folder@example.test>\r\nSubject: Unknown update\r\n\r\nHello\r\n",
+        ))
+        .await
+        .unwrap();
+    backend
+        .messages()
+        .add_to_local_folder(warm, folder.id)
+        .await
+        .unwrap();
+    backend
+        .messages()
+        .add_to_local_folder(cold, folder.id)
+        .await
+        .unwrap();
+
+    let mut app = MailApp::open(backend).await.unwrap();
+    app.dispatch(AppCommand::Folders).await.unwrap();
+    app.selected = app
+        .folders
+        .iter()
+        .position(|candidate| candidate.id == folder.id)
+        .unwrap();
+    app.dispatch(AppCommand::Open).await.unwrap();
+    assert_eq!(app.screen, Screen::FolderMessages);
+    assert_eq!(app.folder_messages.len(), 2);
+
+    app.dispatch(AppCommand::ToggleWarmListMode).await.unwrap();
+    assert_eq!(app.folder_messages.len(), 1);
+    assert_eq!(
+        app.folder_messages[0].inbox_class,
+        lizard_mail_backend::InboxClass::Warm
+    );
+    assert_eq!(app.people_rows()[0].display_name, "Alice");
+
+    let terminal_backend = TestBackend::new(120, 28);
+    let mut terminal = Terminal::new(terminal_backend).unwrap();
+    terminal
+        .draw(|frame| lizard_mail_tui::ui::draw(frame, &app))
+        .unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(screen.contains("People groups Warm mail only"));
+    assert!(screen.contains("Cold and Spam always remain visible in Mail"));
+
+    app.dispatch(AppCommand::ToggleWarmListMode).await.unwrap();
+    assert_eq!(app.folder_messages.len(), 2);
 }
 
 #[tokio::test]

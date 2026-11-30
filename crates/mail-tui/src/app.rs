@@ -19,8 +19,8 @@ use lizard_mail_backend::{
     ReplyAudience, Result, SavedSearch, SavedSearchId, SearchRequest, SecretValue, SendingLimits,
     SimilarityPreview, SimilarityRule, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
     SmtpSettings, Submission, SubmissionId, SubmissionStatus, TagId, Thread, ThreadFilter,
-    ThreadId, ThreadSummary, ThreadWorkStatus, UserClassification, UserTag, WarmRoute,
-    WorkflowView, DEFAULT_SIMILARITY_CUTOFF_MILLIS,
+    ThreadId, ThreadSenderTrust, ThreadSummary, ThreadWorkStatus, UserClassification, UserTag,
+    WarmRoute, WorkflowView, DEFAULT_SIMILARITY_CUTOFF_MILLIS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -487,6 +487,30 @@ pub enum ActionLayout {
     Priority,
 }
 
+/// Presentation used by warm mail collections. This is deliberately a UI
+/// projection: switching to People never changes trust, contacts, folders, or
+/// workflow state.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarmListMode {
+    #[default]
+    Mail,
+    People,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeopleRow {
+    pub contact_id: ContactId,
+    pub display_name: String,
+    pub primary_address: Option<String>,
+    pub latest_received_at: i64,
+    pub latest_subject: Option<String>,
+    pub latest_preview: String,
+    pub item_count: usize,
+    pub message_count: u64,
+    pub unread_count: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaletteChoice {
@@ -510,6 +534,8 @@ pub struct TuiPreferences {
     #[serde(default)]
     pub action_layout: ActionLayout,
     #[serde(default)]
+    pub warm_list_mode: WarmListMode,
+    #[serde(default)]
     pub palette: PaletteChoice,
     #[serde(default)]
     pub compact_rows: bool,
@@ -527,6 +553,7 @@ impl Default for TuiPreferences {
     fn default() -> Self {
         Self {
             action_layout: ActionLayout::Chronological,
+            warm_list_mode: WarmListMode::Mail,
             palette: PaletteChoice::Standard,
             compact_rows: false,
             key_hints: true,
@@ -1033,6 +1060,7 @@ pub enum AppCommand {
     AppearanceEditExternalEditor,
     AppearanceSaveExternalEditor,
     ActionCycleLayout,
+    ToggleWarmListMode,
     EditNextField,
     EditPreviousField,
     EditToggleChoice,
@@ -1091,6 +1119,8 @@ pub struct MailApp {
     similarity_return_screen: Option<Screen>,
     pub contacts: Vec<Contact>,
     pub contact_relationships: HashMap<ContactId, ContactRelationship>,
+    contact_ids: HashMap<String, ContactId>,
+    own_addresses: HashSet<String>,
     pub contact_editor: Option<ContactEditor>,
     contact_return_screen: Screen,
     contact_source_thread_id: Option<ThreadId>,
@@ -1113,6 +1143,10 @@ pub struct MailApp {
     pub calendar_background_status: Option<String>,
     pub management: ManagementState,
     pub contact_names: HashMap<String, String>,
+    /// The selected person while drilling into the current warm collection.
+    /// The collection itself remains in `threads` or `folder_messages`.
+    pub warm_people_contact_id: Option<ContactId>,
+    warm_people_list_selected: usize,
     pub status: Option<String>,
     pub background_status: Option<String>,
     pub security_override: bool,
@@ -1148,6 +1182,7 @@ pub struct MailApp {
 impl MailApp {
     pub async fn open(backend: Backend) -> Result<Self> {
         let accounts = backend.accounts().list().await?;
+        let own_addresses = load_own_addresses(&backend, &accounts).await?;
         let contacts = backend.contacts().list().await?;
         let contact_relationships = backend
             .contacts()
@@ -1277,6 +1312,8 @@ impl MailApp {
             similarity_return_screen: None,
             contacts,
             contact_relationships,
+            contact_ids: HashMap::new(),
+            own_addresses,
             contact_editor: None,
             contact_return_screen: Screen::Contacts,
             contact_source_thread_id: None,
@@ -1303,6 +1340,8 @@ impl MailApp {
                 ..ManagementState::default()
             },
             contact_names: HashMap::new(),
+            warm_people_contact_id: None,
+            warm_people_list_selected: 0,
             status: None,
             background_status: None,
             security_override: false,
@@ -1694,6 +1733,7 @@ impl MailApp {
             AppCommand::AppearanceEditExternalEditor => self.begin_external_editor_edit(),
             AppCommand::AppearanceSaveExternalEditor => self.save_external_editor().await?,
             AppCommand::ActionCycleLayout => self.cycle_action_layout().await?,
+            AppCommand::ToggleWarmListMode => self.toggle_warm_list_mode().await?,
             AppCommand::EditNextField => self.move_editor_field(1),
             AppCommand::EditPreviousField => self.move_editor_field(-1),
             AppCommand::EditToggleChoice => self.toggle_editor_choice(),
@@ -2233,7 +2273,150 @@ impl MailApp {
     }
 
     pub fn selected_thread(&self) -> Option<&ThreadSummary> {
+        if self.management.preferences.warm_list_mode == WarmListMode::People
+            && matches!(
+                self.screen,
+                Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+            )
+        {
+            let contact_id = self.warm_people_contact_id?;
+            return self
+                .threads
+                .iter()
+                .filter(|thread| self.contact_id_for_thread(thread) == Some(contact_id))
+                .nth(self.selected);
+        }
         self.threads.get(self.selected)
+    }
+
+    pub fn selected_folder_message(&self) -> Option<&MessageSummary> {
+        if self.management.preferences.warm_list_mode == WarmListMode::People {
+            let contact_id = self.warm_people_contact_id?;
+            return self
+                .folder_messages
+                .iter()
+                .filter(|message| self.contact_id_for_message(message) == Some(contact_id))
+                .nth(self.selected);
+        }
+        self.folder_messages.get(self.selected)
+    }
+
+    pub fn warm_list_mode(&self) -> WarmListMode {
+        self.management.preferences.warm_list_mode
+    }
+
+    pub fn people_contact(&self) -> Option<&Contact> {
+        let contact_id = self.warm_people_contact_id?;
+        self.contacts
+            .iter()
+            .find(|contact| contact.id == contact_id)
+    }
+
+    pub fn people_rows(&self) -> Vec<PeopleRow> {
+        match self.screen {
+            Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi) => {
+                people_rows_for_threads(
+                    &self.contacts,
+                    &self.contact_ids,
+                    &self.own_addresses,
+                    &self.threads,
+                )
+            }
+            Screen::FolderMessages => {
+                people_rows_for_messages(&self.contacts, &self.contact_ids, &self.folder_messages)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn visible_threads(&self) -> Vec<&ThreadSummary> {
+        let Some(contact_id) = self.warm_people_contact_id.filter(|_| {
+            self.management.preferences.warm_list_mode == WarmListMode::People
+                && (matches!(
+                    self.screen,
+                    Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                ) || (self.screen == Screen::Reader
+                    && matches!(
+                        self.previous_screen,
+                        Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                    )))
+        }) else {
+            return self.threads.iter().collect();
+        };
+        self.threads
+            .iter()
+            .filter(|thread| self.contact_id_for_thread(thread) == Some(contact_id))
+            .collect()
+    }
+
+    pub fn visible_folder_messages(&self) -> Vec<&MessageSummary> {
+        let Some(contact_id) = self
+            .warm_people_contact_id
+            .filter(|_| self.management.preferences.warm_list_mode == WarmListMode::People)
+        else {
+            return self.folder_messages.iter().collect();
+        };
+        self.folder_messages
+            .iter()
+            .filter(|message| self.contact_id_for_message(message) == Some(contact_id))
+            .collect()
+    }
+
+    fn contact_id_for_thread(&self, thread: &ThreadSummary) -> Option<ContactId> {
+        let latest = thread.latest_from_address.as_deref()?;
+        if let Some(contact_id) = self.contact_id_for_address(latest) {
+            return Some(contact_id);
+        }
+        if thread.sender_trust != ThreadSenderTrust::Known {
+            return None;
+        }
+        self.own_addresses
+            .contains(&latest.to_lowercase())
+            .then(|| {
+                thread
+                    .participants
+                    .iter()
+                    .find_map(|address| self.contact_id_for_address(address))
+            })
+            .flatten()
+    }
+
+    fn contact_id_for_message(&self, message: &MessageSummary) -> Option<ContactId> {
+        message
+            .from_address
+            .as_deref()
+            .and_then(|address| self.contact_id_for_address(address))
+    }
+
+    fn contact_id_for_address(&self, address: &str) -> Option<ContactId> {
+        self.contact_ids.get(&address.to_lowercase()).copied()
+    }
+
+    fn restore_people_selection(&mut self, contact_id: ContactId) {
+        self.selected = self
+            .people_rows()
+            .iter()
+            .position(|person| person.contact_id == contact_id)
+            .unwrap_or(self.warm_people_list_selected);
+        self.clamp_selection();
+    }
+
+    fn leave_empty_people_drilldown(&mut self) {
+        if self.management.preferences.warm_list_mode != WarmListMode::People {
+            return;
+        }
+        let empty = match self.screen {
+            Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi) => {
+                self.visible_threads().is_empty()
+            }
+            Screen::FolderMessages => self.visible_folder_messages().is_empty(),
+            _ => false,
+        };
+        if empty {
+            if let Some(contact_id) = self.warm_people_contact_id.take() {
+                self.restore_people_selection(contact_id);
+            }
+        }
     }
 
     pub fn selected_suggestion(&self) -> Option<&ContactSuggestion> {
@@ -2473,6 +2656,11 @@ impl MailApp {
             .messages()
             .list(MessageFilter {
                 folder_id: Some(folder_id),
+                // A folder may contain mail from every trust class. People is
+                // an explicit warm-only projection; never let a remote folder
+                // silently turn Cold or Spam mail into a known relationship.
+                inbox_class: (self.management.preferences.warm_list_mode == WarmListMode::People)
+                    .then_some(InboxClass::Warm),
                 page_size: 200,
                 ..MessageFilter::default()
             })
@@ -2500,6 +2688,7 @@ impl MailApp {
             self.folder_return_selected = self.selected;
         }
         self.cancel_reader_tasks();
+        self.warm_people_contact_id = None;
         self.screen = Screen::Folders;
         self.selected = self.folder_list_selected;
         self.current_thread = None;
@@ -2527,6 +2716,7 @@ impl MailApp {
             self.folder_return_selected = self.selected;
         }
         self.cancel_reader_tasks();
+        self.warm_people_contact_id = None;
         self.current_folder_id = Some(folder_id);
         self.folder_list_selected = self
             .folders
@@ -2798,8 +2988,7 @@ impl MailApp {
                 .get(self.selected)
                 .map(|message| (message.id, message.thread_id)),
             Screen::FolderMessages => self
-                .folder_messages
-                .get(self.selected)
+                .selected_folder_message()
                 .map(|message| (message.id, message.thread_id)),
             _ => None,
         }
@@ -3176,6 +3365,7 @@ impl MailApp {
             Screen::Queue(_) => {
                 self.threads.retain(|thread| thread.id != thread_id);
                 self.clamp_selection();
+                self.leave_empty_people_drilldown();
             }
             Screen::SearchResults => {
                 self.search_results
@@ -3186,6 +3376,7 @@ impl MailApp {
                 self.folder_messages
                     .retain(|message| message.id != message_id);
                 self.clamp_selection();
+                self.leave_empty_people_drilldown();
             }
             _ => {}
         }
@@ -5616,6 +5807,41 @@ impl MailApp {
         Ok(())
     }
 
+    async fn toggle_warm_list_mode(&mut self) -> Result<()> {
+        let available = matches!(
+            self.screen,
+            Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                | Screen::FolderMessages
+        );
+        if !available {
+            return Ok(());
+        }
+        self.management.preferences.warm_list_mode =
+            match self.management.preferences.warm_list_mode {
+                WarmListMode::Mail => WarmListMode::People,
+                WarmListMode::People => WarmListMode::Mail,
+            };
+        self.warm_people_contact_id = None;
+        self.warm_people_list_selected = 0;
+        self.selected = 0;
+        self.persist_tui_preferences().await?;
+        if self.screen == Screen::FolderMessages {
+            self.refresh_folder_messages().await?;
+        }
+        self.status = Some(match self.management.preferences.warm_list_mode {
+            WarmListMode::Mail => "Mail view: every message in this collection is visible".into(),
+            WarmListMode::People if self.screen == Screen::FolderMessages => {
+                "People view: showing the folder's Warm mail only; Cold and Spam remain in Mail view"
+                    .into()
+            }
+            WarmListMode::People => {
+                "People view: contacts are sorted by their newest matching mail".into()
+            }
+        });
+        self.clamp_selection();
+        Ok(())
+    }
+
     fn apply_action_layout(&mut self) {
         if self.screen != Screen::Queue(WorkflowView::WarmAction) {
             return;
@@ -5654,6 +5880,7 @@ impl MailApp {
 
     async fn refresh_accounts(&mut self) -> Result<()> {
         self.accounts = self.backend.accounts().list().await?;
+        self.own_addresses = load_own_addresses(&self.backend, &self.accounts).await?;
         self.account_states.clear();
         self.smtp_accounts.clear();
         // Reading durable sync state does not touch the network or parse any
@@ -7372,6 +7599,8 @@ impl MailApp {
 
     async fn switch_queue(&mut self, workflow: WorkflowView) -> Result<()> {
         self.cancel_reader_tasks();
+        self.warm_people_contact_id = None;
+        self.warm_people_list_selected = 0;
         self.screen = Screen::Queue(workflow);
         self.previous_screen = self.screen;
         self.selected = 0;
@@ -7384,6 +7613,17 @@ impl MailApp {
 
     async fn open_selected(&mut self) -> Result<()> {
         match self.screen {
+            Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                if self.management.preferences.warm_list_mode == WarmListMode::People
+                    && self.warm_people_contact_id.is_none() =>
+            {
+                if let Some(person) = self.people_rows().get(self.selected) {
+                    self.warm_people_contact_id = Some(person.contact_id);
+                    self.warm_people_list_selected = self.selected;
+                    self.selected = 0;
+                    self.clamp_selection();
+                }
+            }
             Screen::Queue(_) => {
                 if let Some(id) = self.selected_thread().map(|summary| summary.id) {
                     self.previous_screen = self.screen;
@@ -7412,13 +7652,24 @@ impl MailApp {
                 if let Some(folder) = self.folders.get(self.selected) {
                     self.current_folder_id = Some(folder.id);
                     self.folder_list_selected = self.selected;
+                    self.warm_people_contact_id = None;
+                    self.warm_people_list_selected = 0;
                     self.screen = Screen::FolderMessages;
                     self.selected = 0;
                     self.refresh_folder_messages().await?;
                 }
             }
             Screen::FolderMessages => {
-                if let Some(result) = self.folder_messages.get(self.selected).cloned() {
+                if self.management.preferences.warm_list_mode == WarmListMode::People
+                    && self.warm_people_contact_id.is_none()
+                {
+                    if let Some(person) = self.people_rows().get(self.selected) {
+                        self.warm_people_contact_id = Some(person.contact_id);
+                        self.warm_people_list_selected = self.selected;
+                        self.selected = 0;
+                        self.clamp_selection();
+                    }
+                } else if let Some(result) = self.selected_folder_message().cloned() {
                     self.previous_screen = Screen::FolderMessages;
                     self.screen = Screen::Reader;
                     self.current_thread = None;
@@ -7454,10 +7705,23 @@ impl MailApp {
                 self.status = None;
             }
             Screen::FolderMessages => {
-                self.screen = Screen::Folders;
-                self.selected = self.folder_list_selected;
-                self.refresh_folders().await?;
-                self.clamp_selection();
+                if self.management.preferences.warm_list_mode == WarmListMode::People {
+                    if let Some(contact_id) = self.warm_people_contact_id.take() {
+                        self.restore_people_selection(contact_id);
+                        return Ok(());
+                    }
+                    self.warm_people_contact_id = None;
+                    self.screen = Screen::Folders;
+                    self.selected = self.folder_list_selected;
+                    self.refresh_folders().await?;
+                    self.clamp_selection();
+                } else {
+                    self.warm_people_contact_id = None;
+                    self.screen = Screen::Folders;
+                    self.selected = self.folder_list_selected;
+                    self.refresh_folders().await?;
+                    self.clamp_selection();
+                }
             }
             Screen::Folders => {
                 self.screen = self.folder_return_screen;
@@ -7601,6 +7865,14 @@ impl MailApp {
                 self.reset_reader_scroll();
                 self.clear_reader_html();
                 self.refresh().await?;
+            }
+            Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                if self.management.preferences.warm_list_mode == WarmListMode::People
+                    && self.warm_people_contact_id.is_some() =>
+            {
+                if let Some(contact_id) = self.warm_people_contact_id.take() {
+                    self.restore_people_selection(contact_id);
+                }
             }
             Screen::AccountEdit => {
                 self.account_editor = None;
@@ -7897,15 +8169,19 @@ impl MailApp {
     async fn remove_current_reader_and_advance(&mut self, id: ThreadId) -> Result<()> {
         if self.previous_screen == Screen::FolderMessages {
             let next = self.selected.saturating_add(1);
-            if let Some(result) = self.folder_messages.get(next).cloned() {
+            let next_message = self
+                .visible_folder_messages()
+                .get(next)
+                .map(|message| (message.id, message.thread_id));
+            if let Some((message_id, thread_id)) = next_message {
                 self.selected = next;
                 self.cancel_reader_tasks();
-                self.reader_target_message_id = Some(result.id);
+                self.reader_target_message_id = Some(message_id);
                 self.current_thread = None;
                 self.security_override = false;
                 self.reset_reader_scroll();
                 self.clear_reader_html();
-                self.start_reader_load(result.thread_id);
+                self.start_reader_load(thread_id);
             } else {
                 self.cancel_reader_tasks();
                 self.screen = Screen::FolderMessages;
@@ -7914,6 +8190,7 @@ impl MailApp {
                 self.reset_reader_scroll();
                 self.clear_reader_html();
                 self.refresh_folder_messages().await?;
+                self.leave_empty_people_drilldown();
             }
             return Ok(());
         }
@@ -7953,19 +8230,20 @@ impl MailApp {
             self.reset_reader_scroll();
             self.clear_reader_html();
             self.refresh().await?;
-            let active_count = self
-                .threads
+            let visible = self.visible_threads();
+            let active_count = visible
                 .iter()
                 .take_while(|thread| thread.work_state.status != ThreadWorkStatus::Done)
                 .count();
-            if next_index < active_count {
+            let next_id = (next_index < active_count).then(|| visible[next_index].id);
+            if let Some(next_id) = next_id {
                 self.selected = next_index;
-                let next_id = self.threads[next_index].id;
                 self.previous_screen = origin;
                 self.screen = Screen::Reader;
                 self.start_reader_load(next_id);
             } else {
                 self.selected = active_count.saturating_sub(1);
+                self.leave_empty_people_drilldown();
             }
             return Ok(());
         }
@@ -8362,9 +8640,27 @@ impl MailApp {
             Screen::CalendarAccounts => self.calendar_accounts.len(),
             Screen::Calendars => self.calendar_collections.len(),
             Screen::CalendarEvents => self.calendar_events.len(),
+            Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                if self.management.preferences.warm_list_mode == WarmListMode::People =>
+            {
+                if self.warm_people_contact_id.is_some() {
+                    self.visible_threads().len()
+                } else {
+                    self.people_rows().len()
+                }
+            }
             Screen::Queue(_) => self.threads.len(),
             Screen::SearchResults => self.search_results.len(),
             Screen::Folders | Screen::FolderBind => self.folders.len(),
+            Screen::FolderMessages
+                if self.management.preferences.warm_list_mode == WarmListMode::People =>
+            {
+                if self.warm_people_contact_id.is_some() {
+                    self.visible_folder_messages().len()
+                } else {
+                    self.people_rows().len()
+                }
+            }
             Screen::FolderMessages => self.folder_messages.len(),
             Screen::OutgoingDrafts => self.management.drafts.len(),
             Screen::OutgoingOutbox => self.visible_submissions(false).len(),
@@ -8402,15 +8698,8 @@ impl MailApp {
         if self.screen != Screen::Reader {
             return;
         }
-        if matches!(
-            self.previous_screen,
-            Screen::SearchResults | Screen::FolderMessages
-        ) {
-            let messages = if self.previous_screen == Screen::SearchResults {
-                &self.search_results
-            } else {
-                &self.folder_messages
-            };
+        if self.previous_screen == Screen::SearchResults {
+            let messages = &self.search_results;
             if messages.is_empty() {
                 return;
             }
@@ -8437,13 +8726,42 @@ impl MailApp {
             self.start_reader_load(result.thread_id);
             return;
         }
-        if self.threads.is_empty() {
+        if self.previous_screen == Screen::FolderMessages {
+            let messages = self.visible_folder_messages();
+            if messages.is_empty() {
+                return;
+            }
+            let next = self
+                .selected
+                .saturating_add_signed(delta)
+                .min(messages.len().saturating_sub(1));
+            if next == self.selected {
+                self.status = Some(if delta < 0 {
+                    "Already at the first message".into()
+                } else {
+                    "Already at the last message".into()
+                });
+                return;
+            }
+            let (message_id, thread_id) = (messages[next].id, messages[next].thread_id);
+            self.selected = next;
+            self.cancel_reader_tasks();
+            self.reader_target_message_id = Some(message_id);
+            self.current_thread = None;
+            self.security_override = false;
+            self.reset_reader_scroll();
+            self.clear_reader_html();
+            self.start_reader_load(thread_id);
+            return;
+        }
+        let threads = self.visible_threads();
+        if threads.is_empty() {
             return;
         }
         let next = self
             .selected
             .saturating_add_signed(delta)
-            .min(self.threads.len().saturating_sub(1));
+            .min(threads.len().saturating_sub(1));
         if next == self.selected {
             self.status = Some(if delta < 0 {
                 "Already at the first conversation in this inbox".into()
@@ -8452,8 +8770,8 @@ impl MailApp {
             });
             return;
         }
+        let thread_id = threads[next].id;
         self.selected = next;
-        let thread_id = self.threads[next].id;
         self.cancel_reader_tasks();
         self.current_thread = None;
         self.security_override = false;
@@ -8615,9 +8933,27 @@ impl MailApp {
             Screen::CalendarAccounts => self.calendar_accounts.len(),
             Screen::Calendars => self.calendar_collections.len(),
             Screen::CalendarEvents => self.calendar_events.len(),
+            Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                if self.management.preferences.warm_list_mode == WarmListMode::People =>
+            {
+                if self.warm_people_contact_id.is_some() {
+                    self.visible_threads().len()
+                } else {
+                    self.people_rows().len()
+                }
+            }
             Screen::Queue(_) => self.threads.len(),
             Screen::SearchResults => self.search_results.len(),
             Screen::Folders | Screen::FolderBind => self.folders.len(),
+            Screen::FolderMessages
+                if self.management.preferences.warm_list_mode == WarmListMode::People =>
+            {
+                if self.warm_people_contact_id.is_some() {
+                    self.visible_folder_messages().len()
+                } else {
+                    self.people_rows().len()
+                }
+            }
             Screen::FolderMessages => self.folder_messages.len(),
             Screen::OutgoingDrafts => self.management.drafts.len(),
             Screen::OutgoingOutbox => self.visible_submissions(false).len(),
@@ -8646,10 +8982,13 @@ impl MailApp {
 
     fn rebuild_contact_names(&mut self) {
         self.contact_names.clear();
+        self.contact_ids.clear();
         for contact in &self.contacts {
             for address in &contact.addresses {
+                let normalized = address.address.to_lowercase();
                 self.contact_names
-                    .insert(address.address.to_lowercase(), contact.display_name.clone());
+                    .insert(normalized.clone(), contact.display_name.clone());
+                self.contact_ids.insert(normalized, contact.id);
             }
         }
     }
@@ -9077,6 +9416,145 @@ fn nonempty_value(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+async fn load_own_addresses(backend: &Backend, accounts: &[Account]) -> Result<HashSet<String>> {
+    let mut addresses = HashSet::new();
+    for account in accounts {
+        if let Some(username) = account
+            .imap
+            .as_ref()
+            .map(|imap| imap.username.trim())
+            .filter(|username| username.contains('@'))
+        {
+            addresses.insert(username.to_lowercase());
+        }
+        for identity in backend.account_identities().list(account.id).await? {
+            addresses.insert(identity.email_address.to_lowercase());
+        }
+    }
+    Ok(addresses)
+}
+
+fn people_rows_for_threads(
+    contacts: &[Contact],
+    contact_ids: &HashMap<String, ContactId>,
+    own_addresses: &HashSet<String>,
+    threads: &[ThreadSummary],
+) -> Vec<PeopleRow> {
+    let contacts_by_id = contacts
+        .iter()
+        .map(|contact| (contact.id, contact))
+        .collect::<HashMap<_, _>>();
+    let mut rows = HashMap::<ContactId, PeopleRow>::new();
+    for thread in threads {
+        let latest = thread.latest_from_address.as_deref();
+        let contact_id =
+            latest.and_then(|address| contact_ids.get(&address.to_lowercase()).copied());
+        let contact_id = contact_id.or_else(|| {
+            if thread.sender_trust != ThreadSenderTrust::Known {
+                return None;
+            }
+            latest
+                .filter(|address| own_addresses.contains(&address.to_lowercase()))
+                .and_then(|_| {
+                    thread
+                        .participants
+                        .iter()
+                        .find_map(|address| contact_ids.get(&address.to_lowercase()).copied())
+                })
+        });
+        let Some(contact) = contact_id.and_then(|id| contacts_by_id.get(&id).copied()) else {
+            continue;
+        };
+        let row = rows.entry(contact.id).or_insert_with(|| PeopleRow {
+            contact_id: contact.id,
+            display_name: contact.display_name.clone(),
+            primary_address: contact
+                .addresses
+                .first()
+                .map(|address| address.address.clone()),
+            latest_received_at: thread.latest_received_at,
+            latest_subject: thread.subject.clone(),
+            latest_preview: thread.latest_preview.clone(),
+            item_count: 0,
+            message_count: 0,
+            unread_count: 0,
+        });
+        row.item_count = row.item_count.saturating_add(1);
+        row.message_count = row.message_count.saturating_add(thread.message_count);
+        row.unread_count = row.unread_count.saturating_add(thread.unread_count);
+        if thread.latest_received_at > row.latest_received_at {
+            row.latest_received_at = thread.latest_received_at;
+            row.latest_subject = thread.subject.clone();
+            row.latest_preview = thread.latest_preview.clone();
+        }
+    }
+    sort_people_rows(rows)
+}
+
+fn people_rows_for_messages(
+    contacts: &[Contact],
+    contact_ids: &HashMap<String, ContactId>,
+    messages: &[MessageSummary],
+) -> Vec<PeopleRow> {
+    let contacts_by_id = contacts
+        .iter()
+        .map(|contact| (contact.id, contact))
+        .collect::<HashMap<_, _>>();
+    let mut rows = HashMap::<ContactId, PeopleRow>::new();
+    for message in messages
+        .iter()
+        .filter(|message| message.inbox_class == InboxClass::Warm)
+    {
+        let Some(contact) = message
+            .from_address
+            .as_deref()
+            .and_then(|address| contact_ids.get(&address.to_lowercase()).copied())
+            .and_then(|id| contacts_by_id.get(&id).copied())
+        else {
+            continue;
+        };
+        let row = rows.entry(contact.id).or_insert_with(|| PeopleRow {
+            contact_id: contact.id,
+            display_name: contact.display_name.clone(),
+            primary_address: contact
+                .addresses
+                .first()
+                .map(|address| address.address.clone()),
+            latest_received_at: message.received_at,
+            latest_subject: message.subject.clone(),
+            latest_preview: message.preview.clone(),
+            item_count: 0,
+            message_count: 0,
+            unread_count: 0,
+        });
+        row.item_count = row.item_count.saturating_add(1);
+        row.message_count = row.message_count.saturating_add(1);
+        row.unread_count = row.unread_count.saturating_add(u64::from(!message.is_read));
+        if message.received_at > row.latest_received_at {
+            row.latest_received_at = message.received_at;
+            row.latest_subject = message.subject.clone();
+            row.latest_preview = message.preview.clone();
+        }
+    }
+    sort_people_rows(rows)
+}
+
+fn sort_people_rows(rows: HashMap<ContactId, PeopleRow>) -> Vec<PeopleRow> {
+    let mut rows = rows.into_values().collect::<Vec<_>>();
+    rows.sort_by(|left, right| {
+        right
+            .latest_received_at
+            .cmp(&left.latest_received_at)
+            .then_with(|| {
+                left.display_name
+                    .to_lowercase()
+                    .cmp(&right.display_name.to_lowercase())
+            })
+            .then_with(|| left.contact_id.cmp(&right.contact_id))
+    });
+    rows
+}
+
 fn work_tier(summary: &ThreadSummary) -> u8 {
     u8::from(summary.work_state.status == ThreadWorkStatus::Done)
 }
@@ -9385,7 +9863,77 @@ fn format_filter_actions(actions: &[FilterAction], folders: &[Folder]) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lizard_mail_backend::{AccountKind, Backend, BackendConfig, ImapSecurity, ImapSettings};
+    use lizard_mail_backend::{
+        AccountKind, Backend, BackendConfig, ContentState, ImapSecurity, ImapSettings,
+        MessageContentAvailability,
+    };
+
+    fn test_contact(name: &str, addresses: &[&str]) -> Contact {
+        Contact {
+            id: ContactId::new(),
+            display_name: name.into(),
+            addresses: addresses
+                .iter()
+                .map(|address| ContactAddress {
+                    address: (*address).into(),
+                    accepted_name: None,
+                })
+                .collect(),
+            provenance: Default::default(),
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn test_thread(
+        address: &str,
+        participants: &[&str],
+        received_at: i64,
+        subject: &str,
+    ) -> ThreadSummary {
+        ThreadSummary {
+            id: ThreadId::new(),
+            subject: Some(subject.into()),
+            normalized_subject: Some(subject.to_lowercase()),
+            latest_from_address: Some(address.into()),
+            latest_from_name: None,
+            participants: participants.iter().map(|value| (*value).into()).collect(),
+            message_count: 2,
+            unread_count: 1,
+            starred_count: 0,
+            latest_message_id: MessageId::new(),
+            earliest_received_at: received_at.saturating_sub(1),
+            latest_received_at: received_at,
+            latest_preview: format!("preview {subject}"),
+            latest_priority: MessagePriority::Normal,
+            sender_trust: ThreadSenderTrust::Known,
+            openpgp_encryption_required: false,
+            work_state: Default::default(),
+        }
+    }
+
+    fn test_message(address: &str, received_at: i64, inbox_class: InboxClass) -> MessageSummary {
+        MessageSummary {
+            id: MessageId::new(),
+            thread_id: ThreadId::new(),
+            subject: Some(format!("mail {received_at}")),
+            from_address: Some(address.into()),
+            from_name: None,
+            preview: format!("preview {received_at}"),
+            sent_at: Some(received_at),
+            received_at,
+            size_bytes: 10,
+            has_attachment: false,
+            is_read: false,
+            is_starred: false,
+            snoozed_until: None,
+            muted: false,
+            priority: MessagePriority::Normal,
+            inbox_class,
+            content_state: ContentState::Complete,
+            content_availability: MessageContentAvailability::Complete,
+        }
+    }
 
     async fn backend_with_imap_account() -> (tempfile::TempDir, Backend, AccountId) {
         let profile = tempfile::tempdir().unwrap();
@@ -9424,6 +9972,134 @@ mod tests {
         assert_eq!(browser_url("javascript:alert(1)"), None);
         assert_eq!(browser_url("/relative/path"), None);
         assert_eq!(browser_url("https://"), None);
+    }
+
+    #[test]
+    fn people_projection_groups_contact_addresses_and_sorts_by_newest_mail() {
+        let alice = test_contact("Alice", &["alice@example.test", "a@work.test"]);
+        let bob = test_contact("Bob", &["bob@example.test"]);
+        let contacts = vec![alice.clone(), bob.clone()];
+        let ids = contacts
+            .iter()
+            .flat_map(|contact| {
+                contact
+                    .addresses
+                    .iter()
+                    .map(|address| (address.address.to_lowercase(), contact.id))
+            })
+            .collect::<HashMap<_, _>>();
+        let threads = vec![
+            test_thread("alice@example.test", &["alice@example.test"], 100, "Old"),
+            test_thread("bob@example.test", &["bob@example.test"], 300, "Bob"),
+            test_thread("a@work.test", &["a@work.test"], 400, "Alias"),
+            ThreadSummary {
+                // Promoting Alice later changes the current relationship but
+                // intentionally does not rewrite the thread's trust boundary.
+                sender_trust: ThreadSenderTrust::Unknown,
+                ..test_thread(
+                    "alice@example.test",
+                    &["alice@example.test"],
+                    450,
+                    "Promoted contact",
+                )
+            },
+            // When the newest author is the user, the known participant keeps
+            // the conversation attached to the relationship.
+            test_thread(
+                "me@example.test",
+                &["me@example.test", "alice@example.test"],
+                500,
+                "My reply",
+            ),
+            test_thread(
+                "unknown@example.test",
+                &["unknown@example.test"],
+                600,
+                "Ungrouped",
+            ),
+            test_thread(
+                "removed-contact@example.test",
+                &["removed-contact@example.test", "alice@example.test"],
+                650,
+                "A removed sender must not become Alice",
+            ),
+            ThreadSummary {
+                sender_trust: ThreadSenderTrust::Unknown,
+                ..test_thread(
+                    "cold@example.test",
+                    &["cold@example.test", "alice@example.test"],
+                    700,
+                    "Actionable once remains cold",
+                )
+            },
+        ];
+
+        let own_addresses = HashSet::from(["me@example.test".into()]);
+        let rows = people_rows_for_threads(&contacts, &ids, &own_addresses, &threads);
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].contact_id, alice.id);
+        assert_eq!(rows[0].latest_received_at, 500);
+        assert_eq!(rows[0].latest_subject.as_deref(), Some("My reply"));
+        assert_eq!(rows[0].item_count, 4);
+        assert_eq!(rows[0].message_count, 8);
+        assert_eq!(rows[1].contact_id, bob.id);
+        assert_eq!(rows[1].latest_received_at, 300);
+    }
+
+    #[test]
+    fn folder_people_projection_never_admits_cold_or_spam_mail() {
+        let alice = test_contact("Alice", &["alice@example.test"]);
+        let ids = HashMap::from([("alice@example.test".into(), alice.id)]);
+        let messages = vec![
+            test_message("alice@example.test", 100, InboxClass::Warm),
+            test_message("alice@example.test", 300, InboxClass::Cold),
+            test_message("alice@example.test", 400, InboxClass::Spam),
+        ];
+
+        let rows = people_rows_for_messages(&[alice], &ids, &messages);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].item_count, 1);
+        assert_eq!(rows[0].latest_received_at, 100);
+    }
+
+    #[tokio::test]
+    async fn people_drilldown_returns_to_the_same_selected_contact() {
+        let profile = tempfile::tempdir().unwrap();
+        let backend = Backend::open(BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let mut app = MailApp::open(backend).await.unwrap();
+        let alice = test_contact("Alice", &["alice@example.test"]);
+        let bob = test_contact("Bob", &["bob@example.test"]);
+        app.contacts = vec![alice, bob.clone()];
+        app.rebuild_contact_names();
+        app.threads = vec![
+            test_thread("alice@example.test", &["alice@example.test"], 200, "Alice"),
+            test_thread("bob@example.test", &["bob@example.test"], 100, "Bob"),
+        ];
+        app.screen = Screen::Queue(WorkflowView::WarmAction);
+        app.management.preferences.warm_list_mode = WarmListMode::People;
+        app.selected = 1;
+
+        app.dispatch(AppCommand::Open).await.unwrap();
+        assert_eq!(app.warm_people_contact_id, Some(bob.id));
+        assert_eq!(app.selected, 0);
+
+        // A background arrival may reorder People while the drill-down is
+        // open. Esc follows the ContactId rather than restoring a stale row.
+        app.threads.push(test_thread(
+            "bob@example.test",
+            &["bob@example.test"],
+            300,
+            "New Bob mail",
+        ));
+
+        app.dispatch(AppCommand::Back).await.unwrap();
+        assert_eq!(app.warm_people_contact_id, None);
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.people_rows()[app.selected].contact_id, bob.id);
     }
 
     #[tokio::test]

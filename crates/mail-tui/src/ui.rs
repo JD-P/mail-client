@@ -1,7 +1,7 @@
 use crate::app::{
     AccountAuthentication, AccountField, CalendarAccountField, CalendarEventField, ComposeField,
     ComposeMode, ContactField, ExportTarget, FolderEditorMode, MailApp, OpenPgpKeyEditorMode,
-    PaletteChoice, Screen, StorageTransferMode,
+    PaletteChoice, Screen, StorageTransferMode, WarmListMode,
 };
 use crate::{LinkKind, LinkReference, RenderedPage};
 use chrono::{DateTime, Datelike, Local, Utc};
@@ -487,7 +487,7 @@ fn draw_queue(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         _ => return,
     };
     let tiered = matches!(workflow, WorkflowView::WarmAction | WorkflowView::WarmFyi);
-    let active_count = if tiered {
+    let collection_active_count = if tiered {
         app.threads
             .iter()
             .filter(|thread| thread.work_state.status != ThreadWorkStatus::Done)
@@ -495,13 +495,32 @@ fn draw_queue(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     } else {
         app.threads.len()
     };
+    let mut queue_area = area;
+    if tiered {
+        queue_area = draw_warm_view_switch(frame, app, queue_area, false);
+        queue_area = draw_workflow_banner(frame, workflow, collection_active_count, queue_area);
+        if app.warm_list_mode() == WarmListMode::People && app.warm_people_contact_id.is_none() {
+            draw_people_list(frame, app, queue_area, false);
+            return;
+        }
+    } else {
+        queue_area = draw_workflow_banner(frame, workflow, collection_active_count, queue_area);
+    }
+    let threads = app.visible_threads();
+    let active_count = if tiered {
+        threads
+            .iter()
+            .filter(|thread| thread.work_state.status != ThreadWorkStatus::Done)
+            .count()
+    } else {
+        threads.len()
+    };
     let done_count = if tiered {
-        app.threads.len().saturating_sub(active_count)
+        threads.len().saturating_sub(active_count)
     } else {
         0
     };
-    let queue_area = draw_workflow_banner(frame, workflow, active_count, area);
-    if app.threads.is_empty() {
+    if threads.is_empty() {
         let message = match workflow {
             WorkflowView::WarmAction => "No active obligations. Warm inbox zero.",
             WorkflowView::WarmFyi => "No known-sender FYI mail is waiting.",
@@ -521,8 +540,7 @@ fn draw_queue(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         );
         return;
     }
-    let items = app
-        .threads
+    let items = threads
         .iter()
         .map(|thread| {
             let unread = if thread.unread_count > 0 { "●" } else { " " };
@@ -654,24 +672,30 @@ fn draw_queue(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     if done_count > 0 && app.selected >= active_count {
         state.select(Some(app.selected.saturating_add(1)));
     }
+    let person = app
+        .people_contact()
+        .map(|contact| format!(" · {}", safe_single_line_text(&contact.display_name)))
+        .unwrap_or_default();
     let title = match workflow {
         WorkflowView::WarmAction => format!(
-            "ACTION · {:?} · {active_count} active · {done_count} done",
+            "ACTION{person} · {:?} · {active_count} active · {done_count} done",
             app.management.preferences.action_layout
         ),
-        WorkflowView::WarmFyi => format!("FYI · {active_count} active · {done_count} done"),
+        WorkflowView::WarmFyi => {
+            format!("FYI{person} · {active_count} active · {done_count} done")
+        }
         WorkflowView::SpamQuarantine if app.management.preferences.spam_retention_days == 0 => {
             format!(
                 "{} conversations · automatic deletion off · X delete now · E empty",
-                app.threads.len()
+                threads.len()
             )
         }
         WorkflowView::SpamQuarantine => format!(
             "{} conversations · delete after {} days · X delete now · E empty",
-            app.threads.len(),
+            threads.len(),
             app.management.preferences.spam_retention_days
         ),
-        _ => format!("{} conversations", app.threads.len()),
+        _ => format!("{} conversations", threads.len()),
     };
     frame.render_stateful_widget(
         List::new(items)
@@ -736,6 +760,169 @@ fn draw_workflow_banner(
         chunks[0],
     );
     chunks[1]
+}
+
+fn draw_warm_view_switch(frame: &mut Frame<'_>, app: &MailApp, area: Rect, folder: bool) -> Rect {
+    let mode = app.warm_list_mode();
+    let (mail, people) = match mode {
+        WarmListMode::Mail => ("[Mail]", "People"),
+        WarmListMode::People => ("Mail", "[People]"),
+    };
+    let mut spans = vec![
+        Span::styled(" View: ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(mail, Style::default().fg(WARM)),
+        Span::raw("  "),
+        Span::styled(people, Style::default().fg(WARM)),
+        Span::styled("  Tab switches", Style::default().fg(Color::DarkGray)),
+    ];
+    if let Some(contact) = app.people_contact() {
+        spans.push(Span::raw("  ·  "));
+        spans.push(Span::styled(
+            safe_single_line_text(&contact.display_name),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+    }
+    let mut lines = vec![Line::from(spans)];
+    if folder {
+        lines.push(Line::styled(
+            " People groups Warm mail only. Cold and Spam always remain visible in Mail.",
+            Style::default().fg(FYI_HINT),
+        ));
+    }
+    if mode == WarmListMode::People && app.warm_people_contact_id.is_none() {
+        let grouped = app
+            .people_rows()
+            .iter()
+            .map(|person| person.item_count)
+            .sum::<usize>();
+        let total = if folder {
+            app.folder_messages.len()
+        } else {
+            app.threads.len()
+        };
+        let ungrouped = total.saturating_sub(grouped);
+        if ungrouped > 0 {
+            lines.push(Line::styled(
+                format!(" {ungrouped} warm item(s) without a current contact remain in Mail."),
+                Style::default().fg(FYI_HINT),
+            ));
+        }
+    }
+    let switch_height = u16::try_from(lines.len().saturating_add(2)).unwrap_or(u16::MAX);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(switch_height), Constraint::Min(0)])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).block(
+            Block::default()
+                .title(if folder {
+                    "Folder presentation"
+                } else {
+                    "Warm presentation"
+                })
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(WARM)),
+        ),
+        chunks[0],
+    );
+    chunks[1]
+}
+
+fn draw_people_list(frame: &mut Frame<'_>, app: &MailApp, area: Rect, folder: bool) {
+    let people = app.people_rows();
+    if people.is_empty() {
+        frame.render_widget(
+            Paragraph::new(if folder {
+                "No Warm messages in this folder currently map to an address-book contact. Tab returns to Mail, where Cold, Spam, and ungrouped mail remain visible."
+            } else {
+                "No conversations in this warm workflow currently map to an address-book contact. Tab returns to Mail."
+            })
+            .block(Block::default().title("People").borders(Borders::ALL))
+            .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+    let items = people
+        .iter()
+        .map(|person| {
+            let unread = if person.unread_count > 0 {
+                "● "
+            } else {
+                "  "
+            };
+            let address = person
+                .primary_address
+                .as_deref()
+                .map(safe_single_line_text)
+                .unwrap_or_else(|| "no current address".into());
+            let subject =
+                safe_single_line_text(person.latest_subject.as_deref().unwrap_or("(no subject)"));
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(unread, Style::default().fg(WARM)),
+                    Span::styled(
+                        safe_single_line_text(&person.display_name),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("  <{address}>"),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        format!("  {}", format_queue_timestamp(person.latest_received_at)),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::raw(format!("  {subject}")),
+                    Span::styled(
+                        if folder {
+                            format!(
+                                "  · {} messages · {} unread",
+                                person.item_count, person.unread_count
+                            )
+                        } else {
+                            format!(
+                                "  · {} conversations · {} messages · {} unread",
+                                person.item_count, person.message_count, person.unread_count
+                            )
+                        },
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
+            ];
+            if !app.management.preferences.compact_rows && !person.latest_preview.is_empty() {
+                lines.push(Line::styled(
+                    format!("  {}", safe_single_line_text(&person.latest_preview)),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            ListItem::new(Text::from(lines))
+        })
+        .collect::<Vec<_>>();
+    let mut state = ListState::default().with_selected(Some(app.selected));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .title(format!(
+                        "People · {} contacts · newest matching message first",
+                        people.len()
+                    ))
+                    .borders(Borders::ALL),
+            )
+            .highlight_style(
+                Style::default()
+                    .bg(WARM)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("› "),
+        area,
+        &mut state,
+    );
 }
 
 fn draw_message_attachments(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
@@ -1303,18 +1490,18 @@ fn draw_search_results(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         if app.search_has_more { "+" } else { "" },
         safe_single_line_text(&app.search_query)
     );
-    draw_message_results(frame, app, area, &app.search_results, title);
+    draw_message_results(frame, app, area, app.search_results.iter(), title);
 }
 
-fn draw_message_results(
+fn draw_message_results<'a>(
     frame: &mut Frame<'_>,
     app: &MailApp,
     area: Rect,
-    messages: &[MessageSummary],
+    messages: impl IntoIterator<Item = &'a MessageSummary>,
     title: String,
 ) {
     let items = messages
-        .iter()
+        .into_iter()
         .map(|message| {
             let (class_label, class_color) = search_result_identity(message.inbox_class);
             let address = message.from_address.as_deref().unwrap_or("unknown sender");
@@ -1470,25 +1657,40 @@ fn draw_folder_messages(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         .and_then(|id| app.folders.iter().find(|folder| folder.id == id))
         .map(|folder| safe_single_line_text(&folder.name))
         .unwrap_or_else(|| "Folder".into());
-    if app.folder_messages.is_empty() {
+    let content_area = draw_warm_view_switch(frame, app, area, true);
+    if app.warm_list_mode() == WarmListMode::People && app.warm_people_contact_id.is_none() {
+        draw_people_list(frame, app, content_area, true);
+        return;
+    }
+    let messages = app.visible_folder_messages();
+    if messages.is_empty() {
         frame.render_widget(
-            Paragraph::new("This folder contains no locally known messages.")
-                .block(Block::default().title(folder_name).borders(Borders::ALL)),
-            area,
+            Paragraph::new(if app.warm_list_mode() == WarmListMode::People {
+                "This contact has no Warm messages in the current folder view."
+            } else {
+                "This folder contains no locally known messages."
+            })
+            .block(Block::default().title(folder_name).borders(Borders::ALL)),
+            content_area,
         );
         return;
     }
+    let person = app
+        .people_contact()
+        .map(|contact| format!(" · {}", safe_single_line_text(&contact.display_name)))
+        .unwrap_or_default();
     let title = format!(
-        "{} · {}{} messages",
+        "{}{} · {}{} messages",
         folder_name,
-        app.folder_messages.len(),
+        person,
+        messages.len(),
         if app.folder_messages_has_more {
             "+"
         } else {
             ""
         }
     );
-    draw_message_results(frame, app, area, &app.folder_messages, title);
+    draw_message_results(frame, app, content_area, messages.iter().copied(), title);
 }
 
 fn draw_message_move(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
@@ -4180,6 +4382,10 @@ fn draw_help(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         ),
         Line::raw("Queue: j/k Move · Enter Open · d Done · w Waiting · s Snooze · / Search"),
         Line::raw(
+            "Warm Action/FYI: Tab toggles Mail/People · People groups Contacts by newest matching mail",
+        ),
+        Line::raw("People: Enter drills into that Contact · Esc returns to the same People row"),
+        Line::raw(
             "Reader: ↑/↓ Previous/next email · j/k Scroll · PgUp/PgDn Page · g/G Top/bottom",
         ),
         Line::raw("Tab/Shift-Tab Select browser link · Enter Open selected link"),
@@ -4225,6 +4431,9 @@ fn draw_help(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Line::raw(""),
         Line::styled("Folders", Style::default().add_modifier(Modifier::BOLD)),
         Line::raw("Enter Open · b then 5–0 bind · n New · r Rename · d Delete · s subscribe/unsubscribe"),
+        Line::raw(
+            "Folder messages: Tab toggles Mail/People; People is explicitly Warm-only and never hides that boundary",
+        ),
         Line::raw("Esc returns from a message to its folder, then to the folder list"),
         Line::raw(""),
         Line::styled("Calendar", Style::default().add_modifier(Modifier::BOLD)),
@@ -5372,6 +5581,17 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Screen::SimilarityPreview => {
             "j/k inspect matches · y/Enter save rule · + stricter · - broader · n/Esc cancel"
         }
+        Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+            if app.warm_list_mode() == WarmListMode::People
+                && app.warm_people_contact_id.is_none() =>
+        {
+            "j/k choose person · Enter show matching mail · Tab Mail view · / search"
+        }
+        Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+            if app.warm_list_mode() == WarmListMode::People =>
+        {
+            "j/k move · Enter inspect · Esc people · Tab Mail view · d done · s snooze"
+        }
         Screen::Queue(WorkflowView::ColdReview) => {
             "j/k move · Enter inspect · c add contact · a actionable once · ! malicious · x trash"
         }
@@ -5379,10 +5599,10 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             "j/k move · Enter inspect safely · r rescue · e explain · x trash · / search"
         }
         Screen::Queue(WorkflowView::WarmAction) => {
-            "j/k move · > move to FYI · M similar→FYI · d done · u reopen · s snooze · / search"
+            "j/k move · Tab People · > move to FYI · M similar→FYI · d done · s snooze · / search"
         }
         Screen::Queue(WorkflowView::WarmFyi) => {
-            "j/k move · < move to Action · M similar→FYI · d done · u reopen · s snooze · / search"
+            "j/k move · Tab People · < move to Action · M similar→FYI · d done · s snooze · / search"
         }
         Screen::Queue(_) => "j/k move · Enter inspect · d done · w waiting · s snooze · / search",
         Screen::Reader if app.reader_is_blocked() => {
@@ -5432,8 +5652,17 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             "j/k move · Enter open · b bind shortcut · n new · r rename · d delete · Esc back"
         }
         Screen::FolderBind => "press 5/6/7/8/9/0 to bind · Esc cancel",
+        Screen::FolderMessages
+            if app.warm_list_mode() == WarmListMode::People
+                && app.warm_people_contact_id.is_none() =>
+        {
+            "j/k choose person · Enter show their Warm mail · Tab all Mail · Esc folders"
+        }
+        Screen::FolderMessages if app.warm_list_mode() == WarmListMode::People => {
+            "j/k move · Enter open · Esc people · Tab all Mail · m move · x trash"
+        }
         Screen::FolderMessages => {
-            "j/k move · Enter open exact message · m move · x trash · Esc folders"
+            "j/k move · Enter open exact message · Tab People (Warm only) · m move · x trash · Esc folders"
         }
         Screen::MessageMove => "j/k choose destination · Enter move · Esc cancel",
         Screen::FolderEdit => "type folder name · Enter save · Esc cancel",
@@ -5626,8 +5855,14 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::OnboardingEdit => "ONBOARDING / EDIT RELATIONSHIP",
         Screen::OnboardingReview => "ONBOARDING / REVIEW",
         Screen::SimilarityPreview => "WARM / SIMILAR-MAIL PREVIEW",
-        Screen::Queue(WorkflowView::WarmAction) => "WARM / ACTION",
-        Screen::Queue(WorkflowView::WarmFyi) => "WARM / FYI",
+        Screen::Queue(WorkflowView::WarmAction) if app.warm_list_mode() == WarmListMode::People => {
+            "WARM / ACTION / PEOPLE"
+        }
+        Screen::Queue(WorkflowView::WarmAction) => "WARM / ACTION / MAIL",
+        Screen::Queue(WorkflowView::WarmFyi) if app.warm_list_mode() == WarmListMode::People => {
+            "WARM / FYI / PEOPLE"
+        }
+        Screen::Queue(WorkflowView::WarmFyi) => "WARM / FYI / MAIL",
         Screen::Queue(WorkflowView::ColdReview) => "COLD / REVIEW",
         Screen::Queue(WorkflowView::SpamQuarantine) => "SPAM / QUARANTINE",
         Screen::Queue(WorkflowView::Waiting) => "LATER / WAITING",
@@ -5669,7 +5904,10 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::SearchResults => "SEARCH / RESULTS",
         Screen::Folders => "FOLDERS",
         Screen::FolderBind => "FOLDERS / BIND SHORTCUT",
-        Screen::FolderMessages => "FOLDER / MESSAGES",
+        Screen::FolderMessages if app.warm_list_mode() == WarmListMode::People => {
+            "FOLDER / WARM PEOPLE"
+        }
+        Screen::FolderMessages => "FOLDER / MAIL",
         Screen::MessageMove => "MESSAGE / MOVE TO FOLDER",
         Screen::FolderEdit => "FOLDERS / EDIT",
         Screen::FolderDeleteConfirm => "FOLDERS / CONFIRM DELETION",

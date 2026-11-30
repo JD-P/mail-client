@@ -978,6 +978,7 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
             KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
             KeyCode::Enter => Some(AppCommand::Open),
+            KeyCode::Tab => Some(AppCommand::ToggleWarmListMode),
             KeyCode::Char('f' | 'F') => Some(AppCommand::Folders),
             KeyCode::Char('/') => Some(AppCommand::SearchStart),
             KeyCode::Char('m') => Some(AppCommand::MessageMoveStart),
@@ -1034,6 +1035,14 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
         KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
         KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
         KeyCode::Enter => Some(AppCommand::Open),
+        KeyCode::Tab
+            if matches!(
+                screen,
+                Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+            ) =>
+        {
+            Some(AppCommand::ToggleWarmListMode)
+        }
         KeyCode::Char('1') => Some(AppCommand::WarmAction),
         KeyCode::Char('2') => Some(AppCommand::WarmFyi),
         KeyCode::Char('3') => Some(AppCommand::Cold),
@@ -1414,6 +1423,25 @@ mod tests {
             command_for(Screen::Reader, key(KeyCode::Enter)),
             Some(AppCommand::ReaderOpenLink)
         ));
+    }
+
+    #[test]
+    fn tab_toggles_people_only_on_warm_collections_and_folders() {
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(matches!(
+            command_for(Screen::Queue(WorkflowView::WarmAction), tab),
+            Some(AppCommand::ToggleWarmListMode)
+        ));
+        assert!(matches!(
+            command_for(Screen::Queue(WorkflowView::WarmFyi), tab),
+            Some(AppCommand::ToggleWarmListMode)
+        ));
+        assert!(matches!(
+            command_for(Screen::FolderMessages, tab),
+            Some(AppCommand::ToggleWarmListMode)
+        ));
+        assert!(command_for(Screen::Queue(WorkflowView::ColdReview), tab).is_none());
+        assert!(command_for(Screen::Queue(WorkflowView::SpamQuarantine), tab).is_none());
     }
 
     #[test]
