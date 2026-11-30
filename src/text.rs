@@ -220,12 +220,11 @@ impl Fonts {
     /// Preload only approved fallback faces that the untrusted source can
     /// require. The worker performs this bounded Unicode scan before entering
     /// its filesystem sandbox; shaping still happens only after the sandbox is
-    /// active. Character references conservatively request every fallback
-    /// because their decoded scalar is intentionally left to the HTML parser.
+    /// active. Numeric character references are decoded just far enough to
+    /// classify their scalar, avoiding large unrelated fallback fonts for
+    /// ordinary references such as `&#160;` and `&#x2014;`.
     pub fn system_for_text(text: &str) -> Result<Self> {
-        let character_reference = text.as_bytes().windows(2).any(|pair| pair == b"&#");
-        let needs_arabic = character_reference || text.chars().any(is_arabic_character);
-        let needs_cjk = character_reference || text.chars().any(is_cjk_character);
+        let (needs_arabic, needs_cjk) = fallback_requirements(text);
         Self::system_with_fallbacks(needs_arabic, needs_cjk)
     }
 
@@ -726,6 +725,72 @@ fn is_cjk_character(character: char) -> bool {
     )
 }
 
+/// Determine which optional script fonts the raw HTML can require without
+/// running the HTML parser outside the renderer sandbox. This is deliberately
+/// narrower than a general entity decoder: HTML named references do not
+/// produce Arabic or CJK scalars, so only numeric references affect this
+/// decision.
+///
+/// The worker input is already bounded, and the numeric-reference pass advances
+/// over every byte at most once, keeping the complete check linear. A missing
+/// semicolon is accepted because HTML numeric references permit it in text.
+/// Values outside Unicode's scalar range do not select a fallback; the HTML
+/// parser will replace those values with U+FFFD.
+fn fallback_requirements(text: &str) -> (bool, bool) {
+    let mut needs_arabic = false;
+    let mut needs_cjk = false;
+    for character in text.chars() {
+        needs_arabic |= is_arabic_character(character);
+        needs_cjk |= is_cjk_character(character);
+        if needs_arabic && needs_cjk {
+            return (true, true);
+        }
+    }
+
+    let bytes = text.as_bytes();
+    let mut offset = 0usize;
+    while offset + 2 < bytes.len() {
+        if bytes[offset] != b'&' || bytes[offset + 1] != b'#' {
+            offset += 1;
+            continue;
+        }
+
+        let mut cursor = offset + 2;
+        let radix = if matches!(bytes.get(cursor), Some(b'x' | b'X')) {
+            cursor += 1;
+            16u32
+        } else {
+            10u32
+        };
+        let digits_start = cursor;
+        let mut value = 0u32;
+        while let Some(&byte) = bytes.get(cursor) {
+            let digit = match byte {
+                b'0'..=b'9' => (byte - b'0') as u32,
+                b'a'..=b'f' if radix == 16 => (byte - b'a' + 10) as u32,
+                b'A'..=b'F' if radix == 16 => (byte - b'A' + 10) as u32,
+                _ => break,
+            };
+            value = value.saturating_mul(radix).saturating_add(digit);
+            cursor += 1;
+        }
+        if cursor == digits_start {
+            offset += 1;
+            continue;
+        }
+
+        if let Some(character) = char::from_u32(value) {
+            needs_arabic |= is_arabic_character(character);
+            needs_cjk |= is_cjk_character(character);
+            if needs_arabic && needs_cjk {
+                return (true, true);
+            }
+        }
+        offset = cursor + usize::from(bytes.get(cursor) == Some(&b';'));
+    }
+    (needs_arabic, needs_cjk)
+}
+
 fn font_spans(
     text: &str,
     range: Range<usize>,
@@ -800,6 +865,20 @@ mod fallback_tests {
         assert!(is_arabic_character('ح'));
         assert!(is_cjk_character('秋'));
         assert!(!is_cjk_character('A'));
+        assert_eq!(fallback_requirements("plain ASCII"), (false, false));
+        assert_eq!(
+            fallback_requirements("&amp; &#39; &#160; &#169; &#8212; &#x2026;"),
+            (false, false)
+        );
+        assert_eq!(fallback_requirements("&#x79cb;"), (false, true));
+        assert_eq!(fallback_requirements("&#31179"), (false, true));
+        assert_eq!(fallback_requirements("&#x62D;"), (true, false));
+        assert_eq!(fallback_requirements("&#1581"), (true, false));
+        assert_eq!(fallback_requirements("ح and 秋"), (true, true));
+        assert_eq!(
+            fallback_requirements("&#; &#x; &#xyz; &#xD800; &#x110000;"),
+            (false, false)
+        );
         assert_eq!(
             Fonts::system_for_text("plain ASCII")
                 .unwrap()
@@ -807,10 +886,19 @@ mod fallback_tests {
                 .len(),
             0
         );
-        assert!(!Fonts::system_for_text("&#x79cb;")
-            .unwrap()
-            .fallback_fonts
-            .is_empty());
+        assert_eq!(
+            Fonts::system_for_text("&#169;")
+                .unwrap()
+                .fallback_fonts
+                .len(),
+            0
+        );
+        let cjk = Fonts::system_for_text("&#x79cb;").unwrap();
+        assert!(cjk.fonts.iter().any(|font| font.path.contains("CJK")));
+        assert!(!cjk.fonts.iter().any(|font| font.path.contains("Arabic")));
+        let arabic = Fonts::system_for_text("&#x62D;").unwrap();
+        assert!(arabic.fonts.iter().any(|font| font.path.contains("Arabic")));
+        assert!(!arabic.fonts.iter().any(|font| font.path.contains("CJK")));
     }
 
     #[test]
