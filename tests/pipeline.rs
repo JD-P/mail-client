@@ -6,6 +6,7 @@ use lizard::{
     paint::Painter,
     text::Fonts,
 };
+
 fn scene(html: &str, fonts: &Fonts, width: i64, height: i64) -> Scene {
     let limits = Limits::default();
     let mut budget = Budget::new(limits.steps);
@@ -142,6 +143,25 @@ fn mixed_script_fallback_scene_uses_valid_glyph_faces() {
         "the CJK text must use a fallback face"
     );
     s.validate(&fonts, &[]).unwrap();
+}
+
+#[test]
+fn scene_validation_rejects_an_invalid_later_glyph_in_a_cached_face() {
+    let fonts = Fonts::system_for_text("several glyphs").unwrap();
+    let mut s = scene("<p>several glyphs</p>", &fonts, 240, 80);
+    let run = s
+        .primitives
+        .iter_mut()
+        .find_map(|primitive| match &mut primitive.draw {
+            Draw::Text { run, .. } if run.glyphs.len() > 1 => Some(run),
+            _ => None,
+        })
+        .unwrap();
+    run.glyphs.last_mut().unwrap().index = u32::MAX;
+    assert!(matches!(
+        s.validate(&fonts, &[]),
+        Err(Error::Invalid("paint glyph"))
+    ));
 }
 
 #[test]

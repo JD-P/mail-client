@@ -237,5 +237,9 @@ container and every output byte must match before publication. See
 
 For fresh-worker timing on one allowed CPU, run
 `python3 tools/benchmark.py --one-cpu --binary target/release/lizard`.
-The included `results/benchmark.json` distinguishes maximum-process RSS from
-aggregate application memory and documents the cloud-hardware limitations.
+Add `--firefox .tools/firefox/firefox --geckodriver .tools/geckodriver` for the
+matched Gecko comparison. The report keeps persistent-browser message latency
+separate from complete Gecko cold startup, records Lizard's disposable-worker
+time separately from total CLI wall time, and measures process-tree PSS in
+dedicated passes so memory sampling does not perturb latency samples. The
+output documents the cloud-hardware and WebDriver/screenshot limitations.

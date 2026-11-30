@@ -3,7 +3,7 @@
 use crate::{core::*, style::*};
 use base64::Engine as _;
 use serde::Serialize;
-use std::ops::Range;
+use std::{cell::RefCell, collections::HashMap, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
 fn capitalize_words(text: &str) -> String {
@@ -21,6 +21,15 @@ fn capitalize_words(text: &str) -> String {
         })
         .collect()
 }
+
+pub(crate) fn transform_text(text: &str, style: &Style) -> String {
+    match style.transform.as_str() {
+        "uppercase" => text.to_uppercase(),
+        "lowercase" => text.to_lowercase(),
+        "capitalize" => capitalize_words(text),
+        _ => text.to_string(),
+    }
+}
 #[derive(Clone)]
 pub struct FontData {
     pub bytes: Vec<u8>,
@@ -31,11 +40,44 @@ pub struct Fonts {
     pub fonts: Vec<FontData>,
     marker_font: usize,
     fallback_fonts: Vec<FallbackFont>,
+    shape_cache: RefCell<ShapeCache>,
+    metrics_cache: RefCell<HashMap<(usize, Au), (Au, Au, Au)>>,
+    x_height_cache: RefCell<HashMap<(usize, Au), Au>>,
 }
 #[derive(Clone, Copy)]
 struct FallbackFont {
     regular: usize,
     bold: usize,
+}
+
+const MAX_SHAPE_CACHE_ENTRIES: usize = 4_096;
+const MAX_SHAPE_CACHE_GLYPHS: usize = 500_000;
+const MAX_CACHED_SHAPE_BYTES: usize = 4_096;
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct ShapeKey {
+    text: String,
+    font: usize,
+    size: Au,
+    base_rtl: bool,
+    resolved_rtl: Option<bool>,
+    letter_spacing: Au,
+    word_spacing: Au,
+    kerning: bool,
+    pre_context: String,
+    post_context: String,
+}
+
+#[derive(Clone)]
+struct CachedShape {
+    run: Run,
+    span_charge: u64,
+}
+
+#[derive(Default)]
+struct ShapeCache {
+    entries: HashMap<ShapeKey, CachedShape>,
+    glyphs: usize,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Glyph {
@@ -291,6 +333,9 @@ impl Fonts {
             fonts,
             marker_font,
             fallback_fonts,
+            shape_cache: RefCell::new(ShapeCache::default()),
+            metrics_cache: RefCell::new(HashMap::new()),
+            x_height_cache: RefCell::new(HashMap::new()),
         })
     }
     pub fn id(&self, s: &Style) -> usize {
@@ -311,6 +356,10 @@ impl Fonts {
         self.metrics_for(self.marker_font, s)
     }
     fn metrics_for(&self, id: usize, s: &Style) -> (Au, Au, Au) {
+        let key = (id, s.font_size);
+        if let Some(metrics) = self.metrics_cache.borrow().get(&key) {
+            return *metrics;
+        }
         let face = rustybuzz::Face::from_slice(&self.fonts[id].bytes, 0).unwrap();
         let u = face.units_per_em() as i64;
         let scale = |v: i64| ((v as i128 * s.font_size as i128 + u as i128 / 2) / u as i128) as Au;
@@ -318,10 +367,19 @@ impl Fonts {
         let d = ((scale(-(face.descender() as i64)) + PX - 1) / PX) * PX;
         let gap = scale(face.line_gap() as i64);
         let h = ((a + d + gap + PX - 1) / PX) * PX;
-        (a, d, h)
+        let metrics = (a, d, h);
+        if self.metrics_cache.borrow().len() < 1_024 {
+            self.metrics_cache.borrow_mut().insert(key, metrics);
+        }
+        metrics
     }
     pub fn x_height(&self, s: &Style) -> Au {
-        let face = rustybuzz::Face::from_slice(&self.fonts[self.id(s)].bytes, 0).unwrap();
+        let id = self.id(s);
+        let key = (id, s.font_size);
+        if let Some(height) = self.x_height_cache.borrow().get(&key) {
+            return *height;
+        }
+        let face = rustybuzz::Face::from_slice(&self.fonts[id].bytes, 0).unwrap();
         let parsed = face.as_ref();
         let units = parsed.units_per_em() as i64;
         let height = parsed
@@ -335,7 +393,11 @@ impl Fonts {
             .unwrap_or((units / 2) as i16) as i64;
         let scaled =
             ((height as i128 * s.font_size as i128 + units as i128 / 2) / units as i128) as Au;
-        ((scaled + PX / 2) / PX) * PX
+        let height = ((scaled + PX / 2) / PX) * PX;
+        if self.x_height_cache.borrow().len() < 1_024 {
+            self.x_height_cache.borrow_mut().insert(key, height);
+        }
+        height
     }
     pub fn shape(&self, text: &str, s: &Style, budget: &mut Budget) -> Result<Run> {
         self.shape_with_font(text, s, self.id(s), None, None, budget)
@@ -380,12 +442,32 @@ impl Fonts {
         budget: &mut Budget,
     ) -> Result<Run> {
         budget.charge(text.len() as u64 + 1)?;
-        let text = match s.transform.as_str() {
-            "uppercase" => text.to_uppercase(),
-            "lowercase" => text.to_lowercase(),
-            "capitalize" => capitalize_words(text),
-            _ => text.to_string(),
-        };
+        let text = transform_text(text, s);
+        let (pre_context, post_context) = context.unwrap_or(("", ""));
+        let cacheable = text
+            .len()
+            .saturating_add(pre_context.len())
+            .saturating_add(post_context.len())
+            <= MAX_CACHED_SHAPE_BYTES;
+        let cache_key = cacheable.then(|| ShapeKey {
+            text: text.clone(),
+            font: id,
+            size: s.font_size,
+            base_rtl: s.direction_rtl,
+            resolved_rtl,
+            letter_spacing: s.letter_spacing,
+            word_spacing: s.word_spacing,
+            kerning: s.kerning,
+            pre_context: pre_context.into(),
+            post_context: post_context.into(),
+        });
+        if let Some(cached) = cache_key
+            .as_ref()
+            .and_then(|key| self.shape_cache.borrow().entries.get(key).cloned())
+        {
+            budget.charge(cached.span_charge)?;
+            return Ok(cached.run);
+        }
         let candidate_ids = self.fallback_candidates(id, s);
         let candidate_faces: Vec<_> = candidate_ids
             .iter()
@@ -419,6 +501,7 @@ impl Fonts {
         };
         let mut glyphs = vec![];
         let mut pen = 0i64;
+        let mut span_charge = 0u64;
         let (mut ascent, mut descent, _) = self.metrics_for(id, s);
         for (range, rtl) in directional_runs {
             let mut spans = font_spans(&text, range, &candidate_faces);
@@ -426,6 +509,7 @@ impl Fonts {
                 return Err(Error::Budget("font fallback spans"));
             }
             budget.charge(spans.len() as u64)?;
+            span_charge = span_charge.saturating_add(spans.len() as u64);
             // HarfBuzz emits an RTL segment in visual order, but independently
             // shaped font segments are still discovered in logical order.
             // Visit those segments from logical end to start so their global
@@ -456,7 +540,7 @@ impl Fonts {
                     buffer.script(),
                     rustybuzz::script::ARABIC | rustybuzz::script::SYRIAC
                 ) {
-                    if let Some((pre_context, post_context)) = context {
+                    if context.is_some() {
                         buffer.set_pre_context(pre_context);
                         buffer.set_post_context(post_context);
                     }
@@ -509,7 +593,7 @@ impl Fonts {
                 }
             }
         }
-        Ok(Run {
+        let run = Run {
             font: id,
             size: s.font_size,
             glyphs,
@@ -517,7 +601,23 @@ impl Fonts {
             ascent,
             descent,
             text,
-        })
+        };
+        if let Some(key) = cache_key {
+            let mut cache = self.shape_cache.borrow_mut();
+            if cache.entries.len() < MAX_SHAPE_CACHE_ENTRIES
+                && cache.glyphs.saturating_add(run.glyphs.len()) <= MAX_SHAPE_CACHE_GLYPHS
+            {
+                cache.glyphs += run.glyphs.len();
+                cache.entries.insert(
+                    key,
+                    CachedShape {
+                        run: run.clone(),
+                        span_charge,
+                    },
+                );
+            }
+        }
+        Ok(run)
     }
 
     fn fallback_candidates(&self, primary: usize, style: &Style) -> Vec<usize> {
@@ -723,5 +823,33 @@ mod fallback_tests {
             fonts.shape(&text, &style, &mut budget),
             Err(Error::Budget("font fallback spans"))
         ));
+    }
+
+    #[test]
+    fn shaping_cache_preserves_results_and_style_inputs() {
+        let fonts = Fonts::system_for_text("ordinary text").unwrap();
+        let mut style = Style::default();
+        style.font = Family::Sans;
+        let mut first_budget = Budget::new(100_000);
+        let first = fonts
+            .shape("ordinary text", &style, &mut first_budget)
+            .unwrap();
+        let first_charge = 100_000 - first_budget.remaining();
+
+        let mut cached_budget = Budget::new(100_000);
+        let cached = fonts
+            .shape("ordinary text", &style, &mut cached_budget)
+            .unwrap();
+        assert_eq!(cached.width, first.width);
+        assert_eq!(cached.glyphs.len(), first.glyphs.len());
+        assert_eq!(100_000 - cached_budget.remaining(), first_charge);
+        assert_eq!(fonts.shape_cache.borrow().entries.len(), 1);
+
+        style.letter_spacing = PX;
+        let spaced = fonts
+            .shape("ordinary text", &style, &mut cached_budget)
+            .unwrap();
+        assert!(spaced.width > cached.width);
+        assert_eq!(fonts.shape_cache.borrow().entries.len(), 2);
     }
 }

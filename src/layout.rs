@@ -253,9 +253,21 @@ pub struct Scene {
 }
 #[derive(Clone)]
 enum Item {
-    Text { node: NodeId, run: Run, space: bool },
+    Text {
+        node: NodeId,
+        text: String,
+        space: bool,
+    },
     Break(NodeId),
     Opportunity(NodeId),
+    Box(NodeId),
+    Block(NodeId),
+}
+
+enum ResolvedItem {
+    Text { node: NodeId, run: Run, space: bool },
+    Break,
+    Opportunity,
     Box(NodeId),
     Block(NodeId),
 }
@@ -387,6 +399,11 @@ impl Scene {
         }
         let mut groups = 0usize;
         let mut glyphs = 0usize;
+        // Parsing a font face is substantially more expensive than checking
+        // a glyph index. A text-heavy message can contain hundreds of runs
+        // but only a handful of font faces, so validate each face once rather
+        // than reparsing the same font for every glyph.
+        let mut font_glyph_counts = vec![None; fonts.fonts.len()];
         for p in &self.primitives {
             if p.fixed_clip.is_some_and(|r| !rectangle(r))
                 || !rectangle(p.clip)
@@ -500,9 +517,16 @@ impl Scene {
                             .fonts
                             .get(g.font)
                             .ok_or(Error::Invalid("paint glyph font"))?;
-                        let face = rustybuzz::Face::from_slice(&font.bytes, font.index)
-                            .ok_or(Error::Invalid("font"))?;
-                        if g.index >= face.number_of_glyphs() as u32
+                        let glyph_count = if let Some(count) = font_glyph_counts[g.font] {
+                            count
+                        } else {
+                            let count = rustybuzz::Face::from_slice(&font.bytes, font.index)
+                                .ok_or(Error::Invalid("font"))?
+                                .number_of_glyphs() as u32;
+                            font_glyph_counts[g.font] = Some(count);
+                            count
+                        };
+                        if g.index >= glyph_count
                             || !coordinate(g.x)
                             || !coordinate(g.y)
                             || checked_add(*x, g.x).is_err()
@@ -1623,20 +1647,21 @@ impl<'a> Engine<'a> {
             let mut from = 0;
             for (to, _) in unicode_linebreak::linebreaks(text) {
                 if to > from {
-                    let run = self.fonts.shape(&text[from..to], s, self.budget)?;
+                    let source = &text[from..to];
+                    self.budget.charge(source.len() as u64 + 1)?;
                     items.push(Item::Text {
                         node: id,
-                        run,
+                        text: crate::text::transform_text(source, s),
                         space: false,
                     });
                     from = to;
                 }
             }
         } else {
-            let run = self.fonts.shape(text, s, self.budget)?;
+            self.budget.charge(text.len() as u64 + 1)?;
             items.push(Item::Text {
                 node: id,
-                run,
+                text: crate::text::transform_text(text, s),
                 space,
             });
         }
@@ -1727,7 +1752,10 @@ impl<'a> Engine<'a> {
             // content.
             items.push(Item::Text {
                 node: id,
-                run: self.fonts.shape("", &s, self.budget)?,
+                text: {
+                    self.budget.charge(1)?;
+                    String::new()
+                },
                 space: false,
             });
         }
@@ -1778,7 +1806,7 @@ impl<'a> Engine<'a> {
             active_isolates = isolates;
             starts.push(paragraph.len());
             match item {
-                Item::Text { run, .. } => paragraph.push_str(&run.text),
+                Item::Text { text, .. } => paragraph.push_str(text),
                 Item::Break(_) => paragraph.push('\n'),
                 Item::Opportunity(_) => paragraph.push('\u{200b}'),
                 Item::Box(_) => paragraph.push('\u{fffc}'),
@@ -1796,21 +1824,21 @@ impl<'a> Engine<'a> {
         let bidi = unicode_bidi::BidiInfo::new(&paragraph, Some(base));
         let mut fragments = Vec::with_capacity(items.len());
         for (item, start) in items.iter().zip(starts) {
-            let Item::Text { run, .. } = item else {
+            let Item::Text { text, .. } = item else {
                 fragments.push(vec![(
                     0..0,
                     bidi.levels.get(start).copied().unwrap_or(base),
                 )]);
                 continue;
             };
-            if run.text.is_empty() {
+            if text.is_empty() {
                 fragments.push(vec![(0..0, base)]);
                 continue;
             }
             let mut item_fragments = Vec::new();
             let mut fragment_start = 0;
             let mut fragment_level = bidi.levels.get(start).copied().unwrap_or(base);
-            for (offset, _) in run.text.char_indices().skip(1) {
+            for (offset, _) in text.char_indices().skip(1) {
                 let level = bidi
                     .levels
                     .get(start + offset)
@@ -1822,7 +1850,7 @@ impl<'a> Engine<'a> {
                     fragment_level = level;
                 }
             }
-            item_fragments.push((fragment_start..run.text.len(), fragment_level));
+            item_fragments.push((fragment_start..text.len(), fragment_level));
             fragments.push(item_fragments);
         }
         Ok(fragments)
@@ -1845,19 +1873,12 @@ impl<'a> Engine<'a> {
         if self.styles[parent].display == Display::ListItem && self.styles[parent].list_inside {
             let s = &self.styles[parent];
             let marker = self.marker(parent) + " ";
-            let run = if matches!(s.list_type.as_str(), "disc" | "circle" | "square") {
-                // Gecko uses its marker face for graphical ::marker content
-                // even when list-style-position is inside. Its advance and
-                // half-pixel line metrics are both observable here.
-                self.fonts.shape_marker(&marker, s, self.budget)?
-            } else {
-                self.fonts.shape(&marker, s, self.budget)?
-            };
+            self.budget.charge(marker.len() as u64 + 1)?;
             items.insert(
                 0,
                 Item::Text {
                     node: parent,
-                    run,
+                    text: crate::text::transform_text(&marker, s),
                     space: false,
                 },
             );
@@ -1870,7 +1891,7 @@ impl<'a> Engine<'a> {
         let mut resolved_items = Vec::with_capacity(items.len());
         for (item, fragments) in items.into_iter().zip(item_fragments) {
             match item {
-                Item::Text { node, run, space } => {
+                Item::Text { node, text, space } => {
                     let mut shaping_style = self.styles[node].clone();
                     shaping_style.transform = "none".into();
                     let mut shaped_fragments = Vec::with_capacity(fragments.len());
@@ -1883,14 +1904,11 @@ impl<'a> Engine<'a> {
                                 "disc" | "circle" | "square"
                             );
                         let fragment = if graphical_inside_marker {
-                            self.fonts.shape_marker(
-                                &run.text[range],
-                                &shaping_style,
-                                self.budget,
-                            )?
+                            self.fonts
+                                .shape_marker(&text[range], &shaping_style, self.budget)?
                         } else {
                             self.fonts.shape_resolved(
-                                &run.text[range],
+                                &text[range],
                                 &shaping_style,
                                 level.is_rtl(),
                                 self.budget,
@@ -1911,7 +1929,7 @@ impl<'a> Engine<'a> {
                             fragment.width
                         };
                         resolved_items.push((
-                            Item::Text {
+                            ResolvedItem::Text {
                                 node,
                                 run: fragment,
                                 space,
@@ -1922,12 +1940,33 @@ impl<'a> Engine<'a> {
                         ));
                     }
                 }
-                item => {
+                Item::Break(_) => {
                     let level = fragments
                         .first()
                         .map(|(_, level)| *level)
                         .unwrap_or_else(unicode_bidi::Level::ltr);
-                    resolved_items.push((item, level, false, 0));
+                    resolved_items.push((ResolvedItem::Break, level, false, 0));
+                }
+                Item::Opportunity(_) => {
+                    let level = fragments
+                        .first()
+                        .map(|(_, level)| *level)
+                        .unwrap_or_else(unicode_bidi::Level::ltr);
+                    resolved_items.push((ResolvedItem::Opportunity, level, false, 0));
+                }
+                Item::Box(node) => {
+                    let level = fragments
+                        .first()
+                        .map(|(_, level)| *level)
+                        .unwrap_or_else(unicode_bidi::Level::ltr);
+                    resolved_items.push((ResolvedItem::Box(node), level, false, 0));
+                }
+                Item::Block(node) => {
+                    let level = fragments
+                        .first()
+                        .map(|(_, level)| *level)
+                        .unwrap_or_else(unicode_bidi::Level::ltr);
+                    resolved_items.push((ResolvedItem::Block(node), level, false, 0));
                 }
             }
         }
@@ -1975,7 +2014,7 @@ impl<'a> Engine<'a> {
         for (item, bidi_level, unbreakable_continuation, fit_width) in resolved_items {
             self.budget.charge(1)?;
             match item {
-                Item::Break(_) => {
+                ResolvedItem::Break => {
                     self.finish_line(
                         parent,
                         &line,
@@ -1998,8 +2037,8 @@ impl<'a> Engine<'a> {
                     first = false;
                     (lx, lw) = self.line_space(x, y, width, default_height, floats);
                 }
-                Item::Opportunity(_) => {}
-                Item::Text { node, run, space } => {
+                ResolvedItem::Opportunity => {}
+                ResolvedItem::Text { node, run, space } => {
                     let s = self.styles[node].clone();
                     let preserve = matches!(s.whitespace, WhiteSpace::Pre | WhiteSpace::PreWrap);
                     if run.text.is_empty() {
@@ -2431,7 +2470,7 @@ impl<'a> Engine<'a> {
                         });
                     }
                 }
-                Item::Block(id) => {
+                ResolvedItem::Block(id) => {
                     if !line.is_empty() {
                         let has_content = line.iter().any(|item| match item {
                             Placed::Text { run, .. } => !run.text.is_empty(),
@@ -2467,7 +2506,7 @@ impl<'a> Engine<'a> {
                     first = false;
                     (lx, lw) = self.line_space(x, y, width, default_height, floats);
                 }
-                Item::Box(id) => {
+                ResolvedItem::Box(id) => {
                     let s = self.styles[id].clone();
                     let margins = self.margins(&s, width);
                     let a = self.scene.primitives.len();
@@ -2658,49 +2697,123 @@ impl<'a> Engine<'a> {
         // rasterization. Do not coalesce across nodes: those boundaries carry
         // link, decoration, language and accessibility semantics.
         let mut coalesced: Vec<Placed> = Vec::with_capacity(line.len());
-        for item in line {
-            let mut merged = false;
-            if let (
-                Some(Placed::Text {
-                    node: previous_node,
-                    run: previous_run,
-                    x: previous_x,
-                    level: previous_level,
-                }),
+        let coalescible = |left: &Placed, right: &Placed| match (left, right) {
+            (
                 Placed::Text {
-                    node,
-                    run,
-                    x: current_x,
-                    level,
+                    node: left_node,
+                    run: left_run,
+                    x: left_x,
+                    level: left_level,
                 },
-            ) = (coalesced.last_mut(), item)
-            {
-                let whitespace_boundary = previous_run
+                Placed::Text {
+                    node: right_node,
+                    run: right_run,
+                    x: right_x,
+                    level: right_level,
+                },
+            ) => {
+                let whitespace_boundary = left_run
                     .text
                     .chars()
                     .next_back()
                     .is_some_and(char::is_whitespace)
-                    || run.text.chars().next().is_some_and(char::is_whitespace);
-                if previous_node == node
-                    && previous_level == level
-                    && !self.styles[*node].direction_rtl
-                    && *previous_x + previous_run.width == *current_x
+                    || right_run
+                        .text
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_whitespace);
+                left_node == right_node
+                    && left_level == right_level
+                    && !self.styles[*left_node].direction_rtl
+                    && *left_x + left_run.width == *right_x
                     && whitespace_boundary
-                {
-                    let expected_width = previous_run.width + run.width;
-                    let combined = format!("{}{}", previous_run.text, run.text);
-                    let shaped = self
-                        .fonts
-                        .shape(&combined, &self.styles[*node], self.budget)?;
-                    if shaped.width == expected_width {
-                        *previous_run = shaped;
-                        merged = true;
+            }
+            _ => false,
+        };
+        let mut start = 0;
+        while start < line.len() {
+            let mut end = start + 1;
+            while end < line.len() && coalescible(&line[end - 1], &line[end]) {
+                end += 1;
+            }
+            if end - start > 1 {
+                let Placed::Text { node, x, level, .. } = &line[start] else {
+                    unreachable!();
+                };
+                let mut expected_width = 0;
+                let mut combined = String::new();
+                for item in &line[start..end] {
+                    let Placed::Text { run, .. } = item else {
+                        unreachable!();
+                    };
+                    expected_width = checked_add(expected_width, run.width)?;
+                    combined.push_str(&run.text);
+                }
+                let shaped = self
+                    .fonts
+                    .shape(&combined, &self.styles[*node], self.budget)?;
+                if shaped.width == expected_width {
+                    coalesced.push(Placed::Text {
+                        node: *node,
+                        run: shaped,
+                        x: *x,
+                        level: *level,
+                    });
+                } else {
+                    // Rare contextual-width mismatch: retain the former
+                    // pairwise behavior exactly instead of changing line
+                    // geometry merely for the fast path.
+                    for item in &line[start..end] {
+                        let mut merged = false;
+                        if let (
+                            Some(Placed::Text {
+                                node: previous_node,
+                                run: previous_run,
+                                x: previous_x,
+                                level: previous_level,
+                            }),
+                            Placed::Text {
+                                node,
+                                run,
+                                x: current_x,
+                                level,
+                            },
+                        ) = (coalesced.last_mut(), item)
+                        {
+                            let whitespace_boundary = previous_run
+                                .text
+                                .chars()
+                                .next_back()
+                                .is_some_and(char::is_whitespace)
+                                || run.text.chars().next().is_some_and(char::is_whitespace);
+                            if previous_node == node
+                                && previous_level == level
+                                && !self.styles[*node].direction_rtl
+                                && *previous_x + previous_run.width == *current_x
+                                && whitespace_boundary
+                            {
+                                let expected_width = previous_run.width + run.width;
+                                let combined = format!("{}{}", previous_run.text, run.text);
+                                let shaped = self.fonts.shape(
+                                    &combined,
+                                    &self.styles[*node],
+                                    self.budget,
+                                )?;
+                                if shaped.width == expected_width {
+                                    *previous_run = shaped;
+                                    merged = true;
+                                }
+                            }
+                        }
+                        if !merged {
+                            coalesced.push(item.clone());
+                        }
                     }
                 }
+            } else {
+                coalesced.push(line[start].clone());
             }
-            if !merged {
-                coalesced.push(item.clone());
-            }
+            start = end;
         }
         if ps.direction_rtl {
             // `text-indent` is measured from the logical start edge.  The
