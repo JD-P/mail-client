@@ -4659,11 +4659,13 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "turso",
  "unicode-segmentation",
  "unicode-width 0.2.3",
  "url",
  "vt100",
  "zeroize",
+ "zip",
 ]
 
 [[package]]

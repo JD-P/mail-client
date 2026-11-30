@@ -4397,15 +4397,18 @@ fn draw_message_evidence(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             }
         }
     }
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let content_rows = paragraph.line_count(area.width.saturating_sub(2));
+    let viewport_rows = usize::from(area.height.saturating_sub(2));
+    let scroll = app.update_reader_scroll_bounds(content_rows, viewport_rows);
     frame.render_widget(
-        Paragraph::new(lines)
+        paragraph
             .block(
                 Block::default()
                     .title("Evidence (inspectable; serious findings remain intrusive)")
                     .borders(Borders::ALL),
             )
-            .wrap(Wrap { trim: false })
-            .scroll((app.reader_scroll.min(u16::MAX as usize) as u16, 0)),
+            .scroll((scroll.min(u16::MAX as usize) as u16, 0)),
         area,
     );
 }

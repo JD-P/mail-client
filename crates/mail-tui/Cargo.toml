@@ -14,7 +14,7 @@ html5ever = "=0.40.1"
 lizard-mail-backend = { path = "../mail-backend" }
 lizard-verified-kernel = { path = "../verified-kernel" }
 markup5ever_rcdom = "=0.40.1"
-ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "time"] }
@@ -32,10 +32,16 @@ libc = "0.2"
 name = "lizard-mail-tui-render-worker"
 path = "src/bin/lizard-mail-tui-render-worker.rs"
 
+[[bin]]
+name = "lizard-mail-archive-worker"
+path = "src/bin/lizard-mail-archive-worker.rs"
+
 [dev-dependencies]
 async-imap = { path = "../../vendor/async-imap", default-features = false, features = ["runtime-tokio"] }
 portable-pty = "0.9"
 ratatui = { version = "=0.30.2", default-features = false }
 rcgen = "0.14"
 tempfile = "3"
+turso = { version = "=0.9.0-pre.5", default-features = false, features = ["fts", "simd"] }
 vt100 = "0.15"
+zip = { version = "9.6.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
