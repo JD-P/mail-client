@@ -17,9 +17,28 @@ For development against an isolated profile:
 cargo run -p lizard-mail-gui -- --profile /path/to/profile
 ```
 
-The desktop client includes workflow and folder navigation, Gmail-like search,
-exact-sender People views, mail tasks, persistent reader tabs, security
-interstitials, and Action/FYI/Done/Waiting/Snooze state changes.
+The desktop client includes all seven workflow queues (Action, FYI, Cold,
+Spam, Waiting, Snoozed, and Done), Gmail-like search, exact-sender People
+views, mail tasks, persistent reader tabs, and custom local snooze times.
+
+The reader supports previous/next navigation, inert raw-message inspection,
+lossless `.eml` export, bounded attachment export, local and remote moves,
+durable Trash mutations, spam reporting and rescue, portable IMAP-backed
+tags, and a detailed evidence view. HTTP(S) links are listed with their exact
+destinations and per-link findings before the operating system's default
+browser can be invoked. A restricted message never receives an active link,
+even after the user deliberately opens its restricted body copy.
+
+Folder management covers local folders and server mailboxes: create, rename,
+typed-name deletion, IMAP subscriptions, and the six `5` through `0` shortcut
+slots. Shortcut-bound folders are promoted and labelled in the sidebar.
+
+Contact management owns trusted display identity and default Action/FYI
+routing. The GUI can edit relationships, inspect address history, manage
+multiple OpenPGP certificates per address, merge contacts, import/export
+vCards, manage overlapping contact groups and mailing-list contacts, and
+review mailing-list suggestions that require at least three distinct known
+sender addresses.
 
 Accounts can be created and edited in the GUI with mandatory TLS, password or
 OAuth-token authentication, trusted delivery-authentication services, optional
@@ -31,3 +50,25 @@ New messages, replies, reply-all, forwards, attachments, autosaved drafts,
 pre-send review, the durable outbox, retry/cancel controls, and Sent submission
 history all use the same backend pipeline as the TUI. SMTP delivery runs in the
 background and retains explicit failed or ambiguous delivery states.
+
+Organization screens cover saved-search CRUD, portable account tags, finite
+filter editing, rule creation from the current search, side-effect-free preview,
+retroactive replay, per-message undo, and bounded Lizard Rules heuristic
+editing. Filter and heuristic previews include exact decision traces without
+copying message plaintext into a second cache. Mail tasks can be added, edited,
+completed, or deleted without changing their source messages.
+
+The calendar area manages CalDAV accounts, discovery, synchronization,
+paginated event lists, and event creation/editing/deletion. A message can seed
+an event proposal, but the event is never saved until the user confirms it.
+The OpenPGP area controls encrypted-search persistence and software, GnuPG, or
+YubiKey secret-key providers per account; composition exposes the resulting
+encryption policy before submission.
+
+Storage and recovery screens expose profile/account usage, quotas, offline
+download and retention policies, quick or full integrity audits, lossless mail
+import/export, and no-clobber profile backup/restore. Appearance, density, and
+shell-free external-editor settings are durable. Keyboard navigation, searchable
+help, 100-message pagination, multi-selection/bulk actions, and live backend
+event refresh keep the GUI usable without requiring a restart or full-list
+reload after every change.

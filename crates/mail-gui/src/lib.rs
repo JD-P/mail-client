@@ -1,6 +1,6 @@
-use chrono::{Local, TimeZone, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use iced::{
-    alignment, border, time,
+    alignment, border, event, keyboard, time,
     widget::{
         button, column, container, horizontal_rule, image as image_widget, row, scrollable, text,
         text_editor, text_input, Space,
@@ -9,31 +9,50 @@ use iced::{
 };
 use lizard::runtime::{render_isolated, RenderJob};
 use lizard_mail_backend::{
-    Account, AccountId, AccountKind, Backend, BackendConfig, Contact, ContactId,
-    ContactMessageGroup, ContactMessageGroupFilter, DkimAuthenticationStatus, DkimSignatureStatus,
-    Draft, DraftAttachmentDisposition, DraftContent, DraftId, DraftStatus, FindingPresentation,
-    FindingSeverity, Folder, FolderId, ImapAccountEngineConfig, ImapAccountSyncReport,
-    ImapAccountSyncState, ImapAccountSyncStatus, ImapCredential, ImapSecurity, ImapSettings,
-    InboxClass, MailTask, MailTaskStatus, Message, MessageFilter, MessageId, MessageSummary,
-    NewAccount, NewDraftAttachment, NewMailTask, ReplyAudience, SearchRequest, SendingLimits,
-    SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity, SmtpSettings, Submission,
-    SubmissionId, SubmissionStatus, ThreadId, ThreadWorkStatus, WarmRoute, WorkflowView,
+    parse_query, restore_profile_backup, Account, AccountBodyPolicy, AccountId, AccountKind,
+    Attachment, AutomationEvaluationStatus, Backend, BackendConfig, BackendEvent,
+    BodyRetentionPolicy, CalDavEngineConfig, CalendarAccount, CalendarAccountId, CalendarAttendee,
+    CalendarCollection, CalendarEvent, CalendarEventDraft, CalendarEventFilter, CalendarEventId,
+    CalendarId, CalendarMoment, Contact, ContactAddress, ContactAddressHistoryEntry, ContactId,
+    ContactMessageGroup, ContactMessageGroupFilter, ContactRelationship, DkimAuthenticationStatus,
+    DkimSignatureStatus, Draft, DraftAttachmentDisposition, DraftContent, DraftId, DraftStatus,
+    FilterAction, FilterCondition, FilterRule, FilterRuleApplication, FilterRuleId,
+    FilterRulePreview, FilterRuleReplay, FindingPresentation, FindingSeverity, FindingTargetKind,
+    Folder, FolderId, FolderKind, Heuristic, HeuristicId, HeuristicPreview, HeuristicSourceKind,
+    ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState, ImapAccountSyncStatus,
+    ImapCredential, ImapMailboxSyncState, ImapSecurity, ImapSettings, InboxClass,
+    IntegrityAuditOptions, IntegrityAuditReport, MailExportFormat, MailSelection, MailTask,
+    MailTaskId, MailTaskStatus, MailTransferLimits, MailingListSuggestion, Message, MessageFilter,
+    MessageId, MessageSummary, MetaContact, MetaContactId, MetaContactKind, NewAccount,
+    NewCalendarAccount, NewContact, NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic,
+    NewMailTask, NewMetaContact, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
+    OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource, OpenPgpDraftMode,
+    OpenPgpDraftSecurity, OpenPgpSearchStatus, OpenPgpSecretKeyProvider, ProfileRestoreReport,
+    QueryExpr, RelationshipKind, RemoteContentPolicy, ReplyAudience, SavedSearch, SavedSearchId,
+    SearchRequest, SendingLimits, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
+    SmtpSettings, StorageUsage, Submission, SubmissionId, SubmissionStatus, TagId, ThreadId,
+    ThreadWorkStatus, UserClassification, UserTag, WarmRoute, WorkflowView,
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     env, fmt,
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
+use tokio::io::AsyncWriteExt;
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-const MAX_LIST_MESSAGES: usize = 500;
+const MESSAGE_PAGE_SIZE: usize = 100;
 const MAX_OPEN_TABS: usize = 8;
 const RENDER_WIDTH: u32 = 920;
 const RENDER_HEIGHT: u32 = 3_200;
+const RAW_VIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
+const EXPORT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const OPENPGP_IMPORT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 const CANVAS: Color = Color::from_rgb(0.047, 0.059, 0.078);
 const SIDEBAR: Color = Color::from_rgb(0.067, 0.082, 0.110);
@@ -50,10 +69,18 @@ const SPAM: Color = Color::from_rgb(0.69, 0.49, 0.87);
 const SUCCESS: Color = Color::from_rgb(0.21, 0.68, 0.47);
 const DANGER: Color = Color::from_rgb(0.83, 0.14, 0.18);
 
+const fn folder_shortcut_rank(digit: u8) -> u8 {
+    if digit == 0 {
+        10
+    } else {
+        digit
+    }
+}
+
 pub fn run() -> iced::Result {
     let profile = profile_from_args();
     iced::application("Lizard Mail", update, view)
-        .theme(|_| Theme::Dark)
+        .theme(|app: &App| app.appearance.theme())
         .antialiasing(true)
         .window_size(Size::new(1_480.0, 920.0))
         .centered()
@@ -67,10 +94,21 @@ enum Queue {
     Fyi,
     Cold,
     Spam,
+    Waiting,
+    Snoozed,
+    Done,
 }
 
 impl Queue {
-    const ALL: [Self; 4] = [Self::Action, Self::Fyi, Self::Cold, Self::Spam];
+    const ALL: [Self; 7] = [
+        Self::Action,
+        Self::Fyi,
+        Self::Cold,
+        Self::Spam,
+        Self::Waiting,
+        Self::Snoozed,
+        Self::Done,
+    ];
 
     const fn label(self) -> &'static str {
         match self {
@@ -78,6 +116,9 @@ impl Queue {
             Self::Fyi => "FYI",
             Self::Cold => "Cold",
             Self::Spam => "Spam",
+            Self::Waiting => "Waiting",
+            Self::Snoozed => "Snoozed",
+            Self::Done => "Done",
         }
     }
 
@@ -87,6 +128,9 @@ impl Queue {
             Self::Fyi => WorkflowView::WarmFyi,
             Self::Cold => WorkflowView::ColdReview,
             Self::Spam => WorkflowView::SpamQuarantine,
+            Self::Waiting => WorkflowView::Waiting,
+            Self::Snoozed => WorkflowView::Snoozed,
+            Self::Done => WorkflowView::Done,
         }
     }
 
@@ -96,6 +140,9 @@ impl Queue {
             Self::Fyi => FYI,
             Self::Cold => COLD,
             Self::Spam => SPAM,
+            Self::Waiting => FYI,
+            Self::Snoozed => COLD,
+            Self::Done => SUCCESS,
         }
     }
 
@@ -105,6 +152,9 @@ impl Queue {
             Self::Fyi => "Known senders, without an implied obligation",
             Self::Cold => "Unknown senders — verify the address before acting",
             Self::Spam => "Likely junk — rescue only what belongs",
+            Self::Waiting => "Conversations waiting on somebody else",
+            Self::Snoozed => "Conversations hidden until their chosen return time",
+            Self::Done => "Completed conversations, newest first",
         }
     }
 }
@@ -135,6 +185,39 @@ enum Screen {
     Compose,
     ComposeReview,
     Outgoing(OutgoingView),
+    MessageAttachments,
+    RawMessage,
+    Export,
+    MessageMove,
+    MessageTags,
+    SecurityEvidence,
+    Snooze,
+    Folders,
+    FolderEdit,
+    Contacts,
+    ContactEdit,
+    ContactHistory,
+    ContactKeys,
+    ContactMerge,
+    ContactTransfer,
+    ContactGroups,
+    MetaContacts,
+    MetaContactEdit,
+    MetaContactMembers,
+    MailingListSuggestions,
+    Organization,
+    SavedSearchEdit,
+    FilterRuleEdit,
+    HeuristicEdit,
+    TaskEdit,
+    Calendars,
+    CalendarAccountEdit,
+    CalendarEvents,
+    CalendarEventEdit,
+    OpenPgpSettings,
+    Storage,
+    Preferences,
+    Help,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -375,6 +458,465 @@ struct OutgoingData {
 }
 
 #[derive(Clone)]
+struct RawMessageView {
+    message_id: MessageId,
+    text: String,
+    truncated: bool,
+}
+
+#[derive(Clone)]
+enum ExportTarget {
+    RawMessage(MessageId),
+    Attachment {
+        message_id: MessageId,
+        attachment_id: String,
+    },
+    PublicCertificate(String),
+}
+
+#[derive(Clone)]
+struct ExportEditor {
+    target: ExportTarget,
+    destination: String,
+    return_screen: Screen,
+}
+
+#[derive(Clone)]
+struct SnoozeEditor {
+    thread_id: ThreadId,
+    value: String,
+}
+
+#[derive(Clone)]
+struct FolderManagementData {
+    folders: Vec<Folder>,
+    states: HashMap<FolderId, ImapMailboxSyncState>,
+    shortcuts: HashMap<u8, FolderId>,
+}
+
+#[derive(Clone)]
+struct FolderEditor {
+    id: Option<FolderId>,
+    account_id: Option<AccountId>,
+    kind: FolderKind,
+    name: String,
+}
+
+impl FolderEditor {
+    fn local() -> Self {
+        Self {
+            id: None,
+            account_id: None,
+            kind: FolderKind::Local,
+            name: String::new(),
+        }
+    }
+
+    fn remote(account_id: AccountId) -> Self {
+        Self {
+            id: None,
+            account_id: Some(account_id),
+            kind: FolderKind::Remote,
+            name: String::new(),
+        }
+    }
+
+    fn from_folder(folder: &Folder) -> Self {
+        Self {
+            id: Some(folder.id),
+            account_id: folder.account_id,
+            kind: folder.kind,
+            name: folder.name.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ContactManagementData {
+    contacts: Vec<Contact>,
+    relationships: HashMap<ContactId, ContactRelationship>,
+    meta_contacts: Vec<MetaContact>,
+    suggestions: Vec<MailingListSuggestion>,
+}
+
+#[derive(Clone)]
+struct ContactSaveOutput {
+    contact: Contact,
+    relationship: ContactRelationship,
+}
+
+#[derive(Clone)]
+struct ContactEditor {
+    id: Option<ContactId>,
+    display_name: String,
+    addresses: String,
+    relationship: ContactRelationship,
+}
+
+impl ContactEditor {
+    fn new() -> Self {
+        Self {
+            id: None,
+            display_name: String::new(),
+            addresses: String::new(),
+            relationship: ContactRelationship::personal(ContactId::new()),
+        }
+    }
+
+    fn from_contact(contact: &Contact, relationship: ContactRelationship) -> Self {
+        Self {
+            id: Some(contact.id),
+            display_name: contact.display_name.clone(),
+            addresses: contact
+                .addresses
+                .iter()
+                .map(|address| address.address.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            relationship,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ContactKeyView {
+    contact_id: ContactId,
+    certificates: Vec<OpenPgpCertificate>,
+    import_path: String,
+}
+
+#[derive(Clone)]
+struct ContactTransferEditor {
+    path: String,
+    exporting: bool,
+}
+
+#[derive(Clone)]
+struct MetaContactEditor {
+    id: Option<MetaContactId>,
+    name: String,
+    kind: MetaContactKind,
+    list_id: String,
+    warm_route: WarmRoute,
+    show_in_main: bool,
+    remote_folder_id: Option<FolderId>,
+    member_contact_ids: Vec<ContactId>,
+}
+
+impl MetaContactEditor {
+    fn new(kind: MetaContactKind) -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            kind,
+            list_id: String::new(),
+            warm_route: WarmRoute::Fyi,
+            show_in_main: false,
+            remote_folder_id: None,
+            member_contact_ids: Vec::new(),
+        }
+    }
+
+    fn from_meta_contact(value: &MetaContact) -> Self {
+        Self {
+            id: Some(value.id),
+            name: value.name.clone(),
+            kind: value.kind,
+            list_id: value.list_id.clone().unwrap_or_default(),
+            warm_route: value.warm_route,
+            show_in_main: value.show_in_main,
+            remote_folder_id: value.remote_folder_id,
+            member_contact_ids: value.member_contact_ids.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ReaderMutationResult {
+    message_id: MessageId,
+    status: String,
+    accounts_to_sync: Vec<AccountId>,
+    remove_from_view: bool,
+}
+
+#[derive(Clone)]
+struct PagedMessages {
+    items: Vec<MessageSummary>,
+    next_cursor: Option<String>,
+    index_complete: bool,
+    content_complete: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BulkAction {
+    MarkRead,
+    MarkUnread,
+    Done,
+    ReportSpam,
+    Trash,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum AppearanceMode {
+    #[default]
+    Standard,
+    HighContrast,
+    Monochrome,
+}
+
+impl AppearanceMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::HighContrast => "High contrast",
+            Self::Monochrome => "Monochrome",
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            Self::Standard => Self::HighContrast,
+            Self::HighContrast => Self::Monochrome,
+            Self::Monochrome => Self::Standard,
+        }
+    }
+
+    fn theme(self) -> Theme {
+        match self {
+            Self::Standard => Theme::Dark,
+            Self::HighContrast => Theme::Dark,
+            Self::Monochrome => Theme::Oxocarbon,
+        }
+    }
+
+    const fn preference_value(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::HighContrast => "high_contrast",
+            Self::Monochrome => "monochrome",
+        }
+    }
+
+    fn from_preference(value: &str) -> Self {
+        match value {
+            "high_contrast" => Self::HighContrast,
+            "monochrome" => Self::Monochrome,
+            _ => Self::Standard,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SavedSearchEditor {
+    id: Option<SavedSearchId>,
+    name: String,
+    query: String,
+}
+
+#[derive(Clone)]
+struct FilterEditor {
+    id: Option<FilterRuleId>,
+    name: String,
+    priority: String,
+    enabled: bool,
+    conditions: String,
+    actions: String,
+    explanation: Option<String>,
+    preview: Option<FilterRulePreview>,
+    replay: Option<FilterRuleReplay>,
+    latest_application: Option<FilterRuleApplication>,
+}
+
+struct HeuristicEditor {
+    id: Option<HeuristicId>,
+    name: String,
+    enabled: bool,
+    source: text_editor::Content,
+    preview: Option<HeuristicPreview>,
+}
+
+#[derive(Clone)]
+struct TaskEditor {
+    task_id: MailTaskId,
+    message_id: MessageId,
+    description: String,
+}
+
+#[derive(Clone)]
+struct CalendarAccountEditor {
+    id: Option<CalendarAccountId>,
+    name: String,
+    base_url: String,
+    username: String,
+    authentication: AccountAuthentication,
+    original_credential_ref: Option<String>,
+    secret: Zeroizing<String>,
+}
+
+impl CalendarAccountEditor {
+    fn new() -> Self {
+        Self {
+            id: None,
+            name: "Google Calendar".into(),
+            base_url: "https://apidata.googleusercontent.com/caldav/v2/".into(),
+            username: String::new(),
+            authentication: AccountAuthentication::Password,
+            original_credential_ref: None,
+            secret: Zeroizing::new(String::new()),
+        }
+    }
+
+    fn from_account(account: &CalendarAccount) -> Self {
+        Self {
+            id: Some(account.id),
+            name: account.name.clone(),
+            base_url: account.base_url.clone(),
+            username: account.username.clone(),
+            authentication: AccountAuthentication::Password,
+            original_credential_ref: Some(account.credential_ref.clone()),
+            secret: Zeroizing::new(String::new()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CalendarAccountField {
+    Name,
+    BaseUrl,
+    Username,
+    Secret,
+}
+
+#[derive(Clone)]
+struct CalendarEventEditor {
+    id: Option<CalendarEventId>,
+    calendar_id: CalendarId,
+    uid: Option<String>,
+    summary: String,
+    description: String,
+    location: String,
+    starts_at: String,
+    ends_at: String,
+    attendees: String,
+    status: String,
+    source_message_id: Option<MessageId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CalendarEventField {
+    Summary,
+    Description,
+    Location,
+    StartsAt,
+    EndsAt,
+    Attendees,
+    Status,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OpenPgpEditorMode {
+    GenerateSoftware,
+    ImportSoftware,
+    RegisterGnuPg,
+    RegisterYubiKey,
+}
+
+impl OpenPgpEditorMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::GenerateSoftware => "Generate software key",
+            Self::ImportSoftware => "Import secret key",
+            Self::RegisterGnuPg => "Use GnuPG key",
+            Self::RegisterYubiKey => "Use YubiKey",
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            Self::GenerateSoftware => Self::ImportSoftware,
+            Self::ImportSoftware => Self::RegisterGnuPg,
+            Self::RegisterGnuPg => Self::RegisterYubiKey,
+            Self::RegisterYubiKey => Self::GenerateSoftware,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct OpenPgpEditor {
+    mode: OpenPgpEditorMode,
+    account_id: Option<AccountId>,
+    value: String,
+    auxiliary: String,
+    gnu_pg_home: String,
+    passphrase: Zeroizing<String>,
+}
+
+#[derive(Clone)]
+struct StorageAccountSettings {
+    account_id: AccountId,
+    quota: String,
+    offline: OfflineDownloadPolicy,
+    retention: BodyRetentionPolicy,
+    retain_starred: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StorageTransferKind {
+    ExportMail,
+    ImportMail,
+    BackupProfile,
+    RestoreProfile,
+}
+
+impl StorageTransferKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::ExportMail => "Export mail",
+            Self::ImportMail => "Import mail",
+            Self::BackupProfile => "Back up profile",
+            Self::RestoreProfile => "Restore backup into a new profile",
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            Self::ExportMail => Self::ImportMail,
+            Self::ImportMail => Self::BackupProfile,
+            Self::BackupProfile => Self::RestoreProfile,
+            Self::RestoreProfile => Self::ExportMail,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StorageTransferEditor {
+    kind: StorageTransferKind,
+    format: MailExportFormat,
+    source: String,
+    destination: String,
+}
+
+#[derive(Clone)]
+struct StorageData {
+    usage: StorageUsage,
+    accounts: Vec<StorageAccountSettings>,
+}
+
+#[derive(Clone)]
+struct OpenPgpData {
+    search: OpenPgpSearchStatus,
+    providers: HashMap<AccountId, Vec<OpenPgpSecretKeyProvider>>,
+}
+
+#[derive(Clone)]
+struct OrganizationData {
+    searches: Vec<SavedSearch>,
+    tags: Vec<UserTag>,
+    filters: Vec<FilterRule>,
+    heuristics: Vec<Heuristic>,
+}
+
+#[derive(Clone)]
 struct Bootstrap {
     backend: Backend,
     accounts: Vec<Account>,
@@ -385,8 +927,13 @@ struct Bootstrap {
     tasks: Vec<MailTask>,
     drafts: Vec<Draft>,
     submissions: Vec<Submission>,
-    queues: HashMap<Queue, Vec<MessageSummary>>,
+    queues: HashMap<Queue, PagedMessages>,
+    appearance: AppearanceMode,
+    compact_rows: bool,
+    external_editor: String,
     smtp_worker: Arc<BackgroundWorker>,
+    event_worker: Arc<BackgroundWorker>,
+    live_events: Arc<StdMutex<VecDeque<BackendEvent>>>,
 }
 
 struct App {
@@ -404,6 +951,8 @@ struct App {
     account_delete_pending: Option<AccountId>,
     account_delete_text: String,
     smtp_worker: Option<Arc<BackgroundWorker>>,
+    event_worker: Option<Arc<BackgroundWorker>>,
+    live_events: Option<Arc<StdMutex<VecDeque<BackendEvent>>>>,
     queue: Queue,
     mode: ViewMode,
     scope: ListScope,
@@ -416,13 +965,78 @@ struct App {
     compose_account_candidates: Vec<AccountId>,
     compose_return_screen: Screen,
     queue_cache: HashMap<Queue, Vec<MessageSummary>>,
+    queue_cursors: HashMap<Queue, Option<String>>,
     messages: Vec<MessageSummary>,
+    next_cursor: Option<String>,
+    loading_more: bool,
+    search_index_complete: bool,
+    search_content_complete: bool,
+    selected_messages: HashSet<MessageId>,
+    list_selected: usize,
     people: Vec<ContactMessageGroup>,
     tabs: Vec<ReaderTab>,
     active_tab: Option<MessageId>,
     loaded: HashMap<MessageId, Message>,
     rendered: HashMap<MessageId, RenderedMail>,
     restricted_overrides: HashSet<MessageId>,
+    raw_message: Option<RawMessageView>,
+    export_editor: Option<ExportEditor>,
+    attachment_message_id: Option<MessageId>,
+    move_message_id: Option<MessageId>,
+    tag_message_id: Option<MessageId>,
+    tags: Vec<UserTag>,
+    message_tags: HashSet<TagId>,
+    tag_name: String,
+    security_message_id: Option<MessageId>,
+    snooze_editor: Option<SnoozeEditor>,
+    folder_states: HashMap<FolderId, ImapMailboxSyncState>,
+    folder_shortcuts: HashMap<u8, FolderId>,
+    folder_editor: Option<FolderEditor>,
+    folder_delete_pending: Option<FolderId>,
+    folder_delete_text: String,
+    contact_relationships: HashMap<ContactId, ContactRelationship>,
+    contact_editor: Option<ContactEditor>,
+    contact_history: Vec<ContactAddressHistoryEntry>,
+    contact_history_id: Option<ContactId>,
+    contact_keys: Option<ContactKeyView>,
+    contact_merge_source: Option<ContactId>,
+    contact_transfer: Option<ContactTransferEditor>,
+    contact_group_id: Option<ContactId>,
+    contact_delete_pending: Option<ContactId>,
+    contact_delete_text: String,
+    meta_contacts: Vec<MetaContact>,
+    meta_editor: Option<MetaContactEditor>,
+    meta_members_id: Option<MetaContactId>,
+    mailing_list_suggestions: Vec<MailingListSuggestion>,
+    saved_searches: Vec<SavedSearch>,
+    filter_rules: Vec<FilterRule>,
+    heuristics: Vec<Heuristic>,
+    saved_search_editor: Option<SavedSearchEditor>,
+    filter_editor: Option<FilterEditor>,
+    heuristic_editor: Option<HeuristicEditor>,
+    tag_editor: Option<(Option<TagId>, Option<AccountId>, String)>,
+    task_editor: Option<TaskEditor>,
+    calendar_accounts: Vec<CalendarAccount>,
+    calendars: Vec<CalendarCollection>,
+    calendar_events: Vec<CalendarEvent>,
+    calendar_event_cursor: Option<String>,
+    active_calendar_id: Option<CalendarId>,
+    calendar_account_editor: Option<CalendarAccountEditor>,
+    calendar_event_editor: Option<CalendarEventEditor>,
+    calendar_delete_pending: Option<CalendarAccountId>,
+    calendar_event_delete_pending: Option<CalendarEventId>,
+    openpgp_search: OpenPgpSearchStatus,
+    openpgp_providers: HashMap<AccountId, Vec<OpenPgpSecretKeyProvider>>,
+    openpgp_editor: OpenPgpEditor,
+    draft_security: Option<OpenPgpDraftSecurity>,
+    storage_usage: Option<StorageUsage>,
+    storage_accounts: Vec<StorageAccountSettings>,
+    integrity_audit: Option<IntegrityAuditReport>,
+    storage_transfer: StorageTransferEditor,
+    appearance: AppearanceMode,
+    compact_rows: bool,
+    external_editor: String,
+    search_input_id: text_input::Id,
     search_input: String,
     task_input: String,
     loading_list: bool,
@@ -448,6 +1062,8 @@ impl App {
             account_delete_pending: None,
             account_delete_text: String::new(),
             smtp_worker: None,
+            event_worker: None,
+            live_events: None,
             queue: Queue::Action,
             mode: ViewMode::Inbox,
             scope: ListScope::Queue,
@@ -460,13 +1076,92 @@ impl App {
             compose_account_candidates: Vec::new(),
             compose_return_screen: Screen::Mail,
             queue_cache: HashMap::new(),
+            queue_cursors: HashMap::new(),
             messages: Vec::new(),
+            next_cursor: None,
+            loading_more: false,
+            search_index_complete: true,
+            search_content_complete: true,
+            selected_messages: HashSet::new(),
+            list_selected: 0,
             people: Vec::new(),
             tabs: Vec::new(),
             active_tab: None,
             loaded: HashMap::new(),
             rendered: HashMap::new(),
             restricted_overrides: HashSet::new(),
+            raw_message: None,
+            export_editor: None,
+            attachment_message_id: None,
+            move_message_id: None,
+            tag_message_id: None,
+            tags: Vec::new(),
+            message_tags: HashSet::new(),
+            tag_name: String::new(),
+            security_message_id: None,
+            snooze_editor: None,
+            folder_states: HashMap::new(),
+            folder_shortcuts: HashMap::new(),
+            folder_editor: None,
+            folder_delete_pending: None,
+            folder_delete_text: String::new(),
+            contact_relationships: HashMap::new(),
+            contact_editor: None,
+            contact_history: Vec::new(),
+            contact_history_id: None,
+            contact_keys: None,
+            contact_merge_source: None,
+            contact_transfer: None,
+            contact_group_id: None,
+            contact_delete_pending: None,
+            contact_delete_text: String::new(),
+            meta_contacts: Vec::new(),
+            meta_editor: None,
+            meta_members_id: None,
+            mailing_list_suggestions: Vec::new(),
+            saved_searches: Vec::new(),
+            filter_rules: Vec::new(),
+            heuristics: Vec::new(),
+            saved_search_editor: None,
+            filter_editor: None,
+            heuristic_editor: None,
+            tag_editor: None,
+            task_editor: None,
+            calendar_accounts: Vec::new(),
+            calendars: Vec::new(),
+            calendar_events: Vec::new(),
+            calendar_event_cursor: None,
+            active_calendar_id: None,
+            calendar_account_editor: None,
+            calendar_event_editor: None,
+            calendar_delete_pending: None,
+            calendar_event_delete_pending: None,
+            openpgp_search: OpenPgpSearchStatus::default(),
+            openpgp_providers: HashMap::new(),
+            openpgp_editor: OpenPgpEditor {
+                mode: OpenPgpEditorMode::GenerateSoftware,
+                account_id: None,
+                value: String::new(),
+                auxiliary: String::new(),
+                gnu_pg_home: String::new(),
+                passphrase: Zeroizing::new(String::new()),
+            },
+            draft_security: None,
+            storage_usage: None,
+            storage_accounts: Vec::new(),
+            integrity_audit: None,
+            storage_transfer: StorageTransferEditor {
+                kind: StorageTransferKind::ExportMail,
+                format: MailExportFormat::Mbox,
+                source: String::new(),
+                destination: default_export_destination("lizard-mail-export.mbox")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+            appearance: AppearanceMode::Standard,
+            compact_rows: false,
+            external_editor: env::var("EDITOR").unwrap_or_default(),
+            search_input_id: text_input::Id::unique(),
             search_input: String::new(),
             task_input: String::new(),
             loading_list: true,
@@ -506,6 +1201,11 @@ impl App {
             .get(&self.queue)
             .cloned()
             .unwrap_or_default();
+        self.next_cursor = self.queue_cursors.get(&self.queue).cloned().flatten();
+        self.search_index_complete = true;
+        self.search_content_complete = true;
+        self.selected_messages.clear();
+        self.list_selected = 0;
     }
 }
 
@@ -533,28 +1233,68 @@ enum UiMessage {
     AccountConfirmDelete,
     AccountCancelDelete,
     AccountDeleted(AccountId, Result<(), String>),
+    ReturnToMail,
+    Keyboard(keyboard::Event),
     SelectQueue(Queue),
     SelectMode(ViewMode),
-    QueueLoaded(Queue, Result<Vec<MessageSummary>, String>),
+    QueueLoaded(Queue, Result<PagedMessages, String>),
     PeopleLoaded(Queue, Result<Vec<ContactMessageGroup>, String>),
     OpenPerson(ContactId),
     PersonMessagesLoaded(
         ContactId,
         String,
         Vec<String>,
-        Result<Vec<MessageSummary>, String>,
+        Result<PagedMessages, String>,
     ),
     OpenFolder(FolderId),
-    FolderLoaded(FolderId, String, Result<Vec<MessageSummary>, String>),
+    FolderLoaded(FolderId, String, Result<PagedMessages, String>),
     SearchChanged(String),
     SearchSubmit,
-    SearchLoaded(String, Result<Vec<MessageSummary>, String>),
+    SearchLoaded(String, Result<PagedMessages, String>),
+    LoadMore,
+    MoreLoaded(Result<PagedMessages, String>),
+    ToggleBulk(MessageId),
+    BulkSelectVisible,
+    BulkClear,
+    BulkApply(BulkAction),
+    BulkFinished(Result<String, String>),
     OpenMessage(MessageSummary),
     SelectTab(MessageId),
     CloseTab(MessageId),
     MessageLoaded(MessageId, Result<Box<Message>, String>),
     MessageRendered(Result<RenderedPixels, String>),
     ReadRestricted(MessageId),
+    NavigateMessage(i8),
+    OpenLink(String),
+    LinkOpened(Result<String, String>),
+    OpenAttachments(MessageId),
+    OpenRawMessage(MessageId),
+    RawMessageLoaded(Result<RawMessageView, String>),
+    BeginAttachmentExport(MessageId, String, String),
+    BeginRawExport(MessageId),
+    ExportPathChanged(String),
+    ExportConfirm,
+    ExportCancel,
+    Exported(Result<String, String>),
+    OpenMessageMove(MessageId),
+    MoveMessageTo(FolderId),
+    TrashMessage(MessageId),
+    ReportSpam(MessageId),
+    RescueSpam(MessageId),
+    ReaderMutationFinished(Result<ReaderMutationResult, String>),
+    OpenMessageTags(MessageId),
+    MessageTagsLoaded(Result<(Vec<UserTag>, HashSet<TagId>), String>),
+    ToggleMessageTag(TagId),
+    MessageTagChanged(TagId, bool, Result<(), String>),
+    TagNameChanged(String),
+    CreateMessageTag,
+    MessageTagCreated(Result<UserTag, String>),
+    OpenSecurityEvidence(MessageId),
+    OpenSnooze(ThreadId),
+    SnoozeValueChanged(String),
+    SnoozePreset(i64),
+    SnoozeSave,
+    SnoozeCancel,
     SetWork(ThreadId, ThreadWorkStatus),
     WorkSet(Result<String, String>),
     RouteThread(ThreadId, WarmRoute),
@@ -579,6 +1319,11 @@ enum UiMessage {
     ComposeBack,
     ComposeSend,
     ComposeEnqueued(Result<Submission, String>),
+    DraftSecurityLoaded(Result<OpenPgpDraftSecurity, String>),
+    SetDraftSecurity(OpenPgpDraftMode),
+    DraftSecurityChanged(Result<OpenPgpDraftSecurity, String>),
+    OpenExternalEditor,
+    ExternalEditorFinished(Result<String, String>),
     OpenOutgoing(OutgoingView),
     OutgoingLoaded(OutgoingView, Result<OutgoingData, String>),
     ResumeDraft(DraftId),
@@ -587,94 +1332,227 @@ enum UiMessage {
     RetrySubmission(SubmissionId),
     CancelSubmission(SubmissionId),
     SubmissionChanged(Result<Submission, String>),
+    OpenFolders,
+    FolderManagementLoaded(Result<FolderManagementData, String>),
+    FolderNewLocal,
+    FolderNewRemote(AccountId),
+    FolderEdit(FolderId),
+    FolderNameChanged(String),
+    FolderEditCancel,
+    FolderSave,
+    FolderChanged(Result<String, String>),
+    FolderDelete(FolderId),
+    FolderDeleteTextChanged(String),
+    FolderDeleteCancel,
+    FolderDeleteConfirm,
+    FolderToggleSubscription(FolderId),
+    FolderBindShortcut(FolderId, u8),
+    OpenContacts,
+    ContactManagementLoaded(Result<ContactManagementData, String>),
+    ContactManagementRefreshed(Screen, Result<ContactManagementData, String>),
+    ContactNew,
+    ContactEdit(ContactId),
+    ContactNameChanged(String),
+    ContactAddressesChanged(String),
+    ContactCycleKind,
+    ContactToggleRoute,
+    ContactToggleNotifications,
+    ContactCycleRemoteContent,
+    ContactEditCancel,
+    ContactSave,
+    ContactSaved(Result<ContactSaveOutput, String>),
+    ContactDelete(ContactId),
+    ContactDeleteTextChanged(String),
+    ContactDeleteCancel,
+    ContactDeleteConfirm,
+    ContactDeleted(ContactId, Result<(), String>),
+    ContactHistory(ContactId),
+    ContactHistoryLoaded(ContactId, Result<Vec<ContactAddressHistoryEntry>, String>),
+    ContactKeys(ContactId),
+    ContactKeysLoaded(Result<ContactKeyView, String>),
+    ContactKeyImportPathChanged(String),
+    ContactKeyImport,
+    ContactKeyImported(Result<String, String>),
+    ContactKeySetState(String, OpenPgpBindingState),
+    ContactKeyStateChanged(Result<String, String>),
+    ContactKeyExport(String),
+    ContactMerge(ContactId),
+    ContactMergeInto(ContactId),
+    ContactMerged(Result<Contact, String>),
+    ContactTransfer,
+    ContactTransferToggle,
+    ContactTransferPathChanged(String),
+    ContactTransferConfirm,
+    ContactTransferFinished(Result<String, String>),
+    ContactGroups(ContactId),
+    ContactGroupToggle(MetaContactId),
+    ContactGroupChanged(Result<String, String>),
+    OpenMetaContacts,
+    MetaContactNew(MetaContactKind),
+    MetaContactEdit(MetaContactId),
+    MetaContactNameChanged(String),
+    MetaContactListIdChanged(String),
+    MetaContactToggleRoute,
+    MetaContactToggleShowInMain,
+    MetaContactSetFolder(Option<FolderId>),
+    MetaContactEditCancel,
+    MetaContactSave,
+    MetaContactSaved(Result<MetaContact, String>),
+    MetaContactDelete(MetaContactId),
+    MetaContactDeleted(MetaContactId, Result<(), String>),
+    MetaContactMembers(MetaContactId),
+    MetaContactToggleMember(ContactId),
+    MetaContactMemberChanged(Result<String, String>),
+    OpenMailingListSuggestions,
+    AcceptMailingListSuggestion(String),
+    DismissMailingListSuggestion(String),
+    MailingListSuggestionDismissed(String, Result<String, String>),
     TaskInputChanged(String),
     SaveTask(MessageId),
     TaskSaved(Result<MailTask, String>),
+    TasksReloaded(Result<Vec<MailTask>, String>),
     CompleteTask(lizard_mail_backend::MailTaskId),
     TaskCompleted(Result<MailTask, String>),
+    EditTask(MailTaskId),
+    TaskEditChanged(String),
+    TaskEditSave,
+    TaskEditCancel,
+    DeleteTask(MailTaskId),
+    TaskDeleted(MailTaskId, Result<(), String>),
+    OpenOrganization,
+    OrganizationLoaded(Result<OrganizationData, String>),
+    SavedSearchNew,
+    SavedSearchEdit(SavedSearchId),
+    SavedSearchNameChanged(String),
+    SavedSearchQueryChanged(String),
+    SavedSearchSave,
+    SavedSearchSaved(Result<SavedSearch, String>),
+    SavedSearchDelete(SavedSearchId),
+    SavedSearchDeleted(SavedSearchId, Result<(), String>),
+    RunSavedSearch(SavedSearchId),
+    SavedSearchRun(SavedSearch, Result<PagedMessages, String>),
+    TagNew(AccountId),
+    TagEdit(TagId),
+    TagEditorChanged(String),
+    TagEditorSave,
+    TagSaved(Result<UserTag, String>),
+    TagDelete(TagId),
+    TagDeleted(TagId, Result<(), String>),
+    FilterNew,
+    FilterFromSearch,
+    FilterEdit(FilterRuleId),
+    FilterUndoLoaded(FilterRuleId, Result<Option<FilterRuleApplication>, String>),
+    FilterNameChanged(String),
+    FilterPriorityChanged(String),
+    FilterConditionsChanged(String),
+    FilterActionsChanged(String),
+    FilterToggleEnabled,
+    FilterPreview,
+    FilterPreviewed(Result<FilterRulePreview, String>),
+    FilterSave,
+    FilterSaved(Result<FilterRule, String>),
+    FilterReplay(FilterRuleId),
+    FilterReplayed(FilterRuleId, Result<FilterRuleReplay, String>),
+    FilterUndo(FilterRuleId, u32, MessageId),
+    FilterUndone(FilterRuleId, Result<String, String>),
+    FilterDelete(FilterRuleId),
+    FilterDeleted(FilterRuleId, Result<(), String>),
+    HeuristicNew,
+    HeuristicEdit(HeuristicId),
+    HeuristicNameChanged(String),
+    HeuristicSourceAction(text_editor::Action),
+    HeuristicToggleEnabled,
+    HeuristicPreview,
+    HeuristicPreviewed(Result<HeuristicPreview, String>),
+    HeuristicSave,
+    HeuristicSaved(Result<Heuristic, String>),
+    HeuristicReevaluate,
+    HeuristicReevaluated(Result<String, String>),
+    HeuristicDelete(HeuristicId),
+    HeuristicDeleted(HeuristicId, Result<(), String>),
+    OpenCalendars,
+    CalendarsLoaded(Result<(Vec<CalendarAccount>, Vec<CalendarCollection>), String>),
+    CalendarAccountNew,
+    CalendarAccountEdit(CalendarAccountId),
+    CalendarAccountFieldChanged(CalendarAccountField, String),
+    CalendarAccountToggleAuthentication,
+    CalendarAccountSave,
+    CalendarAccountSaved(Result<CalendarAccount, String>),
+    CalendarAccountDelete(CalendarAccountId),
+    CalendarAccountDeleteCancel,
+    CalendarAccountDeleteConfirm,
+    CalendarAccountDeleted(CalendarAccountId, Result<(), String>),
+    CalendarDiscover(CalendarAccountId),
+    CalendarDiscovered(Result<String, String>),
+    OpenCalendar(CalendarId),
+    CalendarEventsLoaded(
+        CalendarId,
+        Result<(Vec<CalendarEvent>, Option<String>), String>,
+    ),
+    CalendarEventsLoadMore,
+    CalendarEventsMoreLoaded(Result<(Vec<CalendarEvent>, Option<String>), String>),
+    CalendarSync(CalendarId),
+    CalendarSynced(Result<String, String>),
+    CalendarEventNew(CalendarId),
+    CalendarEventFromMessage(MessageId),
+    CalendarEventDrafted(Result<CalendarEventDraft, String>),
+    CalendarEventEdit(CalendarEventId),
+    CalendarEventFieldChanged(CalendarEventField, String),
+    CalendarEventSave,
+    CalendarEventSaved(Result<CalendarEvent, String>),
+    CalendarEventDelete(CalendarEventId),
+    CalendarEventDeleteCancel,
+    CalendarEventDeleteConfirm,
+    CalendarEventDeleted(CalendarEventId, Result<(), String>),
+    OpenOpenPgp,
+    OpenPgpLoaded(Result<OpenPgpData, String>),
+    OpenPgpToggleSearch,
+    OpenPgpSearchChanged(Result<OpenPgpSearchStatus, String>),
+    OpenPgpCycleMode,
+    OpenPgpSelectAccount(AccountId),
+    OpenPgpValueChanged(String),
+    OpenPgpAuxiliaryChanged(String),
+    OpenPgpHomeChanged(String),
+    OpenPgpPassphraseChanged(String),
+    OpenPgpRegister,
+    OpenPgpRegistered(Result<String, String>),
+    OpenPgpSetDefault(AccountId, String),
+    OpenPgpRemoveProvider(AccountId, String),
+    OpenPgpProviderChanged(Result<String, String>),
+    OpenStorage,
+    StorageLoaded(Result<StorageData, String>),
+    StorageQuotaChanged(AccountId, String),
+    StorageCycleOffline(AccountId),
+    StorageCycleRetention(AccountId),
+    StorageToggleRetainStarred(AccountId),
+    StorageSaveAccount(AccountId),
+    StorageAccountSaved(Result<String, String>),
+    StorageRunRetention(AccountId),
+    StorageRetentionFinished(Result<String, String>),
+    StorageAudit(bool),
+    StorageAudited(Result<IntegrityAuditReport, String>),
+    StorageTransferCycleKind,
+    StorageTransferCycleFormat,
+    StorageTransferSourceChanged(String),
+    StorageTransferDestinationChanged(String),
+    StorageTransferRun,
+    StorageTransferFinished(Result<String, String>),
+    OpenPreferences,
+    AppearanceCycle,
+    ToggleCompactRows,
+    ExternalEditorChanged(String),
+    SavePreferences,
+    PreferencesSaved(Result<(), String>),
+    OpenHelp,
+    BackendEvents(Vec<BackendEvent>),
 }
 
 impl fmt::Debug for UiMessage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
-            Self::Tick => "Tick",
-            Self::Bootstrapped(_) => "Bootstrapped",
-            Self::OpenAccounts => "OpenAccounts",
-            Self::AccountNew => "AccountNew",
-            Self::AccountEdit(_) => "AccountEdit",
-            Self::AccountEditorLoaded(_) => "AccountEditorLoaded",
-            Self::AccountCancel => "AccountCancel",
-            Self::AccountFieldChanged(_, _) => "AccountFieldChanged",
-            Self::AccountToggleImapSecurity => "AccountToggleImapSecurity",
-            Self::AccountToggleSmtpSecurity => "AccountToggleSmtpSecurity",
-            Self::AccountToggleAuthentication => "AccountToggleAuthentication",
-            Self::AccountSave => "AccountSave",
-            Self::AccountSaved(_) => "AccountSaved",
-            Self::AccountSync(_) => "AccountSync",
-            Self::AccountSynced(_, _) => "AccountSynced",
-            Self::AccountStatesLoaded(_) => "AccountStatesLoaded",
-            Self::FoldersReloaded(_) => "FoldersReloaded",
-            Self::AccountDelete(_) => "AccountDelete",
-            Self::AccountDeleteTextChanged(_) => "AccountDeleteTextChanged",
-            Self::AccountConfirmDelete => "AccountConfirmDelete",
-            Self::AccountCancelDelete => "AccountCancelDelete",
-            Self::AccountDeleted(_, _) => "AccountDeleted",
-            Self::SelectQueue(_) => "SelectQueue",
-            Self::SelectMode(_) => "SelectMode",
-            Self::QueueLoaded(_, _) => "QueueLoaded",
-            Self::PeopleLoaded(_, _) => "PeopleLoaded",
-            Self::OpenPerson(_) => "OpenPerson",
-            Self::PersonMessagesLoaded(_, _, _, _) => "PersonMessagesLoaded",
-            Self::OpenFolder(_) => "OpenFolder",
-            Self::FolderLoaded(_, _, _) => "FolderLoaded",
-            Self::SearchChanged(_) => "SearchChanged",
-            Self::SearchSubmit => "SearchSubmit",
-            Self::SearchLoaded(_, _) => "SearchLoaded",
-            Self::OpenMessage(_) => "OpenMessage",
-            Self::SelectTab(_) => "SelectTab",
-            Self::CloseTab(_) => "CloseTab",
-            Self::MessageLoaded(_, _) => "MessageLoaded",
-            Self::MessageRendered(_) => "MessageRendered",
-            Self::ReadRestricted(_) => "ReadRestricted",
-            Self::SetWork(_, _) => "SetWork",
-            Self::WorkSet(_) => "WorkSet",
-            Self::RouteThread(_, _) => "RouteThread",
-            Self::RouteSet(_) => "RouteSet",
-            Self::StartCompose => "StartCompose",
-            Self::ChooseComposeAccount(_) => "ChooseComposeAccount",
-            Self::Reply(_, _) => "Reply",
-            Self::Forward(_) => "Forward",
-            Self::ComposerOpened(_, _) => "ComposerOpened",
-            Self::ComposeToChanged(_) => "ComposeToChanged",
-            Self::ComposeCcChanged(_) => "ComposeCcChanged",
-            Self::ComposeBccChanged(_) => "ComposeBccChanged",
-            Self::ComposeSubjectChanged(_) => "ComposeSubjectChanged",
-            Self::ComposeBodyAction(_) => "ComposeBodyAction",
-            Self::ComposeAttachmentPathChanged(_) => "ComposeAttachmentPathChanged",
-            Self::ComposeAddAttachment => "ComposeAddAttachment",
-            Self::ComposeAttachmentAdded(_) => "ComposeAttachmentAdded",
-            Self::ComposeRemoveAttachment(_) => "ComposeRemoveAttachment",
-            Self::ComposeAttachmentRemoved(_) => "ComposeAttachmentRemoved",
-            Self::ComposeSave(_) => "ComposeSave",
-            Self::ComposeSaved(_, _) => "ComposeSaved",
-            Self::ComposeBack => "ComposeBack",
-            Self::ComposeSend => "ComposeSend",
-            Self::ComposeEnqueued(_) => "ComposeEnqueued",
-            Self::OpenOutgoing(_) => "OpenOutgoing",
-            Self::OutgoingLoaded(_, _) => "OutgoingLoaded",
-            Self::ResumeDraft(_) => "ResumeDraft",
-            Self::DeleteDraft(_, _) => "DeleteDraft",
-            Self::DraftDeleted(_, _) => "DraftDeleted",
-            Self::RetrySubmission(_) => "RetrySubmission",
-            Self::CancelSubmission(_) => "CancelSubmission",
-            Self::SubmissionChanged(_) => "SubmissionChanged",
-            Self::TaskInputChanged(_) => "TaskInputChanged",
-            Self::SaveTask(_) => "SaveTask",
-            Self::TaskSaved(_) => "TaskSaved",
-            Self::CompleteTask(_) => "CompleteTask",
-            Self::TaskCompleted(_) => "TaskCompleted",
-        };
-        formatter.write_str(name)
+        formatter
+            .debug_tuple("UiMessage")
+            .field(&std::mem::discriminant(self))
+            .finish()
     }
 }
 
@@ -682,6 +1560,15 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
     match message {
         UiMessage::Tick => {
             let mut tasks = Vec::new();
+            if let Some(queue) = &app.live_events {
+                let events = queue
+                    .lock()
+                    .map(|mut queue| queue.drain(..).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                if !events.is_empty() {
+                    tasks.push(Task::done(UiMessage::BackendEvents(events)));
+                }
+            }
             if app.last_auto_sync.elapsed() >= Duration::from_secs(5 * 60) {
                 app.last_auto_sync = Instant::now();
                 let ids = app
@@ -730,8 +1617,22 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.tasks = data.tasks;
                     app.drafts = data.drafts;
                     app.submissions = data.submissions;
-                    app.queue_cache = data.queues;
+                    app.queue_cache = data
+                        .queues
+                        .iter()
+                        .map(|(queue, page)| (*queue, page.items.clone()))
+                        .collect();
+                    app.queue_cursors = data
+                        .queues
+                        .iter()
+                        .map(|(queue, page)| (*queue, page.next_cursor.clone()))
+                        .collect();
+                    app.appearance = data.appearance;
+                    app.compact_rows = data.compact_rows;
+                    app.external_editor = data.external_editor;
                     app.smtp_worker = Some(data.smtp_worker);
+                    app.event_worker = Some(data.event_worker);
+                    app.live_events = Some(data.live_events);
                     app.backend = Some(data.backend);
                     app.reset_to_queue();
                     app.status = if app.accounts.is_empty() {
@@ -1034,6 +1935,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::none()
         }
+        UiMessage::ReturnToMail => {
+            app.screen = Screen::Mail;
+            Task::none()
+        }
+        UiMessage::Keyboard(event) => handle_keyboard(app, event),
         UiMessage::SelectQueue(queue) => {
             app.screen = Screen::Mail;
             app.queue = queue;
@@ -1044,6 +1950,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         }
         UiMessage::SelectMode(mode) => {
             app.mode = mode;
+            app.list_selected = 0;
             match mode {
                 ViewMode::Inbox => {
                     app.reset_to_queue();
@@ -1070,10 +1977,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::QueueLoaded(queue, result) => {
             app.loading_list = false;
             match result {
-                Ok(messages) => {
-                    app.queue_cache.insert(queue, messages.clone());
+                Ok(page) => {
+                    app.queue_cache.insert(queue, page.items.clone());
+                    app.queue_cursors.insert(queue, page.next_cursor.clone());
                     if app.queue == queue && matches!(app.scope, ListScope::Queue) {
-                        app.messages = messages;
+                        app.messages = page.items;
+                        app.next_cursor = page.next_cursor;
                     }
                     app.status = "Mail list refreshed".into();
                 }
@@ -1119,10 +2028,13 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::PersonMessagesLoaded(_id, name, addresses, result) => {
             app.loading_list = false;
             match result {
-                Ok(messages) => {
+                Ok(page) => {
                     app.mode = ViewMode::Inbox;
                     app.scope = ListScope::Person(name.clone(), addresses);
-                    app.messages = messages;
+                    app.messages = page.items;
+                    app.next_cursor = page.next_cursor;
+                    app.selected_messages.clear();
+                    app.list_selected = 0;
                     app.status = format!("Mail from {name}");
                 }
                 Err(error) => app.status = format!("Could not load contact mail: {error}"),
@@ -1145,10 +2057,13 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::FolderLoaded(id, name, result) => {
             app.loading_list = false;
             match result {
-                Ok(messages) => {
+                Ok(page) => {
                     app.mode = ViewMode::Inbox;
                     app.scope = ListScope::Folder(id, name.clone());
-                    app.messages = messages;
+                    app.messages = page.items;
+                    app.next_cursor = page.next_cursor;
+                    app.selected_messages.clear();
+                    app.list_selected = 0;
                     app.status = format!("Folder · {name}");
                 }
                 Err(error) => app.status = format!("Could not load folder: {error}"),
@@ -1178,15 +2093,91 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::SearchLoaded(query, result) => {
             app.loading_list = false;
             match result {
-                Ok(messages) => {
+                Ok(page) => {
                     app.mode = ViewMode::Inbox;
                     app.scope = ListScope::Search(query.clone());
-                    app.messages = messages;
+                    app.messages = page.items;
+                    app.next_cursor = page.next_cursor;
+                    app.search_index_complete = page.index_complete;
+                    app.search_content_complete = page.content_complete;
+                    app.selected_messages.clear();
+                    app.list_selected = 0;
                     app.status = format!("{} results for {query}", app.messages.len());
                 }
                 Err(error) => app.status = format!("Search failed: {error}"),
             }
             Task::none()
+        }
+        UiMessage::LoadMore => {
+            let (Some(backend), Some(cursor)) = (app.backend.clone(), app.next_cursor.clone())
+            else {
+                return Task::none();
+            };
+            app.loading_more = true;
+            Task::perform(
+                load_more(backend, app.queue, app.scope.clone(), cursor),
+                UiMessage::MoreLoaded,
+            )
+        }
+        UiMessage::MoreLoaded(result) => {
+            app.loading_more = false;
+            match result {
+                Ok(page) => {
+                    let existing = app
+                        .messages
+                        .iter()
+                        .map(|message| message.id)
+                        .collect::<HashSet<_>>();
+                    app.messages.extend(
+                        page.items
+                            .into_iter()
+                            .filter(|message| !existing.contains(&message.id)),
+                    );
+                    app.next_cursor = page.next_cursor;
+                    app.search_index_complete &= page.index_complete;
+                    app.search_content_complete &= page.content_complete;
+                    if matches!(app.scope, ListScope::Queue) {
+                        app.queue_cache.insert(app.queue, app.messages.clone());
+                        app.queue_cursors.insert(app.queue, app.next_cursor.clone());
+                    }
+                    app.status = format!("Loaded {} messages", app.messages.len());
+                }
+                Err(error) => app.status = format!("Could not load more mail: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::ToggleBulk(id) => {
+            if !app.selected_messages.remove(&id) {
+                app.selected_messages.insert(id);
+            }
+            Task::none()
+        }
+        UiMessage::BulkSelectVisible => {
+            app.selected_messages = app.messages.iter().map(|message| message.id).collect();
+            Task::none()
+        }
+        UiMessage::BulkClear => {
+            app.selected_messages.clear();
+            Task::none()
+        }
+        UiMessage::BulkApply(action) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            let ids = app.selected_messages.iter().copied().collect::<Vec<_>>();
+            if ids.is_empty() {
+                app.status = "Select at least one message first".into();
+                return Task::none();
+            }
+            app.status = format!("Applying bulk action to {} messages…", ids.len());
+            Task::perform(
+                apply_bulk_action(backend, ids, action),
+                UiMessage::BulkFinished,
+            )
+        }
+        UiMessage::BulkFinished(result) => {
+            app.selected_messages.clear();
+            finish_mutation(app, result)
         }
         UiMessage::OpenMessage(summary) => {
             let id = summary.id;
@@ -1292,6 +2283,360 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.restricted_overrides.insert(id);
             maybe_render_active(app, id)
         }
+        UiMessage::NavigateMessage(delta) => {
+            let Some(active) = app.active_tab else {
+                return Task::none();
+            };
+            let Some(index) = app.messages.iter().position(|message| message.id == active) else {
+                app.status = "This tab is not part of the current message list".into();
+                return Task::none();
+            };
+            let target = if delta < 0 {
+                index.checked_sub(delta.unsigned_abs() as usize)
+            } else {
+                index
+                    .checked_add(delta as usize)
+                    .filter(|target| *target < app.messages.len())
+            };
+            let Some(summary) = target.and_then(|target| app.messages.get(target)).cloned() else {
+                app.status = if delta < 0 {
+                    "Already at the first message in this view".into()
+                } else {
+                    "Already at the last message in this view".into()
+                };
+                return Task::none();
+            };
+            update(app, UiMessage::OpenMessage(summary))
+        }
+        UiMessage::OpenLink(destination) => {
+            let Some(message) = app.active_message() else {
+                return Task::none();
+            };
+            if message_is_blocked(message) {
+                app.status = "Links stay disabled in the restricted message view".into();
+                return Task::none();
+            }
+            let allowed = message.links.iter().any(|link| {
+                link.destination == destination
+                    && matches!(link.scheme.as_str(), "http" | "https")
+                    && link.host.is_some()
+            });
+            if !allowed {
+                app.status =
+                    "Only an exact HTTP or HTTPS link from this message can be opened".into();
+                return Task::none();
+            }
+            app.status = format!("Opening {}", shorten(&destination, 100));
+            Task::perform(open_default_browser(destination), UiMessage::LinkOpened)
+        }
+        UiMessage::LinkOpened(result) => {
+            app.status = match result {
+                Ok(destination) => format!(
+                    "Opened {} in the default browser",
+                    shorten(&destination, 100)
+                ),
+                Err(error) => format!("Could not open the default browser: {error}"),
+            };
+            Task::none()
+        }
+        UiMessage::OpenAttachments(id) => {
+            let Some(message) = app.loaded.get(&id) else {
+                return Task::none();
+            };
+            if message.attachments.is_empty() {
+                app.status = "This message has no attachments".into();
+                return Task::none();
+            }
+            app.attachment_message_id = Some(id);
+            app.screen = Screen::MessageAttachments;
+            Task::none()
+        }
+        UiMessage::OpenRawMessage(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.status = "Loading the exact RFC 5322 message…".into();
+            Task::perform(load_raw_message(backend, id), UiMessage::RawMessageLoaded)
+        }
+        UiMessage::RawMessageLoaded(result) => {
+            match result {
+                Ok(view) => {
+                    app.raw_message = Some(view);
+                    app.screen = Screen::RawMessage;
+                    app.status = "Showing exact message bytes as bounded plain text".into();
+                }
+                Err(error) => app.status = format!("Could not load raw message: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::BeginAttachmentExport(message_id, attachment_id, name) => {
+            app.export_editor = Some(ExportEditor {
+                target: ExportTarget::Attachment {
+                    message_id,
+                    attachment_id,
+                },
+                destination: default_export_destination(&name)
+                    .to_string_lossy()
+                    .into_owned(),
+                return_screen: Screen::MessageAttachments,
+            });
+            app.screen = Screen::Export;
+            Task::none()
+        }
+        UiMessage::BeginRawExport(id) => {
+            app.export_editor = Some(ExportEditor {
+                target: ExportTarget::RawMessage(id),
+                destination: default_export_destination(&format!("{id}.eml"))
+                    .to_string_lossy()
+                    .into_owned(),
+                return_screen: Screen::RawMessage,
+            });
+            app.screen = Screen::Export;
+            Task::none()
+        }
+        UiMessage::ExportPathChanged(value) => {
+            if let Some(editor) = app.export_editor.as_mut() {
+                editor.destination = value;
+            }
+            Task::none()
+        }
+        UiMessage::ExportConfirm => {
+            let (Some(backend), Some(editor)) = (app.backend.clone(), app.export_editor.clone())
+            else {
+                return Task::none();
+            };
+            app.status = "Writing a new file without overwriting existing data…".into();
+            Task::perform(export_target(backend, editor), UiMessage::Exported)
+        }
+        UiMessage::ExportCancel => {
+            if let Some(editor) = app.export_editor.take() {
+                app.screen = editor.return_screen;
+            } else {
+                app.screen = Screen::Mail;
+            }
+            Task::none()
+        }
+        UiMessage::Exported(result) => {
+            match result {
+                Ok(status) => {
+                    app.status = status;
+                    if let Some(editor) = app.export_editor.take() {
+                        app.screen = editor.return_screen;
+                    }
+                }
+                Err(error) => app.status = format!("Export failed: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::OpenMessageMove(id) => {
+            app.move_message_id = Some(id);
+            app.screen = Screen::MessageMove;
+            Task::none()
+        }
+        UiMessage::MoveMessageTo(folder_id) => {
+            let (Some(backend), Some(message_id)) = (app.backend.clone(), app.move_message_id)
+            else {
+                return Task::none();
+            };
+            app.status = "Queueing a durable folder move…".into();
+            Task::perform(
+                move_message(backend, message_id, folder_id),
+                UiMessage::ReaderMutationFinished,
+            )
+        }
+        UiMessage::TrashMessage(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.status = "Moving server copies to Trash…".into();
+            Task::perform(
+                trash_message(backend, id),
+                UiMessage::ReaderMutationFinished,
+            )
+        }
+        UiMessage::ReportSpam(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                classify_message(backend, id, UserClassification::Spam),
+                UiMessage::ReaderMutationFinished,
+            )
+        }
+        UiMessage::RescueSpam(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                classify_message(backend, id, UserClassification::NotSpam),
+                UiMessage::ReaderMutationFinished,
+            )
+        }
+        UiMessage::ReaderMutationFinished(result) => match result {
+            Ok(result) => {
+                app.status = result.status;
+                for account in result.accounts_to_sync {
+                    queue_account_sync(app, account);
+                }
+                if result.remove_from_view {
+                    remove_message_from_view(app, result.message_id);
+                }
+                app.screen = Screen::Mail;
+                let mut tasks = vec![start_next_account_sync(app)];
+                tasks.extend(reload_all_queues(app));
+                Task::batch(tasks)
+            }
+            Err(error) => {
+                app.status = format!("Could not change message: {error}");
+                Task::none()
+            }
+        },
+        UiMessage::OpenMessageTags(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.tag_message_id = Some(id);
+            Task::perform(load_message_tags(backend, id), UiMessage::MessageTagsLoaded)
+        }
+        UiMessage::MessageTagsLoaded(result) => {
+            match result {
+                Ok((tags, selected)) => {
+                    app.tags = tags;
+                    app.message_tags = selected;
+                    app.tag_name.clear();
+                    app.screen = Screen::MessageTags;
+                }
+                Err(error) => app.status = format!("Could not load tags: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::ToggleMessageTag(tag_id) => {
+            let (Some(backend), Some(message_id)) = (app.backend.clone(), app.tag_message_id)
+            else {
+                return Task::none();
+            };
+            let present = !app.message_tags.contains(&tag_id);
+            Task::perform(
+                set_message_tag(backend, message_id, tag_id, present),
+                move |result| UiMessage::MessageTagChanged(tag_id, present, result),
+            )
+        }
+        UiMessage::MessageTagChanged(tag_id, present, result) => {
+            match result {
+                Ok(()) => {
+                    if present {
+                        app.message_tags.insert(tag_id);
+                    } else {
+                        app.message_tags.remove(&tag_id);
+                    }
+                    app.status = if present {
+                        "Tag applied"
+                    } else {
+                        "Tag removed"
+                    }
+                    .into();
+                }
+                Err(error) => app.status = format!("Could not change tag: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::TagNameChanged(value) => {
+            app.tag_name = value;
+            Task::none()
+        }
+        UiMessage::CreateMessageTag => {
+            let (Some(backend), Some(message_id)) = (app.backend.clone(), app.tag_message_id)
+            else {
+                return Task::none();
+            };
+            let name = app.tag_name.trim().to_owned();
+            if name.is_empty() {
+                app.status = "Enter a tag name first".into();
+                return Task::none();
+            }
+            Task::perform(
+                create_message_tag(backend, message_id, name),
+                UiMessage::MessageTagCreated,
+            )
+        }
+        UiMessage::MessageTagCreated(result) => {
+            match result {
+                Ok(tag) => {
+                    app.message_tags.insert(tag.id);
+                    app.tags.push(tag);
+                    app.tags.sort_by(|left, right| left.name.cmp(&right.name));
+                    app.tag_name.clear();
+                    app.status = "Tag created and applied".into();
+                }
+                Err(error) => app.status = format!("Could not create tag: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::OpenSecurityEvidence(id) => {
+            app.security_message_id = Some(id);
+            app.screen = Screen::SecurityEvidence;
+            Task::none()
+        }
+        UiMessage::OpenSnooze(thread_id) => {
+            app.snooze_editor = Some(SnoozeEditor {
+                thread_id,
+                value: Local::now()
+                    .checked_add_signed(chrono::Duration::days(1))
+                    .map(|value| value.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_default(),
+            });
+            app.screen = Screen::Snooze;
+            Task::none()
+        }
+        UiMessage::SnoozeValueChanged(value) => {
+            if let Some(editor) = app.snooze_editor.as_mut() {
+                editor.value = value;
+            }
+            Task::none()
+        }
+        UiMessage::SnoozePreset(seconds) => {
+            let (Some(backend), Some(editor)) = (app.backend.clone(), app.snooze_editor.clone())
+            else {
+                return Task::none();
+            };
+            let until = Utc::now().timestamp().saturating_add(seconds);
+            Task::perform(
+                set_work_until(
+                    backend,
+                    editor.thread_id,
+                    ThreadWorkStatus::Snoozed,
+                    Some(until),
+                ),
+                UiMessage::WorkSet,
+            )
+        }
+        UiMessage::SnoozeSave => {
+            let (Some(backend), Some(editor)) = (app.backend.clone(), app.snooze_editor.clone())
+            else {
+                return Task::none();
+            };
+            let until = match parse_snooze_time(&editor.value) {
+                Ok(value) => value,
+                Err(error) => {
+                    app.status = error;
+                    return Task::none();
+                }
+            };
+            Task::perform(
+                set_work_until(
+                    backend,
+                    editor.thread_id,
+                    ThreadWorkStatus::Snoozed,
+                    Some(until),
+                ),
+                UiMessage::WorkSet,
+            )
+        }
+        UiMessage::SnoozeCancel => {
+            app.snooze_editor = None;
+            app.screen = Screen::Mail;
+            Task::none()
+        }
         UiMessage::SetWork(thread, status) => {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
@@ -1299,7 +2644,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.status = "Saving conversation state…".into();
             Task::perform(set_work(backend, thread, status), UiMessage::WorkSet)
         }
-        UiMessage::WorkSet(result) => finish_mutation(app, result),
+        UiMessage::WorkSet(result) => {
+            app.snooze_editor = None;
+            app.screen = Screen::Mail;
+            finish_mutation(app, result)
+        }
         UiMessage::RouteThread(thread, route) => {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
@@ -1385,11 +2734,19 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::ComposerOpened(mode, result) => {
             match result {
                 Ok(draft) => {
+                    let draft_id = draft.id;
                     app.drafts.retain(|candidate| candidate.id != draft.id);
                     app.drafts.push(draft.clone());
                     app.composer = Some(Composer::from_draft(draft, mode));
+                    app.draft_security = None;
                     app.screen = Screen::Compose;
                     app.status = format!("{} draft opened", mode.title());
+                    if let Some(backend) = app.backend.clone() {
+                        return Task::perform(
+                            load_draft_security(backend, draft_id),
+                            UiMessage::DraftSecurityLoaded,
+                        );
+                    }
                 }
                 Err(error) => app.status = format!("Could not open composer: {error}"),
             }
@@ -1577,6 +2934,58 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::none()
         }
+        UiMessage::DraftSecurityLoaded(result) | UiMessage::DraftSecurityChanged(result) => {
+            match result {
+                Ok(security) => {
+                    app.status = format!("OpenPGP mode: {:?}", security.effective);
+                    app.draft_security = Some(security);
+                }
+                Err(error) => {
+                    app.status = format!("Could not evaluate OpenPGP draft policy: {error}")
+                }
+            }
+            Task::none()
+        }
+        UiMessage::SetDraftSecurity(mode) => {
+            let (Some(backend), Some(composer)) = (app.backend.clone(), app.composer.as_ref())
+            else {
+                return Task::none();
+            };
+            Task::perform(
+                set_draft_security(backend, composer.draft.id, mode),
+                UiMessage::DraftSecurityChanged,
+            )
+        }
+        UiMessage::OpenExternalEditor => {
+            let (Some(composer), false) =
+                (app.composer.as_ref(), app.external_editor.trim().is_empty())
+            else {
+                app.status = "Configure an external editor in Settings first".into();
+                return Task::none();
+            };
+            let editor = app.external_editor.clone();
+            let profile = app.profile.clone();
+            let body = composer.body.text();
+            app.status = "Waiting for the external editor to close…".into();
+            Task::perform(
+                edit_externally(profile, editor, body),
+                UiMessage::ExternalEditorFinished,
+            )
+        }
+        UiMessage::ExternalEditorFinished(result) => {
+            match result {
+                Ok(body) => {
+                    if let Some(composer) = app.composer.as_mut() {
+                        composer.body = text_editor::Content::with_text(&body);
+                        composer.dirty = true;
+                        composer.last_edit = Instant::now();
+                    }
+                    app.status = "Imported the edited draft body".into();
+                }
+                Err(error) => app.status = format!("External editor failed: {error}"),
+            }
+            Task::none()
+        }
         UiMessage::OpenOutgoing(view) => {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
@@ -1675,6 +3084,768 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::none()
         }
+        UiMessage::OpenFolders => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.status = "Loading folders and server subscriptions…".into();
+            Task::perform(
+                load_folder_management(backend, app.accounts.clone()),
+                UiMessage::FolderManagementLoaded,
+            )
+        }
+        UiMessage::FolderManagementLoaded(result) => {
+            match result {
+                Ok(data) => {
+                    app.folders = data.folders;
+                    app.folder_states = data.states;
+                    app.folder_shortcuts = data.shortcuts;
+                    app.folder_editor = None;
+                    app.folder_delete_pending = None;
+                    app.folder_delete_text.clear();
+                    app.screen = Screen::Folders;
+                    app.status =
+                        "Folders reflect the server; workflow queues remain local projections"
+                            .into();
+                }
+                Err(error) => app.status = format!("Could not load folder management: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::FolderNewLocal => {
+            app.folder_editor = Some(FolderEditor::local());
+            app.screen = Screen::FolderEdit;
+            Task::none()
+        }
+        UiMessage::FolderNewRemote(account_id) => {
+            if account_sync_pending(app, account_id) {
+                app.status = "Wait for that account's synchronization to finish first".into();
+                return Task::none();
+            }
+            app.folder_editor = Some(FolderEditor::remote(account_id));
+            app.screen = Screen::FolderEdit;
+            Task::none()
+        }
+        UiMessage::FolderEdit(id) => {
+            let Some(folder) = app.folders.iter().find(|folder| folder.id == id) else {
+                return Task::none();
+            };
+            if folder
+                .account_id
+                .is_some_and(|id| account_sync_pending(app, id))
+            {
+                app.status = "Wait for that account's synchronization to finish first".into();
+                return Task::none();
+            }
+            app.folder_editor = Some(FolderEditor::from_folder(folder));
+            app.screen = Screen::FolderEdit;
+            Task::none()
+        }
+        UiMessage::FolderNameChanged(value) => {
+            if let Some(editor) = app.folder_editor.as_mut() {
+                editor.name = value;
+            }
+            Task::none()
+        }
+        UiMessage::FolderEditCancel => {
+            app.folder_editor = None;
+            app.screen = Screen::Folders;
+            Task::none()
+        }
+        UiMessage::FolderSave => {
+            let (Some(backend), Some(editor)) = (app.backend.clone(), app.folder_editor.clone())
+            else {
+                return Task::none();
+            };
+            if editor.name.trim().is_empty() {
+                app.status = "A folder needs a name".into();
+                return Task::none();
+            }
+            if editor
+                .account_id
+                .is_some_and(|id| account_sync_pending(app, id))
+            {
+                app.status = "Wait for that account's synchronization to finish first".into();
+                return Task::none();
+            }
+            app.status = "Saving folder…".into();
+            Task::perform(save_folder(backend, editor), UiMessage::FolderChanged)
+        }
+        UiMessage::FolderChanged(result) => {
+            match result {
+                Ok(status) => app.status = status,
+                Err(error) => {
+                    app.status = format!("Could not change folder: {error}");
+                    return Task::none();
+                }
+            }
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                load_folder_management(backend, app.accounts.clone()),
+                UiMessage::FolderManagementLoaded,
+            )
+        }
+        UiMessage::FolderDelete(id) => {
+            let Some(folder) = app.folders.iter().find(|folder| folder.id == id) else {
+                return Task::none();
+            };
+            if folder
+                .account_id
+                .is_some_and(|id| account_sync_pending(app, id))
+            {
+                app.status = "Wait for that account's synchronization to finish first".into();
+                return Task::none();
+            }
+            app.folder_delete_pending = Some(id);
+            app.folder_delete_text.clear();
+            Task::none()
+        }
+        UiMessage::FolderDeleteTextChanged(value) => {
+            app.folder_delete_text = value;
+            Task::none()
+        }
+        UiMessage::FolderDeleteCancel => {
+            app.folder_delete_pending = None;
+            app.folder_delete_text.clear();
+            Task::none()
+        }
+        UiMessage::FolderDeleteConfirm => {
+            let (Some(backend), Some(id)) = (app.backend.clone(), app.folder_delete_pending) else {
+                return Task::none();
+            };
+            let Some(folder) = app.folders.iter().find(|folder| folder.id == id) else {
+                return Task::none();
+            };
+            if app.folder_delete_text.trim() != folder.name {
+                app.status = "Type the folder name exactly before deleting it".into();
+                return Task::none();
+            }
+            if folder
+                .account_id
+                .is_some_and(|id| account_sync_pending(app, id))
+            {
+                app.status = "Wait for that account's synchronization to finish first".into();
+                return Task::none();
+            }
+            Task::perform(
+                delete_folder(backend, folder.clone()),
+                UiMessage::FolderChanged,
+            )
+        }
+        UiMessage::FolderToggleSubscription(id) => {
+            let (Some(backend), Some(folder)) = (
+                app.backend.clone(),
+                app.folders.iter().find(|folder| folder.id == id).cloned(),
+            ) else {
+                return Task::none();
+            };
+            let Some(account_id) = folder.account_id else {
+                app.status = "Local folders do not have server subscriptions".into();
+                return Task::none();
+            };
+            if account_sync_pending(app, account_id) {
+                app.status = "Wait for that account's synchronization to finish first".into();
+                return Task::none();
+            }
+            let subscribed = !app
+                .folder_states
+                .get(&id)
+                .and_then(|state| state.subscribed)
+                .unwrap_or(false);
+            Task::perform(
+                set_folder_subscription(backend, account_id, id, subscribed),
+                UiMessage::FolderChanged,
+            )
+        }
+        UiMessage::FolderBindShortcut(id, digit) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                bind_folder_shortcut(backend, id, digit),
+                UiMessage::FolderChanged,
+            )
+        }
+        UiMessage::OpenContacts => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.status = "Loading contacts, groups, and mailing-list suggestions…".into();
+            Task::perform(
+                load_contact_management(backend),
+                UiMessage::ContactManagementLoaded,
+            )
+        }
+        UiMessage::ContactManagementLoaded(result) => {
+            match result {
+                Ok(data) => {
+                    apply_contact_management(app, data);
+                    app.screen = Screen::Contacts;
+                    app.contact_delete_pending = None;
+                    app.contact_delete_text.clear();
+                    app.status =
+                        "Contacts own trusted display names and future-mail workflow".into();
+                }
+                Err(error) => app.status = format!("Could not load contacts: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::ContactManagementRefreshed(screen, result) => {
+            match result {
+                Ok(data) => {
+                    apply_contact_management(app, data);
+                    app.screen = screen;
+                }
+                Err(error) => app.status = format!("Could not refresh contacts: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::ContactNew => {
+            app.contact_editor = Some(ContactEditor::new());
+            app.screen = Screen::ContactEdit;
+            Task::none()
+        }
+        UiMessage::ContactEdit(id) => {
+            let Some(contact) = app.contacts.iter().find(|contact| contact.id == id) else {
+                return Task::none();
+            };
+            let relationship = app
+                .contact_relationships
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| ContactRelationship::personal(id));
+            app.contact_editor = Some(ContactEditor::from_contact(contact, relationship));
+            app.screen = Screen::ContactEdit;
+            Task::none()
+        }
+        UiMessage::ContactNameChanged(value) => {
+            if let Some(editor) = app.contact_editor.as_mut() {
+                editor.display_name = value;
+            }
+            Task::none()
+        }
+        UiMessage::ContactAddressesChanged(value) => {
+            if let Some(editor) = app.contact_editor.as_mut() {
+                editor.addresses = value;
+            }
+            Task::none()
+        }
+        UiMessage::ContactCycleKind => {
+            if let Some(editor) = app.contact_editor.as_mut() {
+                editor.relationship.kind = next_relationship_kind(editor.relationship.kind);
+            }
+            Task::none()
+        }
+        UiMessage::ContactToggleRoute => {
+            if let Some(editor) = app.contact_editor.as_mut() {
+                let action = editor.relationship.warm_route != WarmRoute::Action;
+                editor.relationship.warm_route = if action {
+                    WarmRoute::Action
+                } else {
+                    WarmRoute::Fyi
+                };
+                editor.relationship.may_create_obligations = action;
+            }
+            Task::none()
+        }
+        UiMessage::ContactToggleNotifications => {
+            if let Some(editor) = app.contact_editor.as_mut() {
+                editor.relationship.notify = !editor.relationship.notify;
+            }
+            Task::none()
+        }
+        UiMessage::ContactCycleRemoteContent => {
+            if let Some(editor) = app.contact_editor.as_mut() {
+                editor.relationship.remote_content = match editor.relationship.remote_content {
+                    RemoteContentPolicy::Ask => RemoteContentPolicy::Allow,
+                    RemoteContentPolicy::Allow => RemoteContentPolicy::Block,
+                    RemoteContentPolicy::Block => RemoteContentPolicy::Ask,
+                };
+            }
+            Task::none()
+        }
+        UiMessage::ContactEditCancel => {
+            app.contact_editor = None;
+            app.screen = Screen::Contacts;
+            Task::none()
+        }
+        UiMessage::ContactSave => {
+            let (Some(backend), Some(editor)) = (app.backend.clone(), app.contact_editor.clone())
+            else {
+                return Task::none();
+            };
+            app.status = "Saving contact identity and workflow…".into();
+            Task::perform(save_contact(backend, editor), UiMessage::ContactSaved)
+        }
+        UiMessage::ContactSaved(result) => {
+            match result {
+                Ok(output) => {
+                    app.contacts.retain(|value| value.id != output.contact.id);
+                    app.contacts.push(output.contact.clone());
+                    app.contacts
+                        .sort_by(|left, right| left.display_name.cmp(&right.display_name));
+                    app.contact_relationships
+                        .insert(output.contact.id, output.relationship);
+                    app.contact_editor = None;
+                    app.screen = Screen::Contacts;
+                    app.status = "Contact and future-mail workflow saved".into();
+                }
+                Err(error) => app.status = format!("Could not save contact: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::ContactDelete(id) => {
+            app.contact_delete_pending = Some(id);
+            app.contact_delete_text.clear();
+            Task::none()
+        }
+        UiMessage::ContactDeleteTextChanged(value) => {
+            app.contact_delete_text = value;
+            Task::none()
+        }
+        UiMessage::ContactDeleteCancel => {
+            app.contact_delete_pending = None;
+            app.contact_delete_text.clear();
+            Task::none()
+        }
+        UiMessage::ContactDeleteConfirm => {
+            let (Some(backend), Some(id)) = (app.backend.clone(), app.contact_delete_pending)
+            else {
+                return Task::none();
+            };
+            let expected = app
+                .contacts
+                .iter()
+                .find(|contact| contact.id == id)
+                .map(|contact| contact.display_name.as_str());
+            if expected != Some(app.contact_delete_text.trim()) {
+                app.status = "Type the contact name exactly before removing it".into();
+                return Task::none();
+            }
+            Task::perform(delete_contact(backend, id), move |result| {
+                UiMessage::ContactDeleted(id, result)
+            })
+        }
+        UiMessage::ContactDeleted(id, result) => {
+            match result {
+                Ok(()) => {
+                    app.contacts.retain(|contact| contact.id != id);
+                    app.contact_relationships.remove(&id);
+                    app.contact_delete_pending = None;
+                    app.contact_delete_text.clear();
+                    app.status =
+                        "Contact removed; messages and security evidence were retained".into();
+                }
+                Err(error) => app.status = format!("Could not remove contact: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::ContactHistory(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(load_contact_history(backend, id), move |result| {
+                UiMessage::ContactHistoryLoaded(id, result)
+            })
+        }
+        UiMessage::ContactHistoryLoaded(id, result) => {
+            match result {
+                Ok(history) => {
+                    app.contact_history_id = Some(id);
+                    app.contact_history = history;
+                    app.screen = Screen::ContactHistory;
+                }
+                Err(error) => app.status = format!("Could not load contact history: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::ContactKeys(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(load_contact_keys(backend, id), UiMessage::ContactKeysLoaded)
+        }
+        UiMessage::ContactKeysLoaded(result) => {
+            match result {
+                Ok(view) => {
+                    app.contact_keys = Some(view);
+                    app.screen = Screen::ContactKeys;
+                }
+                Err(error) => app.status = format!("Could not load contact keys: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::ContactKeyImportPathChanged(value) => {
+            if let Some(view) = app.contact_keys.as_mut() {
+                view.import_path = value;
+            }
+            Task::none()
+        }
+        UiMessage::ContactKeyImport => {
+            let (Some(backend), Some(view)) = (app.backend.clone(), app.contact_keys.clone())
+            else {
+                return Task::none();
+            };
+            Task::perform(
+                import_contact_key(backend, view),
+                UiMessage::ContactKeyImported,
+            )
+        }
+        UiMessage::ContactKeyImported(result) => {
+            match result {
+                Ok(status) => app.status = status,
+                Err(error) => {
+                    app.status = format!("Could not import key: {error}");
+                    return Task::none();
+                }
+            }
+            let (Some(backend), Some(id)) = (
+                app.backend.clone(),
+                app.contact_keys.as_ref().map(|view| view.contact_id),
+            ) else {
+                return Task::none();
+            };
+            Task::perform(load_contact_keys(backend, id), UiMessage::ContactKeysLoaded)
+        }
+        UiMessage::ContactKeySetState(fingerprint, state) => {
+            let (Some(backend), Some(contact_id)) = (
+                app.backend.clone(),
+                app.contact_keys.as_ref().map(|view| view.contact_id),
+            ) else {
+                return Task::none();
+            };
+            Task::perform(
+                set_contact_key_state(backend, contact_id, fingerprint, state),
+                UiMessage::ContactKeyStateChanged,
+            )
+        }
+        UiMessage::ContactKeyStateChanged(result) => {
+            match result {
+                Ok(status) => app.status = status,
+                Err(error) => {
+                    app.status = format!("Could not change key state: {error}");
+                    return Task::none();
+                }
+            }
+            let (Some(backend), Some(id)) = (
+                app.backend.clone(),
+                app.contact_keys.as_ref().map(|view| view.contact_id),
+            ) else {
+                return Task::none();
+            };
+            Task::perform(load_contact_keys(backend, id), UiMessage::ContactKeysLoaded)
+        }
+        UiMessage::ContactKeyExport(fingerprint) => {
+            app.export_editor = Some(ExportEditor {
+                destination: default_export_destination(&format!("{fingerprint}.asc"))
+                    .to_string_lossy()
+                    .into_owned(),
+                target: ExportTarget::PublicCertificate(fingerprint),
+                return_screen: Screen::ContactKeys,
+            });
+            app.screen = Screen::Export;
+            Task::none()
+        }
+        UiMessage::ContactMerge(id) => {
+            app.contact_merge_source = Some(id);
+            app.screen = Screen::ContactMerge;
+            Task::none()
+        }
+        UiMessage::ContactMergeInto(target) => {
+            let (Some(backend), Some(source)) = (app.backend.clone(), app.contact_merge_source)
+            else {
+                return Task::none();
+            };
+            if source == target {
+                app.status = "Choose a different merge destination".into();
+                return Task::none();
+            }
+            Task::perform(
+                merge_contacts(backend, target, source),
+                UiMessage::ContactMerged,
+            )
+        }
+        UiMessage::ContactMerged(result) => match result {
+            Ok(contact) => {
+                let Some(backend) = app.backend.clone() else {
+                    return Task::none();
+                };
+                app.contact_merge_source = None;
+                app.status = format!("Contacts merged into {}", contact.display_name);
+                Task::perform(
+                    load_contact_management(backend),
+                    UiMessage::ContactManagementLoaded,
+                )
+            }
+            Err(error) => {
+                app.status = format!("Could not merge contacts: {error}");
+                Task::none()
+            }
+        },
+        UiMessage::ContactTransfer => {
+            app.contact_transfer = Some(ContactTransferEditor {
+                path: default_export_destination("lizard-contacts.vcf")
+                    .to_string_lossy()
+                    .into_owned(),
+                exporting: true,
+            });
+            app.screen = Screen::ContactTransfer;
+            Task::none()
+        }
+        UiMessage::ContactTransferToggle => {
+            if let Some(editor) = app.contact_transfer.as_mut() {
+                editor.exporting = !editor.exporting;
+            }
+            Task::none()
+        }
+        UiMessage::ContactTransferPathChanged(value) => {
+            if let Some(editor) = app.contact_transfer.as_mut() {
+                editor.path = value;
+            }
+            Task::none()
+        }
+        UiMessage::ContactTransferConfirm => {
+            let (Some(backend), Some(editor)) = (app.backend.clone(), app.contact_transfer.clone())
+            else {
+                return Task::none();
+            };
+            Task::perform(
+                transfer_contacts(backend, editor),
+                UiMessage::ContactTransferFinished,
+            )
+        }
+        UiMessage::ContactTransferFinished(result) => match result {
+            Ok(status) => {
+                app.status = status;
+                app.contact_transfer = None;
+                let Some(backend) = app.backend.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    load_contact_management(backend),
+                    UiMessage::ContactManagementLoaded,
+                )
+            }
+            Err(error) => {
+                app.status = format!("Contact transfer failed: {error}");
+                Task::none()
+            }
+        },
+        UiMessage::ContactGroups(id) => {
+            app.contact_group_id = Some(id);
+            app.screen = Screen::ContactGroups;
+            Task::none()
+        }
+        UiMessage::ContactGroupToggle(meta_id) => {
+            let (Some(backend), Some(contact_id), Some(meta)) = (
+                app.backend.clone(),
+                app.contact_group_id,
+                app.meta_contacts
+                    .iter()
+                    .find(|meta| meta.id == meta_id)
+                    .cloned(),
+            ) else {
+                return Task::none();
+            };
+            Task::perform(
+                toggle_meta_member(backend, meta, contact_id),
+                UiMessage::ContactGroupChanged,
+            )
+        }
+        UiMessage::ContactGroupChanged(result) => {
+            match result {
+                Ok(status) => app.status = status,
+                Err(error) => {
+                    app.status = format!("Could not update group: {error}");
+                    return Task::none();
+                }
+            }
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(load_contact_management(backend), |result| {
+                UiMessage::ContactManagementRefreshed(Screen::ContactGroups, result)
+            })
+        }
+        UiMessage::OpenMetaContacts => {
+            app.screen = Screen::MetaContacts;
+            Task::none()
+        }
+        UiMessage::MetaContactNew(kind) => {
+            app.meta_editor = Some(MetaContactEditor::new(kind));
+            app.screen = Screen::MetaContactEdit;
+            Task::none()
+        }
+        UiMessage::MetaContactEdit(id) => {
+            let Some(meta) = app.meta_contacts.iter().find(|meta| meta.id == id) else {
+                return Task::none();
+            };
+            app.meta_editor = Some(MetaContactEditor::from_meta_contact(meta));
+            app.screen = Screen::MetaContactEdit;
+            Task::none()
+        }
+        UiMessage::MetaContactNameChanged(value) => {
+            if let Some(editor) = app.meta_editor.as_mut() {
+                editor.name = value;
+            }
+            Task::none()
+        }
+        UiMessage::MetaContactListIdChanged(value) => {
+            if let Some(editor) = app.meta_editor.as_mut() {
+                editor.list_id = value;
+            }
+            Task::none()
+        }
+        UiMessage::MetaContactToggleRoute => {
+            if let Some(editor) = app.meta_editor.as_mut() {
+                editor.warm_route = if editor.warm_route == WarmRoute::Action {
+                    WarmRoute::Fyi
+                } else {
+                    WarmRoute::Action
+                };
+            }
+            Task::none()
+        }
+        UiMessage::MetaContactToggleShowInMain => {
+            if let Some(editor) = app.meta_editor.as_mut() {
+                editor.show_in_main = !editor.show_in_main;
+            }
+            Task::none()
+        }
+        UiMessage::MetaContactSetFolder(folder_id) => {
+            if let Some(editor) = app.meta_editor.as_mut() {
+                editor.remote_folder_id = folder_id;
+            }
+            Task::none()
+        }
+        UiMessage::MetaContactEditCancel => {
+            app.meta_editor = None;
+            app.screen = Screen::MetaContacts;
+            Task::none()
+        }
+        UiMessage::MetaContactSave => {
+            let (Some(backend), Some(editor)) = (app.backend.clone(), app.meta_editor.clone())
+            else {
+                return Task::none();
+            };
+            Task::perform(
+                save_meta_contact(backend, editor),
+                UiMessage::MetaContactSaved,
+            )
+        }
+        UiMessage::MetaContactSaved(result) => {
+            match result {
+                Ok(meta) => {
+                    app.meta_contacts.retain(|value| value.id != meta.id);
+                    app.meta_contacts.push(meta);
+                    app.meta_contacts
+                        .sort_by(|left, right| left.name.cmp(&right.name));
+                    app.meta_editor = None;
+                    app.screen = Screen::MetaContacts;
+                    app.status =
+                        "Virtual contact saved; unknown mailing-list posters remain Cold".into();
+                }
+                Err(error) => app.status = format!("Could not save virtual contact: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::MetaContactDelete(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(delete_meta_contact(backend, id), move |result| {
+                UiMessage::MetaContactDeleted(id, result)
+            })
+        }
+        UiMessage::MetaContactDeleted(id, result) => {
+            match result {
+                Ok(()) => {
+                    app.meta_contacts.retain(|meta| meta.id != id);
+                    app.status =
+                        "Virtual contact removed; ordinary contacts and messages remain".into();
+                }
+                Err(error) => app.status = format!("Could not remove virtual contact: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::MetaContactMembers(id) => {
+            app.meta_members_id = Some(id);
+            app.screen = Screen::MetaContactMembers;
+            Task::none()
+        }
+        UiMessage::MetaContactToggleMember(contact_id) => {
+            let (Some(backend), Some(meta)) = (
+                app.backend.clone(),
+                app.meta_members_id
+                    .and_then(|id| app.meta_contacts.iter().find(|meta| meta.id == id))
+                    .cloned(),
+            ) else {
+                return Task::none();
+            };
+            Task::perform(
+                toggle_meta_member(backend, meta, contact_id),
+                UiMessage::MetaContactMemberChanged,
+            )
+        }
+        UiMessage::MetaContactMemberChanged(result) => {
+            match result {
+                Ok(status) => app.status = status,
+                Err(error) => {
+                    app.status = format!("Could not update membership: {error}");
+                    return Task::none();
+                }
+            }
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(load_contact_management(backend), |result| {
+                UiMessage::ContactManagementRefreshed(Screen::MetaContactMembers, result)
+            })
+        }
+        UiMessage::OpenMailingListSuggestions => {
+            app.screen = Screen::MailingListSuggestions;
+            Task::none()
+        }
+        UiMessage::AcceptMailingListSuggestion(list_id) => {
+            let Some(suggestion) = app
+                .mailing_list_suggestions
+                .iter()
+                .find(|suggestion| suggestion.list_id == list_id)
+                .cloned()
+            else {
+                return Task::none();
+            };
+            let mut editor = MetaContactEditor::new(MetaContactKind::MailingList);
+            editor.name = suggestion.proposed_name;
+            editor.list_id = suggestion.list_id;
+            editor.member_contact_ids = suggestion.known_contact_ids;
+            app.meta_editor = Some(editor);
+            app.screen = Screen::MetaContactEdit;
+            app.status = "Review the proposed mailing-list identity before saving it".into();
+            Task::none()
+        }
+        UiMessage::DismissMailingListSuggestion(list_id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            let callback_id = list_id.clone();
+            Task::perform(dismiss_mailing_list(backend, list_id), move |result| {
+                UiMessage::MailingListSuggestionDismissed(callback_id.clone(), result)
+            })
+        }
+        UiMessage::MailingListSuggestionDismissed(list_id, result) => {
+            match result {
+                Ok(status) => {
+                    app.mailing_list_suggestions
+                        .retain(|suggestion| suggestion.list_id != list_id);
+                    app.status = status;
+                }
+                Err(error) => app.status = format!("Could not dismiss suggestion: {error}"),
+            }
+            Task::none()
+        }
         UiMessage::TaskInputChanged(value) => {
             app.task_input = value;
             Task::none()
@@ -1693,12 +3864,29 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::TaskSaved(result) => {
             match result {
                 Ok(task) => {
+                    let was_editing = app
+                        .task_editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.task_id == task.id);
                     app.tasks.retain(|candidate| candidate.id != task.id);
                     app.tasks.push(task);
                     app.task_input.clear();
-                    app.status = "Added to your mail to-do list".into();
+                    if was_editing {
+                        app.task_editor = None;
+                        app.screen = Screen::Mail;
+                        app.status = "Task updated".into();
+                    } else {
+                        app.status = "Added to your mail to-do list".into();
+                    }
                 }
                 Err(error) => app.status = format!("Could not save task: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::TasksReloaded(result) => {
+            match result {
+                Ok(tasks) => app.tasks = tasks,
+                Err(error) => app.status = format!("Could not refresh mail tasks: {error}"),
             }
             Task::none()
         }
@@ -1718,6 +3906,1426 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::none()
         }
+        UiMessage::EditTask(id) => {
+            let Some(task) = app.tasks.iter().find(|task| task.id == id) else {
+                return Task::none();
+            };
+            app.task_editor = Some(TaskEditor {
+                task_id: task.id,
+                message_id: task.message_id,
+                description: task.description.clone(),
+            });
+            app.screen = Screen::TaskEdit;
+            Task::none()
+        }
+        UiMessage::TaskEditChanged(value) => {
+            if let Some(editor) = app.task_editor.as_mut() {
+                editor.description = value;
+            }
+            Task::none()
+        }
+        UiMessage::TaskEditSave => {
+            let (Some(backend), Some(editor)) = (app.backend.clone(), app.task_editor.clone())
+            else {
+                return Task::none();
+            };
+            let description = editor.description.trim().to_owned();
+            if description.is_empty() {
+                app.status = "A task needs a one-line description".into();
+                return Task::none();
+            }
+            Task::perform(
+                save_task(backend, editor.message_id, description),
+                UiMessage::TaskSaved,
+            )
+        }
+        UiMessage::TaskEditCancel => {
+            app.task_editor = None;
+            app.screen = Screen::Mail;
+            Task::none()
+        }
+        UiMessage::DeleteTask(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(delete_task(backend, id), move |result| {
+                UiMessage::TaskDeleted(id, result)
+            })
+        }
+        UiMessage::TaskDeleted(id, result) => {
+            match result {
+                Ok(()) => {
+                    app.tasks.retain(|task| task.id != id);
+                    app.task_editor = None;
+                    app.screen = Screen::Mail;
+                    app.status = "Task deleted; the message was not changed".into();
+                }
+                Err(error) => app.status = format!("Could not delete task: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::OpenOrganization => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.screen = Screen::Organization;
+            app.status = "Loading saved searches, tags, filters, and heuristics…".into();
+            Task::perform(load_organization(backend), UiMessage::OrganizationLoaded)
+        }
+        UiMessage::OrganizationLoaded(result) => {
+            match result {
+                Ok(data) => {
+                    app.saved_searches = data.searches;
+                    app.tags = data.tags;
+                    app.filter_rules = data.filters;
+                    app.heuristics = data.heuristics;
+                    app.status = "Organization tools are current".into();
+                }
+                Err(error) => app.status = format!("Could not load organization tools: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::SavedSearchNew => {
+            app.saved_search_editor = Some(SavedSearchEditor {
+                id: None,
+                name: String::new(),
+                query: app.search_input.clone(),
+            });
+            app.screen = Screen::SavedSearchEdit;
+            Task::none()
+        }
+        UiMessage::SavedSearchEdit(id) => {
+            let Some(saved) = app.saved_searches.iter().find(|saved| saved.id == id) else {
+                return Task::none();
+            };
+            app.saved_search_editor = Some(SavedSearchEditor {
+                id: Some(id),
+                name: saved.name.clone(),
+                query: saved.query.clone(),
+            });
+            app.screen = Screen::SavedSearchEdit;
+            Task::none()
+        }
+        UiMessage::SavedSearchNameChanged(value) => {
+            if let Some(editor) = app.saved_search_editor.as_mut() {
+                editor.name = value;
+            }
+            Task::none()
+        }
+        UiMessage::SavedSearchQueryChanged(value) => {
+            if let Some(editor) = app.saved_search_editor.as_mut() {
+                editor.query = value;
+            }
+            Task::none()
+        }
+        UiMessage::SavedSearchSave => {
+            let (Some(backend), Some(editor)) =
+                (app.backend.clone(), app.saved_search_editor.clone())
+            else {
+                return Task::none();
+            };
+            Task::perform(
+                save_saved_search(backend, editor),
+                UiMessage::SavedSearchSaved,
+            )
+        }
+        UiMessage::SavedSearchSaved(result) => {
+            match result {
+                Ok(saved) => {
+                    app.saved_searches
+                        .retain(|candidate| candidate.id != saved.id);
+                    app.saved_searches.push(saved);
+                    app.saved_searches
+                        .sort_by(|left, right| left.name.cmp(&right.name));
+                    app.saved_search_editor = None;
+                    app.screen = Screen::Organization;
+                    app.status = "Saved search updated".into();
+                }
+                Err(error) => app.status = format!("Could not save search: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::SavedSearchDelete(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(delete_saved_search(backend, id), move |result| {
+                UiMessage::SavedSearchDeleted(id, result)
+            })
+        }
+        UiMessage::SavedSearchDeleted(id, result) => {
+            match result {
+                Ok(()) => {
+                    app.saved_searches.retain(|search| search.id != id);
+                    app.status = "Saved search deleted".into();
+                }
+                Err(error) => app.status = format!("Could not delete saved search: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::RunSavedSearch(id) => {
+            let (Some(backend), Some(saved)) = (
+                app.backend.clone(),
+                app.saved_searches
+                    .iter()
+                    .find(|search| search.id == id)
+                    .cloned(),
+            ) else {
+                return Task::none();
+            };
+            Task::perform(run_saved_search(backend, saved.clone()), move |result| {
+                UiMessage::SavedSearchRun(saved.clone(), result)
+            })
+        }
+        UiMessage::SavedSearchRun(saved, result) => {
+            app.screen = Screen::Mail;
+            app.search_input = saved.query.clone();
+            match result {
+                Ok(page) => {
+                    app.mode = ViewMode::Inbox;
+                    app.scope = ListScope::Search(saved.query);
+                    app.messages = page.items;
+                    app.next_cursor = page.next_cursor;
+                    app.search_index_complete = page.index_complete;
+                    app.search_content_complete = page.content_complete;
+                    app.status = format!("Saved search · {}", saved.name);
+                }
+                Err(error) => app.status = format!("Saved search failed: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::TagNew(account_id) => {
+            app.tag_editor = Some((None, Some(account_id), String::new()));
+            Task::none()
+        }
+        UiMessage::TagEdit(id) => {
+            if let Some(tag) = app.tags.iter().find(|tag| tag.id == id) {
+                app.tag_editor = Some((Some(id), Some(tag.account_id), tag.name.clone()));
+            }
+            Task::none()
+        }
+        UiMessage::TagEditorChanged(value) => {
+            if let Some((_, _, name)) = app.tag_editor.as_mut() {
+                *name = value;
+            }
+            Task::none()
+        }
+        UiMessage::TagEditorSave => {
+            let (Some(backend), Some(editor)) = (app.backend.clone(), app.tag_editor.clone())
+            else {
+                return Task::none();
+            };
+            Task::perform(save_global_tag(backend, editor), UiMessage::TagSaved)
+        }
+        UiMessage::TagSaved(result) => {
+            match result {
+                Ok(tag) => {
+                    app.tags.retain(|candidate| candidate.id != tag.id);
+                    app.tags.push(tag);
+                    app.tag_editor = None;
+                    app.status = "Tag saved".into();
+                }
+                Err(error) => app.status = format!("Could not save tag: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::TagDelete(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(delete_global_tag(backend, id), move |result| {
+                UiMessage::TagDeleted(id, result)
+            })
+        }
+        UiMessage::TagDeleted(id, result) => {
+            match result {
+                Ok(()) => {
+                    app.tags.retain(|tag| tag.id != id);
+                    app.status = "Tag deleted".into();
+                }
+                Err(error) => app.status = format!("Could not delete tag: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::FilterNew => {
+            app.filter_editor = Some(FilterEditor {
+                id: None,
+                name: String::new(),
+                priority: "100".into(),
+                enabled: true,
+                conditions: String::new(),
+                actions: String::new(),
+                explanation: None,
+                preview: None,
+                replay: None,
+                latest_application: None,
+            });
+            app.screen = Screen::FilterRuleEdit;
+            Task::none()
+        }
+        UiMessage::FilterFromSearch => {
+            let ListScope::Search(query) = &app.scope else {
+                app.status = "Run a search before creating a rule from it".into();
+                return Task::none();
+            };
+            match filter_conditions_from_search(query, &app.accounts, &app.folders) {
+                Ok((conditions, explanation)) => {
+                    let mut name = format!("Search: {query}");
+                    if name.chars().count() > 96 {
+                        name = name.chars().take(95).collect::<String>() + "…";
+                    }
+                    app.filter_editor = Some(FilterEditor {
+                        id: None,
+                        name,
+                        priority: "100".into(),
+                        enabled: true,
+                        conditions: format_filter_conditions(&conditions),
+                        actions: String::new(),
+                        explanation: Some(explanation),
+                        preview: None,
+                        replay: None,
+                        latest_application: None,
+                    });
+                    app.screen = Screen::FilterRuleEdit;
+                    app.status =
+                        "Search translated exactly; choose a finite action and preview it".into();
+                }
+                Err(error) => {
+                    app.status = format!("This search cannot become a safe rule: {error}")
+                }
+            }
+            Task::none()
+        }
+        UiMessage::FilterEdit(id) => {
+            let Some(rule) = app.filter_rules.iter().find(|rule| rule.id == id) else {
+                return Task::none();
+            };
+            app.filter_editor = Some(FilterEditor {
+                id: Some(id),
+                name: rule.name.clone(),
+                priority: rule.priority.to_string(),
+                enabled: rule.enabled,
+                conditions: format_filter_conditions(&rule.conditions),
+                actions: format_filter_actions(&rule.actions, &app.folders),
+                explanation: None,
+                preview: None,
+                replay: None,
+                latest_application: None,
+            });
+            app.screen = Screen::FilterRuleEdit;
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(load_latest_filter_application(backend, id), move |result| {
+                UiMessage::FilterUndoLoaded(id, result)
+            })
+        }
+        UiMessage::FilterUndoLoaded(id, result) => {
+            let Some(editor) = app
+                .filter_editor
+                .as_mut()
+                .filter(|editor| editor.id == Some(id))
+            else {
+                return Task::none();
+            };
+            match result {
+                Ok(application) => editor.latest_application = application,
+                Err(error) => {
+                    app.status = format!("Could not load the rule's undo history: {error}")
+                }
+            }
+            Task::none()
+        }
+        UiMessage::FilterNameChanged(value) => {
+            if let Some(editor) = app.filter_editor.as_mut() {
+                editor.name = value;
+            }
+            Task::none()
+        }
+        UiMessage::FilterPriorityChanged(value) => {
+            if let Some(editor) = app.filter_editor.as_mut() {
+                editor.priority = value;
+            }
+            Task::none()
+        }
+        UiMessage::FilterConditionsChanged(value) => {
+            if let Some(editor) = app.filter_editor.as_mut() {
+                editor.conditions = value;
+                editor.preview = None;
+            }
+            Task::none()
+        }
+        UiMessage::FilterActionsChanged(value) => {
+            if let Some(editor) = app.filter_editor.as_mut() {
+                editor.actions = value;
+                editor.preview = None;
+            }
+            Task::none()
+        }
+        UiMessage::FilterToggleEnabled => {
+            if let Some(editor) = app.filter_editor.as_mut() {
+                editor.enabled = !editor.enabled;
+            }
+            Task::none()
+        }
+        UiMessage::FilterPreview => {
+            let (Some(backend), Some(editor)) = (app.backend.clone(), app.filter_editor.as_ref())
+            else {
+                return Task::none();
+            };
+            let rule = match filter_input(editor, &app.accounts, &app.folders) {
+                Ok(rule) => rule,
+                Err(error) => {
+                    app.status = error;
+                    return Task::none();
+                }
+            };
+            app.status = "Evaluating the rule without changing mail…".into();
+            Task::perform(preview_filter(backend, rule), UiMessage::FilterPreviewed)
+        }
+        UiMessage::FilterPreviewed(result) => {
+            match result {
+                Ok(preview) => {
+                    if let Some(editor) = app.filter_editor.as_mut() {
+                        editor.preview = Some(preview);
+                    }
+                    app.status = "Preview complete; no messages were changed".into();
+                }
+                Err(error) => app.status = format!("Could not preview filter: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::FilterSave => {
+            let (Some(backend), Some(editor)) = (app.backend.clone(), app.filter_editor.as_ref())
+            else {
+                return Task::none();
+            };
+            let id = editor.id;
+            let rule = match filter_input(editor, &app.accounts, &app.folders) {
+                Ok(rule) => rule,
+                Err(error) => {
+                    app.status = error;
+                    return Task::none();
+                }
+            };
+            Task::perform(save_filter(backend, id, rule), UiMessage::FilterSaved)
+        }
+        UiMessage::FilterSaved(result) => {
+            match result {
+                Ok(rule) => {
+                    app.filter_rules.retain(|candidate| candidate.id != rule.id);
+                    app.filter_rules.push(rule);
+                    app.filter_rules.sort_by_key(|rule| rule.priority);
+                    app.filter_editor = None;
+                    app.screen = Screen::Organization;
+                    app.status = "Filter saved; replay remains an explicit action".into();
+                }
+                Err(error) => app.status = format!("Could not save filter: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::FilterReplay(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.status = "Replaying the current rule revision over existing mail…".into();
+            Task::perform(replay_filter(backend, id), move |result| {
+                UiMessage::FilterReplayed(id, result)
+            })
+        }
+        UiMessage::FilterReplayed(id, result) => {
+            match result {
+                Ok(replay) => {
+                    if let Some(editor) = app
+                        .filter_editor
+                        .as_mut()
+                        .filter(|editor| editor.id == Some(id))
+                    {
+                        editor.replay = Some(replay.clone());
+                    }
+                    app.status = format!(
+                        "Replay applied {} new messages; {} were already current",
+                        replay.newly_applied_messages, replay.already_applied_messages
+                    );
+                    if let Some(backend) = app.backend.clone() {
+                        return Task::perform(
+                            load_latest_filter_application(backend, id),
+                            move |result| UiMessage::FilterUndoLoaded(id, result),
+                        );
+                    }
+                }
+                Err(error) => app.status = format!("Could not replay filter: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::FilterUndo(id, revision, message_id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                undo_filter(backend, id, revision, message_id),
+                move |result| UiMessage::FilterUndone(id, result),
+            )
+        }
+        UiMessage::FilterUndone(id, result) => {
+            match result {
+                Ok(status) => {
+                    app.status = status;
+                    if let Some(editor) = app
+                        .filter_editor
+                        .as_mut()
+                        .filter(|editor| editor.id == Some(id))
+                    {
+                        editor.latest_application = None;
+                    }
+                    if let Some(backend) = app.backend.clone() {
+                        return Task::perform(
+                            load_latest_filter_application(backend, id),
+                            move |result| UiMessage::FilterUndoLoaded(id, result),
+                        );
+                    }
+                }
+                Err(error) => app.status = format!("Could not undo that application: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::FilterDelete(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(delete_filter(backend, id), move |result| {
+                UiMessage::FilterDeleted(id, result)
+            })
+        }
+        UiMessage::FilterDeleted(id, result) => {
+            match result {
+                Ok(()) => {
+                    app.filter_rules.retain(|rule| rule.id != id);
+                    app.status = "Filter deleted; prior applications remain auditable".into();
+                }
+                Err(error) => app.status = format!("Could not delete filter: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::HeuristicNew => {
+            app.heuristic_editor = Some(HeuristicEditor {
+                id: None,
+                name: String::new(),
+                enabled: true,
+                source: text_editor::Content::with_text("if subject.contains(\"example\"):\n    finding(\"example_notice\", presentation=\"message_annotation\", severity=\"information\", text=\"Explain what the user should notice\")\n"),
+                preview: None,
+            });
+            app.screen = Screen::HeuristicEdit;
+            Task::none()
+        }
+        UiMessage::HeuristicEdit(id) => {
+            let Some(heuristic) = app.heuristics.iter().find(|heuristic| heuristic.id == id) else {
+                return Task::none();
+            };
+            app.heuristic_editor = Some(HeuristicEditor {
+                id: Some(id),
+                name: heuristic.name.clone(),
+                enabled: heuristic.enabled,
+                source: text_editor::Content::with_text(&heuristic.source),
+                preview: None,
+            });
+            app.screen = Screen::HeuristicEdit;
+            Task::none()
+        }
+        UiMessage::HeuristicNameChanged(value) => {
+            if let Some(editor) = app.heuristic_editor.as_mut() {
+                editor.name = value;
+            }
+            Task::none()
+        }
+        UiMessage::HeuristicSourceAction(action) => {
+            if let Some(editor) = app.heuristic_editor.as_mut() {
+                editor.source.perform(action);
+                editor.preview = None;
+            }
+            Task::none()
+        }
+        UiMessage::HeuristicToggleEnabled => {
+            if let Some(editor) = app.heuristic_editor.as_mut() {
+                editor.enabled = !editor.enabled;
+            }
+            Task::none()
+        }
+        UiMessage::HeuristicPreview => {
+            let (Some(backend), Some(editor)) =
+                (app.backend.clone(), app.heuristic_editor.as_ref())
+            else {
+                return Task::none();
+            };
+            let value = heuristic_input(editor);
+            app.status = "Compiling and previewing the heuristic without storing findings…".into();
+            Task::perform(
+                preview_heuristic(backend, value),
+                UiMessage::HeuristicPreviewed,
+            )
+        }
+        UiMessage::HeuristicPreviewed(result) => {
+            match result {
+                Ok(preview) => {
+                    if let Some(editor) = app.heuristic_editor.as_mut() {
+                        editor.preview = Some(preview);
+                    }
+                    app.status = "Heuristic preview complete".into();
+                }
+                Err(error) => app.status = format!("Could not preview heuristic: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::HeuristicSave => {
+            let (Some(backend), Some(editor)) =
+                (app.backend.clone(), app.heuristic_editor.as_ref())
+            else {
+                return Task::none();
+            };
+            let id = editor.id;
+            let value = heuristic_input(editor);
+            Task::perform(
+                save_heuristic(backend, id, value),
+                UiMessage::HeuristicSaved,
+            )
+        }
+        UiMessage::HeuristicSaved(result) => {
+            match result {
+                Ok(heuristic) => {
+                    app.heuristics
+                        .retain(|candidate| candidate.id != heuristic.id);
+                    app.heuristics.push(heuristic);
+                    app.heuristic_editor = None;
+                    app.screen = Screen::Organization;
+                    app.status =
+                        "Heuristic compiled and saved; stale evidence will be versioned".into();
+                }
+                Err(error) => app.status = format!("Could not save heuristic: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::HeuristicReevaluate => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                reevaluate_heuristics(backend),
+                UiMessage::HeuristicReevaluated,
+            )
+        }
+        UiMessage::HeuristicReevaluated(result) => {
+            match result {
+                Ok(status) => app.status = status,
+                Err(error) => app.status = format!("Could not re-evaluate heuristics: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::HeuristicDelete(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(delete_heuristic(backend, id), move |result| {
+                UiMessage::HeuristicDeleted(id, result)
+            })
+        }
+        UiMessage::HeuristicDeleted(id, result) => {
+            match result {
+                Ok(()) => {
+                    app.heuristics.retain(|heuristic| heuristic.id != id);
+                    app.status = "Heuristic disabled and removed".into();
+                }
+                Err(error) => app.status = format!("Could not delete heuristic: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::OpenCalendars => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.screen = Screen::Calendars;
+            app.status = "Loading CalDAV accounts and calendars…".into();
+            Task::perform(load_calendars(backend), UiMessage::CalendarsLoaded)
+        }
+        UiMessage::CalendarsLoaded(result) => {
+            match result {
+                Ok((accounts, calendars)) => {
+                    app.calendar_accounts = accounts;
+                    app.calendars = calendars;
+                    app.status = "Calendars are current".into();
+                }
+                Err(error) => app.status = format!("Could not load calendars: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::CalendarAccountNew => {
+            app.calendar_account_editor = Some(CalendarAccountEditor::new());
+            app.screen = Screen::CalendarAccountEdit;
+            Task::none()
+        }
+        UiMessage::CalendarAccountEdit(id) => {
+            let Some(account) = app
+                .calendar_accounts
+                .iter()
+                .find(|account| account.id == id)
+            else {
+                return Task::none();
+            };
+            app.calendar_account_editor = Some(CalendarAccountEditor::from_account(account));
+            app.screen = Screen::CalendarAccountEdit;
+            Task::none()
+        }
+        UiMessage::CalendarAccountFieldChanged(field, value) => {
+            if let Some(editor) = app.calendar_account_editor.as_mut() {
+                match field {
+                    CalendarAccountField::Name => editor.name = value,
+                    CalendarAccountField::BaseUrl => editor.base_url = value,
+                    CalendarAccountField::Username => editor.username = value,
+                    CalendarAccountField::Secret => editor.secret = Zeroizing::new(value),
+                }
+            }
+            Task::none()
+        }
+        UiMessage::CalendarAccountToggleAuthentication => {
+            if let Some(editor) = app.calendar_account_editor.as_mut() {
+                editor.authentication = match editor.authentication {
+                    AccountAuthentication::Password => AccountAuthentication::OAuthAccessToken,
+                    AccountAuthentication::OAuthAccessToken => AccountAuthentication::Password,
+                };
+                editor.secret.clear();
+            }
+            Task::none()
+        }
+        UiMessage::CalendarAccountSave => {
+            let (Some(backend), Some(editor)) =
+                (app.backend.clone(), app.calendar_account_editor.clone())
+            else {
+                return Task::none();
+            };
+            app.status = "Saving CalDAV credentials in the managed credential store…".into();
+            Task::perform(
+                save_calendar_account(backend, editor),
+                UiMessage::CalendarAccountSaved,
+            )
+        }
+        UiMessage::CalendarAccountSaved(result) => {
+            match result {
+                Ok(account) => {
+                    app.calendar_accounts
+                        .retain(|candidate| candidate.id != account.id);
+                    app.calendar_accounts.push(account);
+                    app.calendar_account_editor = None;
+                    app.screen = Screen::Calendars;
+                    app.status = "Calendar account saved; run discovery to find calendars".into();
+                }
+                Err(error) => app.status = format!("Could not save calendar account: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::CalendarAccountDelete(id) => {
+            app.calendar_delete_pending = Some(id);
+            Task::none()
+        }
+        UiMessage::CalendarAccountDeleteCancel => {
+            app.calendar_delete_pending = None;
+            Task::none()
+        }
+        UiMessage::CalendarAccountDeleteConfirm => {
+            let (Some(backend), Some(id)) = (app.backend.clone(), app.calendar_delete_pending)
+            else {
+                return Task::none();
+            };
+            Task::perform(delete_calendar_account(backend, id), move |result| {
+                UiMessage::CalendarAccountDeleted(id, result)
+            })
+        }
+        UiMessage::CalendarAccountDeleted(id, result) => {
+            match result {
+                Ok(()) => {
+                    app.calendar_accounts.retain(|account| account.id != id);
+                    app.calendars.retain(|calendar| calendar.account_id != id);
+                    app.calendar_delete_pending = None;
+                    app.status = "Calendar account and managed credential removed".into();
+                }
+                Err(error) => app.status = format!("Could not remove calendar account: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::CalendarDiscover(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.status = "Discovering CalDAV principal and collections…".into();
+            Task::perform(
+                discover_calendars(backend, id),
+                UiMessage::CalendarDiscovered,
+            )
+        }
+        UiMessage::CalendarDiscovered(result) => {
+            match result {
+                Ok(status) => app.status = status,
+                Err(error) => {
+                    app.status = format!("CalDAV discovery failed: {error}");
+                    return Task::none();
+                }
+            }
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(load_calendars(backend), UiMessage::CalendarsLoaded)
+        }
+        UiMessage::OpenCalendar(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.active_calendar_id = Some(id);
+            app.screen = Screen::CalendarEvents;
+            app.status = "Loading calendar events…".into();
+            Task::perform(load_calendar_events(backend, id, None), move |result| {
+                UiMessage::CalendarEventsLoaded(id, result)
+            })
+        }
+        UiMessage::CalendarEventsLoaded(id, result) => {
+            if app.active_calendar_id != Some(id) {
+                return Task::none();
+            }
+            match result {
+                Ok((events, cursor)) => {
+                    app.calendar_events = events;
+                    app.calendar_event_cursor = cursor;
+                    app.status = format!("{} calendar events", app.calendar_events.len());
+                }
+                Err(error) => app.status = format!("Could not load events: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::CalendarEventsLoadMore => {
+            let (Some(backend), Some(id), Some(cursor)) = (
+                app.backend.clone(),
+                app.active_calendar_id,
+                app.calendar_event_cursor.clone(),
+            ) else {
+                return Task::none();
+            };
+            Task::perform(
+                load_calendar_events(backend, id, Some(cursor)),
+                UiMessage::CalendarEventsMoreLoaded,
+            )
+        }
+        UiMessage::CalendarEventsMoreLoaded(result) => {
+            match result {
+                Ok((events, cursor)) => {
+                    let existing = app
+                        .calendar_events
+                        .iter()
+                        .map(|event| event.id)
+                        .collect::<HashSet<_>>();
+                    app.calendar_events.extend(
+                        events
+                            .into_iter()
+                            .filter(|event| !existing.contains(&event.id)),
+                    );
+                    app.calendar_event_cursor = cursor;
+                    app.status = format!("Loaded {} calendar events", app.calendar_events.len());
+                }
+                Err(error) => app.status = format!("Could not load more events: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::CalendarSync(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.status = "Synchronizing calendar…".into();
+            Task::perform(sync_calendar(backend, id), UiMessage::CalendarSynced)
+        }
+        UiMessage::CalendarSynced(result) => {
+            match result {
+                Ok(status) => app.status = status,
+                Err(error) => {
+                    app.status = format!("Calendar sync failed: {error}");
+                    return Task::none();
+                }
+            }
+            let (Some(backend), Some(id)) = (app.backend.clone(), app.active_calendar_id) else {
+                return Task::none();
+            };
+            Task::perform(load_calendar_events(backend, id, None), move |result| {
+                UiMessage::CalendarEventsLoaded(id, result)
+            })
+        }
+        UiMessage::CalendarEventNew(calendar_id) => {
+            app.calendar_event_editor = Some(blank_calendar_event(calendar_id));
+            app.screen = Screen::CalendarEventEdit;
+            Task::none()
+        }
+        UiMessage::CalendarEventFromMessage(message_id) => {
+            let (Some(backend), Some(calendar_id)) = (
+                app.backend.clone(),
+                app.calendars
+                    .iter()
+                    .find(|calendar| calendar.writable && calendar.supports_events)
+                    .map(|calendar| calendar.id),
+            ) else {
+                app.status = "Add and discover a writable calendar first".into();
+                return Task::none();
+            };
+            app.active_calendar_id = Some(calendar_id);
+            Task::perform(
+                draft_calendar_event(backend, message_id),
+                UiMessage::CalendarEventDrafted,
+            )
+        }
+        UiMessage::CalendarEventDrafted(result) => {
+            match result {
+                Ok(draft) => {
+                    let Some(calendar_id) = app.active_calendar_id else {
+                        return Task::none();
+                    };
+                    app.calendar_event_editor =
+                        Some(calendar_editor_from_draft(calendar_id, draft));
+                    app.screen = Screen::CalendarEventEdit;
+                    app.status = "Review the proposed event; nothing is added until Save".into();
+                }
+                Err(error) => app.status = format!("Could not prepare event: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::CalendarEventEdit(id) => {
+            let Some(event) = app.calendar_events.iter().find(|event| event.id == id) else {
+                return Task::none();
+            };
+            app.calendar_event_editor = Some(calendar_editor_from_event(event));
+            app.screen = Screen::CalendarEventEdit;
+            Task::none()
+        }
+        UiMessage::CalendarEventFieldChanged(field, value) => {
+            if let Some(editor) = app.calendar_event_editor.as_mut() {
+                match field {
+                    CalendarEventField::Summary => editor.summary = value,
+                    CalendarEventField::Description => editor.description = value,
+                    CalendarEventField::Location => editor.location = value,
+                    CalendarEventField::StartsAt => editor.starts_at = value,
+                    CalendarEventField::EndsAt => editor.ends_at = value,
+                    CalendarEventField::Attendees => editor.attendees = value,
+                    CalendarEventField::Status => editor.status = value,
+                }
+            }
+            Task::none()
+        }
+        UiMessage::CalendarEventSave => {
+            let (Some(backend), Some(editor)) =
+                (app.backend.clone(), app.calendar_event_editor.clone())
+            else {
+                return Task::none();
+            };
+            app.status = "Saving event to CalDAV…".into();
+            Task::perform(
+                save_calendar_event(backend, editor),
+                UiMessage::CalendarEventSaved,
+            )
+        }
+        UiMessage::CalendarEventSaved(result) => {
+            match result {
+                Ok(event) => {
+                    app.active_calendar_id = Some(event.calendar_id);
+                    app.calendar_events
+                        .retain(|candidate| candidate.id != event.id);
+                    app.calendar_events.insert(0, event);
+                    app.calendar_event_editor = None;
+                    app.screen = Screen::CalendarEvents;
+                    app.status = "Calendar event saved".into();
+                }
+                Err(error) => app.status = format!("Could not save event: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::CalendarEventDelete(id) => {
+            app.calendar_event_delete_pending = Some(id);
+            Task::none()
+        }
+        UiMessage::CalendarEventDeleteCancel => {
+            app.calendar_event_delete_pending = None;
+            Task::none()
+        }
+        UiMessage::CalendarEventDeleteConfirm => {
+            let (Some(backend), Some(id)) =
+                (app.backend.clone(), app.calendar_event_delete_pending)
+            else {
+                return Task::none();
+            };
+            Task::perform(delete_calendar_event(backend, id), move |result| {
+                UiMessage::CalendarEventDeleted(id, result)
+            })
+        }
+        UiMessage::CalendarEventDeleted(id, result) => {
+            match result {
+                Ok(()) => {
+                    app.calendar_events.retain(|event| event.id != id);
+                    app.calendar_event_delete_pending = None;
+                    app.status = "Calendar event deleted".into();
+                }
+                Err(error) => app.status = format!("Could not delete event: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::OpenOpenPgp => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.screen = Screen::OpenPgpSettings;
+            if app.openpgp_editor.account_id.is_none() {
+                app.openpgp_editor.account_id = app.accounts.first().map(|account| account.id);
+            }
+            app.status = "Loading OpenPGP search policy and secret-key providers…".into();
+            Task::perform(
+                load_openpgp(backend, app.accounts.clone()),
+                UiMessage::OpenPgpLoaded,
+            )
+        }
+        UiMessage::OpenPgpLoaded(result) => {
+            match result {
+                Ok(data) => {
+                    app.openpgp_search = data.search;
+                    app.openpgp_providers = data.providers;
+                    app.status = "OpenPGP settings are current".into();
+                }
+                Err(error) => app.status = format!("Could not load OpenPGP settings: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::OpenPgpToggleSearch => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            let enabled =
+                app.openpgp_search.policy != lizard_mail_backend::OpenPgpSearchPolicy::Enabled;
+            Task::perform(
+                set_openpgp_search(backend, enabled),
+                UiMessage::OpenPgpSearchChanged,
+            )
+        }
+        UiMessage::OpenPgpSearchChanged(result) => {
+            match result {
+                Ok(status) => {
+                    app.openpgp_search = status;
+                    app.status = "Encrypted-mail search policy updated".into();
+                }
+                Err(error) => app.status = format!("Could not update encrypted search: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::OpenPgpCycleMode => {
+            app.openpgp_editor.mode = app.openpgp_editor.mode.next();
+            Task::none()
+        }
+        UiMessage::OpenPgpSelectAccount(id) => {
+            app.openpgp_editor.account_id = Some(id);
+            Task::none()
+        }
+        UiMessage::OpenPgpValueChanged(value) => {
+            app.openpgp_editor.value = value;
+            Task::none()
+        }
+        UiMessage::OpenPgpAuxiliaryChanged(value) => {
+            app.openpgp_editor.auxiliary = value;
+            Task::none()
+        }
+        UiMessage::OpenPgpHomeChanged(value) => {
+            app.openpgp_editor.gnu_pg_home = value;
+            Task::none()
+        }
+        UiMessage::OpenPgpPassphraseChanged(value) => {
+            app.openpgp_editor.passphrase = Zeroizing::new(value);
+            Task::none()
+        }
+        UiMessage::OpenPgpRegister => {
+            let (Some(backend), Some(account_id)) =
+                (app.backend.clone(), app.openpgp_editor.account_id)
+            else {
+                app.status = "Choose a mail account first".into();
+                return Task::none();
+            };
+            let editor = app.openpgp_editor.clone();
+            app.status = format!("{}…", editor.mode.label());
+            Task::perform(
+                register_openpgp_provider(backend, account_id, editor),
+                UiMessage::OpenPgpRegistered,
+            )
+        }
+        UiMessage::OpenPgpRegistered(result) => {
+            match result {
+                Ok(status) => {
+                    app.status = status;
+                    app.openpgp_editor.value.clear();
+                    app.openpgp_editor.auxiliary.clear();
+                    app.openpgp_editor.passphrase.clear();
+                }
+                Err(error) => {
+                    app.status = format!("Could not configure OpenPGP provider: {error}");
+                    return Task::none();
+                }
+            }
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                load_openpgp(backend, app.accounts.clone()),
+                UiMessage::OpenPgpLoaded,
+            )
+        }
+        UiMessage::OpenPgpSetDefault(account_id, fingerprint) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                set_default_openpgp_provider(backend, account_id, fingerprint),
+                UiMessage::OpenPgpProviderChanged,
+            )
+        }
+        UiMessage::OpenPgpRemoveProvider(account_id, fingerprint) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                remove_openpgp_provider(backend, account_id, fingerprint),
+                UiMessage::OpenPgpProviderChanged,
+            )
+        }
+        UiMessage::OpenPgpProviderChanged(result) => {
+            match result {
+                Ok(status) => app.status = status,
+                Err(error) => {
+                    app.status = format!("Could not change OpenPGP provider: {error}");
+                    return Task::none();
+                }
+            }
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                load_openpgp(backend, app.accounts.clone()),
+                UiMessage::OpenPgpLoaded,
+            )
+        }
+        UiMessage::OpenStorage => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.screen = Screen::Storage;
+            app.status = "Measuring profile storage and account policies…".into();
+            Task::perform(
+                load_storage(backend, app.accounts.clone()),
+                UiMessage::StorageLoaded,
+            )
+        }
+        UiMessage::StorageLoaded(result) => {
+            match result {
+                Ok(data) => {
+                    app.storage_usage = Some(data.usage);
+                    app.storage_accounts = data.accounts;
+                    app.status = "Storage information is current".into();
+                }
+                Err(error) => app.status = format!("Could not load storage information: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::StorageQuotaChanged(id, value) => {
+            if let Some(settings) = app
+                .storage_accounts
+                .iter_mut()
+                .find(|settings| settings.account_id == id)
+            {
+                settings.quota = value;
+            }
+            Task::none()
+        }
+        UiMessage::StorageCycleOffline(id) => {
+            if let Some(settings) = app
+                .storage_accounts
+                .iter_mut()
+                .find(|settings| settings.account_id == id)
+            {
+                settings.offline = match settings.offline {
+                    OfflineDownloadPolicy::All => OfflineDownloadPolicy::OnDemand,
+                    OfflineDownloadPolicy::OnDemand => {
+                        OfflineDownloadPolicy::RecentDays { days: 30 }
+                    }
+                    _ => OfflineDownloadPolicy::All,
+                };
+            }
+            Task::none()
+        }
+        UiMessage::StorageCycleRetention(id) => {
+            if let Some(settings) = app
+                .storage_accounts
+                .iter_mut()
+                .find(|settings| settings.account_id == id)
+            {
+                settings.retention = match settings.retention {
+                    BodyRetentionPolicy::KeepAll => {
+                        BodyRetentionPolicy::EvictRemoteAfterDays { days: 90 }
+                    }
+                    BodyRetentionPolicy::EvictRemoteAfterDays { .. } => {
+                        BodyRetentionPolicy::KeepAll
+                    }
+                };
+            }
+            Task::none()
+        }
+        UiMessage::StorageToggleRetainStarred(id) => {
+            if let Some(settings) = app
+                .storage_accounts
+                .iter_mut()
+                .find(|settings| settings.account_id == id)
+            {
+                settings.retain_starred = !settings.retain_starred;
+            }
+            Task::none()
+        }
+        UiMessage::StorageSaveAccount(id) => {
+            let (Some(backend), Some(settings)) = (
+                app.backend.clone(),
+                app.storage_accounts
+                    .iter()
+                    .find(|settings| settings.account_id == id)
+                    .cloned(),
+            ) else {
+                return Task::none();
+            };
+            Task::perform(
+                save_storage_account(backend, settings),
+                UiMessage::StorageAccountSaved,
+            )
+        }
+        UiMessage::StorageAccountSaved(result) => {
+            match result {
+                Ok(status) => app.status = status,
+                Err(error) => app.status = format!("Could not save storage policy: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::StorageRunRetention(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.status = "Applying the configured retention policy to recoverable bodies…".into();
+            Task::perform(
+                run_retention(backend, id),
+                UiMessage::StorageRetentionFinished,
+            )
+        }
+        UiMessage::StorageRetentionFinished(result) => {
+            match result {
+                Ok(status) => app.status = status,
+                Err(error) => app.status = format!("Retention failed: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::StorageAudit(full) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.status = if full {
+                "Verifying database, references, and every blob hash…".into()
+            } else {
+                "Running quick storage integrity audit…".into()
+            };
+            Task::perform(run_storage_audit(backend, full), UiMessage::StorageAudited)
+        }
+        UiMessage::StorageAudited(result) => {
+            match result {
+                Ok(report) => {
+                    app.status = if report.healthy {
+                        "Storage audit passed".into()
+                    } else {
+                        format!("Storage audit found {} issue(s)", report.issues.len())
+                    };
+                    app.integrity_audit = Some(report);
+                }
+                Err(error) => app.status = format!("Storage audit failed: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::StorageTransferCycleKind => {
+            app.storage_transfer.kind = app.storage_transfer.kind.next();
+            Task::none()
+        }
+        UiMessage::StorageTransferCycleFormat => {
+            app.storage_transfer.format = match app.storage_transfer.format.clone() {
+                MailExportFormat::Mbox => MailExportFormat::Maildir,
+                MailExportFormat::Maildir => MailExportFormat::EmlDirectory,
+                MailExportFormat::EmlDirectory => MailExportFormat::Mbox,
+            };
+            Task::none()
+        }
+        UiMessage::StorageTransferSourceChanged(value) => {
+            app.storage_transfer.source = value;
+            Task::none()
+        }
+        UiMessage::StorageTransferDestinationChanged(value) => {
+            app.storage_transfer.destination = value;
+            Task::none()
+        }
+        UiMessage::StorageTransferRun => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            let editor = app.storage_transfer.clone();
+            app.status = format!("{}…", editor.kind.label());
+            Task::perform(
+                run_storage_transfer(backend, editor),
+                UiMessage::StorageTransferFinished,
+            )
+        }
+        UiMessage::StorageTransferFinished(result) => {
+            match result {
+                Ok(status) => app.status = status,
+                Err(error) => app.status = format!("Storage transfer failed: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::OpenPreferences => {
+            app.screen = Screen::Preferences;
+            Task::none()
+        }
+        UiMessage::AppearanceCycle => {
+            app.appearance = app.appearance.next();
+            save_preferences_task(app)
+        }
+        UiMessage::ToggleCompactRows => {
+            app.compact_rows = !app.compact_rows;
+            save_preferences_task(app)
+        }
+        UiMessage::ExternalEditorChanged(value) => {
+            app.external_editor = value;
+            Task::none()
+        }
+        UiMessage::SavePreferences => save_preferences_task(app),
+        UiMessage::PreferencesSaved(result) => {
+            match result {
+                Ok(()) => app.status = "Desktop preferences saved".into(),
+                Err(error) => app.status = format!("Could not save preferences: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::OpenHelp => {
+            app.screen = Screen::Help;
+            Task::none()
+        }
+        UiMessage::BackendEvents(events) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            let count = events.len();
+            let kinds = events
+                .iter()
+                .map(|event| event.kind.as_str())
+                .collect::<HashSet<_>>();
+            let mut tasks = Vec::new();
+            if kinds.iter().any(|kind| {
+                kind.starts_with("message_")
+                    || kind.starts_with("thread_")
+                    || kind.starts_with("filter_rule_")
+            }) {
+                for queue in Queue::ALL {
+                    tasks.push(Task::perform(
+                        load_queue(backend.clone(), queue),
+                        move |result| UiMessage::QueueLoaded(queue, result),
+                    ));
+                }
+            }
+            if kinds.iter().any(|kind| kind.starts_with("mail_task_")) {
+                tasks.push(Task::perform(
+                    load_tasks(backend.clone()),
+                    UiMessage::TasksReloaded,
+                ));
+            }
+            if kinds
+                .iter()
+                .any(|kind| kind.starts_with("folder_") || kind.starts_with("mailbox_"))
+            {
+                tasks.push(Task::perform(
+                    load_folders(backend.clone()),
+                    UiMessage::FoldersReloaded,
+                ));
+            }
+            if kinds.iter().any(|kind| {
+                kind.starts_with("saved_search_")
+                    || kind.starts_with("user_tag_")
+                    || kind.starts_with("filter_rule_")
+                    || kind.starts_with("heuristic_")
+            }) && matches!(
+                app.screen,
+                Screen::Organization
+                    | Screen::SavedSearchEdit
+                    | Screen::FilterRuleEdit
+                    | Screen::HeuristicEdit
+            ) {
+                tasks.push(Task::perform(
+                    load_organization(backend.clone()),
+                    UiMessage::OrganizationLoaded,
+                ));
+            }
+            if kinds.iter().any(|kind| {
+                kind.starts_with("contact_")
+                    || kind == &"contacts_merged"
+                    || kind.starts_with("meta_contact_")
+            }) && matches!(
+                app.screen,
+                Screen::Contacts
+                    | Screen::ContactEdit
+                    | Screen::ContactHistory
+                    | Screen::ContactKeys
+                    | Screen::ContactMerge
+                    | Screen::ContactTransfer
+                    | Screen::ContactGroups
+                    | Screen::MetaContacts
+                    | Screen::MetaContactEdit
+                    | Screen::MetaContactMembers
+                    | Screen::MailingListSuggestions
+            ) {
+                let return_screen = app.screen;
+                tasks.push(Task::perform(
+                    load_contact_management(backend.clone()),
+                    move |result| UiMessage::ContactManagementRefreshed(return_screen, result),
+                ));
+            }
+            if kinds.iter().any(|kind| kind.starts_with("calendar_")) {
+                tasks.push(Task::perform(
+                    load_calendars(backend.clone()),
+                    UiMessage::CalendarsLoaded,
+                ));
+                if app.screen == Screen::CalendarEvents {
+                    if let Some(calendar_id) = app.active_calendar_id {
+                        tasks.push(Task::perform(
+                            load_calendar_events(backend.clone(), calendar_id, None),
+                            move |result| UiMessage::CalendarEventsLoaded(calendar_id, result),
+                        ));
+                    }
+                }
+            }
+            if kinds.iter().any(|kind| kind.starts_with("openpgp_"))
+                && app.screen == Screen::OpenPgpSettings
+            {
+                tasks.push(Task::perform(
+                    load_openpgp(backend.clone(), app.accounts.clone()),
+                    UiMessage::OpenPgpLoaded,
+                ));
+            }
+            if kinds.iter().any(|kind| {
+                kind == &"account_storage_quota_updated"
+                    || kind == &"account_body_policy_changed"
+                    || kind.starts_with("message_body_")
+            }) && app.screen == Screen::Storage
+            {
+                tasks.push(Task::perform(
+                    load_storage(backend.clone(), app.accounts.clone()),
+                    UiMessage::StorageLoaded,
+                ));
+            }
+            app.status = format!("Applied {count} live backend change event(s)");
+            Task::batch(tasks)
+        }
     }
 }
 
@@ -1733,6 +5341,39 @@ fn view(app: &App) -> Element<'_, UiMessage> {
         Screen::Compose => compose_view(app),
         Screen::ComposeReview => compose_review_view(app),
         Screen::Outgoing(view) => outgoing_view(app, view),
+        Screen::MessageAttachments => attachments_view(app),
+        Screen::RawMessage => raw_message_view(app),
+        Screen::Export => export_view(app),
+        Screen::MessageMove => message_move_view(app),
+        Screen::MessageTags => message_tags_view(app),
+        Screen::SecurityEvidence => security_evidence_view(app),
+        Screen::Snooze => snooze_view(app),
+        Screen::Folders => folders_view(app),
+        Screen::FolderEdit => folder_editor_view(app),
+        Screen::Contacts => contacts_view(app),
+        Screen::ContactEdit => contact_editor_view(app),
+        Screen::ContactHistory => contact_history_view(app),
+        Screen::ContactKeys => contact_keys_view(app),
+        Screen::ContactMerge => contact_merge_view(app),
+        Screen::ContactTransfer => contact_transfer_view(app),
+        Screen::ContactGroups => contact_groups_view(app),
+        Screen::MetaContacts => meta_contacts_view(app),
+        Screen::MetaContactEdit => meta_contact_editor_view(app),
+        Screen::MetaContactMembers => meta_contact_members_view(app),
+        Screen::MailingListSuggestions => mailing_list_suggestions_view(app),
+        Screen::Organization => organization_view(app),
+        Screen::SavedSearchEdit => saved_search_editor_view(app),
+        Screen::FilterRuleEdit => filter_editor_view(app),
+        Screen::HeuristicEdit => heuristic_editor_view(app),
+        Screen::TaskEdit => task_editor_view(app),
+        Screen::Calendars => calendars_view(app),
+        Screen::CalendarAccountEdit => calendar_account_editor_view(app),
+        Screen::CalendarEvents => calendar_events_view(app),
+        Screen::CalendarEventEdit => calendar_event_editor_view(app),
+        Screen::OpenPgpSettings => openpgp_settings_view(app),
+        Screen::Storage => storage_view(app),
+        Screen::Preferences => preferences_view(app),
+        Screen::Help => help_view(app),
     };
     let main = row![sidebar(app), content]
         .width(Length::Fill)
@@ -1802,20 +5443,60 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
             .on_press(UiMessage::SelectQueue(queue)),
         );
     }
-    let mut folders = column![text("FOLDERS").size(10).color(MUTED)].spacing(3);
-    for folder in app.folders.iter().take(8) {
+    let mut folders = column![row![
+        text("FOLDERS").size(10).color(MUTED),
+        Space::with_width(Length::Fill),
+        button(text("Manage").size(10))
+            .padding([3, 6])
+            .style(nav_button(
+                matches!(app.screen, Screen::Folders | Screen::FolderEdit),
+                COLD
+            ))
+            .on_press(UiMessage::OpenFolders),
+    ]
+    .align_y(alignment::Vertical::Center)]
+    .spacing(3);
+    let mut visible_folders = app.folders.iter().collect::<Vec<_>>();
+    visible_folders.sort_by(|left, right| {
+        let left_digit = app
+            .folder_shortcuts
+            .iter()
+            .find_map(|(digit, id)| (*id == left.id).then_some(*digit));
+        let right_digit = app
+            .folder_shortcuts
+            .iter()
+            .find_map(|(digit, id)| (*id == right.id).then_some(*digit));
+        left_digit
+            .is_none()
+            .cmp(&right_digit.is_none())
+            .then_with(|| {
+                left_digit
+                    .map(folder_shortcut_rank)
+                    .cmp(&right_digit.map(folder_shortcut_rank))
+            })
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    for folder in visible_folders.iter().take(8) {
         let selected = matches!(&app.scope, ListScope::Folder(id, _) if *id == folder.id);
+        let digit = app
+            .folder_shortcuts
+            .iter()
+            .find_map(|(digit, id)| (*id == folder.id).then_some(*digit));
+        let label = digit.map_or_else(
+            || shorten(&folder.name, 24),
+            |digit| format!("{digit}  {}", shorten(&folder.name, 20)),
+        );
         folders = folders.push(
-            button(text(shorten(&folder.name, 24)).size(13))
+            button(text(label).size(13))
                 .width(Length::Fill)
                 .padding([6, 10])
                 .style(nav_button(selected, Color::from_rgb(0.36, 0.63, 0.83)))
                 .on_press(UiMessage::OpenFolder(folder.id)),
         );
     }
-    if app.folders.len() > 8 {
+    if visible_folders.len() > 8 {
         folders = folders.push(
-            text(format!("+ {} more", app.folders.len() - 8))
+            text(format!("+ {} more", visible_folders.len() - 8))
                 .size(11)
                 .color(MUTED),
         );
@@ -1869,6 +5550,83 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
             SUCCESS,
         ))
         .on_press(UiMessage::OpenAccounts);
+    let contacts_button = button(text(format!("Contacts  {}", app.contacts.len())).size(13))
+        .width(Length::Fill)
+        .padding([8, 10])
+        .style(nav_button(
+            matches!(
+                app.screen,
+                Screen::Contacts
+                    | Screen::ContactEdit
+                    | Screen::ContactHistory
+                    | Screen::ContactKeys
+                    | Screen::ContactMerge
+                    | Screen::ContactTransfer
+                    | Screen::ContactGroups
+                    | Screen::MetaContacts
+                    | Screen::MetaContactEdit
+                    | Screen::MetaContactMembers
+                    | Screen::MailingListSuggestions
+            ),
+            SUCCESS,
+        ))
+        .on_press(UiMessage::OpenContacts);
+    let tools = column![
+        button(text("Organization").size(12))
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(nav_button(
+                matches!(
+                    app.screen,
+                    Screen::Organization
+                        | Screen::SavedSearchEdit
+                        | Screen::FilterRuleEdit
+                        | Screen::HeuristicEdit
+                ),
+                FYI
+            ))
+            .on_press(UiMessage::OpenOrganization),
+        button(text("Calendars").size(12))
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(nav_button(
+                matches!(
+                    app.screen,
+                    Screen::Calendars
+                        | Screen::CalendarAccountEdit
+                        | Screen::CalendarEvents
+                        | Screen::CalendarEventEdit
+                ),
+                COLD
+            ))
+            .on_press(UiMessage::OpenCalendars),
+        row![
+            button(text("OpenPGP").size(11))
+                .padding([5, 7])
+                .style(nav_button(
+                    matches!(app.screen, Screen::OpenPgpSettings),
+                    SUCCESS
+                ))
+                .on_press(UiMessage::OpenOpenPgp),
+            button(text("Storage").size(11))
+                .padding([5, 7])
+                .style(nav_button(matches!(app.screen, Screen::Storage), MUTED))
+                .on_press(UiMessage::OpenStorage),
+        ]
+        .spacing(4),
+        row![
+            button(text("Settings").size(11))
+                .padding([5, 7])
+                .style(nav_button(matches!(app.screen, Screen::Preferences), MUTED))
+                .on_press(UiMessage::OpenPreferences),
+            button(text("? Help").size(11))
+                .padding([5, 7])
+                .style(nav_button(matches!(app.screen, Screen::Help), MUTED))
+                .on_press(UiMessage::OpenHelp),
+        ]
+        .spacing(4),
+    ]
+    .spacing(3);
     container(
         column![
             brand,
@@ -1878,7 +5636,9 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
             scrollable(folders).height(Length::Fill),
             horizontal_rule(1).style(rule_style(LINE)),
             outgoing,
-            account_button
+            contacts_button,
+            account_button,
+            tools
         ]
         .spacing(16),
     )
@@ -1889,11 +5649,11 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
     .into()
 }
 
-fn management_header<'a>(title: &'a str, subtitle: &'a str) -> Element<'a, UiMessage> {
+fn management_header(title: &str, subtitle: &str) -> Element<'static, UiMessage> {
     container(
         column![
-            text(title).size(26).color(Color::WHITE),
-            text(subtitle).size(12).color(MUTED),
+            text(title.to_owned()).size(26).color(Color::WHITE),
+            text(subtitle.to_owned()).size(12).color(MUTED),
         ]
         .spacing(5),
     )
@@ -2322,6 +6082,42 @@ fn compose_view(app: &App) -> Element<'_, UiMessage> {
             .padding(10)
             .size(15)
             .style(search_style),
+        row![
+            text(format!(
+                "OpenPGP · {}",
+                app.draft_security
+                    .as_ref()
+                    .map(|security| format!("{:?}", security.effective))
+                    .unwrap_or_else(|| "checking…".into())
+            ))
+            .size(11)
+            .color(SUCCESS),
+            Space::with_width(Length::Fill),
+            button(text("Automatic").size(10))
+                .padding([4, 6])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::SetDraftSecurity(OpenPgpDraftMode::Automatic)),
+            button(text("Sign").size(10))
+                .padding([4, 6])
+                .style(nav_button(false, FYI))
+                .on_press(UiMessage::SetDraftSecurity(OpenPgpDraftMode::SignOnly)),
+            button(text("Encrypt + sign").size(10))
+                .padding([4, 6])
+                .style(nav_button(false, SUCCESS))
+                .on_press(UiMessage::SetDraftSecurity(
+                    OpenPgpDraftMode::EncryptAndSign
+                )),
+            button(text("Plaintext").size(10))
+                .padding([4, 6])
+                .style(nav_button(false, DANGER))
+                .on_press(UiMessage::SetDraftSecurity(OpenPgpDraftMode::Plaintext)),
+            button(text("External editor").size(10))
+                .padding([4, 6])
+                .style(nav_button(false, COLD))
+                .on_press(UiMessage::OpenExternalEditor),
+        ]
+        .spacing(5)
+        .align_y(alignment::Vertical::Center),
         text_editor(&composer.body)
             .placeholder("Write your message…")
             .on_action(UiMessage::ComposeBodyAction)
@@ -2584,6 +6380,1503 @@ fn outgoing_view(app: &App, view: OutgoingView) -> Element<'_, UiMessage> {
     .into()
 }
 
+fn attachments_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(id) = app.attachment_message_id else {
+        return empty_state(
+            "No message selected",
+            "Return to the reader and choose Attachments.",
+        );
+    };
+    let Some(message) = app.loaded.get(&id) else {
+        return empty_state(
+            "Message unavailable",
+            "The local verified copy is no longer open.",
+        );
+    };
+    let mut rows = column![].spacing(8);
+    for attachment in &message.attachments {
+        let name = safe_attachment_name(attachment);
+        let media = attachment
+            .detected_media_type
+            .as_deref()
+            .or(attachment.declared_media_type.as_deref())
+            .unwrap_or("unknown type");
+        let blocked = attachment_export_blocked(attachment);
+        let mut export = button(
+            text(if blocked {
+                "Executable blocked"
+            } else {
+                "Export…"
+            })
+            .size(11),
+        )
+        .padding([7, 10])
+        .style(nav_button(false, if blocked { DANGER } else { COLD }));
+        if !blocked {
+            export = export.on_press(UiMessage::BeginAttachmentExport(
+                id,
+                attachment.id.clone(),
+                name.clone(),
+            ));
+        }
+        let warning = message.findings.iter().find(|finding| {
+            finding.dismissed_at.is_none()
+                && finding.target_kind == FindingTargetKind::Attachment
+                && finding.target_id.as_deref() == Some(attachment.id.as_str())
+        });
+        let mut detail = column![
+            text(name).size(15).color(Color::WHITE),
+            text(format!(
+                "{media} · {} · decoded {:?}{}",
+                human_bytes(attachment.decoded_size),
+                attachment.decode_state,
+                if attachment.inline { " · inline" } else { "" }
+            ))
+            .size(11)
+            .color(MUTED),
+        ]
+        .spacing(3);
+        if let Some(finding) = warning {
+            detail = detail.push(finding_banner(finding.severity, finding_summary(finding)));
+        }
+        rows = rows.push(
+            container(row![detail, Space::with_width(Length::Fill), export].spacing(10))
+                .padding(14)
+                .width(Length::Fill)
+                .style(panel(LIST_BG, if blocked { DANGER } else { LINE })),
+        );
+    }
+    column![
+        management_header(
+            "Attachments",
+            "Detected file types are shown independently of sender-supplied names. Executables cannot be exported here."
+        ),
+        container(
+            button(text("← Message").size(12))
+                .padding([8, 12])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::ReturnToMail)
+        )
+        .padding([10, 24]),
+        scrollable(container(rows).padding([0, 24])).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn raw_message_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(raw) = app.raw_message.as_ref() else {
+        return empty_state(
+            "Raw message unavailable",
+            "Return to the reader and try again.",
+        );
+    };
+    column![
+        management_header(
+            "Raw message",
+            if raw.truncated {
+                "The on-screen forensic view is truncated at 2 MiB; export preserves every byte."
+            } else {
+                "Exact locally stored RFC 5322 bytes, displayed as inert plain text."
+            }
+        ),
+        container(row![
+            button(text("← Message").size(12))
+                .padding([8, 12])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::ReturnToMail),
+            Space::with_width(Length::Fill),
+            button(text("Export .eml…").size(12))
+                .padding([8, 12])
+                .style(nav_button(true, COLD))
+                .on_press(UiMessage::BeginRawExport(raw.message_id)),
+        ])
+        .padding([10, 24])
+        .width(Length::Fill),
+        scrollable(
+            container(
+                text(&raw.text)
+                    .size(11)
+                    .color(Color::from_rgb(0.84, 0.86, 0.88))
+            )
+            .padding(20)
+            .width(Length::Fill)
+            .style(panel(READER_CHROME, LINE))
+        )
+        .height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn export_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(editor) = app.export_editor.as_ref() else {
+        return empty_state("No export active", "Return to mail.");
+    };
+    column![
+        management_header(
+            "Export",
+            "Choose an explicit destination. Existing files are never overwritten."
+        ),
+        container(
+            column![
+                text("Destination path").size(11).color(MUTED),
+                text_input("/path/to/new-file", &editor.destination)
+                    .on_input(UiMessage::ExportPathChanged)
+                    .on_submit(UiMessage::ExportConfirm)
+                    .padding(10)
+                    .style(search_style),
+                row![
+                    button(text("Cancel").size(12))
+                        .padding([9, 13])
+                        .style(nav_button(false, MUTED))
+                        .on_press(UiMessage::ExportCancel),
+                    Space::with_width(Length::Fill),
+                    button(text("Export new file").size(12))
+                        .padding([9, 13])
+                        .style(nav_button(true, SUCCESS))
+                        .on_press(UiMessage::ExportConfirm),
+                ]
+            ]
+            .spacing(12)
+        )
+        .padding(24)
+        .max_width(900)
+        .width(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn message_move_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(id) = app.move_message_id else {
+        return empty_state("No message selected", "Return to mail.");
+    };
+    let Some(message) = app.loaded.get(&id) else {
+        return empty_state(
+            "Message unavailable",
+            "The local verified copy is no longer open.",
+        );
+    };
+    let mut rows = column![].spacing(7);
+    for folder in &app.folders {
+        let compatible = match folder.kind {
+            FolderKind::Local => !message.local_folder_ids.contains(&folder.id),
+            FolderKind::Remote => folder.account_id.is_some_and(|account_id| {
+                message.instances.iter().any(|instance| {
+                    instance.account_id == account_id && instance.folder_id != folder.id
+                })
+            }),
+        };
+        if !compatible {
+            continue;
+        }
+        let account = folder.account_id.and_then(|id| {
+            app.accounts
+                .iter()
+                .find(|account| account.id == id)
+                .map(|account| account.name.as_str())
+        });
+        rows = rows.push(
+            button(
+                row![
+                    column![
+                        text(&folder.name).size(14).color(Color::WHITE),
+                        text(account.unwrap_or("Local folder"))
+                            .size(10)
+                            .color(MUTED),
+                    ],
+                    Space::with_width(Length::Fill),
+                    text("Move →").size(11),
+                ]
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(nav_button(false, COLD))
+            .on_press(UiMessage::MoveMessageTo(folder.id)),
+        );
+    }
+    column![
+        management_header(
+            "Move message",
+            "Remote moves enter the durable IMAP mutation outbox; local folder placement is immediate."
+        ),
+        container(
+            button(text("Cancel").size(12))
+                .padding([8, 12])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::ReturnToMail)
+        )
+        .padding([10, 24]),
+        scrollable(container(rows).padding([0, 24])).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn message_tags_view(app: &App) -> Element<'_, UiMessage> {
+    let mut rows = column![].spacing(6);
+    for tag in &app.tags {
+        let applied = app.message_tags.contains(&tag.id);
+        rows = rows.push(
+            button(
+                row![
+                    text(if applied { "✓" } else { "○" }).color(if applied {
+                        SUCCESS
+                    } else {
+                        MUTED
+                    }),
+                    text(&tag.name).size(13),
+                    Space::with_width(Length::Fill),
+                    text(if applied { "Applied" } else { "Apply" }).size(10),
+                ]
+                .spacing(8),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(nav_button(applied, FYI))
+            .on_press(UiMessage::ToggleMessageTag(tag.id)),
+        );
+    }
+    column![
+        management_header(
+            "Message tags",
+            "Tags synchronize as private IMAP keywords when the provider supports permanent custom keywords."
+        ),
+        container(
+            row![
+                button(text("← Message").size(12))
+                    .padding([8, 12])
+                    .style(nav_button(false, MUTED))
+                    .on_press(UiMessage::ReturnToMail),
+                text_input("New tag name", &app.tag_name)
+                    .on_input(UiMessage::TagNameChanged)
+                    .on_submit(UiMessage::CreateMessageTag)
+                    .padding(8)
+                    .style(search_style),
+                button(text("Create and apply").size(11))
+                    .padding([8, 10])
+                    .style(nav_button(true, SUCCESS))
+                    .on_press(UiMessage::CreateMessageTag),
+            ]
+            .spacing(8)
+        )
+        .padding([10, 24])
+        .width(Length::Fill),
+        scrollable(container(rows).padding([0, 24])).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn security_evidence_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(message) = app.security_message_id.and_then(|id| app.loaded.get(&id)) else {
+        return empty_state(
+            "Security evidence unavailable",
+            "Return to the reader and try again.",
+        );
+    };
+    column![
+        management_header(
+            "Security evidence",
+            "Cryptographic facts, provider observations, spam evidence, and heuristic findings are kept distinct."
+        ),
+        container(
+            button(text("← Message").size(12))
+                .padding([8, 12])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::ReturnToMail)
+        )
+        .padding([10, 24]),
+        scrollable(
+            container(text(security_evidence_text(message)).size(12).color(Color::WHITE))
+                .padding(22)
+                .width(Length::Fill)
+                .style(panel(READER_CHROME, LINE))
+        )
+        .height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn snooze_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(editor) = app.snooze_editor.as_ref() else {
+        return empty_state("No conversation selected", "Return to mail.");
+    };
+    column![
+        management_header(
+            "Snooze conversation",
+            "Choose a preset or enter a local date and time. The conversation returns automatically."
+        ),
+        container(
+            column![
+                row![
+                    button(text("Tomorrow").size(12))
+                        .padding([9, 12])
+                        .style(nav_button(false, COLD))
+                        .on_press(UiMessage::SnoozePreset(24 * 60 * 60)),
+                    button(text("In 3 days").size(12))
+                        .padding([9, 12])
+                        .style(nav_button(false, COLD))
+                        .on_press(UiMessage::SnoozePreset(3 * 24 * 60 * 60)),
+                    button(text("Next week").size(12))
+                        .padding([9, 12])
+                        .style(nav_button(false, COLD))
+                        .on_press(UiMessage::SnoozePreset(7 * 24 * 60 * 60)),
+                ]
+                .spacing(8),
+                text("Custom local time · YYYY-MM-DD HH:MM").size(11).color(MUTED),
+                text_input("2030-01-31 09:00", &editor.value)
+                    .on_input(UiMessage::SnoozeValueChanged)
+                    .on_submit(UiMessage::SnoozeSave)
+                    .padding(10)
+                    .style(search_style),
+                row![
+                    button(text("Cancel").size(12))
+                        .padding([9, 12])
+                        .style(nav_button(false, MUTED))
+                        .on_press(UiMessage::SnoozeCancel),
+                    Space::with_width(Length::Fill),
+                    button(text("Snooze until this time").size(12))
+                        .padding([9, 12])
+                        .style(nav_button(true, COLD))
+                        .on_press(UiMessage::SnoozeSave),
+                ],
+            ]
+            .spacing(14)
+        )
+        .padding(24)
+        .max_width(760)
+        .width(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn folders_view(app: &App) -> Element<'_, UiMessage> {
+    let mut create = row![
+        button(text("← Mail").size(12))
+            .padding([8, 11])
+            .style(nav_button(false, MUTED))
+            .on_press(UiMessage::ReturnToMail),
+        button(text("+ Local folder").size(12))
+            .padding([8, 11])
+            .style(nav_button(true, SUCCESS))
+            .on_press(UiMessage::FolderNewLocal),
+    ]
+    .spacing(7);
+    for account in app
+        .accounts
+        .iter()
+        .filter(|account| account.kind == AccountKind::Imap && account.imap.is_some())
+    {
+        create = create.push(
+            button(text(format!("+ {} mailbox", shorten(&account.name, 18))).size(11))
+                .padding([8, 10])
+                .style(nav_button(false, COLD))
+                .on_press(UiMessage::FolderNewRemote(account.id)),
+        );
+    }
+    let mut rows = column![].spacing(8);
+    for folder in &app.folders {
+        let account_name = folder
+            .account_id
+            .and_then(|id| app.accounts.iter().find(|account| account.id == id))
+            .map(|account| account.name.as_str())
+            .unwrap_or("This profile");
+        let state = app.folder_states.get(&folder.id);
+        let subscription = state.and_then(|state| state.subscribed);
+        let state_copy = match folder.kind {
+            FolderKind::Local => "Local organization only".to_owned(),
+            FolderKind::Remote => format!(
+                "{} · {} messages · {}",
+                account_name,
+                state.and_then(|value| value.exists_count).unwrap_or(0),
+                match subscription {
+                    Some(true) => "subscribed",
+                    Some(false) => "not subscribed",
+                    None => "subscription unknown",
+                }
+            ),
+        };
+        let mut controls = row![
+            button(text("Open").size(10))
+                .padding([6, 8])
+                .style(nav_button(false, COLD))
+                .on_press(UiMessage::OpenFolder(folder.id)),
+            button(text("Rename").size(10))
+                .padding([6, 8])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::FolderEdit(folder.id)),
+        ]
+        .spacing(5);
+        if folder.kind == FolderKind::Remote {
+            controls = controls.push(
+                button(
+                    text(if subscription == Some(true) {
+                        "Unsubscribe"
+                    } else {
+                        "Subscribe"
+                    })
+                    .size(10),
+                )
+                .padding([6, 8])
+                .style(nav_button(false, FYI))
+                .on_press(UiMessage::FolderToggleSubscription(folder.id)),
+            );
+        }
+        controls = controls.push(
+            button(text("Delete").size(10))
+                .padding([6, 8])
+                .style(nav_button(false, DANGER))
+                .on_press(UiMessage::FolderDelete(folder.id)),
+        );
+        let shortcuts = [5_u8, 6, 7, 8, 9, 0].into_iter().fold(
+            row![text("Shortcut").size(10).color(MUTED)].spacing(4),
+            |row, digit| {
+                let selected = app.folder_shortcuts.get(&digit) == Some(&folder.id);
+                row.push(
+                    button(text(digit.to_string()).size(10))
+                        .padding([4, 7])
+                        .style(nav_button(selected, ACTION))
+                        .on_press(UiMessage::FolderBindShortcut(folder.id, digit)),
+                )
+            },
+        );
+        let mut card = column![
+            row![
+                column![
+                    text(&folder.name).size(15).color(Color::WHITE),
+                    text(state_copy).size(10).color(MUTED),
+                ]
+                .spacing(3),
+                Space::with_width(Length::Fill),
+                controls,
+            ]
+            .align_y(alignment::Vertical::Center),
+            shortcuts,
+        ]
+        .spacing(8);
+        if app.folder_delete_pending == Some(folder.id) {
+            card = card.push(
+                container(
+                    column![
+                        text(format!(
+                            "Type {} exactly. Deleting a server mailbox removes it remotely.",
+                            folder.name
+                        ))
+                        .size(11)
+                        .color(DANGER),
+                        row![
+                            text_input("Folder name", &app.folder_delete_text)
+                                .on_input(UiMessage::FolderDeleteTextChanged)
+                                .on_submit(UiMessage::FolderDeleteConfirm)
+                                .padding(8)
+                                .style(search_style),
+                            button(text("Cancel").size(10))
+                                .padding([7, 9])
+                                .style(nav_button(false, MUTED))
+                                .on_press(UiMessage::FolderDeleteCancel),
+                            button(text("Delete folder").size(10))
+                                .padding([7, 9])
+                                .style(nav_button(true, DANGER))
+                                .on_press(UiMessage::FolderDeleteConfirm),
+                        ]
+                        .spacing(6),
+                    ]
+                    .spacing(7),
+                )
+                .padding(10)
+                .style(panel(
+                    Color::from_rgba(DANGER.r, DANGER.g, DANGER.b, 0.08),
+                    DANGER,
+                )),
+            );
+        }
+        rows = rows.push(
+            container(card)
+                .padding(13)
+                .width(Length::Fill)
+                .style(panel(LIST_BG, LINE)),
+        );
+    }
+    if app.folders.is_empty() {
+        rows = rows.push(empty_state(
+            "No folders yet",
+            "Create a local folder or synchronize an IMAP account.",
+        ));
+    }
+    column![
+        management_header(
+            "Folders",
+            "Server mailboxes, subscriptions, and six direct shortcuts. Action, FYI, Cold, and Spam remain trustworthy workflow projections—not server folders."
+        ),
+        container(create).padding([10, 22]).width(Length::Fill),
+        scrollable(container(rows).padding(Padding { top: 0.0, right: 22.0, bottom: 20.0, left: 22.0 })).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn folder_editor_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(editor) = app.folder_editor.as_ref() else {
+        return empty_state("No folder selected", "Return to folder management.");
+    };
+    let operation = if editor.id.is_some() {
+        "Rename"
+    } else {
+        "Create"
+    };
+    let location = match editor.kind {
+        FolderKind::Local => "Local folder · this profile",
+        FolderKind::Remote => "Remote mailbox · changes the IMAP server",
+    };
+    column![
+        management_header(&format!("{operation} folder"), location),
+        container(
+            column![
+                text("Folder name").size(11).color(MUTED),
+                text_input("Folder name", &editor.name)
+                    .on_input(UiMessage::FolderNameChanged)
+                    .on_submit(UiMessage::FolderSave)
+                    .padding(10)
+                    .style(search_style),
+                row![
+                    button(text("Cancel").size(12))
+                        .padding([9, 12])
+                        .style(nav_button(false, MUTED))
+                        .on_press(UiMessage::FolderEditCancel),
+                    Space::with_width(Length::Fill),
+                    button(text(operation).size(12))
+                        .padding([9, 12])
+                        .style(nav_button(true, SUCCESS))
+                        .on_press(UiMessage::FolderSave),
+                ],
+            ]
+            .spacing(12),
+        )
+        .padding(24)
+        .max_width(760)
+        .width(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn contacts_view(app: &App) -> Element<'_, UiMessage> {
+    let toolbar = row![
+        button(text("← Mail").size(11))
+            .padding([8, 10])
+            .style(nav_button(false, MUTED))
+            .on_press(UiMessage::ReturnToMail),
+        button(text("+ Contact").size(11))
+            .padding([8, 10])
+            .style(nav_button(true, SUCCESS))
+            .on_press(UiMessage::ContactNew),
+        button(text("Groups & lists").size(11))
+            .padding([8, 10])
+            .style(nav_button(false, ACTION))
+            .on_press(UiMessage::OpenMetaContacts),
+        button(
+            text(format!(
+                "Mailing-list suggestions  {}",
+                app.mailing_list_suggestions.len()
+            ))
+            .size(11)
+        )
+        .padding([8, 10])
+        .style(nav_button(false, FYI))
+        .on_press(UiMessage::OpenMailingListSuggestions),
+        button(text("Import / export").size(11))
+            .padding([8, 10])
+            .style(nav_button(false, COLD))
+            .on_press(UiMessage::ContactTransfer),
+    ]
+    .spacing(6);
+    let mut rows = column![].spacing(8);
+    for contact in &app.contacts {
+        let relationship = app
+            .contact_relationships
+            .get(&contact.id)
+            .cloned()
+            .unwrap_or_else(|| ContactRelationship::personal(contact.id));
+        let route = match relationship.warm_route {
+            WarmRoute::Action => "Action",
+            WarmRoute::Fyi => "FYI",
+        };
+        let mut card = column![row![
+            column![
+                text(&contact.display_name).size(15).color(Color::WHITE),
+                text(
+                    contact
+                        .addresses
+                        .iter()
+                        .map(|address| address.address.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+                .size(10)
+                .color(MUTED),
+                text(format!(
+                    "{:?} · {route} · notifications {} · remote content {:?} · provenance {:?}",
+                    relationship.kind,
+                    if relationship.notify { "on" } else { "off" },
+                    relationship.remote_content,
+                    contact.provenance.kind,
+                ))
+                .size(10)
+                .color(if relationship.warm_route == WarmRoute::Action {
+                    ACTION
+                } else {
+                    FYI
+                }),
+            ]
+            .spacing(3),
+            Space::with_width(Length::Fill),
+            row![
+                button(text("Edit").size(10))
+                    .padding([6, 8])
+                    .style(nav_button(false, ACTION))
+                    .on_press(UiMessage::ContactEdit(contact.id)),
+                button(text("History").size(10))
+                    .padding([6, 8])
+                    .style(nav_button(false, MUTED))
+                    .on_press(UiMessage::ContactHistory(contact.id)),
+                button(text("Keys").size(10))
+                    .padding([6, 8])
+                    .style(nav_button(false, COLD))
+                    .on_press(UiMessage::ContactKeys(contact.id)),
+                button(text("Groups").size(10))
+                    .padding([6, 8])
+                    .style(nav_button(false, FYI))
+                    .on_press(UiMessage::ContactGroups(contact.id)),
+                button(text("Merge").size(10))
+                    .padding([6, 8])
+                    .style(nav_button(false, MUTED))
+                    .on_press(UiMessage::ContactMerge(contact.id)),
+                button(text("Remove").size(10))
+                    .padding([6, 8])
+                    .style(nav_button(false, DANGER))
+                    .on_press(UiMessage::ContactDelete(contact.id)),
+            ]
+            .spacing(4),
+        ]
+        .align_y(alignment::Vertical::Center),];
+        if app.contact_delete_pending == Some(contact.id) {
+            card = card.push(
+                container(
+                    column![
+                        text(format!(
+                            "Type {} exactly. Messages and security evidence will be retained.",
+                            contact.display_name
+                        ))
+                        .size(11)
+                        .color(DANGER),
+                        row![
+                            text_input("Contact name", &app.contact_delete_text)
+                                .on_input(UiMessage::ContactDeleteTextChanged)
+                                .on_submit(UiMessage::ContactDeleteConfirm)
+                                .padding(8)
+                                .style(search_style),
+                            button(text("Cancel").size(10))
+                                .padding([7, 9])
+                                .style(nav_button(false, MUTED))
+                                .on_press(UiMessage::ContactDeleteCancel),
+                            button(text("Remove contact").size(10))
+                                .padding([7, 9])
+                                .style(nav_button(true, DANGER))
+                                .on_press(UiMessage::ContactDeleteConfirm),
+                        ]
+                        .spacing(6),
+                    ]
+                    .spacing(7),
+                )
+                .padding(10)
+                .style(panel(
+                    Color::from_rgba(DANGER.r, DANGER.g, DANGER.b, 0.08),
+                    DANGER,
+                )),
+            );
+        }
+        rows = rows.push(
+            container(card)
+                .padding(13)
+                .width(Length::Fill)
+                .style(panel(LIST_BG, LINE)),
+        );
+    }
+    if app.contacts.is_empty() {
+        rows = rows.push(empty_state(
+            "No contacts",
+            "Create a contact to give an address a trusted display identity and Warm workflow.",
+        ));
+    }
+    column![
+        management_header(
+            "Contacts",
+            "The address book—not message-supplied names—owns established identities and determines who enters Warm mail."
+        ),
+        container(toolbar).padding([10, 22]).width(Length::Fill),
+        scrollable(container(rows).padding(Padding { top: 0.0, right: 22.0, bottom: 20.0, left: 22.0 })).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(editor) = app.contact_editor.as_ref() else {
+        return empty_state("No contact selected", "Return to contacts.");
+    };
+    let title = if editor.id.is_some() {
+        "Edit contact"
+    } else {
+        "New contact"
+    };
+    column![
+        management_header(
+            title,
+            "A contact's display name is application-owned identity. Addresses may be comma-separated."
+        ),
+        scrollable(
+            container(
+                column![
+                    text("Trusted display name").size(11).color(MUTED),
+                    text_input("Abigail Marie", &editor.display_name)
+                        .on_input(UiMessage::ContactNameChanged)
+                        .padding(10)
+                        .style(search_style),
+                    text("Email addresses").size(11).color(MUTED),
+                    text_input("abigail@example.com, other@example.net", &editor.addresses)
+                        .on_input(UiMessage::ContactAddressesChanged)
+                        .padding(10)
+                        .style(search_style),
+                    row![
+                        button(text(format!("Kind · {:?}", editor.relationship.kind)).size(11))
+                            .padding([8, 10])
+                            .style(nav_button(false, MUTED))
+                            .on_press(UiMessage::ContactCycleKind),
+                        button(
+                            text(format!("Default queue · {:?}", editor.relationship.warm_route))
+                                .size(11)
+                        )
+                        .padding([8, 10])
+                        .style(nav_button(
+                            editor.relationship.warm_route == WarmRoute::Action,
+                            ACTION
+                        ))
+                        .on_press(UiMessage::ContactToggleRoute),
+                        button(
+                            text(format!(
+                                "Notifications · {}",
+                                if editor.relationship.notify { "on" } else { "off" }
+                            ))
+                            .size(11)
+                        )
+                        .padding([8, 10])
+                        .style(nav_button(editor.relationship.notify, FYI))
+                        .on_press(UiMessage::ContactToggleNotifications),
+                        button(
+                            text(format!(
+                                "Remote content · {:?}",
+                                editor.relationship.remote_content
+                            ))
+                            .size(11)
+                        )
+                        .padding([8, 10])
+                        .style(nav_button(false, COLD))
+                        .on_press(UiMessage::ContactCycleRemoteContent),
+                    ]
+                    .spacing(7),
+                    text(if editor.relationship.warm_route == WarmRoute::Action {
+                        "This contact may add obligations to Action."
+                    } else {
+                        "This contact is known, but defaults to FYI and does not impose obligations."
+                    })
+                    .size(11)
+                    .color(MUTED),
+                    row![
+                        button(text("Cancel").size(12))
+                            .padding([9, 12])
+                            .style(nav_button(false, MUTED))
+                            .on_press(UiMessage::ContactEditCancel),
+                        Space::with_width(Length::Fill),
+                        button(text("Save contact").size(12))
+                            .padding([9, 12])
+                            .style(nav_button(true, SUCCESS))
+                            .on_press(UiMessage::ContactSave),
+                    ],
+                ]
+                .spacing(12),
+            )
+            .padding(24)
+            .max_width(980)
+            .width(Length::Fill)
+        )
+        .height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn contact_history_view(app: &App) -> Element<'_, UiMessage> {
+    let name = app
+        .contact_history_id
+        .and_then(|id| app.contact(id))
+        .map(|contact| contact.display_name.as_str())
+        .unwrap_or("Contact");
+    let mut rows = column![].spacing(7);
+    for entry in &app.contact_history {
+        rows = rows.push(
+            container(
+                column![
+                    text(format!("{:?} · {}", entry.kind, entry.address))
+                        .size(13)
+                        .color(Color::WHITE),
+                    text(format!(
+                        "accepted name {} · {}",
+                        entry.accepted_name.as_deref().unwrap_or("(none)"),
+                        format_full_time(entry.occurred_at)
+                    ))
+                    .size(10)
+                    .color(MUTED),
+                ]
+                .spacing(3),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(panel(LIST_BG, LINE)),
+        );
+    }
+    if app.contact_history.is_empty() {
+        rows = rows.push(empty_state(
+            "No identity changes recorded",
+            "Address additions, removals, accepted-name changes, and merges appear here.",
+        ));
+    }
+    column![
+        management_header(
+            &format!("{name} · identity history"),
+            "This audit trail helps make unexpected address or identity changes legible."
+        ),
+        container(
+            button(text("← Contacts").size(11))
+                .padding([8, 10])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::OpenContacts)
+        )
+        .padding([10, 22]),
+        scrollable(container(rows).padding(Padding {
+            top: 0.0,
+            right: 22.0,
+            bottom: 20.0,
+            left: 22.0
+        }))
+        .height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn contact_keys_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(view) = app.contact_keys.as_ref() else {
+        return empty_state("No contact keys loaded", "Return to contacts.");
+    };
+    let name = app
+        .contact(view.contact_id)
+        .map(|contact| contact.display_name.as_str())
+        .unwrap_or("Contact");
+    let mut rows = column![].spacing(8);
+    for certificate in &view.certificates {
+        let states = certificate
+            .bindings
+            .iter()
+            .map(|binding| format!("{}={:?}", binding.address, binding.state))
+            .collect::<Vec<_>>()
+            .join(", ");
+        rows = rows.push(
+            container(
+                column![
+                    text(&certificate.fingerprint).size(13).color(Color::WHITE),
+                    text(format!(
+                        "source {:?} · signing {} · encryption {} · revoked {} · expires {}",
+                        certificate.source,
+                        certificate.signing_capable,
+                        certificate.encryption_capable,
+                        certificate.revoked,
+                        certificate
+                            .expires_at
+                            .map(format_full_time)
+                            .unwrap_or_else(|| "never".into())
+                    ))
+                    .size(10)
+                    .color(MUTED),
+                    text(if states.is_empty() {
+                        "No address bindings".into()
+                    } else {
+                        states
+                    })
+                    .size(10)
+                    .color(MUTED),
+                    row![
+                        button(text("Accept").size(10))
+                            .padding([6, 8])
+                            .style(nav_button(false, SUCCESS))
+                            .on_press(UiMessage::ContactKeySetState(
+                                certificate.fingerprint.clone(),
+                                OpenPgpBindingState::Accepted,
+                            )),
+                        button(text("Retire").size(10))
+                            .padding([6, 8])
+                            .style(nav_button(false, FYI))
+                            .on_press(UiMessage::ContactKeySetState(
+                                certificate.fingerprint.clone(),
+                                OpenPgpBindingState::Retired,
+                            )),
+                        button(text("Reject").size(10))
+                            .padding([6, 8])
+                            .style(nav_button(false, DANGER))
+                            .on_press(UiMessage::ContactKeySetState(
+                                certificate.fingerprint.clone(),
+                                OpenPgpBindingState::Rejected,
+                            )),
+                        button(text("Export public key").size(10))
+                            .padding([6, 8])
+                            .style(nav_button(false, COLD))
+                            .on_press(UiMessage::ContactKeyExport(certificate.fingerprint.clone())),
+                    ]
+                    .spacing(5),
+                ]
+                .spacing(6),
+            )
+            .padding(13)
+            .width(Length::Fill)
+            .style(panel(LIST_BG, LINE)),
+        );
+    }
+    if view.certificates.is_empty() {
+        rows = rows.push(empty_state(
+            "No public keys",
+            "Importing a key here creates candidate bindings; explicitly accept it before encryption trusts it.",
+        ));
+    }
+    column![
+        management_header(
+            &format!("{name} · OpenPGP keys"),
+            "Multiple accepted keys per address are supported. A new key never silently replaces an accepted one."
+        ),
+        container(
+            column![
+                button(text("← Contacts").size(11))
+                    .padding([8, 10])
+                    .style(nav_button(false, MUTED))
+                    .on_press(UiMessage::OpenContacts),
+                row![
+                    text_input("/path/to/public-key.asc", &view.import_path)
+                        .on_input(UiMessage::ContactKeyImportPathChanged)
+                        .on_submit(UiMessage::ContactKeyImport)
+                        .padding(8)
+                        .style(search_style),
+                    button(text("Import candidate key").size(11))
+                        .padding([8, 10])
+                        .style(nav_button(true, COLD))
+                        .on_press(UiMessage::ContactKeyImport),
+                ]
+                .spacing(7),
+            ]
+            .spacing(8)
+        )
+        .padding([10, 22])
+        .width(Length::Fill),
+        scrollable(container(rows).padding(Padding { top: 0.0, right: 22.0, bottom: 20.0, left: 22.0 })).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn contact_merge_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(source) = app.contact_merge_source.and_then(|id| app.contact(id)) else {
+        return empty_state("No merge source", "Return to contacts.");
+    };
+    let mut rows = column![].spacing(7);
+    for target in app
+        .contacts
+        .iter()
+        .filter(|contact| contact.id != source.id)
+    {
+        rows = rows.push(
+            button(
+                row![
+                    column![
+                        text(&target.display_name).size(14),
+                        text(
+                            target
+                                .addresses
+                                .iter()
+                                .map(|address| address.address.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                        .size(10)
+                        .color(MUTED),
+                    ],
+                    Space::with_width(Length::Fill),
+                    text("Merge into this contact →").size(10),
+                ]
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(nav_button(false, ACTION))
+            .on_press(UiMessage::ContactMergeInto(target.id)),
+        );
+    }
+    column![
+        management_header(
+            &format!("Merge {}", source.display_name),
+            "The destination keeps its trusted name and workflow; addresses, history, keys, and compatible group membership are preserved."
+        ),
+        container(
+            button(text("← Contacts").size(11))
+                .padding([8, 10])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::OpenContacts)
+        )
+        .padding([10, 22]),
+        scrollable(container(rows).padding(Padding { top: 0.0, right: 22.0, bottom: 20.0, left: 22.0 })).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn contact_transfer_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(editor) = app.contact_transfer.as_ref() else {
+        return empty_state("No contact transfer active", "Return to contacts.");
+    };
+    let operation = if editor.exporting { "Export" } else { "Import" };
+    column![
+        management_header(
+            "Contact import / export",
+            "Portable vCard 4.0 data preserves addresses and accepted names without exporting credentials or trust decisions."
+        ),
+        container(
+            column![
+                button(text(format!("Mode · {operation}")).size(11))
+                    .padding([8, 10])
+                    .style(nav_button(true, COLD))
+                    .on_press(UiMessage::ContactTransferToggle),
+                text_input("/path/to/contacts.vcf", &editor.path)
+                    .on_input(UiMessage::ContactTransferPathChanged)
+                    .on_submit(UiMessage::ContactTransferConfirm)
+                    .padding(10)
+                    .style(search_style),
+                row![
+                    button(text("← Contacts").size(11))
+                        .padding([8, 10])
+                        .style(nav_button(false, MUTED))
+                        .on_press(UiMessage::OpenContacts),
+                    Space::with_width(Length::Fill),
+                    button(text(operation).size(12))
+                        .padding([9, 12])
+                        .style(nav_button(true, SUCCESS))
+                        .on_press(UiMessage::ContactTransferConfirm),
+                ],
+            ]
+            .spacing(12),
+        )
+        .padding(24)
+        .max_width(850)
+        .width(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn contact_groups_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(contact_id) = app.contact_group_id else {
+        return empty_state("No contact selected", "Return to contacts.");
+    };
+    let name = app
+        .contact(contact_id)
+        .map(|contact| contact.display_name.as_str())
+        .unwrap_or("Contact");
+    let mut rows = column![].spacing(7);
+    for meta in &app.meta_contacts {
+        let member = meta.member_contact_ids.contains(&contact_id);
+        rows = rows.push(
+            button(
+                row![
+                    text(if member { "✓" } else { "○" }).color(if member {
+                        SUCCESS
+                    } else {
+                        MUTED
+                    }),
+                    column![
+                        text(&meta.name).size(13),
+                        text(format!("{:?}", meta.kind)).size(10).color(MUTED),
+                    ],
+                    Space::with_width(Length::Fill),
+                    text(if member { "Member" } else { "Add" }).size(10),
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding(11)
+            .width(Length::Fill)
+            .style(nav_button(member, FYI))
+            .on_press(UiMessage::ContactGroupToggle(meta.id)),
+        );
+    }
+    column![
+        management_header(
+            &format!("{name} · groups and lists"),
+            "Contact groups may overlap. Server-folder projection conflicts are rejected rather than silently moving mail incorrectly."
+        ),
+        container(
+            button(text("← Contacts").size(11))
+                .padding([8, 10])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::OpenContacts)
+        )
+        .padding([10, 22]),
+        scrollable(container(rows).padding(Padding { top: 0.0, right: 22.0, bottom: 20.0, left: 22.0 })).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn meta_contacts_view(app: &App) -> Element<'_, UiMessage> {
+    let toolbar = row![
+        button(text("← Contacts").size(11))
+            .padding([8, 10])
+            .style(nav_button(false, MUTED))
+            .on_press(UiMessage::OpenContacts),
+        button(text("+ Contact group").size(11))
+            .padding([8, 10])
+            .style(nav_button(true, ACTION))
+            .on_press(UiMessage::MetaContactNew(MetaContactKind::ContactGroup)),
+        button(text("+ Mailing list").size(11))
+            .padding([8, 10])
+            .style(nav_button(true, FYI))
+            .on_press(UiMessage::MetaContactNew(MetaContactKind::MailingList)),
+        button(
+            text(format!(
+                "Suggestions  {}",
+                app.mailing_list_suggestions.len()
+            ))
+            .size(11)
+        )
+        .padding([8, 10])
+        .style(nav_button(false, COLD))
+        .on_press(UiMessage::OpenMailingListSuggestions),
+    ]
+    .spacing(6);
+    let mut rows = column![].spacing(8);
+    for meta in &app.meta_contacts {
+        let list_id = meta
+            .list_id
+            .as_deref()
+            .map(|value| format!(" · List-Id {value}"))
+            .unwrap_or_default();
+        rows = rows.push(
+            container(
+                row![
+                    column![
+                        text(&meta.name).size(15).color(Color::WHITE),
+                        text(format!(
+                            "{:?}{list_id} · {:?} · {} members · {} main inbox",
+                            meta.kind,
+                            meta.warm_route,
+                            meta.member_contact_ids.len(),
+                            if meta.show_in_main {
+                                "shown in"
+                            } else {
+                                "hidden from"
+                            }
+                        ))
+                        .size(10)
+                        .color(MUTED),
+                    ]
+                    .spacing(3),
+                    Space::with_width(Length::Fill),
+                    button(text("Edit").size(10))
+                        .padding([6, 8])
+                        .style(nav_button(false, ACTION))
+                        .on_press(UiMessage::MetaContactEdit(meta.id)),
+                    button(text("Members").size(10))
+                        .padding([6, 8])
+                        .style(nav_button(false, FYI))
+                        .on_press(UiMessage::MetaContactMembers(meta.id)),
+                    button(text("Remove").size(10))
+                        .padding([6, 8])
+                        .style(nav_button(false, DANGER))
+                        .on_press(UiMessage::MetaContactDelete(meta.id)),
+                ]
+                .spacing(5)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding(13)
+            .width(Length::Fill)
+            .style(panel(LIST_BG, LINE)),
+        );
+    }
+    if app.meta_contacts.is_empty() {
+        rows = rows.push(empty_state(
+            "No groups or mailing lists",
+            "Groups aggregate contacts; mailing-list identities aggregate a trusted List-Id without trusting unknown posters.",
+        ));
+    }
+    column![
+        management_header(
+            "Contact groups and mailing lists",
+            "Virtual contacts create natural sender-centric organization without forcing every relationship into a physical folder."
+        ),
+        container(toolbar).padding([10, 22]),
+        scrollable(container(rows).padding(Padding { top: 0.0, right: 22.0, bottom: 20.0, left: 22.0 })).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn meta_contact_editor_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(editor) = app.meta_editor.as_ref() else {
+        return empty_state("No virtual contact selected", "Return to groups and lists.");
+    };
+    let kind = match editor.kind {
+        MetaContactKind::ContactGroup => "Contact group",
+        MetaContactKind::MailingList => "Mailing list",
+    };
+    let mut fields = column![
+        text("Name").size(11).color(MUTED),
+        text_input(kind, &editor.name)
+            .on_input(UiMessage::MetaContactNameChanged)
+            .padding(10)
+            .style(search_style),
+    ]
+    .spacing(8);
+    if editor.kind == MetaContactKind::MailingList {
+        fields = fields.push(text("List-Id").size(11).color(MUTED)).push(
+            text_input("list.example.org", &editor.list_id)
+                .on_input(UiMessage::MetaContactListIdChanged)
+                .padding(10)
+                .style(search_style),
+        );
+    }
+    fields = fields
+        .push(
+            row![
+                button(text(format!("Default queue · {:?}", editor.warm_route)).size(11))
+                    .padding([8, 10])
+                    .style(nav_button(editor.warm_route == WarmRoute::Action, ACTION))
+                    .on_press(UiMessage::MetaContactToggleRoute),
+                button(
+                    text(if editor.show_in_main {
+                        "Shown in main inbox"
+                    } else {
+                        "Only in People view"
+                    })
+                    .size(11)
+                )
+                .padding([8, 10])
+                .style(nav_button(editor.show_in_main, FYI))
+                .on_press(UiMessage::MetaContactToggleShowInMain),
+            ]
+            .spacing(7),
+        )
+        .push(
+            text("Optional server-folder projection")
+                .size(11)
+                .color(MUTED),
+        );
+    let mut folder_choices = row![button(text("None").size(10))
+        .padding([6, 8])
+        .style(nav_button(editor.remote_folder_id.is_none(), MUTED))
+        .on_press(UiMessage::MetaContactSetFolder(None)),]
+    .spacing(4);
+    for folder in app
+        .folders
+        .iter()
+        .filter(|folder| folder.kind == FolderKind::Remote)
+    {
+        folder_choices = folder_choices.push(
+            button(text(shorten(&folder.name, 18)).size(10))
+                .padding([6, 8])
+                .style(nav_button(editor.remote_folder_id == Some(folder.id), COLD))
+                .on_press(UiMessage::MetaContactSetFolder(Some(folder.id))),
+        );
+    }
+    fields = fields
+        .push(folder_choices)
+        .push(
+            text(format!(
+                "{} known contact member(s)",
+                editor.member_contact_ids.len()
+            ))
+            .size(10)
+            .color(MUTED),
+        )
+        .push(row![
+            button(text("Cancel").size(12))
+                .padding([9, 12])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::MetaContactEditCancel),
+            Space::with_width(Length::Fill),
+            button(text("Save").size(12))
+                .padding([9, 12])
+                .style(nav_button(true, SUCCESS))
+                .on_press(UiMessage::MetaContactSave),
+        ]);
+    column![
+        management_header(
+            &format!("Edit {kind}"),
+            "Unknown mailing-list posters remain Cold even when the list itself has a navigational identity."
+        ),
+        scrollable(
+            container(fields)
+                .padding(24)
+                .max_width(980)
+                .width(Length::Fill)
+        )
+        .height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn meta_contact_members_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(meta) = app
+        .meta_members_id
+        .and_then(|id| app.meta_contacts.iter().find(|meta| meta.id == id))
+    else {
+        return empty_state("No group selected", "Return to groups and lists.");
+    };
+    let mut rows = column![].spacing(6);
+    for contact in &app.contacts {
+        let member = meta.member_contact_ids.contains(&contact.id);
+        rows = rows.push(
+            button(
+                row![
+                    text(if member { "✓" } else { "○" }).color(if member {
+                        SUCCESS
+                    } else {
+                        MUTED
+                    }),
+                    text(&contact.display_name).size(13),
+                    Space::with_width(Length::Fill),
+                    text(if member { "Member" } else { "Add" }).size(10),
+                ]
+                .spacing(8),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(nav_button(member, FYI))
+            .on_press(UiMessage::MetaContactToggleMember(contact.id)),
+        );
+    }
+    column![
+        management_header(
+            &format!("{} · members", meta.name),
+            "Membership may overlap across groups; physical server-folder projection remains exclusive."
+        ),
+        container(
+            button(text("← Groups and lists").size(11))
+                .padding([8, 10])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::OpenMetaContacts)
+        )
+        .padding([10, 22]),
+        scrollable(container(rows).padding(Padding { top: 0.0, right: 22.0, bottom: 20.0, left: 22.0 })).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn mailing_list_suggestions_view(app: &App) -> Element<'_, UiMessage> {
+    let mut rows = column![].spacing(8);
+    for suggestion in &app.mailing_list_suggestions {
+        rows = rows.push(
+            container(
+                row![
+                    column![
+                        text(&suggestion.proposed_name).size(15).color(Color::WHITE),
+                        text(format!(
+                            "List-Id {} · {} known sender addresses · {} messages · newest {}",
+                            suggestion.list_id,
+                            suggestion.known_sender_addresses,
+                            suggestion.message_count,
+                            format_full_time(suggestion.latest_received_at),
+                        ))
+                        .size(10)
+                        .color(MUTED),
+                    ]
+                    .spacing(3),
+                    Space::with_width(Length::Fill),
+                    button(text("Review and accept").size(10))
+                        .padding([6, 8])
+                        .style(nav_button(true, SUCCESS))
+                        .on_press(UiMessage::AcceptMailingListSuggestion(
+                            suggestion.list_id.clone()
+                        )),
+                    button(text("Never suggest").size(10))
+                        .padding([6, 8])
+                        .style(nav_button(false, MUTED))
+                        .on_press(UiMessage::DismissMailingListSuggestion(
+                            suggestion.list_id.clone()
+                        )),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding(13)
+            .width(Length::Fill)
+            .style(panel(LIST_BG, LINE)),
+        );
+    }
+    if app.mailing_list_suggestions.is_empty() {
+        rows = rows.push(empty_state(
+            "No mailing-list suggestions",
+            "A suggestion appears only after at least three distinct known sender addresses use the same List-Id.",
+        ));
+    }
+    column![
+        management_header(
+            "Mailing-list suggestions",
+            "Suggestions require strong local address-book evidence; an unknown sender cannot manufacture one alone."
+        ),
+        container(
+            button(text("← Groups and lists").size(11))
+                .padding([8, 10])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::OpenMetaContacts)
+        )
+        .padding([10, 22]),
+        scrollable(container(rows).padding(Padding { top: 0.0, right: 22.0, bottom: 20.0, left: 22.0 })).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
 fn outgoing_tab(
     view: OutgoingView,
     active: OutgoingView,
@@ -2696,6 +7989,1282 @@ fn submission_row(submission: &Submission, sent: bool) -> Element<'_, UiMessage>
     .into()
 }
 
+fn organization_view(app: &App) -> Element<'_, UiMessage> {
+    let mut searches = column![section_title("Saved searches")].spacing(7);
+    for saved in &app.saved_searches {
+        searches = searches.push(
+            container(
+                row![
+                    column![
+                        text(&saved.name).size(14).color(Color::WHITE),
+                        text(&saved.query).size(11).color(MUTED)
+                    ]
+                    .spacing(3),
+                    Space::with_width(Length::Fill),
+                    small_button("Run", SUCCESS, UiMessage::RunSavedSearch(saved.id)),
+                    small_button("Edit", COLD, UiMessage::SavedSearchEdit(saved.id)),
+                    small_button("Delete", DANGER, UiMessage::SavedSearchDelete(saved.id)),
+                ]
+                .spacing(5)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(panel(LIST_BG, LINE)),
+        );
+    }
+    if app.saved_searches.is_empty() {
+        searches = searches.push(text("No saved searches yet.").size(11).color(MUTED));
+    }
+    searches = searches.push(small_button(
+        "+ Save a search",
+        FYI,
+        UiMessage::SavedSearchNew,
+    ));
+
+    let mut tags = column![section_title("Portable IMAP tags")].spacing(7);
+    if let Some((_, account_id, name)) = &app.tag_editor {
+        tags = tags.push(
+            container(
+                row![
+                    text_input("Tag name", name)
+                        .on_input(UiMessage::TagEditorChanged)
+                        .on_submit(UiMessage::TagEditorSave)
+                        .padding(8)
+                        .style(search_style),
+                    small_button("Save", SUCCESS, UiMessage::TagEditorSave),
+                    text(
+                        account_id
+                            .and_then(|id| app.accounts.iter().find(|account| account.id == id))
+                            .map(|account| account.name.as_str())
+                            .unwrap_or("account")
+                    )
+                    .size(10)
+                    .color(MUTED),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding(9)
+            .style(panel(LIST_BG, FYI)),
+        );
+    }
+    for tag in &app.tags {
+        let account = app
+            .accounts
+            .iter()
+            .find(|account| account.id == tag.account_id)
+            .map(|account| account.name.as_str())
+            .unwrap_or("removed account");
+        tags = tags.push(
+            row![
+                text(format!("{} · {}", tag.name, account))
+                    .size(12)
+                    .color(Color::WHITE),
+                Space::with_width(Length::Fill),
+                small_button("Rename", COLD, UiMessage::TagEdit(tag.id)),
+                small_button("Delete", DANGER, UiMessage::TagDelete(tag.id)),
+            ]
+            .spacing(5),
+        );
+    }
+    let mut add_tags = row![text("Create for:").size(10).color(MUTED)].spacing(4);
+    for account in &app.accounts {
+        add_tags = add_tags.push(small_button(
+            &account.name,
+            MUTED,
+            UiMessage::TagNew(account.id),
+        ));
+    }
+    tags = tags.push(add_tags);
+
+    let mut filters = column![section_title("Filter rules")].spacing(7);
+    for rule in &app.filter_rules {
+        filters = filters.push(
+            container(
+                row![
+                    column![
+                        text(&rule.name).size(14).color(Color::WHITE),
+                        text(format!(
+                            "priority {} · revision {} · {} checks · {} actions · {}",
+                            rule.priority,
+                            rule.revision,
+                            rule.conditions.len(),
+                            rule.actions.len(),
+                            if rule.enabled { "enabled" } else { "disabled" }
+                        ))
+                        .size(10)
+                        .color(MUTED),
+                    ]
+                    .spacing(3),
+                    Space::with_width(Length::Fill),
+                    small_button("Edit / preview", COLD, UiMessage::FilterEdit(rule.id)),
+                    small_button("Replay", FYI, UiMessage::FilterReplay(rule.id)),
+                    small_button("Delete", DANGER, UiMessage::FilterDelete(rule.id)),
+                ]
+                .spacing(5)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(panel(LIST_BG, LINE)),
+        );
+    }
+    filters = filters.push(small_button(
+        "+ New finite filter",
+        FYI,
+        UiMessage::FilterNew,
+    ));
+
+    let mut heuristics = column![section_title("Security and workflow heuristics")].spacing(7);
+    for heuristic in &app.heuristics {
+        heuristics = heuristics.push(
+            container(
+                row![
+                    column![
+                        text(&heuristic.name).size(14).color(Color::WHITE),
+                        text(format!(
+                            "v{} · {:?} · max {} steps · {}",
+                            heuristic.version,
+                            heuristic.source_kind,
+                            heuristic.maximum_steps,
+                            if heuristic.enabled {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            }
+                        ))
+                        .size(10)
+                        .color(MUTED),
+                    ]
+                    .spacing(3),
+                    Space::with_width(Length::Fill),
+                    small_button(
+                        "Edit / preview",
+                        COLD,
+                        UiMessage::HeuristicEdit(heuristic.id)
+                    ),
+                    small_button("Delete", DANGER, UiMessage::HeuristicDelete(heuristic.id)),
+                ]
+                .spacing(5)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(panel(LIST_BG, LINE)),
+        );
+    }
+    heuristics = heuristics.push(
+        row![
+            small_button("+ New heuristic", FYI, UiMessage::HeuristicNew),
+            small_button(
+                "Re-evaluate stale evidence",
+                COLD,
+                UiMessage::HeuristicReevaluate
+            ),
+        ]
+        .spacing(6),
+    );
+
+    column![
+        management_header("Organization", "Saved searches are views. Filters can only organize/delete mail. Heuristics emit typed findings and cannot mutate unrelated state."),
+        container(row![small_button("← Mail", MUTED, UiMessage::ReturnToMail), Space::with_width(Length::Fill), small_button("Refresh", COLD, UiMessage::OpenOrganization)].spacing(6)).padding([10, 22]).width(Length::Fill),
+        scrollable(container(column![searches, horizontal_rule(1).style(rule_style(LINE)), tags, horizontal_rule(1).style(rule_style(LINE)), filters, horizontal_rule(1).style(rule_style(LINE)), heuristics].spacing(18)).padding(Padding { top: 0.0, right: 22.0, bottom: 24.0, left: 22.0 })).height(Length::Fill),
+    ].width(Length::Fill).height(Length::Fill).into()
+}
+
+fn saved_search_editor_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(editor) = app.saved_search_editor.as_ref() else {
+        return empty_state("No saved search", "Return to Organization.");
+    };
+    column![
+        management_header(
+            if editor.id.is_some() {
+                "Edit saved search"
+            } else {
+                "New saved search"
+            },
+            "The query uses the same Gmail-shaped language as ordinary search."
+        ),
+        container(
+            column![
+                text_input("Name", &editor.name)
+                    .on_input(UiMessage::SavedSearchNameChanged)
+                    .padding(9)
+                    .style(search_style),
+                text_input("from:person@example.com subject:invoice", &editor.query)
+                    .on_input(UiMessage::SavedSearchQueryChanged)
+                    .on_submit(UiMessage::SavedSearchSave)
+                    .padding(9)
+                    .style(search_style),
+                row![
+                    small_button("Cancel", MUTED, UiMessage::OpenOrganization),
+                    small_button("Save", SUCCESS, UiMessage::SavedSearchSave)
+                ]
+                .spacing(7),
+            ]
+            .spacing(12)
+        )
+        .padding(24)
+        .width(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn filter_editor_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(editor) = app.filter_editor.as_ref() else {
+        return empty_state("No filter selected", "Return to Organization.");
+    };
+    let mut preview = column![].spacing(6);
+    if let Some(value) = &editor.preview {
+        preview = preview.push(text(format!("Preview · {} match · {} would change · {} awaiting bodies · {} awaiting user-present decryption", value.matching_messages, value.affected_messages, value.pending_content_messages, value.pending_decryption_messages)).size(12).color(FYI));
+        for sample in value.samples.iter().take(20) {
+            let line = row![
+                text(format!(
+                    "{} · {:?} · {}",
+                    sample.message_id,
+                    sample.status,
+                    if sample.would_change {
+                        "would change"
+                    } else {
+                        "no placement change"
+                    }
+                ))
+                .size(10)
+                .color(MUTED),
+                Space::with_width(Length::Fill)
+            ]
+            .spacing(5);
+            preview = preview.push(line);
+            for step in &sample.trace {
+                preview = preview.push(
+                    text(format!(
+                        "  check {} · {:?} · {:?} · {}",
+                        step.index + 1,
+                        step.condition,
+                        step.status,
+                        step.detail
+                    ))
+                    .size(10)
+                    .color(
+                        if step.status == AutomationEvaluationStatus::Failed {
+                            DANGER
+                        } else {
+                            MUTED
+                        },
+                    ),
+                );
+            }
+        }
+    }
+    if let Some(replay) = &editor.replay {
+        preview = preview.push(text(format!("Last replay · {} new · {} already current · {} pending bodies · {} pending decryption", replay.newly_applied_messages, replay.already_applied_messages, replay.pending_content_messages, replay.pending_decryption_messages)).size(11).color(SUCCESS));
+    }
+    if let Some(application) = &editor.latest_application {
+        preview = preview.push(
+            container(
+                row![
+                    column![
+                        text("Latest active application")
+                            .size(11)
+                            .color(Color::WHITE),
+                        text(format!(
+                            "message {} · revision {} · {} · {} action(s)",
+                            application.message_id,
+                            application.rule_revision,
+                            format_full_time(application.applied_at),
+                            application.actions.len()
+                        ))
+                        .size(10)
+                        .color(MUTED),
+                    ]
+                    .spacing(3),
+                    Space::with_width(Length::Fill),
+                    small_button(
+                        "Undo this application",
+                        DANGER,
+                        UiMessage::FilterUndo(
+                            application.rule_id,
+                            application.rule_revision,
+                            application.message_id,
+                        ),
+                    ),
+                ]
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding(9)
+            .style(panel(LIST_BG, DANGER)),
+        );
+    } else if editor.id.is_some() {
+        preview = preview.push(
+            text("This rule has no applied placement change available to undo.")
+                .size(10)
+                .color(MUTED),
+        );
+    }
+    column![
+        management_header("Filter rule", "Checks are an implicit AND and have no side effects. Actions are restricted to message organization, Trash, or deletion."),
+        scrollable(container(column![
+            text_input("Rule name", &editor.name).on_input(UiMessage::FilterNameChanged).padding(9).style(search_style),
+            row![text_input("Priority", &editor.priority).on_input(UiMessage::FilterPriorityChanged).padding(9).style(search_style), setting_button((if editor.enabled { "Enabled" } else { "Disabled" }).to_owned(), UiMessage::FilterToggleEnabled, if editor.enabled { SUCCESS } else { MUTED })].spacing(8),
+            text("Checks — e.g. from=receipts@example.com; subject~invoice; attachment=true; min=10kb").size(11).color(MUTED),
+            text_input("semicolon-separated checks", &editor.conditions).on_input(UiMessage::FilterConditionsChanged).padding(9).style(search_style),
+            text("Actions — move=Receipts; add=Archive; move-remote=INBOX->Receipts; trash=INBOX; stop").size(11).color(MUTED),
+            text_input("semicolon-separated actions", &editor.actions).on_input(UiMessage::FilterActionsChanged).padding(9).style(search_style),
+            if let Some(explanation) = &editor.explanation { text(explanation).size(11).color(FYI) } else { text("").size(1) },
+            row![small_button("Cancel", MUTED, UiMessage::OpenOrganization), small_button("Preview only", COLD, UiMessage::FilterPreview), small_button("Save", SUCCESS, UiMessage::FilterSave), if let Some(id) = editor.id { small_button("Replay existing mail", FYI, UiMessage::FilterReplay(id)) } else { small_button("Replay after saving", MUTED, UiMessage::FilterPreview) }].spacing(7),
+            preview,
+        ].spacing(11)).padding(24)).height(Length::Fill),
+    ].width(Length::Fill).height(Length::Fill).into()
+}
+
+fn heuristic_editor_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(editor) = app.heuristic_editor.as_ref() else {
+        return empty_state("No heuristic selected", "Return to Organization.");
+    };
+    let mut preview = column![].spacing(5);
+    if let Some(value) = &editor.preview {
+        preview = preview.push(text(format!("Preview · {} evaluated · {} affected · {} findings · {} pending bodies · {} pending decryption · {} failed", value.evaluated_messages, value.affected_messages, value.finding_count, value.pending_content_messages, value.pending_decryption_messages, value.failed_messages)).size(11).color(FYI));
+        for sample in value.samples.iter().take(20) {
+            preview = preview.push(
+                text(format!(
+                    "{} · {:?} · {} finding(s){}",
+                    sample.message_id,
+                    sample.status,
+                    sample.findings.len(),
+                    sample
+                        .detail
+                        .as_ref()
+                        .map(|detail| format!(" · {detail}"))
+                        .unwrap_or_default()
+                ))
+                .size(10)
+                .color(MUTED),
+            );
+            for finding in &sample.findings {
+                preview = preview.push(
+                    text(format!(
+                        "  finding {} · {:?} · {:?} · {:?}{}",
+                        finding.code,
+                        finding.severity,
+                        finding.presentation,
+                        finding.target_kind,
+                        finding
+                            .target_id
+                            .as_ref()
+                            .map(|target| format!(" · target {target}"))
+                            .unwrap_or_default()
+                    ))
+                    .size(10)
+                    .color(match finding.severity {
+                        FindingSeverity::Danger => DANGER,
+                        FindingSeverity::Warning => FYI,
+                        FindingSeverity::Information => MUTED,
+                    }),
+                );
+            }
+            for step in &sample.trace {
+                preview = preview.push(
+                    text(format!(
+                        "  step {} · {}{} · {}",
+                        step.sequence,
+                        step.kind,
+                        step.outcome
+                            .map(|outcome| format!(" = {outcome}"))
+                            .unwrap_or_default(),
+                        step.detail
+                    ))
+                    .size(10)
+                    .color(MUTED),
+                );
+            }
+        }
+    } else {
+        preview = preview.push(
+            text("Preview before saving to inspect exact findings and bounded explanation traces.")
+                .size(11)
+                .color(MUTED),
+        );
+    }
+    column![
+        management_header("Heuristic", "Python-shaped Lizard Rules are compiled into a bounded, non-Turing-complete program. They emit typed findings; they do not run Python."),
+        container(column![
+            text_input("Heuristic name", &editor.name).on_input(UiMessage::HeuristicNameChanged).padding(9).style(search_style),
+            setting_button(if editor.enabled { "Enabled".to_owned() } else { "Disabled".to_owned() }, UiMessage::HeuristicToggleEnabled, if editor.enabled { SUCCESS } else { MUTED }),
+            text_editor(&editor.source).on_action(UiMessage::HeuristicSourceAction).height(Length::Fill).padding(12),
+            preview,
+            row![small_button("Cancel", MUTED, UiMessage::OpenOrganization), small_button("Compile + preview", COLD, UiMessage::HeuristicPreview), small_button("Save", SUCCESS, UiMessage::HeuristicSave)].spacing(7),
+        ].spacing(10)).padding(20).height(Length::Fill).width(Length::Fill),
+    ].width(Length::Fill).height(Length::Fill).into()
+}
+
+fn task_editor_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(editor) = app.task_editor.as_ref() else {
+        return empty_state("No task selected", "Return to the To-do view.");
+    };
+    column![
+        management_header("Edit mail task", "The reminder stays anchored to this exact message and does not change sender trust or workflow routing."),
+        container(column![
+            text_input("What needs doing?", &editor.description).on_input(UiMessage::TaskEditChanged).on_submit(UiMessage::TaskEditSave).padding(10).style(search_style),
+            row![small_button("Cancel", MUTED, UiMessage::TaskEditCancel), small_button("Save", SUCCESS, UiMessage::TaskEditSave), small_button("Delete task", DANGER, UiMessage::DeleteTask(editor.task_id))].spacing(7),
+        ].spacing(12)).padding(24).width(Length::Fill),
+    ].width(Length::Fill).height(Length::Fill).into()
+}
+
+fn calendars_view(app: &App) -> Element<'_, UiMessage> {
+    let mut content = column![].spacing(10);
+    for account in &app.calendar_accounts {
+        let deleting = app.calendar_delete_pending == Some(account.id);
+        let mut controls = row![
+            small_button("Discover", COLD, UiMessage::CalendarDiscover(account.id)),
+            small_button("Edit", FYI, UiMessage::CalendarAccountEdit(account.id)),
+        ]
+        .spacing(5);
+        if deleting {
+            controls = controls
+                .push(small_button(
+                    "Confirm removal",
+                    DANGER,
+                    UiMessage::CalendarAccountDeleteConfirm,
+                ))
+                .push(small_button(
+                    "Cancel",
+                    MUTED,
+                    UiMessage::CalendarAccountDeleteCancel,
+                ));
+        } else {
+            controls = controls.push(small_button(
+                "Remove",
+                DANGER,
+                UiMessage::CalendarAccountDelete(account.id),
+            ));
+        }
+        let calendars = app
+            .calendars
+            .iter()
+            .filter(|calendar| calendar.account_id == account.id)
+            .fold(column![].spacing(5), |rows, calendar| {
+                rows.push(
+                    button(
+                        row![
+                            text(&calendar.display_name).size(13),
+                            Space::with_width(Length::Fill),
+                            text(if calendar.writable {
+                                "Read/write"
+                            } else {
+                                "Read only"
+                            })
+                            .size(10)
+                            .color(MUTED),
+                        ]
+                        .align_y(alignment::Vertical::Center),
+                    )
+                    .padding(9)
+                    .width(Length::Fill)
+                    .style(nav_button(false, COLD))
+                    .on_press(UiMessage::OpenCalendar(calendar.id)),
+                )
+            });
+        content = content.push(
+            container(
+                column![
+                    row![
+                        column![
+                            text(&account.name).size(16).color(Color::WHITE),
+                            text(format!("{} · {}", account.username, account.base_url))
+                                .size(10)
+                                .color(MUTED),
+                        ]
+                        .spacing(3),
+                        Space::with_width(Length::Fill),
+                        controls,
+                    ]
+                    .align_y(alignment::Vertical::Center),
+                    calendars,
+                ]
+                .spacing(9),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .style(panel(LIST_BG, LINE)),
+        );
+    }
+    if app.calendar_accounts.is_empty() {
+        content = content.push(empty_state(
+            "No calendars connected",
+            "Add a CalDAV account for Google Calendar or another standards-compatible server.",
+        ));
+    }
+    column![
+        management_header(
+            "Calendars",
+            "Message-derived events remain proposals until you explicitly save them."
+        ),
+        container(row![
+            small_button("← Mail", MUTED, UiMessage::ReturnToMail),
+            Space::with_width(Length::Fill),
+            small_button("+ CalDAV account", SUCCESS, UiMessage::CalendarAccountNew),
+        ])
+        .padding([10, 22])
+        .width(Length::Fill),
+        scrollable(container(content).padding([0, 22])).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn calendar_account_editor_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(editor) = app.calendar_account_editor.as_ref() else {
+        return empty_state("No calendar account", "Return to Calendars.");
+    };
+    let field = |label: &'static str,
+                 placeholder: &'static str,
+                 value: &str,
+                 kind: CalendarAccountField,
+                 secure: bool| {
+        column![
+            text(label).size(11).color(MUTED),
+            text_input(placeholder, value)
+                .on_input(move |value| UiMessage::CalendarAccountFieldChanged(kind, value))
+                .secure(secure)
+                .padding(9)
+                .style(search_style),
+        ]
+        .spacing(4)
+    };
+    column![
+        management_header(
+            if editor.id.is_some() {
+                "Edit CalDAV account"
+            } else {
+                "Connect CalDAV account"
+            },
+            "Credentials use the managed credential store; only HTTPS endpoints are accepted."
+        ),
+        container(
+            column![
+                field(
+                    "Name",
+                    "Google Calendar",
+                    &editor.name,
+                    CalendarAccountField::Name,
+                    false
+                ),
+                field(
+                    "CalDAV URL",
+                    "https://…",
+                    &editor.base_url,
+                    CalendarAccountField::BaseUrl,
+                    false
+                ),
+                field(
+                    "Username",
+                    "you@example.com",
+                    &editor.username,
+                    CalendarAccountField::Username,
+                    false
+                ),
+                setting_button(
+                    format!("Authentication · {}", editor.authentication.label()),
+                    UiMessage::CalendarAccountToggleAuthentication,
+                    COLD
+                ),
+                field(
+                    "Credential",
+                    if editor.id.is_some() {
+                        "Leave blank to keep the stored credential"
+                    } else {
+                        "Password, app password, or token"
+                    },
+                    &editor.secret,
+                    CalendarAccountField::Secret,
+                    true
+                ),
+                row![
+                    small_button("Cancel", MUTED, UiMessage::OpenCalendars),
+                    small_button("Save", SUCCESS, UiMessage::CalendarAccountSave),
+                ]
+                .spacing(7),
+            ]
+            .spacing(11)
+        )
+        .padding(24)
+        .max_width(900)
+        .width(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn calendar_events_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(calendar_id) = app.active_calendar_id else {
+        return empty_state("No calendar selected", "Return to Calendars.");
+    };
+    let calendar = app
+        .calendars
+        .iter()
+        .find(|calendar| calendar.id == calendar_id);
+    let name = calendar
+        .map(|calendar| calendar.display_name.as_str())
+        .unwrap_or("Calendar");
+    let writable = calendar.is_some_and(|calendar| calendar.writable);
+    let mut rows = column![].spacing(7);
+    for event in &app.calendar_events {
+        let deleting = app.calendar_event_delete_pending == Some(event.id);
+        let mut controls = row![small_button(
+            "Edit",
+            COLD,
+            UiMessage::CalendarEventEdit(event.id),
+        )]
+        .spacing(5);
+        if deleting {
+            controls = controls
+                .push(small_button(
+                    "Confirm delete",
+                    DANGER,
+                    UiMessage::CalendarEventDeleteConfirm,
+                ))
+                .push(small_button(
+                    "Cancel",
+                    MUTED,
+                    UiMessage::CalendarEventDeleteCancel,
+                ));
+        } else {
+            controls = controls.push(small_button(
+                "Delete",
+                DANGER,
+                UiMessage::CalendarEventDelete(event.id),
+            ));
+        }
+        rows = rows.push(
+            container(
+                row![
+                    column![
+                        text(event.summary.as_deref().unwrap_or("(untitled event)"))
+                            .size(14)
+                            .color(Color::WHITE),
+                        text(format!(
+                            "{} → {} · {}",
+                            event
+                                .starts_at
+                                .as_ref()
+                                .map(format_calendar_moment)
+                                .unwrap_or_else(|| "unscheduled".into()),
+                            event
+                                .ends_at
+                                .as_ref()
+                                .map(format_calendar_moment)
+                                .unwrap_or_else(|| "open ended".into()),
+                            event.location.as_deref().unwrap_or("no location")
+                        ))
+                        .size(10)
+                        .color(MUTED),
+                    ]
+                    .spacing(3),
+                    Space::with_width(Length::Fill),
+                    controls,
+                ]
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding(11)
+            .width(Length::Fill)
+            .style(panel(LIST_BG, LINE)),
+        );
+    }
+    if app.calendar_event_cursor.is_some() {
+        rows = rows.push(small_button(
+            "Load more events",
+            COLD,
+            UiMessage::CalendarEventsLoadMore,
+        ));
+    }
+    column![
+        management_header(
+            name,
+            "ETags make concurrent remote edits fail visibly instead of overwriting another client."
+        ),
+        container(row![
+            small_button("← Calendars", MUTED, UiMessage::OpenCalendars),
+            small_button("Sync", COLD, UiMessage::CalendarSync(calendar_id)),
+            Space::with_width(Length::Fill),
+            if writable {
+                small_button(
+                    "+ Event",
+                    SUCCESS,
+                    UiMessage::CalendarEventNew(calendar_id)
+                )
+            } else {
+                small_button("Read only", MUTED, UiMessage::OpenCalendars)
+            },
+        ])
+        .padding([10, 22])
+        .width(Length::Fill),
+        scrollable(container(rows).padding([0, 22])).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn calendar_event_editor_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(editor) = app.calendar_event_editor.as_ref() else {
+        return empty_state("No event selected", "Return to Calendars.");
+    };
+    let field =
+        |label: &'static str, placeholder: &'static str, value: &str, kind: CalendarEventField| {
+            column![
+                text(label).size(11).color(MUTED),
+                text_input(placeholder, value)
+                    .on_input(move |value| UiMessage::CalendarEventFieldChanged(kind, value))
+                    .padding(9)
+                    .style(search_style),
+            ]
+            .spacing(4)
+        };
+    column![
+        management_header(
+            if editor.id.is_some() {
+                "Edit event"
+            } else {
+                "New event"
+            },
+            "Use YYYY-MM-DD, YYYY-MM-DD HH:MM (floating), or RFC 3339; Lizard never guesses a timezone."
+        ),
+        scrollable(
+            container(
+                column![
+                    field(
+                        "Summary",
+                        "Meeting",
+                        &editor.summary,
+                        CalendarEventField::Summary
+                    ),
+                    field(
+                        "Description",
+                        "Notes",
+                        &editor.description,
+                        CalendarEventField::Description
+                    ),
+                    field(
+                        "Location",
+                        "Room or call URL",
+                        &editor.location,
+                        CalendarEventField::Location
+                    ),
+                    row![
+                        field(
+                            "Starts",
+                            "2030-01-31 09:00",
+                            &editor.starts_at,
+                            CalendarEventField::StartsAt
+                        ),
+                        field(
+                            "Ends",
+                            "2030-01-31 10:00",
+                            &editor.ends_at,
+                            CalendarEventField::EndsAt
+                        ),
+                    ]
+                    .spacing(8),
+                    field(
+                        "Attendees",
+                        "one@example.com, two@example.com",
+                        &editor.attendees,
+                        CalendarEventField::Attendees
+                    ),
+                    field(
+                        "Status",
+                        "CONFIRMED",
+                        &editor.status,
+                        CalendarEventField::Status
+                    ),
+                    row![
+                        small_button(
+                            "Cancel",
+                            MUTED,
+                            UiMessage::OpenCalendar(editor.calendar_id)
+                        ),
+                        small_button("Save event", SUCCESS, UiMessage::CalendarEventSave),
+                    ]
+                    .spacing(7),
+                ]
+                .spacing(11)
+            )
+            .padding(24)
+        )
+        .height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
+    let editor = &app.openpgp_editor;
+    let mut providers = column![].spacing(7);
+    for account in &app.accounts {
+        providers = providers.push(section_title(&account.name));
+        for provider in app.openpgp_providers.get(&account.id).into_iter().flatten() {
+            let fingerprint = provider.fingerprint.clone();
+            let detail = provider.card_serial.as_deref().map_or_else(
+                || {
+                    if provider.is_default {
+                        "default".into()
+                    } else {
+                        "available".into()
+                    }
+                },
+                |serial| {
+                    format!(
+                        "card {serial} · {}",
+                        if provider.is_default {
+                            "default"
+                        } else {
+                            "available"
+                        }
+                    )
+                },
+            );
+            providers = providers.push(
+                container(
+                    row![
+                        column![
+                            text(format!("{:?} · {}", provider.kind, provider.fingerprint))
+                                .size(12)
+                                .color(Color::WHITE),
+                            text(detail).size(10).color(if provider.is_default {
+                                SUCCESS
+                            } else {
+                                MUTED
+                            }),
+                        ]
+                        .spacing(3),
+                        Space::with_width(Length::Fill),
+                        if provider.is_default {
+                            small_button("Default", SUCCESS, UiMessage::OpenOpenPgp)
+                        } else {
+                            small_button(
+                                "Make default",
+                                COLD,
+                                UiMessage::OpenPgpSetDefault(account.id, fingerprint.clone()),
+                            )
+                        },
+                        small_button(
+                            "Remove",
+                            DANGER,
+                            UiMessage::OpenPgpRemoveProvider(account.id, fingerprint)
+                        ),
+                    ]
+                    .align_y(alignment::Vertical::Center),
+                )
+                .padding(10)
+                .style(panel(LIST_BG, LINE)),
+            );
+        }
+    }
+    let mode_hint = match editor.mode {
+        OpenPgpEditorMode::GenerateSoftware => {
+            "Value: OpenPGP user ID, e.g. Alice <alice@example.com>"
+        }
+        OpenPgpEditorMode::ImportSoftware => {
+            "Value: secret-key file path; the passphrase is never persisted"
+        }
+        OpenPgpEditorMode::RegisterGnuPg => {
+            "Value: full fingerprint; private key remains in the selected GnuPG home"
+        }
+        OpenPgpEditorMode::RegisterYubiKey => {
+            "Value: full fingerprint; auxiliary value: OpenPGP card serial"
+        }
+    };
+    let mut account_buttons = row![].spacing(4);
+    for account in &app.accounts {
+        account_buttons = account_buttons.push(
+            button(text(&account.name).size(10))
+                .padding([6, 8])
+                .style(nav_button(editor.account_id == Some(account.id), COLD))
+                .on_press(UiMessage::OpenPgpSelectAccount(account.id)),
+        );
+    }
+    column![
+        management_header(
+            "OpenPGP and YubiKey",
+            "Software keys use the managed vault. External providers remain references; Lizard never copies hardware-backed private keys or caches the PIN."
+        ),
+        scrollable(
+            container(
+                column![
+                    section_title("Encrypted-mail search"),
+                    text(format!(
+                        "Policy: {:?} · {} encrypted messages · {} indexed",
+                        app.openpgp_search.policy,
+                        app.openpgp_search.encrypted_messages,
+                        app.openpgp_search.indexed_messages
+                    ))
+                    .size(11)
+                    .color(MUTED),
+                    text("Enabling this stores decrypted searchable derivatives on disk. Rendering and filtering never use the search index as a plaintext source of truth.")
+                        .size(11)
+                        .color(FYI),
+                    small_button(
+                        if app.openpgp_search.policy
+                            == lizard_mail_backend::OpenPgpSearchPolicy::Enabled
+                        {
+                            "Disable encrypted search"
+                        } else {
+                            "Enable encrypted search"
+                        },
+                        COLD,
+                        UiMessage::OpenPgpToggleSearch
+                    ),
+                    horizontal_rule(1).style(rule_style(LINE)),
+                    section_title("Secret-key providers"),
+                    providers,
+                    horizontal_rule(1).style(rule_style(LINE)),
+                    section_title("Add provider"),
+                    account_buttons,
+                    setting_button(
+                        format!("Mode · {}", editor.mode.label()),
+                        UiMessage::OpenPgpCycleMode,
+                        FYI
+                    ),
+                    text(mode_hint).size(10).color(MUTED),
+                    text_input("User ID, key path, or fingerprint", &editor.value)
+                        .on_input(UiMessage::OpenPgpValueChanged)
+                        .padding(9)
+                        .style(search_style),
+                    text_input("Card serial (YubiKey only)", &editor.auxiliary)
+                        .on_input(UiMessage::OpenPgpAuxiliaryChanged)
+                        .padding(9)
+                        .style(search_style),
+                    text_input("GnuPG home (blank for default)", &editor.gnu_pg_home)
+                        .on_input(UiMessage::OpenPgpHomeChanged)
+                        .padding(9)
+                        .style(search_style),
+                    text_input("Secret-key passphrase (import only)", &editor.passphrase)
+                        .on_input(UiMessage::OpenPgpPassphraseChanged)
+                        .secure(true)
+                        .padding(9)
+                        .style(search_style),
+                    row![
+                        small_button("← Mail", MUTED, UiMessage::ReturnToMail),
+                        small_button(
+                            "Configure provider",
+                            SUCCESS,
+                            UiMessage::OpenPgpRegister
+                        )
+                    ]
+                    .spacing(7),
+                ]
+                .spacing(11)
+            )
+            .padding(24)
+        )
+        .height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn offline_policy_label(policy: &OfflineDownloadPolicy) -> String {
+    match policy {
+        OfflineDownloadPolicy::All => "All mail (trustworthy local mirror)".into(),
+        OfflineDownloadPolicy::OnDemand => "On demand".into(),
+        OfflineDownloadPolicy::RecentDays { days } => format!("Most recent {days} days"),
+        OfflineDownloadPolicy::SelectedFolders { folder_ids } => {
+            format!("{} selected folders", folder_ids.len())
+        }
+    }
+}
+
+fn retention_policy_label(policy: &BodyRetentionPolicy) -> String {
+    match policy {
+        BodyRetentionPolicy::KeepAll => "Keep downloaded bodies".into(),
+        BodyRetentionPolicy::EvictRemoteAfterDays { days } => {
+            format!("Evict recoverable bodies after {days} days")
+        }
+    }
+}
+
+fn storage_view(app: &App) -> Element<'_, UiMessage> {
+    let mut content = column![].spacing(10);
+    if let Some(usage) = &app.storage_usage {
+        content = content.push(
+            container(
+                column![
+                    section_title("Profile usage"),
+                    text(format!(
+                        "Total {} · database {} · message blobs {} · search {} · partial downloads {}",
+                        human_bytes(usage.total_bytes),
+                        human_bytes(usage.database_bytes),
+                        human_bytes(usage.blob_bytes),
+                        human_bytes(usage.search_index_bytes),
+                        human_bytes(usage.partial_download_bytes)
+                    ))
+                    .size(11)
+                    .color(MUTED),
+                    text(format!(
+                        "Filesystem available {} · reserved minimum {}",
+                        human_bytes(usage.available_filesystem_bytes),
+                        human_bytes(usage.minimum_free_bytes)
+                    ))
+                    .size(11)
+                    .color(MUTED),
+                ]
+                .spacing(5),
+            )
+            .padding(12)
+            .style(panel(LIST_BG, LINE)),
+        );
+    }
+    for settings in &app.storage_accounts {
+        let name = app
+            .accounts
+            .iter()
+            .find(|account| account.id == settings.account_id)
+            .map(|account| account.name.as_str())
+            .unwrap_or("Account");
+        content = content.push(
+            container(
+                column![
+                    text(name).size(15).color(Color::WHITE),
+                    text_input("Quota, e.g. 10gb; blank means unlimited", &settings.quota)
+                        .on_input({
+                            let id = settings.account_id;
+                            move |value| UiMessage::StorageQuotaChanged(id, value)
+                        })
+                        .padding(8)
+                        .style(search_style),
+                    row![
+                        setting_button(
+                            format!("Offline · {}", offline_policy_label(&settings.offline)),
+                            UiMessage::StorageCycleOffline(settings.account_id),
+                            COLD
+                        ),
+                        setting_button(
+                            format!(
+                                "Retention · {}",
+                                retention_policy_label(&settings.retention)
+                            ),
+                            UiMessage::StorageCycleRetention(settings.account_id),
+                            FYI
+                        ),
+                        setting_button(
+                            format!(
+                                "Keep starred · {}",
+                                if settings.retain_starred { "yes" } else { "no" }
+                            ),
+                            UiMessage::StorageToggleRetainStarred(settings.account_id),
+                            SUCCESS
+                        ),
+                    ]
+                    .spacing(5),
+                    row![
+                        small_button(
+                            "Save policy",
+                            SUCCESS,
+                            UiMessage::StorageSaveAccount(settings.account_id)
+                        ),
+                        small_button(
+                            "Apply retention now",
+                            DANGER,
+                            UiMessage::StorageRunRetention(settings.account_id)
+                        )
+                    ]
+                    .spacing(6),
+                ]
+                .spacing(8),
+            )
+            .padding(12)
+            .style(panel(LIST_BG, LINE)),
+        );
+    }
+    if let Some(audit) = &app.integrity_audit {
+        let mut issues = column![text(format!(
+            "Audit · {} · {} issues",
+            if audit.healthy {
+                "healthy"
+            } else {
+                "attention required"
+            },
+            audit.issues.len()
+        ))
+        .size(13)
+        .color(if audit.healthy { SUCCESS } else { DANGER })]
+        .spacing(4);
+        for issue in audit.issues.iter().take(50) {
+            issues = issues.push(
+                text(format!("{:?} · {}", issue.kind, issue.detail))
+                    .size(10)
+                    .color(MUTED),
+            );
+        }
+        content = content.push(
+            container(issues)
+                .padding(12)
+                .style(panel(LIST_BG, if audit.healthy { SUCCESS } else { DANGER })),
+        );
+    }
+    let transfer = &app.storage_transfer;
+    content = content.push(
+        container(
+            column![
+                section_title("Backup, import, and export"),
+                row![
+                    setting_button(
+                        format!("Operation · {}", transfer.kind.label()),
+                        UiMessage::StorageTransferCycleKind,
+                        COLD
+                    ),
+                    setting_button(
+                        format!("Format · {:?}", transfer.format),
+                        UiMessage::StorageTransferCycleFormat,
+                        FYI
+                    ),
+                ]
+                .spacing(6),
+                text_input("Source path (import/restore)", &transfer.source)
+                    .on_input(UiMessage::StorageTransferSourceChanged)
+                    .padding(8)
+                    .style(search_style),
+                text_input(
+                    "New destination path (export/backup/restore)",
+                    &transfer.destination
+                )
+                .on_input(UiMessage::StorageTransferDestinationChanged)
+                .padding(8)
+                .style(search_style),
+                text("Exports and backups never overwrite an existing destination. Profile restores always target a new directory.")
+                    .size(10)
+                    .color(MUTED),
+                small_button("Run operation", SUCCESS, UiMessage::StorageTransferRun),
+            ]
+            .spacing(8),
+        )
+        .padding(12)
+        .style(panel(LIST_BG, LINE)),
+    );
+    column![
+        management_header(
+            "Storage and recovery",
+            "Audit integrity, choose offline retention, and move lossless mail or profile backups through no-clobber operations."
+        ),
+        container(row![
+            small_button("← Mail", MUTED, UiMessage::ReturnToMail),
+            small_button("Quick audit", COLD, UiMessage::StorageAudit(false)),
+            small_button("Full blob audit", FYI, UiMessage::StorageAudit(true)),
+            Space::with_width(Length::Fill),
+            small_button("Refresh", COLD, UiMessage::OpenStorage),
+        ])
+        .padding([10, 22])
+        .width(Length::Fill),
+        scrollable(container(content).padding([0, 22])).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn preferences_view(app: &App) -> Element<'_, UiMessage> {
+    column![
+        management_header(
+            "Appearance and tools",
+            "These are bounded, non-secret frontend preferences."
+        ),
+        container(
+            column![
+                setting_button(
+                    format!("Appearance · {}", app.appearance.label()),
+                    UiMessage::AppearanceCycle,
+                    COLD
+                ),
+                setting_button(
+                    format!(
+                        "Message rows · {}",
+                        if app.compact_rows {
+                            "compact"
+                        } else {
+                            "comfortable"
+                        }
+                    ),
+                    UiMessage::ToggleCompactRows,
+                    FYI
+                ),
+                text("External editor command").size(11).color(MUTED),
+                text_input("$EDITOR, e.g. nvim", &app.external_editor)
+                    .on_input(UiMessage::ExternalEditorChanged)
+                    .padding(9)
+                    .style(search_style),
+                text("The command is executed directly, never through a shell. Draft text uses a temporary private profile file.")
+                    .size(10)
+                    .color(MUTED),
+                row![
+                    small_button("← Mail", MUTED, UiMessage::ReturnToMail),
+                    small_button("Save preferences", SUCCESS, UiMessage::SavePreferences),
+                ]
+                .spacing(7),
+            ]
+            .spacing(11)
+        )
+        .padding(24)
+        .max_width(900)
+        .width(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn help_view(_app: &App) -> Element<'_, UiMessage> {
+    column![
+        management_header(
+            "Keyboard and search help",
+            "Keyboard commands are disabled while an input widget owns the key event."
+        ),
+        scrollable(
+            container(
+                column![
+                    section_title("Keyboard"),
+                    text("1 / 2 / 3 / 4   Action / FYI / Cold / Spam\n5 / 6 / 7 / 8 / 9 / 0   Open an assigned folder\n/               Focus search\n↑ ↓ or k j       Select previous/next; while reading, open previous/next\nEnter           Open the selected message, person, or task\nSpace / a       Toggle one / select all visible messages\nPage Down       Load the next page\nn               New message\nr / f           Reply / forward while reading\nEsc             Close reader or return to Mail\n?               Open this help")
+                        .size(12)
+                        .color(Color::WHITE),
+                    section_title("Search operators"),
+                    text("from:  to:  cc:  bcc:  subject:  list:  account:  in:  label:\nhas:attachment  has:userlabels  is:read  is:unread  is:starred\nis:done  is:undone  is:waiting  is:muted  is:snoozed\npriority:high|normal|low  larger:10m  smaller:2k  size:1234\nafter:YYYY-MM-DD  before:YYYY-MM-DD  newer:  older:\nhas:security-warning  dkim:pass|fail|unsigned  pgp:encrypted|signed\nspam:provider|local|user  thread:trusted|mixed  tag:name\n\nUse quotes for phrases, a leading - for NOT, braces for OR, and parentheses for grouping.")
+                        .size(11)
+                        .color(MUTED),
+                    section_title("Safety"),
+                    text("Cold mail leads with the full sender address. High-risk findings remain intrusive. Restricted messages expose neither interactive links nor attacker-authored HTML as trustworthy application UI.")
+                        .size(11)
+                        .color(FYI),
+                    small_button("← Mail", MUTED, UiMessage::ReturnToMail),
+                ]
+                .spacing(14)
+            )
+            .padding(24)
+        )
+        .height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn section_title(label: &str) -> Element<'static, UiMessage> {
+    text(label.to_owned()).size(17).color(Color::WHITE).into()
+}
+
+fn small_button(label: &str, accent: Color, message: UiMessage) -> Element<'static, UiMessage> {
+    button(text(label.to_owned()).size(10))
+        .padding([5, 8])
+        .style(nav_button(false, accent))
+        .on_press(message)
+        .into()
+}
+
 fn message_list(app: &App) -> Element<'_, UiMessage> {
     let scope_title = match &app.scope {
         ListScope::Queue => app.mode.label().to_owned(),
@@ -2734,6 +9303,7 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
         "Search mail — from:, subject:, has:attachment…",
         &app.search_input,
     )
+    .id(app.search_input_id.clone())
     .on_input(UiMessage::SearchChanged)
     .on_submit(UiMessage::SearchSubmit)
     .padding(9)
@@ -2753,7 +9323,22 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
         ]
         .align_y(alignment::Vertical::Center),
         mode_tabs,
-        search,
+        row![
+            search,
+            if matches!(app.scope, ListScope::Search(_)) {
+                button(text("Make filter from search").size(11))
+                    .padding([8, 10])
+                    .style(nav_button(false, FYI))
+                    .on_press(UiMessage::FilterFromSearch)
+            } else {
+                button(text("Saved searches").size(11))
+                    .padding([8, 10])
+                    .style(nav_button(false, MUTED))
+                    .on_press(UiMessage::OpenOrganization)
+            }
+        ]
+        .spacing(6),
+        bulk_toolbar(app),
     ]
     .spacing(11);
     let body: Element<'_, UiMessage> = if app.loading_list || app.loading_people {
@@ -2788,14 +9373,93 @@ fn inbox_rows(app: &App) -> Element<'_, UiMessage> {
         );
     }
     let mut rows = column![].spacing(5);
-    for message in &app.messages {
+    for (index, message) in app.messages.iter().enumerate() {
         rows = rows.push(message_row(
             app,
             message,
-            app.active_tab == Some(message.id),
+            app.active_tab == Some(message.id) || app.list_selected == index,
         ));
     }
+    if let Some(_cursor) = &app.next_cursor {
+        rows = rows.push(
+            button(
+                text(if app.loading_more {
+                    "Loading…"
+                } else {
+                    "Load 100 more"
+                })
+                .size(12),
+            )
+            .width(Length::Fill)
+            .padding(9)
+            .style(nav_button(false, COLD))
+            .on_press_maybe((!app.loading_more).then_some(UiMessage::LoadMore)),
+        );
+    }
+    if matches!(app.scope, ListScope::Search(_))
+        && (!app.search_index_complete || !app.search_content_complete)
+    {
+        rows = rows.push(
+            text(if !app.search_index_complete {
+                "Search index updates are still being applied; new mail may be temporarily absent."
+            } else {
+                "Some bodies are not available offline; body-field results may be incomplete."
+            })
+            .size(11)
+            .color(FYI),
+        );
+    }
     scrollable(rows).height(Length::Fill).into()
+}
+
+fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
+    let count = app.selected_messages.len();
+    if count == 0 {
+        return row![
+            button(text("Select visible").size(10))
+                .padding([4, 7])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::BulkSelectVisible),
+            text("Keyboard: j/k move · Enter opens · / searches · ? help")
+                .size(10)
+                .color(MUTED),
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center)
+        .into();
+    }
+    row![
+        text(format!("{count} selected"))
+            .size(11)
+            .color(Color::WHITE),
+        button(text("Read").size(10))
+            .padding([4, 6])
+            .style(nav_button(false, SUCCESS))
+            .on_press(UiMessage::BulkApply(BulkAction::MarkRead)),
+        button(text("Unread").size(10))
+            .padding([4, 6])
+            .style(nav_button(false, COLD))
+            .on_press(UiMessage::BulkApply(BulkAction::MarkUnread)),
+        button(text("Done").size(10))
+            .padding([4, 6])
+            .style(nav_button(false, SUCCESS))
+            .on_press(UiMessage::BulkApply(BulkAction::Done)),
+        button(text("Spam").size(10))
+            .padding([4, 6])
+            .style(nav_button(false, SPAM))
+            .on_press(UiMessage::BulkApply(BulkAction::ReportSpam)),
+        button(text("Trash").size(10))
+            .padding([4, 6])
+            .style(nav_button(false, DANGER))
+            .on_press(UiMessage::BulkApply(BulkAction::Trash)),
+        button(text("Clear").size(10))
+            .padding([4, 6])
+            .style(nav_button(false, MUTED))
+            .on_press(UiMessage::BulkClear),
+    ]
+    .spacing(4)
+    .align_y(alignment::Vertical::Center)
+    .into()
 }
 
 fn message_row<'a>(
@@ -2825,7 +9489,7 @@ fn message_row<'a>(
         ""
     };
     let subject = message.subject.as_deref().unwrap_or("(no subject)");
-    button(
+    let message_button = button(
         row![
             text(dot).size(10).color(accent),
             column![
@@ -2846,7 +9510,25 @@ fn message_row<'a>(
     .padding([9, 8])
     .width(Length::Fill)
     .style(message_button(selected, accent))
-    .on_press(UiMessage::OpenMessage(message.clone()))
+    .on_press(UiMessage::OpenMessage(message.clone()));
+    row![
+        button(
+            text(if app.selected_messages.contains(&message.id) {
+                "☑"
+            } else {
+                "☐"
+            })
+            .size(13)
+        )
+        .padding([9, 5])
+        .style(nav_button(
+            app.selected_messages.contains(&message.id),
+            accent
+        ))
+        .on_press(UiMessage::ToggleBulk(message.id)),
+        message_button,
+    ]
+    .spacing(4)
     .into()
 }
 
@@ -2858,7 +9540,7 @@ fn people_rows(app: &App) -> Element<'_, UiMessage> {
         );
     }
     let mut rows = column![].spacing(6);
-    for person in &app.people {
+    for (index, person) in app.people.iter().enumerate() {
         let name = app
             .contact(person.contact_id)
             .map(|contact| contact.display_name.as_str())
@@ -2906,7 +9588,10 @@ fn people_rows(app: &App) -> Element<'_, UiMessage> {
             )
             .padding(9)
             .width(Length::Fill)
-            .style(message_button(false, app.queue.accent()))
+            .style(message_button(
+                index == app.list_selected,
+                app.queue.accent(),
+            ))
             .on_press(UiMessage::OpenPerson(person.contact_id)),
         );
     }
@@ -2921,7 +9606,7 @@ fn task_rows(app: &App) -> Element<'_, UiMessage> {
         );
     }
     let mut rows = column![].spacing(7);
-    for task in &app.tasks {
+    for (index, task) in app.tasks.iter().enumerate() {
         rows = rows.push(
             container(
                 column![
@@ -2943,12 +9628,30 @@ fn task_rows(app: &App) -> Element<'_, UiMessage> {
                         .padding([5, 8])
                         .style(nav_button(false, SUCCESS))
                         .on_press(UiMessage::CompleteTask(task.id)),
+                    row![
+                        button(text("Edit").size(10))
+                            .padding([4, 7])
+                            .style(nav_button(false, COLD))
+                            .on_press(UiMessage::EditTask(task.id)),
+                        button(text("Delete").size(10))
+                            .padding([4, 7])
+                            .style(nav_button(false, DANGER))
+                            .on_press(UiMessage::DeleteTask(task.id)),
+                    ]
+                    .spacing(5),
                 ]
                 .spacing(7),
             )
             .padding(10)
             .width(Length::Fill)
-            .style(panel(Color::from_rgb(0.095, 0.115, 0.15), LINE)),
+            .style(panel(
+                Color::from_rgb(0.095, 0.115, 0.15),
+                if index == app.list_selected {
+                    app.queue.accent()
+                } else {
+                    LINE
+                },
+            )),
         );
     }
     scrollable(rows).height(Length::Fill).into()
@@ -3041,17 +9744,36 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
         DkimAuthenticationStatus::Unsigned | DkimAuthenticationStatus::TemporaryFailure => FYI,
         DkimAuthenticationStatus::NotEvaluated => MUTED,
     };
-    let route_action = if app.queue == Queue::Action {
-        reader_action(
+    let route_action: Element<'_, UiMessage> = match app.queue {
+        Queue::Action => reader_action(
             "Move to FYI",
             FYI,
             UiMessage::RouteThread(message.summary.thread_id, WarmRoute::Fyi),
-        )
-    } else {
-        reader_action(
+        ),
+        Queue::Fyi => reader_action(
             "Move to Action",
             ACTION,
             UiMessage::RouteThread(message.summary.thread_id, WarmRoute::Action),
+        ),
+        _ => Space::with_width(Length::Shrink).into(),
+    };
+    let active_action: Element<'_, UiMessage> =
+        if matches!(app.queue, Queue::Waiting | Queue::Snoozed | Queue::Done) {
+            reader_action(
+                "Return active",
+                ACTION,
+                UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Active),
+            )
+        } else {
+            Space::with_width(Length::Shrink).into()
+        };
+    let spam_action = if message.summary.inbox_class == InboxClass::Spam {
+        reader_action("Rescue", SUCCESS, UiMessage::RescueSpam(message.summary.id))
+    } else {
+        reader_action(
+            "Report spam",
+            SPAM,
+            UiMessage::ReportSpam(message.summary.id),
         )
     };
     let header = container(
@@ -3081,6 +9803,8 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
                         dkim_color
                     )),
                 Space::with_width(Length::Fill),
+                reader_action("← Previous", MUTED, UiMessage::NavigateMessage(-1)),
+                reader_action("Next →", MUTED, UiMessage::NavigateMessage(1)),
                 reader_action(
                     "Reply",
                     ACTION,
@@ -3092,6 +9816,10 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
                     UiMessage::Reply(message.summary.id, ReplyAudience::All),
                 ),
                 reader_action("Forward", FYI, UiMessage::Forward(message.summary.id)),
+            ]
+            .spacing(6)
+            .align_y(alignment::Vertical::Center),
+            row![
                 reader_action(
                     "Done",
                     SUCCESS,
@@ -3105,9 +9833,35 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
                 reader_action(
                     "Later",
                     COLD,
-                    UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Snoozed)
+                    UiMessage::OpenSnooze(message.summary.thread_id)
                 ),
+                reader_action(
+                    "Calendar",
+                    COLD,
+                    UiMessage::CalendarEventFromMessage(message.summary.id)
+                ),
+                active_action,
                 route_action,
+                Space::with_width(Length::Fill),
+                if message.attachments.is_empty() {
+                    Space::with_width(Length::Shrink).into()
+                } else {
+                    reader_action(
+                        "Attachments",
+                        COLD,
+                        UiMessage::OpenAttachments(message.summary.id),
+                    )
+                },
+                reader_action("Raw", MUTED, UiMessage::OpenRawMessage(message.summary.id),),
+                reader_action("Move", COLD, UiMessage::OpenMessageMove(message.summary.id),),
+                reader_action("Tags", FYI, UiMessage::OpenMessageTags(message.summary.id),),
+                reader_action(
+                    "Security",
+                    dkim_color,
+                    UiMessage::OpenSecurityEvidence(message.summary.id),
+                ),
+                spam_action,
+                reader_action("Trash", DANGER, UiMessage::TrashMessage(message.summary.id),),
             ]
             .spacing(6)
             .align_y(alignment::Vertical::Center),
@@ -3141,6 +9895,7 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
                     .height(Length::Fixed(
                         rendered.height as f32 * (760.0 / rendered.width as f32).min(1.0)
                     )),
+                link_safety_section(message),
             ]
             .spacing(0),
         )
@@ -3163,6 +9918,7 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
                     .padding(24)
                     .width(Length::Fill)
                     .style(panel(PAPER, PAPER)),
+                link_safety_section(message),
             ]
             .spacing(0),
         )
@@ -3215,7 +9971,9 @@ fn safety_findings(message: &Message) -> Element<'_, UiMessage> {
     let active = message
         .findings
         .iter()
-        .filter(|finding| finding.dismissed_at.is_none())
+        .filter(|finding| {
+            finding.dismissed_at.is_none() && finding.severity >= FindingSeverity::Warning
+        })
         .collect::<Vec<_>>();
     if active.is_empty() {
         return Space::with_height(Length::Shrink).into();
@@ -3234,11 +9992,40 @@ fn safety_findings(message: &Message) -> Element<'_, UiMessage> {
         .size(12)
         .color(color)]
     .spacing(4);
-    for finding in active.into_iter().take(4) {
+    for finding in active
+        .iter()
+        .filter(|finding| finding.target_kind != FindingTargetKind::Link)
+        .take(4)
+    {
+        content = content.push(text(finding_summary(finding)).size(11).color(INK));
+    }
+    let mut link_categories = BTreeMap::<&str, (FindingSeverity, BTreeSet<&str>)>::new();
+    for finding in active
+        .iter()
+        .filter(|finding| finding.target_kind == FindingTargetKind::Link)
+    {
+        let entry = link_categories
+            .entry(link_finding_category(&finding.code))
+            .or_insert((finding.severity, BTreeSet::new()));
+        entry.0 = entry.0.max(finding.severity);
+        if let Some(target) = finding.target_id.as_deref() {
+            entry.1.insert(target);
+        }
+    }
+    for (category, (_, targets)) in link_categories {
+        let affected = if targets.is_empty() {
+            "one or more links".into()
+        } else if targets.len() == 1 {
+            "1 link".into()
+        } else {
+            format!("{} links", targets.len())
+        };
         content = content.push(
-            text(finding.text.as_deref().unwrap_or(finding.code.as_str()))
-                .size(11)
-                .color(INK),
+            text(format!(
+                "{category} · {affected}; details appear beside each link"
+            ))
+            .size(11)
+            .color(INK),
         );
     }
     container(content)
@@ -3246,6 +10033,366 @@ fn safety_findings(message: &Message) -> Element<'_, UiMessage> {
         .width(Length::Fill)
         .style(panel(Color::from_rgb(1.0, 0.94, 0.79), color))
         .into()
+}
+
+fn link_safety_section(message: &Message) -> Element<'_, UiMessage> {
+    if message.links.is_empty() {
+        return Space::with_height(Length::Shrink).into();
+    }
+    let restricted = message_is_blocked(message);
+    let contexts = backend_link_contexts(message);
+    let matched = message
+        .links
+        .iter()
+        .flat_map(|link| target_ids_for_link(message, link))
+        .collect::<BTreeSet<_>>();
+    let mut rows = column![
+        text("Links and safety").size(15).color(INK),
+        if restricted {
+            text(restricted_link_explanation(message))
+                .size(12)
+                .color(INK)
+        } else {
+            text("Each destination is shown before it can be opened in your default browser.")
+                .size(11)
+                .color(Color::from_rgb(0.34, 0.35, 0.37))
+        },
+    ]
+    .spacing(8);
+    for finding in message.findings.iter().filter(|finding| {
+        finding.dismissed_at.is_none()
+            && finding.target_kind == FindingTargetKind::Link
+            && finding.severity >= FindingSeverity::Warning
+            && finding
+                .target_id
+                .as_ref()
+                .is_some_and(|target| !matched.contains(target))
+    }) {
+        rows = rows.push(finding_banner(
+            finding.severity,
+            format!(
+                "The client could not safely identify which displayed link triggered this warning: {}. Treat every link below as suspicious.",
+                finding_summary(finding)
+            ),
+        ));
+    }
+    for link in &message.links {
+        let target_ids = target_ids_for_link(message, link);
+        let mut link_row = column![].spacing(5);
+        let mut findings = message
+            .findings
+            .iter()
+            .filter(|finding| {
+                finding.dismissed_at.is_none()
+                    && finding.target_kind == FindingTargetKind::Link
+                    && finding.severity >= FindingSeverity::Warning
+                    && finding
+                        .target_id
+                        .as_ref()
+                        .is_some_and(|target| target_ids.contains(target))
+            })
+            .collect::<Vec<_>>();
+        findings.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
+        for finding in findings {
+            link_row = link_row.push(finding_banner(finding.severity, finding_summary(finding)));
+        }
+        if let Some(context) = contexts.get(&link.id) {
+            link_row = link_row.push(text(format!("Context · {context}")).size(11).color(INK));
+        }
+        let destination = if restricted {
+            defang_destination(&link.destination)
+        } else {
+            link.destination.clone()
+        };
+        let openable =
+            !restricted && matches!(link.scheme.as_str(), "http" | "https") && link.host.is_some();
+        let control: Element<'_, UiMessage> = if openable {
+            button(text(shorten(&destination, 150)).size(11).color(COLD))
+                .padding([7, 9])
+                .style(nav_button(false, COLD))
+                .on_press(UiMessage::OpenLink(link.destination.clone()))
+                .into()
+        } else {
+            container(text(shorten(&destination, 180)).size(11).color(DANGER))
+                .padding([7, 9])
+                .width(Length::Fill)
+                .style(panel(Color::from_rgb(0.97, 0.90, 0.72), DANGER))
+                .into()
+        };
+        rows = rows.push(
+            container(link_row.push(control))
+                .padding(10)
+                .width(Length::Fill)
+                .style(panel(Color::from_rgb(0.95, 0.95, 0.92), LINE)),
+        );
+    }
+    container(rows)
+        .padding(16)
+        .width(Length::Fill)
+        .style(panel(PAPER, LINE))
+        .into()
+}
+
+fn finding_banner(severity: FindingSeverity, summary: String) -> Element<'static, UiMessage> {
+    let (label, color) = finding_level(severity);
+    container(text(format!("{label} — {summary}")).size(11).color(INK))
+        .padding([6, 8])
+        .width(Length::Fill)
+        .style(panel(
+            Color::from_rgba(color.r, color.g, color.b, 0.15),
+            color,
+        ))
+        .into()
+}
+
+fn finding_level(severity: FindingSeverity) -> (&'static str, Color) {
+    match severity {
+        FindingSeverity::Danger => ("HIGH RISK", DANGER),
+        FindingSeverity::Warning => ("CAUTION", FYI),
+        FindingSeverity::Information => ("NOTICE", COLD),
+    }
+}
+
+fn link_finding_category(code: &str) -> &'static str {
+    match code {
+        "misleading_link_text"
+        | "misleading_userinfo"
+        | "embedded_popular_link_domain"
+        | "confusable_popular_link_domain"
+        | "ascii_confusable_domain"
+        | "unicode_confusable_domain"
+        | "invisible_or_bidi_domain" => "Misleading or disguised links",
+        "dangerous_scheme" => "Blocked link types",
+        "raw_ip_destination"
+        | "unusual_port"
+        | "nested_redirect"
+        | "cross_domain_account_action" => "Unexpected link destinations",
+        _ => "Suspicious links",
+    }
+}
+
+fn finding_summary(finding: &lizard_mail_backend::HeuristicFinding) -> String {
+    let string = |key: &str| {
+        finding
+            .evidence
+            .get(key)
+            .and_then(|value| value.as_str())
+            .map(safe_single_line)
+    };
+    let strings = |key: &str| {
+        finding
+            .evidence
+            .get(key)
+            .and_then(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str())
+                    .map(safe_single_line)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|value| !value.is_empty())
+    };
+    let destination = || {
+        string("destination_host")
+            .or_else(|| string("destination_domain"))
+            .or_else(|| string("destination"))
+    };
+    match finding.code.as_str() {
+        "misleading_link_text" => format!(
+            "The link text says {}, but the link actually opens {}",
+            string("displayed_host").unwrap_or_else(|| "one site".into()),
+            destination().unwrap_or_else(|| "another site".into())
+        ),
+        "misleading_userinfo" => format!(
+            "The address puts {} before an @ sign, but actually opens {}",
+            string("username").unwrap_or_else(|| "a site name".into()),
+            destination().unwrap_or_else(|| "another site".into())
+        ),
+        "embedded_popular_link_domain" => format!(
+            "This opens {}, not {}; the familiar domain is only a subdomain label",
+            string("actual_registrable_domain").unwrap_or_else(|| "another domain".into()),
+            string("embedded_popular_domain").unwrap_or_else(|| "the site it resembles".into())
+        ),
+        "confusable_popular_link_domain" | "ascii_confusable_domain" | "unicode_confusable_domain" => format!(
+            "This opens {}, whose spelling resembles {} but is a different domain",
+            string("raw_host").or_else(destination).unwrap_or_else(|| "the shown domain".into()),
+            string("confusable_with").unwrap_or_else(|| "a familiar domain".into())
+        ),
+        "raw_ip_destination" => format!(
+            "This opens the numeric network address {} instead of a named site",
+            string("host").unwrap_or_else(|| "shown below".into())
+        ),
+        "unusual_port" => format!(
+            "This opens {} on an unusual network port",
+            destination().unwrap_or_else(|| "the shown site".into())
+        ),
+        "dangerous_scheme" => format!(
+            "This is not a normal web link; it uses the blocked {} link type",
+            string("scheme").unwrap_or_else(|| "unknown".into())
+        ),
+        "nested_redirect" => format!(
+            "This first opens {}, then contains a redirect toward {}",
+            destination().unwrap_or_else(|| "the shown site".into()),
+            string("nested_destination").unwrap_or_else(|| "another site".into())
+        ),
+        "cross_domain_account_action" => format!(
+            "This account-action link is in mail from {}, but opens {}. Use a bookmark, the official app, or an address you already know instead",
+            string("from_domain").unwrap_or_else(|| "one site".into()),
+            string("destination_domain").unwrap_or_else(|| "another site".into())
+        ),
+        "reply_to_mismatch" => format!(
+            "Visible From: {} · Replies go to: {}",
+            string("from").unwrap_or_else(|| "unknown address".into()),
+            strings("reply_to").unwrap_or_else(|| "unknown address".into())
+        ),
+        "unaligned_dkim" => format!(
+            "Expected a signature from {}, but the valid signature came from {}",
+            string("from_domain").unwrap_or_else(|| "the visible From domain".into()),
+            strings("signing_domains").unwrap_or_else(|| "an unrelated domain".into())
+        ),
+        "missing_aligned_dkim" => format!(
+            "There is no valid signature from {}",
+            string("from_domain").unwrap_or_else(|| "the visible From domain".into())
+        ),
+        "unsigned_dkim_provider_verified" => format!(
+            "Unsigned: your provider verified delivery through servers authorized by {}, but that domain did not sign this message",
+            string("from_domain").unwrap_or_else(|| "the visible From domain".into())
+        ),
+        _ => finding
+            .text
+            .as_deref()
+            .map(safe_single_line)
+            .unwrap_or_else(|| finding.code.replace('_', " ")),
+    }
+}
+
+fn target_ids_for_link(
+    message: &Message,
+    link: &lizard_mail_backend::MessageLink,
+) -> BTreeSet<String> {
+    let mut targets = BTreeSet::from([link.id.clone()]);
+    for finding in message.findings.iter().filter(|finding| {
+        finding.dismissed_at.is_none()
+            && finding.target_kind == FindingTargetKind::Link
+            && finding.target_id.is_some()
+    }) {
+        if finding
+            .evidence
+            .get("destination")
+            .and_then(|value| value.as_str())
+            .is_some_and(|destination| destination.trim() == link.destination.trim())
+        {
+            if let Some(target) = &finding.target_id {
+                targets.insert(target.clone());
+            }
+        }
+    }
+    targets
+}
+
+fn backend_link_contexts(message: &Message) -> HashMap<String, String> {
+    const WORD_RADIUS: usize = 6;
+    const MAX_CHARS: usize = 240;
+    let mut contexts = HashMap::new();
+    let mut cursor = 0;
+    for link in &message.links {
+        let start = message.body_text[cursor..]
+            .find(&link.destination)
+            .map(|offset| cursor + offset)
+            .or_else(|| message.body_text.find(&link.destination));
+        let Some(start) = start else {
+            continue;
+        };
+        let end = start.saturating_add(link.destination.len());
+        cursor = end;
+        if end > message.body_text.len()
+            || !message.body_text.is_char_boundary(start)
+            || !message.body_text.is_char_boundary(end)
+        {
+            continue;
+        }
+        let mut left = message.body_text[..start]
+            .split_whitespace()
+            .rev()
+            .take(WORD_RADIUS + 1)
+            .collect::<Vec<_>>();
+        let left_truncated = left.len() > WORD_RADIUS;
+        left.truncate(WORD_RADIUS);
+        left.reverse();
+        let mut right = message.body_text[end..]
+            .split_whitespace()
+            .take(WORD_RADIUS + 1)
+            .collect::<Vec<_>>();
+        let right_truncated = right.len() > WORD_RADIUS;
+        right.truncate(WORD_RADIUS);
+        if left.is_empty() && right.is_empty() {
+            continue;
+        }
+        let mut context = String::new();
+        if left_truncated {
+            context.push_str("… ");
+        }
+        context.push_str(&left.join(" "));
+        if !context.is_empty() && !right.is_empty() {
+            context.push(' ');
+        }
+        context.push_str(&right.join(" "));
+        if right_truncated {
+            context.push_str(" …");
+        }
+        let context = safe_single_line(&context);
+        let mut bounded = context.chars().take(MAX_CHARS).collect::<String>();
+        if context.chars().count() > MAX_CHARS {
+            bounded.push('…');
+        }
+        contexts.insert(link.id.clone(), bounded);
+    }
+    contexts
+}
+
+fn restricted_link_explanation(message: &Message) -> String {
+    let domain = message
+        .summary
+        .from_address
+        .as_deref()
+        .and_then(|address| address.rsplit_once('@').map(|(_, domain)| domain));
+    let first = domain.map_or_else(
+        || "This email triggered a high-risk security warning.".into(),
+        |domain| format!("This email was not safely authenticated as coming from {domain}."),
+    );
+    format!("{first} Links are disabled even after opening the restricted copy. Spaces have been added to the addresses below so they cannot be activated accidentally.")
+}
+
+fn defang_destination(value: &str) -> String {
+    let mut output = String::with_capacity(value.len().saturating_add(8));
+    for character in value.chars() {
+        output.push(character);
+        if matches!(
+            character,
+            ':' | '/' | '.' | '@' | '?' | '#' | '&' | '=' | '%'
+        ) {
+            output.push(' ');
+        }
+    }
+    output
+}
+
+fn safe_single_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 struct IdentityPresentation {
@@ -3353,18 +10500,133 @@ fn finish_mutation(app: &mut App, result: Result<String, String>) -> Task<UiMess
             return Task::none();
         }
     }
-    let Some(backend) = app.backend.clone() else {
-        return Task::none();
-    };
-    let queue = app.queue;
     app.loading_list = true;
-    Task::perform(load_queue(backend, queue), move |result| {
-        UiMessage::QueueLoaded(queue, result)
-    })
+    Task::batch(reload_all_queues(app))
 }
 
 fn subscription(_: &App) -> Subscription<UiMessage> {
-    time::every(Duration::from_secs(1)).map(|_| UiMessage::Tick)
+    Subscription::batch(vec![
+        time::every(Duration::from_secs(1)).map(|_| UiMessage::Tick),
+        event::listen_with(|event, status, _| {
+            if status != event::Status::Ignored {
+                return None;
+            }
+            match event {
+                iced::Event::Keyboard(event) => Some(UiMessage::Keyboard(event)),
+                _ => None,
+            }
+        }),
+    ])
+}
+
+fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
+    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        return Task::none();
+    };
+    use keyboard::key::Named;
+    use keyboard::Key;
+
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return Task::none();
+    }
+    if matches!(key.as_ref(), Key::Character("?")) {
+        app.screen = Screen::Help;
+        return Task::none();
+    }
+    if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+        if app.screen != Screen::Mail {
+            app.screen = Screen::Mail;
+        } else if let Some(id) = app.active_tab {
+            return Task::done(UiMessage::CloseTab(id));
+        } else if !matches!(app.scope, ListScope::Queue) {
+            app.reset_to_queue();
+        }
+        return Task::none();
+    }
+    if app.screen != Screen::Mail {
+        return Task::none();
+    }
+    match key.as_ref() {
+        Key::Character("/") => text_input::focus(app.search_input_id.clone()),
+        Key::Character("1") => Task::done(UiMessage::SelectQueue(Queue::Action)),
+        Key::Character("2") => Task::done(UiMessage::SelectQueue(Queue::Fyi)),
+        Key::Character("3") => Task::done(UiMessage::SelectQueue(Queue::Cold)),
+        Key::Character("4") => Task::done(UiMessage::SelectQueue(Queue::Spam)),
+        Key::Character("5") => open_folder_shortcut(app, 5),
+        Key::Character("6") => open_folder_shortcut(app, 6),
+        Key::Character("7") => open_folder_shortcut(app, 7),
+        Key::Character("8") => open_folder_shortcut(app, 8),
+        Key::Character("9") => open_folder_shortcut(app, 9),
+        Key::Character("0") => open_folder_shortcut(app, 0),
+        Key::Character("n") => Task::done(UiMessage::StartCompose),
+        Key::Character("r") if app.active_tab.is_some() => Task::done(UiMessage::Reply(
+            app.active_tab.expect("guarded above"),
+            ReplyAudience::Sender,
+        )),
+        Key::Character("f") if app.active_tab.is_some() => {
+            Task::done(UiMessage::Forward(app.active_tab.expect("guarded above")))
+        }
+        Key::Named(Named::ArrowDown) | Key::Character("j") => {
+            if app.active_tab.is_some() {
+                Task::done(UiMessage::NavigateMessage(1))
+            } else {
+                let row_count = match app.mode {
+                    ViewMode::Inbox => app.messages.len(),
+                    ViewMode::People => app.people.len(),
+                    ViewMode::Tasks => app.tasks.len(),
+                };
+                app.list_selected = app
+                    .list_selected
+                    .saturating_add(1)
+                    .min(row_count.saturating_sub(1));
+                Task::none()
+            }
+        }
+        Key::Named(Named::ArrowUp) | Key::Character("k") => {
+            if app.active_tab.is_some() {
+                Task::done(UiMessage::NavigateMessage(-1))
+            } else {
+                app.list_selected = app.list_selected.saturating_sub(1);
+                Task::none()
+            }
+        }
+        Key::Named(Named::Enter) if app.active_tab.is_none() => match app.mode {
+            ViewMode::Inbox => app
+                .messages
+                .get(app.list_selected)
+                .cloned()
+                .map(UiMessage::OpenMessage)
+                .map_or_else(Task::none, Task::done),
+            ViewMode::People => app
+                .people
+                .get(app.list_selected)
+                .map(|person| UiMessage::OpenPerson(person.contact_id))
+                .map_or_else(Task::none, Task::done),
+            ViewMode::Tasks => app
+                .tasks
+                .get(app.list_selected)
+                .map(|task| UiMessage::OpenMessage(task.message.clone()))
+                .map_or_else(Task::none, Task::done),
+        },
+        Key::Character(" ") if app.active_tab.is_none() && app.mode == ViewMode::Inbox => app
+            .messages
+            .get(app.list_selected)
+            .map(|message| UiMessage::ToggleBulk(message.id))
+            .map_or_else(Task::none, Task::done),
+        Key::Character("a") if app.active_tab.is_none() && app.mode == ViewMode::Inbox => {
+            Task::done(UiMessage::BulkSelectVisible)
+        }
+        Key::Named(Named::PageDown) if app.next_cursor.is_some() => Task::done(UiMessage::LoadMore),
+        _ => Task::none(),
+    }
+}
+
+fn open_folder_shortcut(app: &mut App, digit: u8) -> Task<UiMessage> {
+    let Some(folder_id) = app.folder_shortcuts.get(&digit).copied() else {
+        app.status = format!("No folder is assigned to {digit}");
+        return Task::none();
+    };
+    Task::done(UiMessage::OpenFolder(folder_id))
 }
 
 fn queue_account_sync(app: &mut App, id: AccountId) {
@@ -3717,6 +10979,72 @@ async fn save_draft(
         .map_err(|error| error.to_string())
 }
 
+async fn load_draft_security(
+    backend: Backend,
+    id: DraftId,
+) -> Result<OpenPgpDraftSecurity, String> {
+    backend
+        .openpgp()
+        .draft_security(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn set_draft_security(
+    backend: Backend,
+    id: DraftId,
+    mode: OpenPgpDraftMode,
+) -> Result<OpenPgpDraftSecurity, String> {
+    backend
+        .openpgp()
+        .set_draft_mode(id, mode)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn edit_externally(profile: PathBuf, editor: String, body: String) -> Result<String, String> {
+    let mut parts = editor.split_whitespace();
+    let program = parts
+        .next()
+        .ok_or_else(|| "external editor command is empty".to_owned())?
+        .to_owned();
+    let arguments = parts.map(str::to_owned).collect::<Vec<_>>();
+    let directory = profile.join("tmp");
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(|error| format!("could not create editor workspace: {error}"))?;
+    let path = directory.join(format!(
+        "gui-compose-{}-{}.txt",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    tokio::fs::write(&path, body)
+        .await
+        .map_err(|error| format!("could not prepare editor file: {error}"))?;
+    let command_path = path.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        Command::new(program)
+            .args(arguments)
+            .arg(command_path)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+    })
+    .await
+    .map_err(|error| format!("editor process failed: {error}"))?
+    .map_err(|error| format!("could not start editor: {error}"))?;
+    if !status.success() {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(format!("editor exited with {status}"));
+    }
+    let edited = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|error| format!("could not read edited body: {error}"));
+    let _ = tokio::fs::remove_file(&path).await;
+    edited
+}
+
 async fn add_draft_attachment(
     backend: Backend,
     id: DraftId,
@@ -3822,20 +11150,39 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
     let fyi = load_queue(backend.clone(), Queue::Fyi);
     let cold = load_queue(backend.clone(), Queue::Cold);
     let spam = load_queue(backend.clone(), Queue::Spam);
-    let (accounts, folders, contacts, tasks, drafts, submissions, action, fyi, cold, spam) =
-        tokio::try_join!(
-            accounts,
-            folders,
-            contacts,
-            tasks,
-            drafts,
-            submissions,
-            action,
-            fyi,
-            cold,
-            spam
-        )
-        .map_err(|error| error.to_string())?;
+    let waiting = load_queue(backend.clone(), Queue::Waiting);
+    let snoozed = load_queue(backend.clone(), Queue::Snoozed);
+    let done = load_queue(backend.clone(), Queue::Done);
+    let (
+        accounts,
+        folders,
+        contacts,
+        tasks,
+        drafts,
+        submissions,
+        action,
+        fyi,
+        cold,
+        spam,
+        waiting,
+        snoozed,
+        done,
+    ) = tokio::try_join!(
+        accounts,
+        folders,
+        contacts,
+        tasks,
+        drafts,
+        submissions,
+        action,
+        fyi,
+        cold,
+        spam,
+        waiting,
+        snoozed,
+        done
+    )
+    .map_err(|error| error.to_string())?;
     let mut smtp_accounts = HashMap::new();
     for account in &accounts {
         if let Ok(smtp) = backend.sending().smtp_account(account.id).await {
@@ -3854,6 +11201,47 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
     });
     let smtp_worker = Arc::new(BackgroundWorker(worker.abort_handle()));
     drop(worker);
+    let appearance = backend
+        .preferences()
+        .get::<String>("gui.appearance")
+        .await
+        .map_err(|error| error.to_string())?
+        .as_deref()
+        .map(AppearanceMode::from_preference)
+        .unwrap_or_default();
+    let compact_rows = backend
+        .preferences()
+        .get::<bool>("gui.compact_rows")
+        .await
+        .map_err(|error| error.to_string())?
+        .unwrap_or(false);
+    let external_editor = backend
+        .preferences()
+        .get::<String>("gui.external_editor")
+        .await
+        .map_err(|error| error.to_string())?
+        .unwrap_or_else(|| env::var("EDITOR").unwrap_or_default());
+    let live_events = Arc::new(StdMutex::new(VecDeque::new()));
+    let event_sink = Arc::clone(&live_events);
+    let mut subscription = backend.events().subscribe();
+    let event_task = tokio::spawn(async move {
+        loop {
+            match subscription.recv().await {
+                Ok(event) => {
+                    if let Ok(mut events) = event_sink.lock() {
+                        if events.len() >= 1_024 {
+                            events.pop_front();
+                        }
+                        events.push_back(event);
+                    }
+                }
+                Err(lizard_mail_backend::EventRecvError::Lagged(_)) => continue,
+                Err(lizard_mail_backend::EventRecvError::Closed) => break,
+            }
+        }
+    });
+    let event_worker = Arc::new(BackgroundWorker(event_task.abort_handle()));
+    drop(event_task);
     Ok(Bootstrap {
         backend,
         accounts,
@@ -3872,21 +11260,34 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
             (Queue::Fyi, fyi),
             (Queue::Cold, cold),
             (Queue::Spam, spam),
+            (Queue::Waiting, waiting),
+            (Queue::Snoozed, snoozed),
+            (Queue::Done, done),
         ]),
+        appearance,
+        compact_rows,
+        external_editor,
         smtp_worker,
+        event_worker,
+        live_events,
     })
 }
 
-async fn load_queue(backend: Backend, queue: Queue) -> Result<Vec<MessageSummary>, String> {
+async fn load_queue(backend: Backend, queue: Queue) -> Result<PagedMessages, String> {
     backend
         .messages()
         .list(MessageFilter {
             workflow: Some(queue.workflow()),
-            page_size: MAX_LIST_MESSAGES,
+            page_size: MESSAGE_PAGE_SIZE,
             ..MessageFilter::default()
         })
         .await
-        .map(|page| page.items)
+        .map(|page| PagedMessages {
+            items: page.items,
+            next_cursor: page.next_cursor,
+            index_complete: true,
+            content_complete: true,
+        })
         .map_err(|error| error.to_string())
 }
 
@@ -3905,30 +11306,40 @@ async fn load_person_messages(
     backend: Backend,
     queue: Queue,
     addresses: Vec<String>,
-) -> Result<Vec<MessageSummary>, String> {
+) -> Result<PagedMessages, String> {
     backend
         .messages()
         .list(MessageFilter {
             workflow: Some(queue.workflow()),
             from_addresses: addresses,
-            page_size: MAX_LIST_MESSAGES,
+            page_size: MESSAGE_PAGE_SIZE,
             ..MessageFilter::default()
         })
         .await
-        .map(|page| page.items)
+        .map(|page| PagedMessages {
+            items: page.items,
+            next_cursor: page.next_cursor,
+            index_complete: true,
+            content_complete: true,
+        })
         .map_err(|error| error.to_string())
 }
 
-async fn load_folder(backend: Backend, id: FolderId) -> Result<Vec<MessageSummary>, String> {
+async fn load_folder(backend: Backend, id: FolderId) -> Result<PagedMessages, String> {
     backend
         .messages()
         .list(MessageFilter {
             folder_id: Some(id),
-            page_size: MAX_LIST_MESSAGES,
+            page_size: MESSAGE_PAGE_SIZE,
             ..MessageFilter::default()
         })
         .await
-        .map(|page| page.items)
+        .map(|page| PagedMessages {
+            items: page.items,
+            next_cursor: page.next_cursor,
+            index_complete: true,
+            content_complete: true,
+        })
         .map_err(|error| error.to_string())
 }
 
@@ -3940,17 +11351,96 @@ async fn load_folders(backend: Backend) -> Result<Vec<Folder>, String> {
         .map_err(|error| error.to_string())
 }
 
-async fn search(backend: Backend, query: String) -> Result<Vec<MessageSummary>, String> {
+async fn search(backend: Backend, query: String) -> Result<PagedMessages, String> {
     backend
         .search()
         .search(SearchRequest {
             query,
-            page_size: MAX_LIST_MESSAGES,
+            page_size: MESSAGE_PAGE_SIZE,
             cursor: None,
         })
         .await
-        .map(|page| page.items)
+        .map(|page| PagedMessages {
+            items: page.items,
+            next_cursor: page.next_cursor,
+            index_complete: page.index_results_complete,
+            content_complete: page.content_results_complete,
+        })
         .map_err(|error| error.to_string())
+}
+
+async fn load_more(
+    backend: Backend,
+    queue: Queue,
+    scope: ListScope,
+    cursor: String,
+) -> Result<PagedMessages, String> {
+    match scope {
+        ListScope::Queue => backend
+            .messages()
+            .list(MessageFilter {
+                workflow: Some(queue.workflow()),
+                page_size: MESSAGE_PAGE_SIZE,
+                cursor: Some(cursor),
+                ..MessageFilter::default()
+            })
+            .await
+            .map(|page| PagedMessages {
+                items: page.items,
+                next_cursor: page.next_cursor,
+                index_complete: true,
+                content_complete: true,
+            })
+            .map_err(|error| error.to_string()),
+        ListScope::Folder(id, _) => backend
+            .messages()
+            .list(MessageFilter {
+                folder_id: Some(id),
+                page_size: MESSAGE_PAGE_SIZE,
+                cursor: Some(cursor),
+                ..MessageFilter::default()
+            })
+            .await
+            .map(|page| PagedMessages {
+                items: page.items,
+                next_cursor: page.next_cursor,
+                index_complete: true,
+                content_complete: true,
+            })
+            .map_err(|error| error.to_string()),
+        ListScope::Person(_, addresses) => backend
+            .messages()
+            .list(MessageFilter {
+                workflow: Some(queue.workflow()),
+                from_addresses: addresses,
+                page_size: MESSAGE_PAGE_SIZE,
+                cursor: Some(cursor),
+                ..MessageFilter::default()
+            })
+            .await
+            .map(|page| PagedMessages {
+                items: page.items,
+                next_cursor: page.next_cursor,
+                index_complete: true,
+                content_complete: true,
+            })
+            .map_err(|error| error.to_string()),
+        ListScope::Search(query) => backend
+            .search()
+            .search(SearchRequest {
+                query,
+                page_size: MESSAGE_PAGE_SIZE,
+                cursor: Some(cursor),
+            })
+            .await
+            .map(|page| PagedMessages {
+                items: page.items,
+                next_cursor: page.next_cursor,
+                index_complete: page.index_results_complete,
+                content_complete: page.content_results_complete,
+            })
+            .map_err(|error| error.to_string()),
+    }
 }
 
 async fn load_message(backend: Backend, id: MessageId) -> Result<Box<Message>, String> {
@@ -3960,6 +11450,1172 @@ async fn load_message(backend: Backend, id: MessageId) -> Result<Box<Message>, S
         .await
         .map(Box::new)
         .map_err(|error| error.to_string())
+}
+
+async fn open_default_browser(destination: String) -> Result<String, String> {
+    if !(destination.starts_with("https://") || destination.starts_with("http://")) {
+        return Err("only HTTP and HTTPS destinations may be opened".into());
+    }
+    let destination_for_command = destination.clone();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        let mut command = {
+            let mut value = Command::new("explorer.exe");
+            value.arg(&destination_for_command);
+            value
+        };
+        #[cfg(target_os = "macos")]
+        let mut command = {
+            let mut value = Command::new("open");
+            value.arg(&destination_for_command);
+            value
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut command = {
+            let mut value = Command::new("xdg-open");
+            value.arg(&destination_for_command);
+            value
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = command
+            .status()
+            .map_err(|error| format!("could not launch the platform URL opener: {error}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("the platform URL opener exited with {status}"))
+        }
+    })
+    .await
+    .map_err(|error| format!("browser-launch task failed: {error}"))??;
+    Ok(destination)
+}
+
+async fn load_raw_message(backend: Backend, id: MessageId) -> Result<RawMessageView, String> {
+    let raw = backend
+        .messages()
+        .raw(id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let truncated = raw.len() > RAW_VIEW_MAX_BYTES;
+    let visible = &raw[..raw.len().min(RAW_VIEW_MAX_BYTES)];
+    Ok(RawMessageView {
+        message_id: id,
+        text: String::from_utf8_lossy(visible).into_owned(),
+        truncated,
+    })
+}
+
+fn default_export_destination(file_name: &str) -> PathBuf {
+    let file_name = Path::new(file_name)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("lizard-export");
+    let mut directory = env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let downloads = directory.join("Downloads");
+    if downloads.is_dir() {
+        directory = downloads;
+    }
+    directory.join(file_name)
+}
+
+fn expanded_user_path(value: &str) -> Result<PathBuf, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("choose a destination path".into());
+    }
+    if value == "~" {
+        return env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "HOME is unavailable, so ~ cannot be expanded".into());
+    }
+    if let Some(rest) = value.strip_prefix("~/") {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "HOME is unavailable, so ~ cannot be expanded".to_owned())?;
+        return Ok(home.join(rest));
+    }
+    Ok(PathBuf::from(value))
+}
+
+async fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+        .map_err(|error| format!("could not create {}: {error}", path.display()))?;
+    let write_result = file.write_all(bytes).await;
+    let write_result = match write_result {
+        Ok(()) => file.flush().await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = write_result {
+        drop(file);
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(format!("could not write {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+async fn export_target(backend: Backend, editor: ExportEditor) -> Result<String, String> {
+    let path = expanded_user_path(&editor.destination)?;
+    match editor.target {
+        ExportTarget::RawMessage(id) => {
+            let raw = backend
+                .messages()
+                .raw(id)
+                .await
+                .map_err(|error| error.to_string())?;
+            if raw.len() as u64 > EXPORT_MAX_BYTES {
+                return Err(format!(
+                    "raw message is larger than the {} export limit",
+                    human_bytes(EXPORT_MAX_BYTES)
+                ));
+            }
+            write_new_file(&path, &raw).await?;
+        }
+        ExportTarget::Attachment {
+            message_id,
+            attachment_id,
+        } => {
+            backend
+                .mime()
+                .export_attachment(message_id, &attachment_id, &path, EXPORT_MAX_BYTES)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        ExportTarget::PublicCertificate(fingerprint) => {
+            let bytes = backend
+                .openpgp()
+                .export_public_certificate(&fingerprint)
+                .await
+                .map_err(|error| error.to_string())?;
+            write_new_file(&path, &bytes).await?;
+        }
+    }
+    Ok(format!("Exported a new file to {}", path.display()))
+}
+
+async fn move_message(
+    backend: Backend,
+    message_id: MessageId,
+    folder_id: FolderId,
+) -> Result<ReaderMutationResult, String> {
+    let folder = backend
+        .folders()
+        .get(folder_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let message = backend
+        .messages()
+        .get(message_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut accounts_to_sync = Vec::new();
+    match folder.kind {
+        FolderKind::Local => {
+            for existing in message.local_folder_ids.iter().copied() {
+                if existing != folder_id {
+                    backend
+                        .messages()
+                        .remove_from_local_folder(message_id, existing)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            backend
+                .messages()
+                .add_to_local_folder(message_id, folder_id)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        FolderKind::Remote => {
+            let account_id = folder
+                .account_id
+                .ok_or_else(|| "remote folder has no account".to_owned())?;
+            let source = message
+                .instances
+                .iter()
+                .find(|instance| {
+                    instance.account_id == account_id && instance.folder_id != folder_id
+                })
+                .ok_or_else(|| "message has no movable copy in that folder's account".to_owned())?;
+            backend
+                .imap_mutations()
+                .move_to(message_id, source.folder_id, folder_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            accounts_to_sync.push(account_id);
+        }
+    }
+    Ok(ReaderMutationResult {
+        message_id,
+        status: format!("Moved message to {}", folder.name),
+        accounts_to_sync,
+        remove_from_view: false,
+    })
+}
+
+async fn trash_message(
+    backend: Backend,
+    message_id: MessageId,
+) -> Result<ReaderMutationResult, String> {
+    let message = backend
+        .messages()
+        .get(message_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut accounts = BTreeSet::new();
+    for instance in &message.instances {
+        if accounts.insert(instance.account_id) {
+            backend
+                .imap_mutations()
+                .trash(message_id, instance.folder_id)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    if accounts.is_empty() {
+        backend
+            .messages()
+            .delete_local_only(message_id)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(ReaderMutationResult {
+        message_id,
+        status: if accounts.is_empty() {
+            "Deleted the local-only message".into()
+        } else {
+            "Queued server copies for Trash".into()
+        },
+        accounts_to_sync: accounts.into_iter().collect(),
+        remove_from_view: true,
+    })
+}
+
+async fn classify_message(
+    backend: Backend,
+    message_id: MessageId,
+    classification: UserClassification,
+) -> Result<ReaderMutationResult, String> {
+    backend
+        .messages()
+        .classify(message_id, Some(classification))
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(ReaderMutationResult {
+        message_id,
+        status: match classification {
+            UserClassification::Spam => "Reported spam and trained the local classifier".into(),
+            UserClassification::NotSpam => {
+                "Rescued message and trained the local classifier".into()
+            }
+        },
+        accounts_to_sync: Vec::new(),
+        remove_from_view: true,
+    })
+}
+
+async fn apply_bulk_action(
+    backend: Backend,
+    ids: Vec<MessageId>,
+    action: BulkAction,
+) -> Result<String, String> {
+    let count = ids.len();
+    let mut changed_threads = HashSet::new();
+    for id in ids {
+        let message = backend
+            .messages()
+            .get(id)
+            .await
+            .map_err(|error| error.to_string())?;
+        match action {
+            BulkAction::MarkRead | BulkAction::MarkUnread => {
+                let read = action == BulkAction::MarkRead;
+                for instance in &message.instances {
+                    backend
+                        .imap_mutations()
+                        .set_read(id, instance.folder_id, read)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            BulkAction::Done => {
+                if changed_threads.insert(message.summary.thread_id) {
+                    backend
+                        .threads()
+                        .set_work_state(message.summary.thread_id, ThreadWorkStatus::Done, None)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            BulkAction::ReportSpam => {
+                backend
+                    .messages()
+                    .classify(id, Some(UserClassification::Spam))
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            BulkAction::Trash => {
+                trash_message(backend.clone(), id).await?;
+            }
+        }
+    }
+    Ok(format!("Applied {action:?} to {count} message(s)"))
+}
+
+fn remove_message_from_view(app: &mut App, id: MessageId) {
+    app.messages.retain(|message| message.id != id);
+    for messages in app.queue_cache.values_mut() {
+        messages.retain(|message| message.id != id);
+    }
+    app.tabs.retain(|tab| tab.id != id);
+    app.loaded.remove(&id);
+    app.rendered.remove(&id);
+    app.restricted_overrides.remove(&id);
+    if app.active_tab == Some(id) {
+        app.active_tab = app.tabs.last().map(|tab| tab.id);
+    }
+}
+
+fn reload_all_queues(app: &mut App) -> Vec<Task<UiMessage>> {
+    let Some(backend) = app.backend.clone() else {
+        return Vec::new();
+    };
+    Queue::ALL
+        .into_iter()
+        .map(|queue| {
+            Task::perform(load_queue(backend.clone(), queue), move |result| {
+                UiMessage::QueueLoaded(queue, result)
+            })
+        })
+        .collect()
+}
+
+async fn load_message_tags(
+    backend: Backend,
+    message_id: MessageId,
+) -> Result<(Vec<UserTag>, HashSet<TagId>), String> {
+    let message = backend
+        .messages()
+        .get(message_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let accounts = message
+        .instances
+        .iter()
+        .map(|instance| instance.account_id)
+        .collect::<HashSet<_>>();
+    let tags = backend
+        .tags()
+        .list(None)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|tag| accounts.contains(&tag.account_id))
+        .collect::<Vec<_>>();
+    let selected = backend
+        .tags()
+        .for_message(message_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|tag| tag.id)
+        .collect();
+    Ok((tags, selected))
+}
+
+async fn set_message_tag(
+    backend: Backend,
+    message_id: MessageId,
+    tag_id: TagId,
+    present: bool,
+) -> Result<(), String> {
+    backend
+        .tags()
+        .set_for_message(message_id, tag_id, present)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn create_message_tag(
+    backend: Backend,
+    message_id: MessageId,
+    name: String,
+) -> Result<UserTag, String> {
+    let message = backend
+        .messages()
+        .get(message_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let account_id = message
+        .instances
+        .iter()
+        .map(|instance| instance.account_id)
+        .min()
+        .ok_or_else(|| "local-only messages cannot synchronize an account-scoped tag".to_owned())?;
+    let tag = backend
+        .tags()
+        .add(NewUserTag { account_id, name })
+        .await
+        .map_err(|error| error.to_string())?;
+    backend
+        .tags()
+        .set_for_message(message_id, tag.id, true)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(tag)
+}
+
+fn parse_snooze_time(value: &str) -> Result<i64, String> {
+    let local = NaiveDateTime::parse_from_str(value.trim(), "%Y-%m-%d %H:%M")
+        .map_err(|_| "Use a local date and time like 2030-01-31 09:00".to_owned())?;
+    let until = Local
+        .from_local_datetime(&local)
+        .single()
+        .ok_or_else(|| "That local time is ambiguous or does not exist".to_owned())?
+        .timestamp();
+    if until <= Utc::now().timestamp() {
+        return Err("Choose a time in the future".into());
+    }
+    Ok(until)
+}
+
+async fn set_work_until(
+    backend: Backend,
+    thread: ThreadId,
+    status: ThreadWorkStatus,
+    until: Option<i64>,
+) -> Result<String, String> {
+    backend
+        .threads()
+        .set_work_state(thread, status, until)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(match until {
+        Some(timestamp) => format!("Snoozed until {}", format_full_time(timestamp)),
+        None => format!("Conversation is now {status:?}"),
+    })
+}
+
+fn account_sync_pending(app: &App, account_id: AccountId) -> bool {
+    app.syncing_accounts.contains(&account_id)
+        || app.sync_queue.contains(&account_id)
+        || app.account_states.get(&account_id).is_some_and(|state| {
+            matches!(
+                state.status,
+                ImapAccountSyncStatus::Connecting
+                    | ImapAccountSyncStatus::Authenticating
+                    | ImapAccountSyncStatus::Discovering
+                    | ImapAccountSyncStatus::Synchronizing
+                    | ImapAccountSyncStatus::Hydrating
+            )
+        })
+}
+
+async fn load_folder_management(
+    backend: Backend,
+    accounts: Vec<Account>,
+) -> Result<FolderManagementData, String> {
+    let folders = backend
+        .folders()
+        .list(None)
+        .await
+        .map_err(|error| error.to_string())?;
+    let shortcuts = backend
+        .folders()
+        .shortcuts()
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|shortcut| (shortcut.digit, shortcut.folder_id))
+        .collect();
+    let engine = backend
+        .managed_imap_account_engine_in_process(ImapAccountEngineConfig::default())
+        .map_err(|error| error.to_string())?;
+    let mut states = HashMap::new();
+    for account in accounts
+        .into_iter()
+        .filter(|account| account.kind == AccountKind::Imap && account.imap.is_some())
+    {
+        for state in engine
+            .mailbox_states(account.id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            states.insert(state.folder_id, state);
+        }
+    }
+    Ok(FolderManagementData {
+        folders,
+        states,
+        shortcuts,
+    })
+}
+
+async fn save_folder(backend: Backend, editor: FolderEditor) -> Result<String, String> {
+    let name = editor.name.trim().to_owned();
+    if name.is_empty() {
+        return Err("a folder needs a name".into());
+    }
+    match (editor.kind, editor.id) {
+        (FolderKind::Local, None) => {
+            backend
+                .folders()
+                .add(NewFolder {
+                    account_id: None,
+                    name: name.clone(),
+                    kind: FolderKind::Local,
+                    remote_name: None,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(format!("Created local folder {name}"))
+        }
+        (FolderKind::Local, Some(id)) => {
+            backend
+                .folders()
+                .update(
+                    id,
+                    NewFolder {
+                        account_id: None,
+                        name: name.clone(),
+                        kind: FolderKind::Local,
+                        remote_name: None,
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(format!("Renamed local folder to {name}"))
+        }
+        (FolderKind::Remote, None) => {
+            let account_id = editor
+                .account_id
+                .ok_or_else(|| "remote folder has no account".to_owned())?;
+            backend
+                .managed_imap_account_engine(ImapAccountEngineConfig::default())
+                .map_err(|error| error.to_string())?
+                .create_mailbox(account_id, name.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(format!("Created server mailbox {name}"))
+        }
+        (FolderKind::Remote, Some(id)) => {
+            let account_id = editor
+                .account_id
+                .ok_or_else(|| "remote folder has no account".to_owned())?;
+            backend
+                .managed_imap_account_engine(ImapAccountEngineConfig::default())
+                .map_err(|error| error.to_string())?
+                .rename_mailbox(account_id, id, name.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(format!("Renamed server mailbox to {name}"))
+        }
+    }
+}
+
+async fn delete_folder(backend: Backend, folder: Folder) -> Result<String, String> {
+    match folder.kind {
+        FolderKind::Local => backend
+            .folders()
+            .remove(folder.id)
+            .await
+            .map_err(|error| error.to_string())?,
+        FolderKind::Remote => {
+            let account_id = folder
+                .account_id
+                .ok_or_else(|| "remote folder has no account".to_owned())?;
+            backend
+                .managed_imap_account_engine(ImapAccountEngineConfig::default())
+                .map_err(|error| error.to_string())?
+                .delete_mailbox(account_id, folder.id)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(format!("Deleted folder {}", folder.name))
+}
+
+async fn set_folder_subscription(
+    backend: Backend,
+    account_id: AccountId,
+    folder_id: FolderId,
+    subscribed: bool,
+) -> Result<String, String> {
+    backend
+        .managed_imap_account_engine(ImapAccountEngineConfig::default())
+        .map_err(|error| error.to_string())?
+        .set_mailbox_subscription(account_id, folder_id, subscribed)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(if subscribed {
+        "Subscribed to server mailbox".into()
+    } else {
+        "Unsubscribed from server mailbox".into()
+    })
+}
+
+async fn bind_folder_shortcut(
+    backend: Backend,
+    folder_id: FolderId,
+    digit: u8,
+) -> Result<String, String> {
+    backend
+        .folders()
+        .bind_shortcut(digit, folder_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!("Folder bound to {digit}"))
+}
+
+async fn load_contact_management(backend: Backend) -> Result<ContactManagementData, String> {
+    let contacts_api = backend.contacts();
+    let meta_contacts_api = backend.meta_contacts();
+    let contacts = contacts_api.list();
+    let relationships = contacts_api.relationships();
+    let meta_contacts = meta_contacts_api.list();
+    let suggestions = meta_contacts_api.mailing_list_suggestions(3, 200);
+    let (contacts, relationships, meta_contacts, suggestions) =
+        tokio::try_join!(contacts, relationships, meta_contacts, suggestions)
+            .map_err(|error| error.to_string())?;
+    Ok(ContactManagementData {
+        contacts,
+        relationships: relationships
+            .into_iter()
+            .map(|relationship| (relationship.contact_id, relationship))
+            .collect(),
+        meta_contacts,
+        suggestions,
+    })
+}
+
+fn apply_contact_management(app: &mut App, data: ContactManagementData) {
+    app.contacts = data.contacts;
+    app.contact_relationships = data.relationships;
+    app.meta_contacts = data.meta_contacts;
+    app.mailing_list_suggestions = data.suggestions;
+}
+
+const fn next_relationship_kind(value: RelationshipKind) -> RelationshipKind {
+    match value {
+        RelationshipKind::Person => RelationshipKind::Organization,
+        RelationshipKind::Organization => RelationshipKind::Merchant,
+        RelationshipKind::Merchant => RelationshipKind::Newsletter,
+        RelationshipKind::Newsletter => RelationshipKind::AutomatedService,
+        RelationshipKind::AutomatedService => RelationshipKind::Other,
+        RelationshipKind::Other => RelationshipKind::Person,
+    }
+}
+
+async fn save_contact(
+    backend: Backend,
+    editor: ContactEditor,
+) -> Result<ContactSaveOutput, String> {
+    let display_name = editor.display_name.trim().to_owned();
+    if display_name.is_empty() {
+        return Err("a contact needs a display name".into());
+    }
+    let addresses = parse_recipient_list(&editor.addresses)?;
+    if addresses.is_empty() {
+        return Err("a contact needs at least one email address".into());
+    }
+    let existing = match editor.id {
+        Some(id) => Some(
+            backend
+                .contacts()
+                .get(id)
+                .await
+                .map_err(|error| error.to_string())?,
+        ),
+        None => None,
+    };
+    let new_contact = NewContact {
+        display_name,
+        addresses: addresses
+            .into_iter()
+            .map(|address| ContactAddress {
+                accepted_name: existing.as_ref().and_then(|contact| {
+                    contact
+                        .addresses
+                        .iter()
+                        .find(|candidate| candidate.address.eq_ignore_ascii_case(&address))
+                        .and_then(|candidate| candidate.accepted_name.clone())
+                }),
+                address,
+            })
+            .collect(),
+    };
+    let contact = match editor.id {
+        Some(id) => backend.contacts().update(id, new_contact).await,
+        None => backend.contacts().add(new_contact).await,
+    }
+    .map_err(|error| error.to_string())?;
+    let mut relationship = editor.relationship;
+    relationship.contact_id = contact.id;
+    relationship.may_create_obligations = relationship.warm_route == WarmRoute::Action;
+    let relationship = backend
+        .contacts()
+        .set_relationship(contact.id, relationship)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(ContactSaveOutput {
+        contact,
+        relationship,
+    })
+}
+
+async fn delete_contact(backend: Backend, id: ContactId) -> Result<(), String> {
+    backend
+        .contacts()
+        .remove(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn load_contact_history(
+    backend: Backend,
+    id: ContactId,
+) -> Result<Vec<ContactAddressHistoryEntry>, String> {
+    backend
+        .contacts()
+        .address_history(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn load_contact_keys(backend: Backend, id: ContactId) -> Result<ContactKeyView, String> {
+    let contact = backend
+        .contacts()
+        .get(id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut certificates = BTreeMap::new();
+    for address in &contact.addresses {
+        for certificate in backend
+            .openpgp()
+            .certificates_for_address(&address.address)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            certificates
+                .entry(certificate.fingerprint.clone())
+                .or_insert(certificate);
+        }
+    }
+    Ok(ContactKeyView {
+        contact_id: id,
+        certificates: certificates.into_values().collect(),
+        import_path: String::new(),
+    })
+}
+
+async fn read_bounded_file(path: &Path, maximum: u64) -> Result<Vec<u8>, String> {
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|error| format!("could not inspect {}: {error}", path.display()))?;
+    if metadata.len() > maximum {
+        return Err(format!(
+            "{} is larger than the {} limit",
+            path.display(),
+            human_bytes(maximum)
+        ));
+    }
+    tokio::fs::read(path)
+        .await
+        .map_err(|error| format!("could not read {}: {error}", path.display()))
+}
+
+async fn import_contact_key(backend: Backend, view: ContactKeyView) -> Result<String, String> {
+    let path = expanded_user_path(&view.import_path)?;
+    let bytes = read_bounded_file(&path, 4 * 1024 * 1024).await?;
+    let certificate = backend
+        .openpgp()
+        .import_public_certificate(&bytes, OpenPgpCertificateSource::Manual)
+        .await
+        .map_err(|error| error.to_string())?;
+    let contact = backend
+        .contacts()
+        .get(view.contact_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    for address in &contact.addresses {
+        backend
+            .openpgp()
+            .set_binding(
+                &address.address,
+                &certificate.fingerprint,
+                OpenPgpBindingState::Candidate,
+                OpenPgpCertificateSource::Manual,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(format!(
+        "Imported {} as a candidate for {} address(es)",
+        certificate.fingerprint,
+        contact.addresses.len()
+    ))
+}
+
+async fn set_contact_key_state(
+    backend: Backend,
+    contact_id: ContactId,
+    fingerprint: String,
+    state: OpenPgpBindingState,
+) -> Result<String, String> {
+    let contact = backend
+        .contacts()
+        .get(contact_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    for address in &contact.addresses {
+        backend
+            .openpgp()
+            .set_binding(
+                &address.address,
+                &fingerprint,
+                state,
+                OpenPgpCertificateSource::Manual,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(format!("Set key {fingerprint} to {state:?}"))
+}
+
+async fn merge_contacts(
+    backend: Backend,
+    target: ContactId,
+    source: ContactId,
+) -> Result<Contact, String> {
+    backend
+        .contacts()
+        .merge(target, source)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn transfer_contacts(
+    backend: Backend,
+    editor: ContactTransferEditor,
+) -> Result<String, String> {
+    let path = expanded_user_path(&editor.path)?;
+    if editor.exporting {
+        let bytes = backend
+            .contacts()
+            .export_vcards()
+            .await
+            .map_err(|error| error.to_string())?;
+        write_new_file(&path, &bytes).await?;
+        Ok(format!("Exported contacts to {}", path.display()))
+    } else {
+        let bytes = read_bounded_file(&path, 16 * 1024 * 1024).await?;
+        let result = backend
+            .contacts()
+            .import_vcards(&bytes, Some(path.display().to_string()))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(format!(
+            "Imported {} contact(s); skipped {} duplicate(s)",
+            result.imported.len(),
+            result.skipped_duplicate_contacts
+        ))
+    }
+}
+
+fn meta_contact_input(value: &MetaContactEditor) -> NewMetaContact {
+    NewMetaContact {
+        name: value.name.trim().to_owned(),
+        kind: value.kind,
+        list_id: (value.kind == MetaContactKind::MailingList)
+            .then(|| value.list_id.trim().to_owned())
+            .filter(|value| !value.is_empty()),
+        warm_route: value.warm_route,
+        show_in_main: value.show_in_main,
+        remote_folder_id: value.remote_folder_id,
+        member_contact_ids: value.member_contact_ids.clone(),
+    }
+}
+
+async fn toggle_meta_member(
+    backend: Backend,
+    mut meta: MetaContact,
+    contact_id: ContactId,
+) -> Result<String, String> {
+    if let Some(index) = meta
+        .member_contact_ids
+        .iter()
+        .position(|candidate| *candidate == contact_id)
+    {
+        meta.member_contact_ids.remove(index);
+    } else {
+        meta.member_contact_ids.push(contact_id);
+    }
+    let member_contact_ids = meta.member_contact_ids.clone();
+    let name = meta.name.clone();
+    backend
+        .meta_contacts()
+        .update(
+            meta.id,
+            NewMetaContact {
+                name: meta.name,
+                kind: meta.kind,
+                list_id: meta.list_id,
+                warm_route: meta.warm_route,
+                show_in_main: meta.show_in_main,
+                remote_folder_id: meta.remote_folder_id,
+                member_contact_ids,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!("Updated membership in {name}"))
+}
+
+async fn save_meta_contact(
+    backend: Backend,
+    editor: MetaContactEditor,
+) -> Result<MetaContact, String> {
+    let value = meta_contact_input(&editor);
+    match editor.id {
+        Some(id) => backend.meta_contacts().update(id, value).await,
+        None => backend.meta_contacts().add(value).await,
+    }
+    .map_err(|error| error.to_string())
+}
+
+async fn delete_meta_contact(backend: Backend, id: MetaContactId) -> Result<(), String> {
+    backend
+        .meta_contacts()
+        .remove(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn dismiss_mailing_list(backend: Backend, list_id: String) -> Result<String, String> {
+    backend
+        .meta_contacts()
+        .dismiss_mailing_list_suggestion(&list_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!("Dismissed mailing-list suggestion for {list_id}"))
+}
+
+fn safe_attachment_name(attachment: &Attachment) -> String {
+    attachment
+        .name
+        .as_deref()
+        .and_then(|name| name.rsplit(['/', '\\']).next())
+        .map(str::trim)
+        .map(|name| {
+            name.chars()
+                .map(|character| {
+                    if character.is_control() || matches!(character, '/' | '\\') {
+                        '_'
+                    } else {
+                        character
+                    }
+                })
+                .collect::<String>()
+        })
+        .filter(|name| !name.trim().is_empty() && name != "." && name != "..")
+        .unwrap_or_else(|| format!("attachment-{}.bin", attachment.ordinal + 1))
+}
+
+fn attachment_export_blocked(attachment: &Attachment) -> bool {
+    attachment
+        .detected_media_type
+        .iter()
+        .chain(attachment.declared_media_type.iter())
+        .any(|media_type| {
+            matches!(
+                media_type.to_ascii_lowercase().as_str(),
+                "application/x-dosexec"
+                    | "application/x-executable"
+                    | "application/x-msdownload"
+                    | "application/vnd.microsoft.portable-executable"
+            )
+        })
+}
+
+fn security_evidence_text(message: &Message) -> String {
+    let mut sections = Vec::new();
+    sections.push(format!(
+        "IDENTITY AND THREADING\nVisible From: {}\nSender fields: {}\nReply-To: {}\nThread source: {:?}\nSender trust at thread creation: {:?}",
+        message.summary.from_address.as_deref().unwrap_or("(missing)"),
+        if message.sender_addresses.is_empty() {
+            "(none)".into()
+        } else {
+            message.sender_addresses.join(", ")
+        },
+        if message.reply_to_addresses.is_empty() {
+            "(same as From)".into()
+        } else {
+            message.reply_to_addresses.join(", ")
+        },
+        message.threading.source,
+        message.threading.sender_trust,
+    ));
+    let signatures = if message.dkim.signatures.is_empty() {
+        "  No DKIM-Signature headers were present.".into()
+    } else {
+        message
+            .dkim
+            .signatures
+            .iter()
+            .enumerate()
+            .map(|(index, signature)| {
+                format!(
+                    "  {}. {:?} · domain {} · selector {} · aligned {:?} · algorithm {} · key bits {:?}{}{}",
+                    index + 1,
+                    signature.status,
+                    signature.signing_domain.as_deref().unwrap_or("(missing)"),
+                    signature.selector.as_deref().unwrap_or("(missing)"),
+                    signature.from_domain_aligned,
+                    signature.algorithm.as_deref().unwrap_or("(unknown)"),
+                    signature.key_bits,
+                    signature
+                        .reason_code
+                        .as_deref()
+                        .map(|reason| format!(" · {reason}"))
+                        .unwrap_or_default(),
+                    signature
+                        .reason
+                        .as_deref()
+                        .map(|reason| format!(" · {}", safe_single_line(reason)))
+                        .unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    sections.push(format!(
+        "DKIM (verified from the locally stored bytes)\nOverall: {:?}\nEvaluated: {}\n{}{}",
+        message.dkim.status,
+        format_full_time(message.dkim.evaluated_at),
+        signatures,
+        message
+            .dkim
+            .detail
+            .as_deref()
+            .map(|detail| format!("\nDetail: {}", safe_single_line(detail)))
+            .unwrap_or_default(),
+    ));
+    let delivery = if message.delivery_authentication.observations.is_empty() {
+        "No trusted delivery-time Authentication-Results observations.".into()
+    } else {
+        message
+            .delivery_authentication
+            .observations
+            .iter()
+            .enumerate()
+            .map(|(observation_index, observation)| {
+                let headers = observation
+                    .headers
+                    .iter()
+                    .map(|header| {
+                        let methods = header
+                            .methods
+                            .iter()
+                            .map(|method| {
+                                format!("{:?} {}={:?}", method.kind, method.method, method.result)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(
+                            "    {:?} from {} · trust {:?} · parse {:?} · {}",
+                            header.kind,
+                            header
+                                .authserv_id
+                                .as_deref()
+                                .unwrap_or("(missing authserv-id)"),
+                            header.trust,
+                            header.parse_status,
+                            if methods.is_empty() {
+                                "no methods"
+                            } else {
+                                &methods
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "  Observation {} · account {:?}{}\n{}",
+                    observation_index + 1,
+                    observation.account_id,
+                    if observation.limited {
+                        " · limited"
+                    } else {
+                        ""
+                    },
+                    headers,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    sections.push(format!("DELIVERY-TIME AUTHENTICATION\n{delivery}"));
+    sections.push(format!(
+        "SPAM EVIDENCE\nUser correction: {:?}\nProvider verdict: {:?}\nProvider observations: {}\nLocal Bayesian assessment: {}",
+        message.user_classification,
+        message.provider_spam.verdict,
+        message.provider_spam.evidence.len(),
+        message.local_spam.as_ref().map_or_else(
+            || "pending or unavailable".into(),
+            |assessment| format!(
+                "{:?} · score {:.4} · model {} · influential tokens: {}",
+                assessment.verdict,
+                assessment.score,
+                assessment.model_version,
+                assessment
+                    .evidence
+                    .iter()
+                    .map(|evidence| format!("{} ({:.3})", evidence.token, evidence.probability))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        ),
+    ));
+    sections.push(format!(
+        "OPENPGP\nEncryption: {:?}\nProtected headers: {}\nProtected-header mismatch: {}\nSignatures: {:#?}\nDetail: {}",
+        message.openpgp.encryption,
+        message.openpgp.protected_headers,
+        message.openpgp.protected_header_mismatch,
+        message.openpgp.signatures,
+        message.openpgp.detail.as_deref().unwrap_or("(none)"),
+    ));
+    let findings = if message.findings.is_empty() {
+        "No heuristic findings.".into()
+    } else {
+        message
+            .findings
+            .iter()
+            .map(|finding| {
+                format!(
+                    "  {:?} · {} · {:?}/{:?} · {}\n    evidence: {}",
+                    finding.severity,
+                    finding.code,
+                    finding.presentation,
+                    finding.target_kind,
+                    finding_summary(finding),
+                    finding.evidence,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    sections.push(format!("HEURISTIC FINDINGS\n{findings}"));
+    sections.join("\n\n")
 }
 
 async fn render_mail(id: MessageId, html: String) -> Result<RenderedPixels, String> {
@@ -4037,6 +12693,1190 @@ async fn complete_task(
         .set_status(id, MailTaskStatus::Done)
         .await
         .map_err(|error| error.to_string())
+}
+
+async fn load_tasks(backend: Backend) -> Result<Vec<MailTask>, String> {
+    backend
+        .mail_tasks()
+        .list(Some(MailTaskStatus::Open), 500)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn delete_task(backend: Backend, id: MailTaskId) -> Result<(), String> {
+    backend
+        .mail_tasks()
+        .remove(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn load_organization(backend: Backend) -> Result<OrganizationData, String> {
+    let saved_searches = backend.saved_searches();
+    let tags_api = backend.tags();
+    let filter_rules = backend.filter_rules();
+    let heuristics_api = backend.heuristics();
+    let (searches, tags, filters, heuristics) = tokio::try_join!(
+        saved_searches.list(),
+        tags_api.list(None),
+        filter_rules.list(),
+        heuristics_api.list(),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(OrganizationData {
+        searches,
+        tags,
+        filters,
+        heuristics,
+    })
+}
+
+async fn save_saved_search(
+    backend: Backend,
+    editor: SavedSearchEditor,
+) -> Result<SavedSearch, String> {
+    let value = NewSavedSearch {
+        name: editor.name,
+        query: editor.query,
+    };
+    match editor.id {
+        Some(id) => backend.saved_searches().update(id, value).await,
+        None => backend.saved_searches().add(value).await,
+    }
+    .map_err(|error| error.to_string())
+}
+
+async fn delete_saved_search(backend: Backend, id: SavedSearchId) -> Result<(), String> {
+    backend
+        .saved_searches()
+        .remove(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn run_saved_search(backend: Backend, saved: SavedSearch) -> Result<PagedMessages, String> {
+    backend
+        .saved_searches()
+        .run(saved.id, MESSAGE_PAGE_SIZE, None)
+        .await
+        .map(|page| PagedMessages {
+            items: page.items,
+            next_cursor: page.next_cursor,
+            index_complete: page.index_results_complete,
+            content_complete: page.content_results_complete,
+        })
+        .map_err(|error| error.to_string())
+}
+
+async fn save_global_tag(
+    backend: Backend,
+    editor: (Option<TagId>, Option<AccountId>, String),
+) -> Result<UserTag, String> {
+    match editor {
+        (Some(id), _, name) => backend.tags().rename(id, name).await,
+        (None, Some(account_id), name) => backend.tags().add(NewUserTag { account_id, name }).await,
+        _ => return Err("choose an account for the new tag".into()),
+    }
+    .map_err(|error| error.to_string())
+}
+
+async fn delete_global_tag(backend: Backend, id: TagId) -> Result<(), String> {
+    backend
+        .tags()
+        .remove(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn split_rule_parts(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+}
+
+fn rule_assignment<'a>(part: &'a str, operator: &str) -> Option<(&'a str, &'a str)> {
+    let (left, right) = part.split_once(operator)?;
+    Some((left.trim(), right.trim()))
+}
+
+fn resolve_rule_account(value: &str, accounts: &[Account]) -> Result<AccountId, String> {
+    if let Ok(id) = value.trim().parse::<AccountId>() {
+        if accounts.iter().any(|account| account.id == id) {
+            return Ok(id);
+        }
+    }
+    accounts
+        .iter()
+        .find(|account| account.name.eq_ignore_ascii_case(value.trim()))
+        .map(|account| account.id)
+        .ok_or_else(|| format!("unknown account {value:?}"))
+}
+
+fn resolve_rule_folder(value: &str, folders: &[Folder]) -> Result<FolderId, String> {
+    if let Ok(id) = value.trim().parse::<FolderId>() {
+        if folders.iter().any(|folder| folder.id == id) {
+            return Ok(id);
+        }
+    }
+    let matches = folders
+        .iter()
+        .filter(|folder| folder.name.eq_ignore_ascii_case(value.trim()))
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [folder] => Ok(folder.id),
+        [] => Err(format!("unknown folder {value:?}")),
+        _ => Err(format!("folder name {value:?} is ambiguous; use its UUID")),
+    }
+}
+
+fn parse_rule_bytes(value: &str) -> Result<u64, String> {
+    let value = value.trim().to_ascii_lowercase();
+    let (number, multiplier) = if let Some(number) = value.strip_suffix("gib") {
+        (number, 1024_u64 * 1024 * 1024)
+    } else if let Some(number) = value.strip_suffix("gb") {
+        (number, 1_000_000_000)
+    } else if let Some(number) = value.strip_suffix("mib") {
+        (number, 1024_u64 * 1024)
+    } else if let Some(number) = value.strip_suffix("mb") {
+        (number, 1_000_000)
+    } else if let Some(number) = value.strip_suffix("kib") {
+        (number, 1024)
+    } else if let Some(number) = value.strip_suffix("kb") {
+        (number, 1_000)
+    } else {
+        (value.as_str(), 1)
+    };
+    number
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(multiplier))
+        .ok_or_else(|| "invalid or oversized byte count".into())
+}
+
+fn parse_rule_bool(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" => Ok(true),
+        "false" | "no" | "0" => Ok(false),
+        _ => Err("attachment must be true or false".into()),
+    }
+}
+
+fn parse_search_bytes(value: &str) -> Result<u64, String> {
+    let value = value.trim();
+    let split = value
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(value.len());
+    let amount = value[..split]
+        .parse::<u64>()
+        .map_err(|_| "invalid search byte count".to_owned())?;
+    let multiplier = match value[split..].to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1024,
+        "m" | "mb" => 1024 * 1024,
+        "g" | "gb" => 1024 * 1024 * 1024,
+        _ => return Err("search byte sizes use b, k/kb, m/mb, or g/gb".into()),
+    };
+    amount
+        .checked_mul(multiplier)
+        .filter(|value| *value <= i64::MAX as u64)
+        .ok_or_else(|| "invalid or oversized search byte count".into())
+}
+
+fn looks_like_complete_address(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !value.chars().any(char::is_whitespace)
+}
+
+fn filter_conditions_from_search(
+    source: &str,
+    accounts: &[Account],
+    folders: &[Folder],
+) -> Result<(Vec<FilterCondition>, String), String> {
+    fn collect(
+        expression: QueryExpr,
+        accounts: &[Account],
+        folders: &[Folder],
+        output: &mut Vec<FilterCondition>,
+    ) -> Result<(), String> {
+        match expression {
+            QueryExpr::And(items) => {
+                for item in items {
+                    collect(item, accounts, folders, output)?;
+                }
+            }
+            QueryExpr::Or(_) => return Err("OR searches need one rule for each branch".into()),
+            QueryExpr::Not(_) => {
+                return Err("negative searches are outside the finite filter vocabulary".into())
+            }
+            QueryExpr::Term(term) => {
+                let value = term.value.trim();
+                if value.is_empty() {
+                    return Err("a search check has an empty value".into());
+                }
+                output.push(match term.field.as_deref() {
+                    None => FilterCondition::BodyContains {
+                        value: value.into(),
+                    },
+                    Some("subject") => FilterCondition::SubjectContains {
+                        value: value.into(),
+                    },
+                    Some("from") if looks_like_complete_address(value) => {
+                        FilterCondition::SenderAddressEquals {
+                            value: value.into(),
+                        }
+                    }
+                    Some("from") => return Err("from: is a contains search; use a complete email address before converting it".into()),
+                    Some("list") => FilterCondition::ListIdEquals {
+                        value: value.trim_matches(['<', '>']).to_ascii_lowercase(),
+                    },
+                    Some("has") if value.eq_ignore_ascii_case("attachment") => {
+                        FilterCondition::HasAttachment { value: true }
+                    }
+                    Some("larger") => FilterCondition::SizeAtLeast {
+                        bytes: parse_search_bytes(value)?
+                            .checked_add(1)
+                            .ok_or_else(|| "larger value is too large".to_owned())?,
+                    },
+                    Some("smaller") => FilterCondition::SizeAtMost {
+                        bytes: parse_search_bytes(value)?
+                            .checked_sub(1)
+                            .ok_or_else(|| "smaller:0 can never match".to_owned())?,
+                    },
+                    Some("account") => FilterCondition::Account {
+                        id: resolve_rule_account(value, accounts)?,
+                    },
+                    Some("in" | "label") => FilterCondition::DeliveryFolder {
+                        id: resolve_rule_folder(value, folders)?,
+                    },
+                    Some(field) => return Err(format!("{field}: has no safe finite-filter equivalent")),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    let expression = parse_query(source).map_err(|error| format!("invalid search: {error}"))?;
+    let mut conditions = Vec::new();
+    collect(expression, accounts, folders, &mut conditions)?;
+    if conditions.is_empty() {
+        return Err("the search contains no translatable checks".into());
+    }
+    Ok((
+        conditions,
+        "Converted from the current search. Every check must match before the actions run.".into(),
+    ))
+}
+
+fn parse_filter_conditions(
+    source: &str,
+    accounts: &[Account],
+    folders: &[Folder],
+) -> Result<Vec<FilterCondition>, String> {
+    let mut conditions = Vec::new();
+    for part in split_rule_parts(source) {
+        let invalid = || format!("unrecognized condition {part:?}; use the examples shown");
+        let condition = if let Some((key, value)) = rule_assignment(part, "~") {
+            if value.is_empty() {
+                return Err(format!("{key} needs a value"));
+            }
+            match key.to_ascii_lowercase().as_str() {
+                "subject" => FilterCondition::SubjectContains {
+                    value: value.into(),
+                },
+                "body" => FilterCondition::BodyContains {
+                    value: value.into(),
+                },
+                _ => return Err(invalid()),
+            }
+        } else if let Some((key, value)) = rule_assignment(part, "=") {
+            if value.is_empty() {
+                return Err(format!("{key} needs a value"));
+            }
+            match key.to_ascii_lowercase().as_str() {
+                "from" | "sender" => FilterCondition::SenderAddressEquals {
+                    value: value.into(),
+                },
+                "domain" => FilterCondition::SenderDomainEquals {
+                    value: value.into(),
+                },
+                "list" | "list-id" => FilterCondition::ListIdEquals {
+                    value: value.into(),
+                },
+                "attachment" => FilterCondition::HasAttachment {
+                    value: parse_rule_bool(value)?,
+                },
+                "type" => FilterCondition::AttachmentDeclaredType {
+                    value: value.into(),
+                },
+                "min" => FilterCondition::SizeAtLeast {
+                    bytes: parse_rule_bytes(value)?,
+                },
+                "max" => FilterCondition::SizeAtMost {
+                    bytes: parse_rule_bytes(value)?,
+                },
+                "to" => FilterCondition::DeliveredTo {
+                    address: value.into(),
+                },
+                "account" => FilterCondition::Account {
+                    id: resolve_rule_account(value, accounts)?,
+                },
+                "folder" => FilterCondition::DeliveryFolder {
+                    id: resolve_rule_folder(value, folders)?,
+                },
+                _ => return Err(invalid()),
+            }
+        } else {
+            return Err(invalid());
+        };
+        conditions.push(condition);
+    }
+    Ok(conditions)
+}
+
+fn parse_filter_actions(source: &str, folders: &[Folder]) -> Result<Vec<FilterAction>, String> {
+    let mut actions = Vec::new();
+    for part in split_rule_parts(source) {
+        if part.eq_ignore_ascii_case("stop") {
+            actions.push(FilterAction::Stop);
+            continue;
+        }
+        let (key, value) =
+            rule_assignment(part, "=").ok_or_else(|| format!("unrecognized action {part:?}"))?;
+        actions.push(match key.to_ascii_lowercase().as_str() {
+            "add" => FilterAction::AddToLocalFolder {
+                folder_id: resolve_rule_folder(value, folders)?,
+            },
+            "remove" => FilterAction::RemoveFromLocalFolder {
+                folder_id: resolve_rule_folder(value, folders)?,
+            },
+            "move" => FilterAction::MoveToLocalFolder {
+                folder_id: resolve_rule_folder(value, folders)?,
+            },
+            "move-remote" => {
+                let (source, destination) = value
+                    .split_once("->")
+                    .ok_or_else(|| "move-remote requires source -> destination".to_owned())?;
+                FilterAction::MoveToRemoteFolder {
+                    source_folder_id: resolve_rule_folder(source.trim(), folders)?,
+                    destination_folder_id: resolve_rule_folder(destination.trim(), folders)?,
+                }
+            }
+            "trash" => FilterAction::TrashRemote {
+                source_folder_id: resolve_rule_folder(value, folders)?,
+            },
+            "delete" => FilterAction::DeleteRemote {
+                source_folder_id: resolve_rule_folder(value, folders)?,
+            },
+            _ => return Err(format!("unrecognized action {part:?}")),
+        });
+    }
+    if actions.is_empty() {
+        return Err("add at least one action".into());
+    }
+    Ok(actions)
+}
+
+fn folder_rule_name(id: FolderId, folders: &[Folder]) -> String {
+    folders
+        .iter()
+        .find(|folder| folder.id == id)
+        .map(|folder| folder.name.clone())
+        .unwrap_or_else(|| id.to_string())
+}
+
+fn format_filter_conditions(conditions: &[FilterCondition]) -> String {
+    conditions
+        .iter()
+        .map(|condition| match condition {
+            FilterCondition::SenderAddressEquals { value } => format!("from={value}"),
+            FilterCondition::SenderDomainEquals { value } => format!("domain={value}"),
+            FilterCondition::ListIdEquals { value } => format!("list-id={value}"),
+            FilterCondition::SubjectContains { value } => format!("subject~{value}"),
+            FilterCondition::BodyContains { value } => format!("body~{value}"),
+            FilterCondition::HasAttachment { value } => format!("attachment={value}"),
+            FilterCondition::AttachmentDeclaredType { value } => format!("type={value}"),
+            FilterCondition::SizeAtLeast { bytes } => format!("min={bytes}"),
+            FilterCondition::SizeAtMost { bytes } => format!("max={bytes}"),
+            FilterCondition::DeliveredTo { address } => format!("to={address}"),
+            FilterCondition::Account { id } => format!("account={id}"),
+            FilterCondition::DeliveryFolder { id } => format!("folder={id}"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn format_filter_actions(actions: &[FilterAction], folders: &[Folder]) -> String {
+    actions
+        .iter()
+        .map(|action| match action {
+            FilterAction::AddToLocalFolder { folder_id } => {
+                format!("add={}", folder_rule_name(*folder_id, folders))
+            }
+            FilterAction::RemoveFromLocalFolder { folder_id } => {
+                format!("remove={}", folder_rule_name(*folder_id, folders))
+            }
+            FilterAction::MoveToLocalFolder { folder_id } => {
+                format!("move={}", folder_rule_name(*folder_id, folders))
+            }
+            FilterAction::MoveToRemoteFolder {
+                source_folder_id,
+                destination_folder_id,
+            } => format!(
+                "move-remote={}->{}",
+                folder_rule_name(*source_folder_id, folders),
+                folder_rule_name(*destination_folder_id, folders)
+            ),
+            FilterAction::TrashRemote { source_folder_id } => {
+                format!("trash={}", folder_rule_name(*source_folder_id, folders))
+            }
+            FilterAction::DeleteRemote { source_folder_id } => {
+                format!("delete={}", folder_rule_name(*source_folder_id, folders))
+            }
+            FilterAction::Stop => "stop".into(),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn filter_input(
+    editor: &FilterEditor,
+    accounts: &[Account],
+    folders: &[Folder],
+) -> Result<NewFilterRule, String> {
+    let priority = editor
+        .priority
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| "priority must be a whole number".to_owned())?;
+    Ok(NewFilterRule {
+        name: editor.name.trim().to_owned(),
+        priority,
+        enabled: editor.enabled,
+        conditions: parse_filter_conditions(&editor.conditions, accounts, folders)?,
+        actions: parse_filter_actions(&editor.actions, folders)?,
+    })
+}
+
+async fn preview_filter(
+    backend: Backend,
+    rule: NewFilterRule,
+) -> Result<FilterRulePreview, String> {
+    backend
+        .filter_rules()
+        .preview(&rule)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn save_filter(
+    backend: Backend,
+    id: Option<FilterRuleId>,
+    rule: NewFilterRule,
+) -> Result<FilterRule, String> {
+    match id {
+        Some(id) => backend.filter_rules().update(id, rule).await,
+        None => backend.filter_rules().add(rule).await,
+    }
+    .map_err(|error| error.to_string())
+}
+
+async fn replay_filter(backend: Backend, id: FilterRuleId) -> Result<FilterRuleReplay, String> {
+    backend
+        .filter_rules()
+        .replay(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn load_latest_filter_application(
+    backend: Backend,
+    id: FilterRuleId,
+) -> Result<Option<FilterRuleApplication>, String> {
+    backend
+        .filter_rules()
+        .latest_active_application(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn undo_filter(
+    backend: Backend,
+    id: FilterRuleId,
+    revision: u32,
+    message_id: MessageId,
+) -> Result<String, String> {
+    let result = backend
+        .filter_rules()
+        .undo(id, revision, message_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "Undid the rule application · {} local folders restored · {} queued server reversals",
+        result.restored_local_folders.len(),
+        result.queued_inverse_mutations.len()
+    ))
+}
+
+async fn delete_filter(backend: Backend, id: FilterRuleId) -> Result<(), String> {
+    backend
+        .filter_rules()
+        .remove(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn heuristic_input(editor: &HeuristicEditor) -> NewHeuristic {
+    NewHeuristic {
+        name: editor.name.trim().to_owned(),
+        source: editor.source.text().trim_end().to_owned(),
+        source_kind: HeuristicSourceKind::User,
+        enabled: editor.enabled,
+    }
+}
+
+async fn preview_heuristic(
+    backend: Backend,
+    value: NewHeuristic,
+) -> Result<HeuristicPreview, String> {
+    backend
+        .heuristics()
+        .preview(&value, &[])
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn save_heuristic(
+    backend: Backend,
+    id: Option<HeuristicId>,
+    value: NewHeuristic,
+) -> Result<Heuristic, String> {
+    match id {
+        Some(id) => backend.heuristics().update(id, value).await,
+        None => backend.heuristics().add(value).await,
+    }
+    .map_err(|error| error.to_string())
+}
+
+async fn reevaluate_heuristics(backend: Backend) -> Result<String, String> {
+    let result = backend
+        .heuristics()
+        .reevaluate_stale(10_000)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "Re-evaluated {} message(s); {} remain stale",
+        result.evaluated_messages, result.remaining_stale_messages
+    ))
+}
+
+async fn delete_heuristic(backend: Backend, id: HeuristicId) -> Result<(), String> {
+    backend
+        .heuristics()
+        .remove(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn load_calendars(
+    backend: Backend,
+) -> Result<(Vec<CalendarAccount>, Vec<CalendarCollection>), String> {
+    let accounts = backend.calendar_accounts();
+    let calendars = backend.calendars();
+    tokio::try_join!(accounts.list(), calendars.list(None)).map_err(|error| error.to_string())
+}
+
+async fn save_calendar_account(
+    backend: Backend,
+    mut editor: CalendarAccountEditor,
+) -> Result<CalendarAccount, String> {
+    if editor.name.trim().is_empty()
+        || editor.base_url.trim().is_empty()
+        || editor.username.trim().is_empty()
+    {
+        return Err("name, HTTPS CalDAV URL, and username are required".into());
+    }
+    let has_new_credential = !editor.secret.is_empty();
+    if let Some(id) = editor.id {
+        let credential_ref = editor
+            .original_credential_ref
+            .clone()
+            .ok_or_else(|| "calendar account is missing its credential reference".to_owned())?;
+        let mut account = backend
+            .calendar_accounts()
+            .update(
+                id,
+                NewCalendarAccount {
+                    name: editor.name.trim().into(),
+                    base_url: editor.base_url.trim().into(),
+                    username: editor.username.trim().into(),
+                    credential_ref,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if has_new_credential {
+            let secret = std::mem::take(&mut *editor.secret);
+            account = backend
+                .calendar_accounts()
+                .set_credential(id, editor.authentication.credential(secret))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(account)
+    } else {
+        if !has_new_credential {
+            return Err(format!("enter the {}", editor.authentication.label()));
+        }
+        let secret = std::mem::take(&mut *editor.secret);
+        backend
+            .calendar_accounts()
+            .add_with_credential(
+                editor.name.trim(),
+                editor.base_url.trim(),
+                editor.username.trim(),
+                editor.authentication.credential(secret),
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+async fn delete_calendar_account(backend: Backend, id: CalendarAccountId) -> Result<(), String> {
+    backend
+        .calendar_accounts()
+        .remove(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn discover_calendars(backend: Backend, id: CalendarAccountId) -> Result<String, String> {
+    let report = backend
+        .managed_caldav_engine(CalDavEngineConfig::default())
+        .map_err(|error| error.to_string())?
+        .discover(id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "Discovered {} calendar(s); removed {} stale collection(s)",
+        report.calendars.len(),
+        report.removed_calendar_ids.len()
+    ))
+}
+
+async fn load_calendar_events(
+    backend: Backend,
+    id: CalendarId,
+    cursor: Option<String>,
+) -> Result<(Vec<CalendarEvent>, Option<String>), String> {
+    let page = backend
+        .calendars()
+        .list_events(CalendarEventFilter {
+            calendar_id: id,
+            page_size: MESSAGE_PAGE_SIZE,
+            cursor,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((page.items, page.next_cursor))
+}
+
+async fn sync_calendar(backend: Backend, id: CalendarId) -> Result<String, String> {
+    let report = backend
+        .managed_caldav_engine(CalDavEngineConfig::default())
+        .map_err(|error| error.to_string())?
+        .sync_calendar(id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "Calendar synchronized · {} new · {} updated · {} removed",
+        report.created, report.updated, report.deleted
+    ))
+}
+
+async fn draft_calendar_event(
+    backend: Backend,
+    message_id: MessageId,
+) -> Result<CalendarEventDraft, String> {
+    backend
+        .calendars()
+        .draft_from_message(message_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn format_calendar_moment(moment: &CalendarMoment) -> String {
+    match moment {
+        CalendarMoment::Date { value } => value.format("%Y-%m-%d").to_string(),
+        CalendarMoment::Utc { value } => value.to_rfc3339(),
+        CalendarMoment::Local { value, timezone } => {
+            format!("{} [{timezone}]", value.format("%Y-%m-%d %H:%M"))
+        }
+        CalendarMoment::Floating { value } => value.format("%Y-%m-%d %H:%M").to_string(),
+    }
+}
+
+fn parse_calendar_moment(value: &str) -> Result<Option<CalendarMoment>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(value) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
+        return Ok(Some(CalendarMoment::Date { value }));
+    }
+    if let Ok(value) = DateTime::parse_from_rfc3339(value) {
+        return Ok(Some(CalendarMoment::Utc {
+            value: value.with_timezone(&Utc),
+        }));
+    }
+    if let Ok(value) = NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M") {
+        return Ok(Some(CalendarMoment::Floating { value }));
+    }
+    Err("use YYYY-MM-DD, YYYY-MM-DD HH:MM, or an RFC 3339 timestamp".into())
+}
+
+fn blank_calendar_event(calendar_id: CalendarId) -> CalendarEventEditor {
+    CalendarEventEditor {
+        id: None,
+        calendar_id,
+        uid: None,
+        summary: String::new(),
+        description: String::new(),
+        location: String::new(),
+        starts_at: String::new(),
+        ends_at: String::new(),
+        attendees: String::new(),
+        status: "CONFIRMED".into(),
+        source_message_id: None,
+    }
+}
+
+fn calendar_editor_from_draft(
+    calendar_id: CalendarId,
+    draft: CalendarEventDraft,
+) -> CalendarEventEditor {
+    CalendarEventEditor {
+        id: None,
+        calendar_id,
+        uid: draft.uid,
+        summary: draft.summary,
+        description: draft.description.unwrap_or_default(),
+        location: draft.location.unwrap_or_default(),
+        starts_at: draft
+            .starts_at
+            .as_ref()
+            .map(format_calendar_moment)
+            .unwrap_or_default(),
+        ends_at: draft
+            .ends_at
+            .as_ref()
+            .map(format_calendar_moment)
+            .unwrap_or_default(),
+        attendees: draft
+            .attendees
+            .into_iter()
+            .map(|attendee| attendee.address)
+            .collect::<Vec<_>>()
+            .join(", "),
+        status: draft.status.unwrap_or_else(|| "CONFIRMED".into()),
+        source_message_id: draft.source_message_id,
+    }
+}
+
+fn calendar_editor_from_event(event: &CalendarEvent) -> CalendarEventEditor {
+    CalendarEventEditor {
+        id: Some(event.id),
+        calendar_id: event.calendar_id,
+        uid: Some(event.uid.clone()),
+        summary: event.summary.clone().unwrap_or_default(),
+        description: event.description.clone().unwrap_or_default(),
+        location: event.location.clone().unwrap_or_default(),
+        starts_at: event
+            .starts_at
+            .as_ref()
+            .map(format_calendar_moment)
+            .unwrap_or_default(),
+        ends_at: event
+            .ends_at
+            .as_ref()
+            .map(format_calendar_moment)
+            .unwrap_or_default(),
+        attendees: event
+            .attendees
+            .iter()
+            .map(|attendee| attendee.address.clone())
+            .collect::<Vec<_>>()
+            .join(", "),
+        status: event.status.clone().unwrap_or_else(|| "CONFIRMED".into()),
+        source_message_id: event.source_message_id,
+    }
+}
+
+fn calendar_draft_from_editor(editor: &CalendarEventEditor) -> Result<CalendarEventDraft, String> {
+    if editor.summary.trim().is_empty() {
+        return Err("event summary is required".into());
+    }
+    let attendees = editor
+        .attendees
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|address| CalendarAttendee {
+            address: address.to_owned(),
+            display_name: None,
+            role: None,
+            participation_status: None,
+            rsvp: None,
+        })
+        .collect();
+    Ok(CalendarEventDraft {
+        uid: editor.uid.clone(),
+        summary: editor.summary.trim().into(),
+        description: (!editor.description.trim().is_empty())
+            .then(|| editor.description.trim().into()),
+        location: (!editor.location.trim().is_empty()).then(|| editor.location.trim().into()),
+        starts_at: parse_calendar_moment(&editor.starts_at)?,
+        ends_at: parse_calendar_moment(&editor.ends_at)?,
+        attendees,
+        status: (!editor.status.trim().is_empty()).then(|| editor.status.trim().into()),
+        source_message_id: editor.source_message_id,
+    })
+}
+
+async fn save_calendar_event(
+    backend: Backend,
+    editor: CalendarEventEditor,
+) -> Result<CalendarEvent, String> {
+    let draft = calendar_draft_from_editor(&editor)?;
+    let engine = backend
+        .managed_caldav_engine(CalDavEngineConfig::default())
+        .map_err(|error| error.to_string())?;
+    match editor.id {
+        Some(id) => engine.update_event(id, draft).await,
+        None => engine.create_event(editor.calendar_id, draft).await,
+    }
+    .map_err(|error| error.to_string())
+}
+
+async fn delete_calendar_event(backend: Backend, id: CalendarEventId) -> Result<(), String> {
+    backend
+        .managed_caldav_engine(CalDavEngineConfig::default())
+        .map_err(|error| error.to_string())?
+        .delete_event(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn load_openpgp(backend: Backend, accounts: Vec<Account>) -> Result<OpenPgpData, String> {
+    let search = backend
+        .openpgp()
+        .search_status()
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut providers = HashMap::new();
+    for account in accounts {
+        providers.insert(
+            account.id,
+            backend
+                .openpgp()
+                .providers(account.id)
+                .await
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    Ok(OpenPgpData { search, providers })
+}
+
+async fn set_openpgp_search(
+    backend: Backend,
+    enabled: bool,
+) -> Result<OpenPgpSearchStatus, String> {
+    backend
+        .openpgp()
+        .set_encrypted_search(enabled)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn register_openpgp_provider(
+    backend: Backend,
+    account_id: AccountId,
+    mut editor: OpenPgpEditor,
+) -> Result<String, String> {
+    let home =
+        (!editor.gnu_pg_home.trim().is_empty()).then(|| PathBuf::from(editor.gnu_pg_home.trim()));
+    let provider = match editor.mode {
+        OpenPgpEditorMode::GenerateSoftware => {
+            backend
+                .openpgp()
+                .generate_software_key(account_id, editor.value.trim())
+                .await
+        }
+        OpenPgpEditorMode::ImportSoftware => {
+            let path = PathBuf::from(editor.value.trim());
+            let metadata = tokio::fs::metadata(&path)
+                .await
+                .map_err(|error| format!("could not inspect {}: {error}", path.display()))?;
+            if !metadata.is_file() {
+                return Err(format!("{} is not a regular file", path.display()));
+            }
+            if metadata.len() > OPENPGP_IMPORT_MAX_BYTES {
+                return Err(format!(
+                    "secret-key file is larger than the {} import limit",
+                    human_bytes(OPENPGP_IMPORT_MAX_BYTES)
+                ));
+            }
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+            backend
+                .openpgp()
+                .import_software_secret_key(
+                    account_id,
+                    bytes,
+                    lizard_mail_backend::SecretValue::new(std::mem::take(&mut *editor.passphrase)),
+                )
+                .await
+        }
+        OpenPgpEditorMode::RegisterGnuPg => {
+            backend
+                .openpgp()
+                .register_gnupg_key(account_id, editor.value.trim(), home)
+                .await
+        }
+        OpenPgpEditorMode::RegisterYubiKey => {
+            backend
+                .openpgp()
+                .register_yubikey(
+                    account_id,
+                    editor.value.trim(),
+                    editor.auxiliary.trim(),
+                    home,
+                )
+                .await
+        }
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "Configured {:?} provider {}",
+        provider.kind, provider.fingerprint
+    ))
+}
+
+async fn set_default_openpgp_provider(
+    backend: Backend,
+    account_id: AccountId,
+    fingerprint: String,
+) -> Result<String, String> {
+    backend
+        .openpgp()
+        .set_default_provider(account_id, &fingerprint)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!("{fingerprint} is now the default key"))
+}
+
+async fn remove_openpgp_provider(
+    backend: Backend,
+    account_id: AccountId,
+    fingerprint: String,
+) -> Result<String, String> {
+    backend
+        .openpgp()
+        .remove_provider(account_id, &fingerprint)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!("Removed key provider {fingerprint}"))
+}
+
+async fn load_storage(backend: Backend, accounts: Vec<Account>) -> Result<StorageData, String> {
+    let usage = backend
+        .storage()
+        .usage()
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut settings = Vec::new();
+    let storage = backend.storage();
+    let lifecycle = backend.data_lifecycle();
+    for account in accounts {
+        let (quota, policy) = tokio::try_join!(
+            storage.account_quota(account.id),
+            lifecycle.body_policy(account.id),
+        )
+        .map_err(|error| error.to_string())?;
+        settings.push(StorageAccountSettings {
+            account_id: account.id,
+            quota: quota.max_bytes.map(human_bytes).unwrap_or_default(),
+            offline: policy.offline,
+            retention: policy.retention,
+            retain_starred: policy.retain_starred,
+        });
+    }
+    Ok(StorageData {
+        usage,
+        accounts: settings,
+    })
+}
+
+fn parse_optional_bytes(value: &str) -> Result<Option<u64>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        Ok(None)
+    } else {
+        parse_rule_bytes(value).map(Some)
+    }
+}
+
+async fn save_storage_account(
+    backend: Backend,
+    settings: StorageAccountSettings,
+) -> Result<String, String> {
+    let quota = parse_optional_bytes(&settings.quota)?;
+    backend
+        .storage()
+        .set_account_quota(settings.account_id, quota)
+        .await
+        .map_err(|error| error.to_string())?;
+    backend
+        .data_lifecycle()
+        .set_body_policy(AccountBodyPolicy {
+            account_id: settings.account_id,
+            offline: settings.offline,
+            retention: settings.retention,
+            retain_starred: settings.retain_starred,
+            updated_at: 0,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok("Storage quota and offline policy saved".into())
+}
+
+async fn run_retention(backend: Backend, account_id: AccountId) -> Result<String, String> {
+    let report = backend
+        .data_lifecycle()
+        .apply_retention(account_id, 10_000)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "Retention examined {} message(s), evicted {}, and reclaimed {}",
+        report.examined,
+        report.evicted.len(),
+        human_bytes(report.reclaimed_bytes)
+    ))
+}
+
+async fn run_storage_audit(backend: Backend, full: bool) -> Result<IntegrityAuditReport, String> {
+    backend
+        .storage()
+        .audit(IntegrityAuditOptions {
+            verify_blob_hashes: full,
+            report_orphan_blobs: true,
+            max_issues: 10_000,
+        })
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn run_storage_transfer(
+    backend: Backend,
+    editor: StorageTransferEditor,
+) -> Result<String, String> {
+    match editor.kind {
+        StorageTransferKind::ExportMail => {
+            let report = backend
+                .data_lifecycle()
+                .export_mail(
+                    MailSelection::All,
+                    editor.format,
+                    PathBuf::from(editor.destination),
+                    MailTransferLimits::default(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "Exported {} messages ({})",
+                report.messages,
+                human_bytes(report.raw_bytes)
+            ))
+        }
+        StorageTransferKind::ImportMail => {
+            let report = backend
+                .data_lifecycle()
+                .import_mail(
+                    PathBuf::from(editor.source),
+                    editor.format,
+                    None,
+                    MailTransferLimits::default(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "Imported {} messages ({})",
+                report.messages.len(),
+                human_bytes(report.raw_bytes)
+            ))
+        }
+        StorageTransferKind::BackupProfile => {
+            let report = backend
+                .data_lifecycle()
+                .backup_profile(PathBuf::from(editor.destination))
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "Profile backup created at {} ({} files)",
+                report.destination.display(),
+                report.files
+            ))
+        }
+        StorageTransferKind::RestoreProfile => {
+            let report: ProfileRestoreReport = restore_profile_backup(
+                PathBuf::from(editor.source),
+                PathBuf::from(editor.destination),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "Restored profile to {} ({} files)",
+                report.destination.display(),
+                report.files
+            ))
+        }
+    }
+}
+
+fn save_preferences_task(app: &App) -> Task<UiMessage> {
+    let Some(backend) = app.backend.clone() else {
+        return Task::none();
+    };
+    let appearance = app.appearance.preference_value().to_owned();
+    let compact_rows = app.compact_rows;
+    let external_editor = app.external_editor.clone();
+    Task::perform(
+        async move {
+            let preferences = backend.preferences();
+            preferences
+                .set("gui.appearance", &appearance)
+                .await
+                .map_err(|error| error.to_string())?;
+            preferences
+                .set("gui.compact_rows", &compact_rows)
+                .await
+                .map_err(|error| error.to_string())?;
+            preferences
+                .set("gui.external_editor", &external_editor)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        },
+        UiMessage::PreferencesSaved,
+    )
 }
 
 fn email_document(message: &Message) -> String {
@@ -4316,7 +14156,7 @@ fn empty_state<'a>(title: &'a str, copy: &'a str) -> Element<'a, UiMessage> {
 
 fn count_badge(count: usize, accent: Color) -> Element<'static, UiMessage> {
     container(
-        text(if count >= MAX_LIST_MESSAGES {
+        text(if count >= MESSAGE_PAGE_SIZE {
             format!("{count}+")
         } else {
             count.to_string()
@@ -4487,6 +14327,39 @@ mod tests {
         assert_eq!(Queue::Fyi.workflow(), WorkflowView::WarmFyi);
         assert_eq!(Queue::Cold.workflow(), WorkflowView::ColdReview);
         assert_eq!(Queue::Spam.workflow(), WorkflowView::SpamQuarantine);
+        assert_eq!(Queue::Waiting.workflow(), WorkflowView::Waiting);
+        assert_eq!(Queue::Snoozed.workflow(), WorkflowView::Snoozed);
+        assert_eq!(Queue::Done.workflow(), WorkflowView::Done);
+    }
+
+    #[test]
+    fn attachment_names_and_executable_policy_match_the_tui_boundary() {
+        let mut attachment = Attachment {
+            id: "attachment-1".into(),
+            ordinal: 0,
+            mime_part_id: 1,
+            name: Some("..\\folder/quarterly-report.pdf".into()),
+            declared_media_type: Some("application/pdf".into()),
+            detected_media_type: Some("application/pdf".into()),
+            decoded_size: 42,
+            inline: false,
+            content_id: None,
+            decode_state: lizard_mail_backend::MimeDecodeState::Complete,
+        };
+        assert_eq!(safe_attachment_name(&attachment), "quarterly-report.pdf");
+        assert!(!attachment_export_blocked(&attachment));
+
+        attachment.detected_media_type = Some("application/x-dosexec".into());
+        assert!(attachment_export_blocked(&attachment));
+        attachment.detected_media_type = Some("application/pdf".into());
+        attachment.declared_media_type = Some("application/x-executable".into());
+        assert!(attachment_export_blocked(&attachment));
+    }
+
+    #[test]
+    fn custom_snooze_rejects_invalid_and_past_local_times() {
+        assert!(parse_snooze_time("not a date").is_err());
+        assert!(parse_snooze_time("2000-01-01 09:00").is_err());
     }
 
     #[test]
@@ -4502,9 +14375,91 @@ mod tests {
         assert!(data.tasks.is_empty());
         assert!(data.drafts.is_empty());
         assert!(data.submissions.is_empty());
-        assert!(Queue::ALL
-            .into_iter()
-            .all(|queue| data.queues.get(&queue).is_some_and(Vec::is_empty)));
+        assert!(Queue::ALL.into_iter().all(|queue| data
+            .queues
+            .get(&queue)
+            .is_some_and(|page| page.items.is_empty() && page.next_cursor.is_none())));
+    }
+
+    #[test]
+    fn search_to_filter_preserves_only_finite_implicit_and_checks() {
+        let (conditions, explanation) = filter_conditions_from_search(
+            "from:person@example.com subject:invoice has:attachment larger:10k",
+            &[],
+            &[],
+        )
+        .expect("finite search should convert");
+        assert_eq!(conditions.len(), 4);
+        assert!(matches!(
+            &conditions[0],
+            FilterCondition::SenderAddressEquals { value } if value == "person@example.com"
+        ));
+        assert!(matches!(
+            &conditions[1],
+            FilterCondition::SubjectContains { value } if value == "invoice"
+        ));
+        assert!(matches!(
+            &conditions[2],
+            FilterCondition::HasAttachment { value: true }
+        ));
+        assert!(matches!(
+            &conditions[3],
+            FilterCondition::SizeAtLeast { bytes } if *bytes == 10 * 1024 + 1
+        ));
+        assert!(explanation.contains("Every check"));
+
+        assert!(
+            filter_conditions_from_search("{from:a@example.com from:b@example.com}", &[], &[])
+                .is_err()
+        );
+        assert!(filter_conditions_from_search("-subject:spam", &[], &[]).is_err());
+        assert!(filter_conditions_from_search("from:partial", &[], &[]).is_err());
+    }
+
+    #[test]
+    fn manual_filter_language_rejects_ambiguous_values() {
+        let conditions = parse_filter_conditions(
+            "domain=example.com; subject~invoice; attachment=false; min=2mib",
+            &[],
+            &[],
+        )
+        .expect("valid conditions");
+        assert_eq!(conditions.len(), 4);
+        assert!(matches!(
+            conditions[2],
+            FilterCondition::HasAttachment { value: false }
+        ));
+        assert!(parse_filter_conditions("attachment=perhaps", &[], &[]).is_err());
+        assert!(parse_filter_actions("stop", &[]).is_ok());
+        assert!(parse_filter_actions("delete=missing", &[]).is_err());
+    }
+
+    #[test]
+    fn calendar_editor_preserves_explicit_time_semantics() {
+        assert!(matches!(
+            parse_calendar_moment("2030-04-05").expect("date"),
+            Some(CalendarMoment::Date { .. })
+        ));
+        assert!(matches!(
+            parse_calendar_moment("2030-04-05 09:30").expect("floating"),
+            Some(CalendarMoment::Floating { .. })
+        ));
+        assert!(matches!(
+            parse_calendar_moment("2030-04-05T09:30:00Z").expect("UTC"),
+            Some(CalendarMoment::Utc { .. })
+        ));
+        assert!(parse_calendar_moment("tomorrow morning").is_err());
+    }
+
+    #[test]
+    fn storage_byte_input_is_bounded_and_unit_aware() {
+        assert_eq!(parse_optional_bytes("").expect("unlimited"), None);
+        assert_eq!(
+            parse_optional_bytes("2gib").expect("quota"),
+            Some(2 * 1024 * 1024 * 1024)
+        );
+        assert!(parse_optional_bytes("infinity").is_err());
+        assert!(parse_rule_bytes("18446744073709551615gib").is_err());
     }
 
     #[test]
@@ -4567,6 +14522,143 @@ mod tests {
                 .any(
                     |candidate| candidate.id == draft.id && candidate.status == DraftStatus::Queued
                 ));
+        });
+    }
+
+    #[test]
+    fn reader_export_never_overwrites_an_existing_file() {
+        let profile = tempfile::tempdir().expect("temporary profile");
+        let export_directory = tempfile::tempdir().expect("temporary export directory");
+        let destination = export_directory.path().join("message.eml");
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            let backend = Backend::open(BackendConfig::new(profile.path()))
+                .await
+                .expect("open profile");
+            let raw = b"From: sender@example.com\r\nTo: reader@example.net\r\nSubject: Export test\r\nMessage-ID: <export@example.com>\r\n\r\nExact body\r\n".to_vec();
+            let message_id = backend
+                .messages()
+                .ingest(lizard_mail_backend::IngestMessage::local(raw.clone()))
+                .await
+                .expect("ingest message");
+            export_target(
+                backend.clone(),
+                ExportEditor {
+                    target: ExportTarget::RawMessage(message_id),
+                    destination: destination.display().to_string(),
+                    return_screen: Screen::Mail,
+                },
+            )
+            .await
+            .expect("export raw message");
+            assert_eq!(tokio::fs::read(&destination).await.expect("read export"), raw);
+
+            let error = export_target(
+                backend,
+                ExportEditor {
+                    target: ExportTarget::RawMessage(message_id),
+                    destination: destination.display().to_string(),
+                    return_screen: Screen::Mail,
+                },
+            )
+            .await
+            .expect_err("existing export must not be overwritten");
+            assert!(error.contains("could not create"));
+            assert_eq!(tokio::fs::read(&destination).await.expect("read export"), raw);
+        });
+    }
+
+    #[test]
+    fn folder_contact_and_group_management_are_durable() {
+        let profile = tempfile::tempdir().expect("temporary profile");
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            let backend = Backend::open(BackendConfig::new(profile.path()))
+                .await
+                .expect("open profile");
+
+            save_folder(
+                backend.clone(),
+                FolderEditor {
+                    id: None,
+                    account_id: None,
+                    kind: FolderKind::Local,
+                    name: "Receipts".into(),
+                },
+            )
+            .await
+            .expect("create local folder");
+            let folder = backend
+                .folders()
+                .list(None)
+                .await
+                .expect("list folders")
+                .into_iter()
+                .find(|folder| folder.name == "Receipts")
+                .expect("created folder");
+            bind_folder_shortcut(backend.clone(), folder.id, 5)
+                .await
+                .expect("bind shortcut");
+            assert_eq!(
+                backend.folders().shortcuts().await.expect("list shortcuts")[0].folder_id,
+                folder.id
+            );
+
+            let mut contact_editor = ContactEditor::new();
+            contact_editor.display_name = "Abigail Marie".into();
+            contact_editor.addresses = "abigail@example.com, work@example.net".into();
+            contact_editor.relationship.warm_route = WarmRoute::Fyi;
+            contact_editor.relationship.may_create_obligations = false;
+            let saved = save_contact(backend.clone(), contact_editor)
+                .await
+                .expect("save contact");
+            assert_eq!(saved.relationship.warm_route, WarmRoute::Fyi);
+            assert!(!saved.relationship.may_create_obligations);
+
+            let group = save_meta_contact(
+                backend.clone(),
+                MetaContactEditor {
+                    id: None,
+                    name: "Project team".into(),
+                    kind: MetaContactKind::ContactGroup,
+                    list_id: String::new(),
+                    warm_route: WarmRoute::Action,
+                    show_in_main: true,
+                    remote_folder_id: None,
+                    member_contact_ids: vec![saved.contact.id],
+                },
+            )
+            .await
+            .expect("save contact group");
+            assert_eq!(group.member_contact_ids, vec![saved.contact.id]);
+
+            let reloaded = load_contact_management(backend.clone())
+                .await
+                .expect("reload contact management");
+            assert_eq!(reloaded.contacts.len(), 1);
+            assert_eq!(reloaded.meta_contacts.len(), 1);
+
+            delete_meta_contact(backend.clone(), group.id)
+                .await
+                .expect("remove group");
+            delete_contact(backend.clone(), saved.contact.id)
+                .await
+                .expect("remove contact");
+            delete_folder(backend.clone(), folder)
+                .await
+                .expect("remove folder");
+            assert!(backend
+                .folders()
+                .list(None)
+                .await
+                .expect("list folders")
+                .is_empty());
+            assert!(backend
+                .contacts()
+                .list()
+                .await
+                .expect("list contacts")
+                .is_empty());
         });
     }
 }
