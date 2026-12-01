@@ -14,4 +14,6 @@ pub mod worker;
 
 pub mod resources;
 
+pub mod runtime;
+
 mod software_raster;

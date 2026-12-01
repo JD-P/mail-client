@@ -1,0 +1,18 @@
+[package]
+name = "lizard-mail-gui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Lizard's Iced desktop mail client"
+default-run = "lizard-mail-gui"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+iced = { version = "=0.13.1", features = ["advanced", "image", "tokio"] }
+lizard = { path = "../.." }
+lizard-mail-backend = { path = "../mail-backend" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+tempfile = "3"
+

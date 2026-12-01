@@ -78,7 +78,7 @@ pub fn unimplemented(error: FT_Error) -> bool {
 // Use dlsym to check for symbols. If not available. just return an unimplemented error.
 #[cfg(any(not(target_os = "android"), feature = "dynamic_freetype"))]
 macro_rules! ft_dyn_fn {
-    ($func_name:ident($($arg_name:ident:$arg_type:ty),*) -> FT_Error) => {
+    ($func_name:ident($($arg_name:ident:$arg_type:ty),* $(,)?) -> FT_Error) => {
         #[allow(non_snake_case)]
         unsafe fn $func_name($($arg_name:$arg_type),*) -> FT_Error {
             extern "C" fn unimpl_func($(_:$arg_type),*) -> FT_Error {
