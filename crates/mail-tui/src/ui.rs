@@ -10,9 +10,10 @@ use lizard_mail_backend::{
     CalendarMoment, DkimAuthenticationStatus, DkimSignatureStatus, FindingSeverity,
     FindingTargetKind, FolderKind, HeuristicFinding, ImapOrganizationSync, ImapSecurity,
     InboxClass, LocalSpamVerdict, Message, MessageContentAvailability, MessageLink, MessageSummary,
-    MimeDecodeState, OpenPgpBindingState, OpenPgpEncryptionStatus, OpenPgpSignatureStatus,
-    ProviderSpamEvidenceSource, ProviderSpamVerdict, RelationshipKind, RemoteContentPolicy,
-    SpamEvidenceVerdict, ThreadWorkStatus, UserClassification, WarmRoute, WorkflowView,
+    MetaContactKind, MimeDecodeState, OpenPgpBindingState, OpenPgpEncryptionStatus,
+    OpenPgpSignatureStatus, ProviderSpamEvidenceSource, ProviderSpamVerdict, RelationshipKind,
+    RemoteContentPolicy, SpamEvidenceVerdict, ThreadWorkStatus, UserClassification, WarmRoute,
+    WorkflowView,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -84,9 +85,15 @@ pub fn draw(frame: &mut Frame<'_>, app: &MailApp) {
         Screen::SavedViewEdit => draw_saved_view_editor(frame, app, areas[1]),
         Screen::Contacts => draw_contacts(frame, app, areas[1]),
         Screen::ContactEdit => draw_contact_editor(frame, app, areas[1]),
+        Screen::MetaContacts => draw_meta_contacts(frame, app, areas[1]),
+        Screen::MetaContactEdit => draw_meta_contact_editor(frame, app, areas[1]),
+        Screen::MetaContactMembers => draw_meta_contact_members(frame, app, areas[1]),
+        Screen::MailingListSuggestions => draw_mailing_list_suggestions(frame, app, areas[1]),
+        Screen::MetaContactPeople => draw_meta_contact_people(frame, app, areas[1]),
         Screen::ContactHistory => draw_contact_history(frame, app, areas[1]),
         Screen::ContactMerge => draw_contact_merge(frame, app, areas[1]),
         Screen::ContactKeys => draw_contact_keys(frame, app, areas[1]),
+        Screen::ContactGroups => draw_contact_groups(frame, app, areas[1]),
         Screen::ContactTransfer => draw_contact_transfer(frame, app, areas[1]),
         Screen::SpamExplanation => draw_spam_explanation(frame, app, areas[1]),
         Screen::SpamDeleteConfirm | Screen::SpamEmptyConfirm => {
@@ -108,6 +115,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &MailApp) {
         Screen::Rules => draw_rules(frame, app, areas[1]),
         Screen::FilterRuleEdit => draw_filter_editor(frame, app, areas[1]),
         Screen::HeuristicEdit => draw_heuristic_editor(frame, app, areas[1]),
+        Screen::TaskEdit => draw_task_editor(frame, app, areas[1]),
         Screen::Settings => draw_settings(frame, app, areas[1]),
         Screen::EncryptionSettings => draw_encryption_settings(frame, app, areas[1]),
         Screen::OpenPgpKeyEdit => draw_openpgp_key_editor(frame, app, areas[1]),
@@ -501,6 +509,10 @@ fn draw_queue(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     let mut queue_area = area;
     if tiered {
         queue_area = draw_warm_view_switch(frame, app, queue_area, false);
+        if app.warm_list_mode() == WarmListMode::Tasks {
+            draw_task_list(frame, app, queue_area);
+            return;
+        }
         queue_area = draw_workflow_banner(frame, workflow, collection_active_count, queue_area);
         if app.warm_list_mode() == WarmListMode::People {
             draw_people_list(frame, app, queue_area, false);
@@ -767,17 +779,25 @@ fn draw_workflow_banner(
 
 fn draw_warm_view_switch(frame: &mut Frame<'_>, app: &MailApp, area: Rect, folder: bool) -> Rect {
     let mode = app.warm_list_mode();
-    let (mail, people) = match mode {
-        WarmListMode::Mail => ("[Mail]", "People"),
-        WarmListMode::People => ("Mail", "[People]"),
+    let (mail, people, tasks) = match mode {
+        WarmListMode::Mail => ("[Mail]", "People", "Tasks"),
+        WarmListMode::People => ("Mail", "[People]", "Tasks"),
+        WarmListMode::Tasks => ("Mail", "People", "[Tasks]"),
     };
     let mut spans = vec![
         Span::styled(" View: ", Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(mail, Style::default().fg(WARM)),
         Span::raw("  "),
         Span::styled(people, Style::default().fg(WARM)),
-        Span::styled("  Tab switches", Style::default().fg(Color::DarkGray)),
     ];
+    if !folder {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(tasks, Style::default().fg(WARM)));
+    }
+    spans.push(Span::styled(
+        "  Tab switches",
+        Style::default().fg(Color::DarkGray),
+    ));
     if let Some(contact) = app.people_contact() {
         spans.push(Span::raw("  ·  "));
         spans.push(Span::styled(
@@ -794,6 +814,11 @@ fn draw_warm_view_switch(frame: &mut Frame<'_>, app: &MailApp, area: Rect, folde
     } else if mode == WarmListMode::People {
         lines.push(Line::styled(
             " People contains incoming mail from contacts only. Actionable Once remains in Mail.",
+            Style::default().fg(WARM_READ),
+        ));
+    } else if mode == WarmListMode::Tasks {
+        lines.push(Line::styled(
+            " Tasks are explicit next steps anchored to exact messages; they never change trust or mail routing.",
             Style::default().fg(WARM_READ),
         ));
     }
@@ -816,6 +841,80 @@ fn draw_warm_view_switch(frame: &mut Frame<'_>, app: &MailApp, area: Rect, folde
         chunks[0],
     );
     chunks[1]
+}
+
+fn draw_task_list(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let tasks = &app.management.mail_tasks;
+    if tasks.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                "No open tasks. Press N on any message to record a one-line next step; Tab returns to Mail.",
+            )
+            .block(Block::default().title("Tasks · zero open").borders(Borders::ALL))
+            .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+    let items = tasks
+        .iter()
+        .map(|task| {
+            let sender = task
+                .message
+                .from_address
+                .as_deref()
+                .map(|address| {
+                    app.contact_name(address)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| address.to_owned())
+                })
+                .unwrap_or_else(|| "unknown sender".into());
+            let subject = task.message.subject.as_deref().unwrap_or("(no subject)");
+            ListItem::new(Text::from(vec![
+                Line::from(vec![
+                    Span::styled(
+                        safe_single_line_text(&task.description),
+                        Style::default()
+                            .fg(WARM_UNREAD)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("  · {}", format_queue_timestamp(task.message.received_at)),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
+                Line::styled(
+                    format!(
+                        "  {} · {}",
+                        safe_single_line_text(&sender),
+                        safe_single_line_text(subject)
+                    ),
+                    Style::default().fg(WARM_READ),
+                ),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    let mut state = ListState::default().with_selected(Some(app.selected));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .title(format!(
+                        "Tasks · {} open · newest update first",
+                        tasks.len()
+                    ))
+                    .borders(Borders::ALL),
+            )
+            .highlight_style(
+                Style::default()
+                    .bg(WARM)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("› "),
+        area,
+        &mut state,
+    );
 }
 
 fn draw_people_list(frame: &mut Frame<'_>, app: &MailApp, area: Rect, folder: bool) {
@@ -1668,11 +1767,15 @@ fn draw_contact_messages(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     let contact = app
         .people_contact()
         .map(|contact| safe_single_line_text(&contact.display_name))
+        .or_else(|| {
+            app.people_meta_contact()
+                .map(|meta| safe_single_line_text(&meta.name))
+        })
         .unwrap_or_else(|| "Contact".into());
     if app.contact_messages.is_empty() {
         frame.render_widget(
             Paragraph::new(
-                "No incoming messages from this contact remain in the current collection.",
+                "No incoming messages for this virtual contact remain in the current collection.",
             )
             .block(
                 Block::default()
@@ -3829,12 +3932,299 @@ fn draw_contacts(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     let mut state = ListState::default().with_selected(Some(app.selected));
     frame.render_stateful_widget(
         List::new(items)
-            .block(Block::default().title("Contacts").borders(Borders::ALL))
+            .block(
+                Block::default()
+                    .title(format!(
+                        "Contacts · {} groups/lists · {} list suggestions · g manage",
+                        app.meta_contacts.len(),
+                        app.mailing_list_suggestions.len()
+                    ))
+                    .borders(Borders::ALL),
+            )
             .highlight_style(Style::default().bg(Color::Gray).fg(Color::Black))
             .highlight_symbol("› "),
         area,
         &mut state,
     );
+}
+
+fn draw_meta_contacts(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let items = app
+        .meta_contacts
+        .iter()
+        .map(|meta| {
+            let kind = match meta.kind {
+                MetaContactKind::ContactGroup => "group",
+                MetaContactKind::MailingList => "mailing list",
+            };
+            let policy = match meta.kind {
+                MetaContactKind::ContactGroup => {
+                    "members retain their individual Action/FYI policy".to_owned()
+                }
+                MetaContactKind::MailingList => {
+                    let route = match meta.warm_route {
+                        WarmRoute::Action => "Action",
+                        WarmRoute::Fyi => "FYI",
+                    };
+                    let visibility = if meta.show_in_main {
+                        "also shown in main mail view"
+                    } else {
+                        "contact view only"
+                    };
+                    format!("{route} · {visibility}")
+                }
+            };
+            ListItem::new(Text::from(vec![
+                Line::from(vec![
+                    Span::styled(
+                        safe_single_line_text(&meta.name),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(format!("  [{kind}]")),
+                ]),
+                Line::styled(
+                    format!(
+                        "  {policy} · {} members{}",
+                        meta.member_contact_ids.len(),
+                        meta.list_id
+                            .as_deref()
+                            .map(|id| format!(" · List-Id {id}"))
+                            .unwrap_or_default()
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    draw_management_list(
+        frame,
+        area,
+        items,
+        app.selected,
+        &format!(
+            "Groups and mailing lists · {} suggestions · n group · l list · s review",
+            app.mailing_list_suggestions.len()
+        ),
+    );
+}
+
+fn draw_meta_contact_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let Some(editor) = app.meta_contact_editor.as_ref() else {
+        frame.render_widget(Paragraph::new("No group or list is being edited"), area);
+        return;
+    };
+    let remote = editor
+        .remote_folder_id
+        .and_then(|id| app.folders.iter().find(|folder| folder.id == id))
+        .map(|folder| folder.name.as_str())
+        .unwrap_or("none — virtual only");
+    let list_id = if editor.kind == MetaContactKind::MailingList {
+        safe_single_line_text(&editor.list_id)
+    } else {
+        "not used for contact groups".into()
+    };
+    let route = if editor.kind == MetaContactKind::MailingList {
+        format!("{:?}", editor.warm_route)
+    } else {
+        "per-member contact policy".into()
+    };
+    let main_visibility = if editor.kind == MetaContactKind::MailingList {
+        editor.show_in_main.to_string()
+    } else {
+        "not applicable — groups are virtual navigation".into()
+    };
+    let items = vec![
+        ListItem::new(format!("Name: {}", safe_single_line_text(&editor.name))),
+        ListItem::new(format!(
+            "Kind: {:?}{}",
+            editor.kind,
+            if editor.id.is_some() {
+                " (fixed after creation)"
+            } else {
+                ""
+            }
+        )),
+        ListItem::new(format!("List-Id: {list_id}")),
+        ListItem::new(format!("Warm route: {route}")),
+        ListItem::new(format!(
+            "Show in ordinary Action/FYI mail view: {}",
+            main_visibility
+        )),
+        ListItem::new(format!(
+            "Optional server-folder projection: {}",
+            safe_single_line_text(remote)
+        )),
+        ListItem::new(format!(
+            "Contact members: {} (manage with m after saving)",
+            editor.member_contact_ids.len()
+        )),
+        ListItem::new(""),
+        ListItem::new(Text::from(vec![
+            Line::styled(
+                "Security contract",
+                Style::default().fg(COLD).add_modifier(Modifier::BOLD),
+            ),
+            Line::raw(
+                "List membership never trusts an unknown poster. Server folders are convenience projections, never canonical red/blue state.",
+            ),
+        ])),
+    ];
+    draw_management_list(
+        frame,
+        area,
+        items,
+        editor.selected_field,
+        "Meta-contact editor · Tab fields · Space choices · Ctrl-S save",
+    );
+}
+
+fn draw_meta_contact_members(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let meta = app
+        .active_meta_contact_id
+        .and_then(|id| app.meta_contacts.iter().find(|meta| meta.id == id));
+    let Some(meta) = meta else {
+        frame.render_widget(Paragraph::new("No group or list selected"), area);
+        return;
+    };
+    let items = app
+        .contacts
+        .iter()
+        .map(|contact| {
+            let member = meta.member_contact_ids.contains(&contact.id);
+            ListItem::new(format!(
+                "[{}] {}  <{}>",
+                if member { 'x' } else { ' ' },
+                safe_single_line_text(&contact.display_name),
+                contact
+                    .addresses
+                    .first()
+                    .map(|address| safe_single_line_text(&address.address))
+                    .unwrap_or_else(|| "no address".into())
+            ))
+        })
+        .collect::<Vec<_>>();
+    draw_management_list(
+        frame,
+        area,
+        items,
+        app.selected,
+        &format!(
+            "Members of {} · Space toggles · overlapping virtual groups are allowed",
+            safe_single_line_text(&meta.name)
+        ),
+    );
+}
+
+fn draw_contact_groups(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let contact = app
+        .management
+        .active_contact_id
+        .and_then(|id| app.contacts.iter().find(|contact| contact.id == id));
+    let Some(contact) = contact else {
+        frame.render_widget(Paragraph::new("No contact selected"), area);
+        return;
+    };
+    let items = app
+        .meta_contacts
+        .iter()
+        .map(|meta| {
+            ListItem::new(format!(
+                "[{}] {}  [{:?}]",
+                if meta.member_contact_ids.contains(&contact.id) {
+                    'x'
+                } else {
+                    ' '
+                },
+                safe_single_line_text(&meta.name),
+                meta.kind
+            ))
+        })
+        .collect::<Vec<_>>();
+    draw_management_list(
+        frame,
+        area,
+        items,
+        app.selected,
+        &format!(
+            "Groups and lists containing {} · Space toggles",
+            safe_single_line_text(&contact.display_name)
+        ),
+    );
+}
+
+fn draw_mailing_list_suggestions(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    if app.mailing_list_suggestions.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                "No unreviewed List-Id has mail from at least three distinct known sender addresses.",
+            )
+            .block(
+                Block::default()
+                    .title("Mailing-list suggestions")
+                    .borders(Borders::ALL),
+            )
+            .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+    let items = app
+        .mailing_list_suggestions
+        .iter()
+        .map(|suggestion| {
+            ListItem::new(Text::from(vec![
+                Line::styled(
+                    format!(
+                        "{}  <{}>",
+                        safe_single_line_text(&suggestion.proposed_name),
+                        safe_single_line_text(&suggestion.list_id)
+                    ),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    format!(
+                        "  {} known sender addresses · {} known messages · latest {}",
+                        suggestion.known_sender_addresses,
+                        suggestion.message_count,
+                        format_queue_timestamp(suggestion.latest_received_at)
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    draw_management_list(
+        frame,
+        area,
+        items,
+        app.selected,
+        "Detected mailing lists · y/Enter configure relationship · n dismiss",
+    );
+}
+
+fn draw_meta_contact_people(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let name = app
+        .active_meta_contact_id
+        .and_then(|id| app.meta_contacts.iter().find(|meta| meta.id == id))
+        .map(|meta| safe_single_line_text(&meta.name))
+        .unwrap_or_else(|| "contact group".into());
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(0)])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(
+            "This is a virtual, overlapping contact group. Opening a person shows only incoming mail authored by that contact.",
+        )
+        .block(
+            Block::default()
+                .title(format!("Group · {name}"))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(WARM)),
+        ),
+        chunks[0],
+    );
+    draw_people_list(frame, app, chunks[1], false);
 }
 
 fn draw_contact_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
@@ -3890,6 +4280,18 @@ fn draw_contact_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     ) {
         address_lines.push(Line::raw(format!("  {line}")));
     }
+    let memberships = editor
+        .contact_id
+        .map(|contact_id| {
+            app.meta_contacts
+                .iter()
+                .filter(|meta| meta.member_contact_ids.contains(&contact_id))
+                .map(|meta| meta.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|memberships| !memberships.is_empty())
+        .unwrap_or_else(|| "none".into());
     let items = vec![
         ListItem::new(Line::from(vec![
             Span::styled(
@@ -3910,6 +4312,13 @@ fn draw_contact_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             },
         ),
         contact_choice_item("Remote content", remote_content),
+        ListItem::new(Line::styled(
+            format!(
+                "Group/list memberships: {}",
+                safe_single_line_text(&memberships)
+            ),
+            Style::default().fg(Color::DarkGray),
+        )),
     ];
     let selected = match editor.selected_field {
         ContactField::Name => 0,
@@ -4386,13 +4795,16 @@ fn draw_help(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         ),
         Line::raw("Queue: j/k Move · Enter Open · d Done · w Waiting · s Snooze · / Search"),
         Line::raw(
-            "Warm Action/FYI: Tab toggles Mail/People · People sorts Contacts by newest incoming mail",
+            "Warm Action/FYI: Tab cycles Mail/People/Tasks · Tasks are exact-message reminders",
         ),
         Line::raw(
             "People: (N) is unread incoming mail · bright red has unread · dark red is fully read",
         ),
         Line::raw(
             "People: Enter opens a virtual sender folder; no message is moved · Esc returns to that Contact",
+        ),
+        Line::raw(
+            "Tasks: N on a message adds/edits a one-line next step · d completes · x removes only the task",
         ),
         Line::raw(
             "Reader: ↑/↓ Previous/next email · j/k Scroll · PgUp/PgDn Page · g/G Top/bottom",
@@ -4433,9 +4845,13 @@ fn draw_help(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         ),
         Line::raw(""),
         Line::styled("Contacts", Style::default().add_modifier(Modifier::BOLD)),
-        Line::raw("n New · Enter/E Edit · h address history · K OpenPGP keys · m merge · v vCard"),
+        Line::raw("n New · Enter/E Edit · h history · K OpenPGP keys · m merge · v vCard"),
+        Line::raw("g Groups/lists manager · b Memberships for the selected contact"),
         Line::raw(
             "Editor: change name/addresses · Space cycles policy choices · Ctrl-S save",
+        ),
+        Line::raw(
+            "Groups/lists: n group · l list · m members · s suggestions · remote projection is optional",
         ),
         Line::raw(""),
         Line::styled("Folders", Style::default().add_modifier(Modifier::BOLD)),
@@ -4453,6 +4869,7 @@ fn draw_help(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Line::styled("Organization", Style::default().add_modifier(Modifier::BOLD)),
         Line::raw("T Tags: n new · Enter/r rename · d delete; Reader T toggles message tags"),
         Line::raw("V Saved views: Enter run · n new · e edit · d delete; Search results S saves"),
+        Line::raw("Search results: R creates a finite filter with an affected-message preview"),
         Line::raw("R Rules: Tab family · n new · e edit · Space enable · r replay · u undo · d delete"),
         Line::raw(""),
         Line::styled("Outgoing and settings", Style::default().add_modifier(Modifier::BOLD)),
@@ -5188,6 +5605,18 @@ fn draw_filter_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             safe_single_line_text(&editor.actions)
         )),
     ];
+    if let Some(explanation) = &editor.explanation {
+        items.push(ListItem::new(""));
+        items.push(ListItem::new(Text::from(vec![
+            Line::styled(
+                "Generated explanation",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::raw(safe_text(explanation)),
+        ])));
+    }
     if let Some(preview) = &editor.preview {
         items.push(ListItem::new(""));
         items.push(ListItem::new(Line::styled(
@@ -5201,7 +5630,7 @@ fn draw_filter_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                 .map(|sample| ListItem::new(format!("  {}", safe_single_line_text(sample)))),
         );
     }
-    draw_management_list(frame, area, items, editor.selected_field, "Filter editor · checks: from=; domain=; subject~; body~; attachment=true; min= · actions: add=; move=; move-remote=A->B; trash=; delete=; stop");
+    draw_management_list(frame, area, items, editor.selected_field, "Filter editor · checks: from=; domain=; list-id=; subject~; body~; attachment=true; min= · actions: add=; move=; move-remote=A->B; trash=; delete=; stop");
 }
 
 fn draw_heuristic_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
@@ -5236,6 +5665,42 @@ fn draw_heuristic_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         items,
         editor.selected_field,
         "Restricted Lizard Rules source · compiled and bounded; never Python execution",
+    );
+}
+
+fn draw_task_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let Some(editor) = app.management.task_editor.as_ref() else {
+        frame.render_widget(Paragraph::new("No task is being edited"), area);
+        return;
+    };
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            Line::styled(
+                if editor.task_id.is_some() {
+                    "Edit the next step"
+                } else {
+                    "What needs doing?"
+                },
+                Style::default().fg(WARM).add_modifier(Modifier::BOLD),
+            ),
+            Line::raw(""),
+            Line::raw(
+                "Use a concrete one-line description. The task points back to this exact message and does not move mail, trust its sender, or change the conversation workflow.",
+            ),
+            Line::raw(""),
+            Line::styled(
+                safe_single_line_text(&editor.description),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+        ]))
+        .block(
+            Block::default()
+                .title("Task description")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(WARM)),
+        )
+        .wrap(Wrap { trim: false }),
+        area,
     );
 }
 
@@ -5591,6 +6056,11 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             "j/k inspect matches · y/Enter save rule · + stricter · - broader · n/Esc cancel"
         }
         Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+            if app.warm_list_mode() == WarmListMode::Tasks =>
+        {
+            "j/k choose task · Enter exact message · N edit · d complete · x remove · Tab Mail"
+        }
+        Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
             if app.warm_list_mode() == WarmListMode::People =>
         {
             "j/k choose contact · Enter open virtual inbox · Tab Mail view · / search"
@@ -5623,6 +6093,15 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Screen::Reader if app.previous_screen == Screen::ContactMessages => {
             "↑/↓ previous/next from contact · j/k scroll · Tab links · r reply · d done · Esc virtual inbox"
         }
+        Screen::Reader
+            if app.warm_list_mode() == WarmListMode::Tasks
+                && matches!(
+                    app.previous_screen,
+                    Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                ) =>
+        {
+            "↑/↓ previous/next task · j/k scroll · N edit task · d complete · x remove task · Esc Tasks"
+        }
         Screen::Reader if app.previous_screen == Screen::Queue(WorkflowView::WarmAction) => {
             "↑/↓ previous/next · j/k scroll · Tab links · Enter open · r reply · > FYI · Esc back"
         }
@@ -5652,7 +6131,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Screen::OutgoingSent => "j/k move · d/o/s switch · Esc back",
         Screen::SearchInput => "type query · Enter search · Esc cancel",
         Screen::SearchResults => {
-            "j/k move · Enter open exact match · m folder · x trash · / edit query · Esc back"
+            "j/k move · Enter open exact match · R make filter · S save search · m folder · x trash · / edit query · Esc back"
         }
         Screen::ContactMessages => {
             "j/k move · Enter open · d done · w waiting · s snooze · m folder · x trash · Esc contacts"
@@ -5682,7 +6161,17 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Screen::OnboardingEdit => {
             "type name · Ctrl-R route · Ctrl-K kind · Ctrl-N notify · Ctrl-O remote images · Enter save"
         }
-        Screen::Contacts => "j/k move · n new · Enter/e edit contact · Esc back",
+        Screen::Contacts => "j/k move · n new · Enter/e edit · b memberships · g groups/lists · Esc back",
+        Screen::ContactGroups => "j/k move · Space/Enter toggle membership · Esc contacts",
+        Screen::MetaContacts => {
+            "j/k move · n group · l list · Enter/e edit · m members · s suggestions · d remove · Esc"
+        }
+        Screen::MetaContactEdit => "Tab fields · Space choices · Ctrl-S save · Esc cancel",
+        Screen::MetaContactMembers => "j/k move · Space/Enter toggle member · Esc groups",
+        Screen::MailingListSuggestions => {
+            "j/k move · y/Enter configure Action/FYI and visibility · n dismiss · Esc groups"
+        }
+        Screen::MetaContactPeople => "j/k choose contact · Enter virtual inbox · Esc parent People",
         Screen::ContactEdit => {
             "↑/↓ or Tab fields · type value · Space toggle · Ctrl-S save · Esc cancel"
         }
@@ -5711,6 +6200,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Screen::CalendarEventCreated => "y/Enter mark conversation done · n/Esc leave active",
         Screen::Rules => "Tab rule family · j/k move · n new · e edit · Space enable · d delete · r replay · u undo",
         Screen::FilterRuleEdit | Screen::HeuristicEdit => "Tab fields · type · Space toggle enabled · Ctrl-S preview/confirm save · Esc cancel",
+        Screen::TaskEdit => "type one-line next step · Enter save · Esc cancel",
         Screen::Settings => "j/k move · Enter open · Esc back",
         Screen::EncryptionSettings => "j/k provider · Enter default · e encrypted search · g/i/n/y/p add key · d remove · Esc",
         Screen::OpenPgpKeyEdit => "Tab fields · Space account · Ctrl-S apply · Esc cancel",
@@ -5820,7 +6310,14 @@ fn accent(app: &MailApp) -> Color {
         | Screen::FolderEdit
         | Screen::MessageMove => Color::Gray,
         Screen::AccountEdit | Screen::CalendarAccountEdit => COLD,
-        Screen::ContactEdit => WARM,
+        Screen::ContactEdit
+        | Screen::TaskEdit
+        | Screen::MetaContacts
+        | Screen::MetaContactEdit
+        | Screen::MetaContactMembers
+        | Screen::MailingListSuggestions
+        | Screen::MetaContactPeople => WARM,
+        Screen::ContactGroups => WARM,
         Screen::AccountDeleteConfirm | Screen::CalendarAccountDeleteConfirm => DANGER,
         Screen::CalendarAccounts
         | Screen::Calendars
@@ -5861,6 +6358,11 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::OnboardingEdit => "ONBOARDING / EDIT RELATIONSHIP",
         Screen::OnboardingReview => "ONBOARDING / REVIEW",
         Screen::SimilarityPreview => "WARM / SIMILAR-MAIL PREVIEW",
+        Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+            if app.warm_list_mode() == WarmListMode::Tasks =>
+        {
+            "WARM / TASKS"
+        }
         Screen::Queue(WorkflowView::WarmAction) if app.warm_list_mode() == WarmListMode::People => {
             "WARM / ACTION / PEOPLE"
         }
@@ -5878,6 +6380,11 @@ fn screen_title(app: &MailApp) -> &'static str {
             Screen::SearchResults => "SEARCH / MATCHED MESSAGE",
             Screen::FolderMessages => "FOLDER / MESSAGE",
             Screen::ContactMessages => "WARM / CONTACT / MESSAGE",
+            Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                if app.warm_list_mode() == WarmListMode::Tasks =>
+            {
+                "TASKS / MESSAGE"
+            }
             Screen::Queue(WorkflowView::WarmAction) => "WARM / ACTION / CONVERSATION",
             Screen::Queue(WorkflowView::WarmFyi) => "WARM / FYI / CONVERSATION",
             _ => app
@@ -5926,6 +6433,11 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::SavedViews => "SEARCH / SAVED VIEWS",
         Screen::SavedViewEdit => "SEARCH / SAVED VIEW EDITOR",
         Screen::Contacts => "CONTACTS",
+        Screen::MetaContacts => "CONTACTS / GROUPS AND LISTS",
+        Screen::MetaContactEdit => "CONTACTS / META-CONTACT EDITOR",
+        Screen::MetaContactMembers => "CONTACTS / META-CONTACT MEMBERS",
+        Screen::MailingListSuggestions => "CONTACTS / MAILING-LIST SUGGESTIONS",
+        Screen::MetaContactPeople => "WARM / CONTACT GROUP / PEOPLE",
         Screen::ContactEdit => {
             if app
                 .contact_editor
@@ -5940,6 +6452,7 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::ContactHistory => "CONTACTS / ADDRESS HISTORY",
         Screen::ContactMerge => "CONTACTS / MERGE",
         Screen::ContactKeys => "CONTACTS / OPENPGP KEYS",
+        Screen::ContactGroups => "CONTACTS / GROUP MEMBERSHIPS",
         Screen::ContactTransfer => "CONTACTS / IMPORT OR EXPORT",
         Screen::SpamExplanation => "SPAM / CLASSIFICATION EVIDENCE",
         Screen::SpamDeleteConfirm => "SPAM / DELETE NOW",
@@ -5956,6 +6469,7 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::Rules => "RULES / OVERVIEW",
         Screen::FilterRuleEdit => "RULES / FILTER EDITOR",
         Screen::HeuristicEdit => "RULES / HEURISTIC EDITOR",
+        Screen::TaskEdit => "TASKS / NEXT STEP",
         Screen::Settings => "SETTINGS",
         Screen::EncryptionSettings => "SETTINGS / ENCRYPTION AND KEYS",
         Screen::OpenPgpKeyEdit => "SETTINGS / OPENPGP KEY",

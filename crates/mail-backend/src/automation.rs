@@ -2357,6 +2357,10 @@ fn filter_sql_predicate(
                 parameters.push(Value::Text(value.clone()));
                 "instr(COALESCE(CASE WHEN odm.message_id IS NOT NULL THEN odm.from_address ELSE m.from_address END, ''), '@') > 0 AND lower(substr(COALESCE(CASE WHEN odm.message_id IS NOT NULL THEN odm.from_address ELSE m.from_address END, ''), instr(COALESCE(CASE WHEN odm.message_id IS NOT NULL THEN odm.from_address ELSE m.from_address END, ''), '@') + 1)) = lower(?)".into()
             }
+            FilterCondition::ListIdEquals { value } => {
+                parameters.push(Value::Text(value.clone()));
+                "lower(COALESCE(m.list_id, '')) = lower(?)".into()
+            }
             FilterCondition::SubjectContains { value } => {
                 parameters.push(Value::Text(value.clone()));
                 "instr(lower(COALESCE(CASE WHEN odm.message_id IS NOT NULL THEN odm.subject ELSE m.subject END, '')), lower(?)) > 0".into()
@@ -2673,6 +2677,7 @@ async fn validate_filter_rule(backend: &Backend, rule: &NewFilterRule) -> Result
             FilterCondition::SubjectContains { value }
             | FilterCondition::BodyContains { value }
             | FilterCondition::AttachmentDeclaredType { value }
+            | FilterCondition::ListIdEquals { value }
                 if value.is_empty() =>
             {
                 return Err(BackendError::InvalidInput(
@@ -2698,6 +2703,10 @@ fn filter_matches(condition: &FilterCondition, message: &Message) -> bool {
             .as_deref()
             .and_then(|address| address.split_once('@').map(|(_, domain)| domain))
             .is_some_and(|domain| domain.eq_ignore_ascii_case(value)),
+        FilterCondition::ListIdEquals { value } => message
+            .list_id
+            .as_deref()
+            .is_some_and(|list_id| list_id.eq_ignore_ascii_case(value)),
         FilterCondition::SubjectContains { value } => message
             .summary
             .subject
@@ -2756,6 +2765,7 @@ fn filter_required_features(conditions: &[FilterCondition]) -> Vec<String> {
             | FilterCondition::SenderDomainEquals { .. }
             | FilterCondition::SubjectContains { .. }
             | FilterCondition::HasAttachment { .. } => "protected_headers",
+            FilterCondition::ListIdEquals { .. } => "headers",
             FilterCondition::SizeAtLeast { .. }
             | FilterCondition::SizeAtMost { .. }
             | FilterCondition::DeliveredTo { .. } => "headers",

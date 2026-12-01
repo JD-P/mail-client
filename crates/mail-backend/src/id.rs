@@ -49,6 +49,7 @@ macro_rules! id_type {
 id_type!(AccountId);
 id_type!(AccountIdentityId);
 id_type!(ContactId);
+id_type!(MetaContactId);
 id_type!(FolderId);
 id_type!(FilterRuleId);
 id_type!(HeuristicId);
@@ -66,3 +67,4 @@ id_type!(SimilarityRuleId);
 id_type!(CalendarAccountId);
 id_type!(CalendarId);
 id_type!(CalendarEventId);
+id_type!(MailTaskId);

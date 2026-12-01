@@ -1,10 +1,12 @@
 use lizard_mail_backend::{
     AccountId, AccountKind, Backend, BackendConfig, ChangeCursor, ContactAddress,
-    ContactMessageGroupFilter, DkimAuthenticationStatus, DkimSignatureStatus, FolderId, FolderKind,
-    ImapFetchedMessage, ImapSecurity, ImapSettings, InboxClass, IngestMessage, MessageDirection,
-    MessageFilter, MessageSort, NewAccount, NewContact, NewFolder, ProviderSpamEvidenceSource,
-    ProviderSpamVerdict, RemoteMessageIdentity, SearchPage, SearchRequest, SpamEvidenceVerdict,
-    UserClassification,
+    ContactMessageGroupFilter, DkimAuthenticationStatus, DkimSignatureStatus, FilterAction,
+    FilterCondition, FolderId, FolderKind, ImapFetchedMessage, ImapSecurity, ImapSettings,
+    InboxClass, IngestMessage, MailTaskStatus, MessageDirection, MessageFilter, MessageSort,
+    MetaContactKind, MetaContactMessageGroupFilter, NewAccount, NewContact, NewFolder, NewMailTask,
+    NewMetaContact, ProviderSpamEvidenceSource, ProviderSpamVerdict, RemoteMessageIdentity,
+    SearchPage, SearchRequest, SpamEvidenceVerdict, ThreadFilter, UserClassification, WarmRoute,
+    WorkflowView,
 };
 
 async fn search_after_projection(backend: &Backend, query: &str) -> SearchPage {
@@ -1040,4 +1042,517 @@ async fn local_backend_waits_for_a_concurrent_wal_writer() {
         .unwrap()
         .unwrap();
     assert_eq!(account.name, "Waited writer");
+}
+
+fn list_message(from: &str, list_id: &str, sequence: u32) -> Vec<u8> {
+    format!(
+        concat!(
+            "From: {from}\r\n",
+            "To: Reader <reader@example.test>\r\n",
+            "List-Id: Project discussion <{list_id}>\r\n",
+            "Message-ID: <list-{sequence}@example.test>\r\n",
+            "Subject: List message {sequence}\r\n",
+            "\r\n",
+            "Body {sequence}\r\n"
+        ),
+        from = from,
+        list_id = list_id,
+        sequence = sequence
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn mailing_list_meta_contacts_preserve_sender_trust_and_offer_safe_suggestions() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let mut contacts = Vec::new();
+    for (name, address) in [
+        ("Alice", "alice@example.test"),
+        ("Bob", "bob@example.test"),
+        ("Carol", "carol@example.test"),
+    ] {
+        contacts.push(
+            backend
+                .contacts()
+                .add(NewContact {
+                    display_name: name.into(),
+                    addresses: vec![ContactAddress {
+                        address: address.into(),
+                        accepted_name: None,
+                    }],
+                })
+                .await
+                .unwrap(),
+        );
+    }
+
+    let list_id = "project.example.test";
+    for (sequence, from) in [
+        "alice@example.test",
+        "bob@example.test",
+        "carol@example.test",
+        "unknown@outside.test",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request = IngestMessage::local(list_message(from, list_id, sequence as u32));
+        request.received_at = Some(100 + sequence as i64);
+        backend.ingest(request).await.unwrap();
+    }
+
+    let suggestions = backend
+        .meta_contacts()
+        .mailing_list_suggestions(3, 20)
+        .await
+        .unwrap();
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0].list_id, list_id);
+    assert_eq!(suggestions[0].known_sender_addresses, 3);
+    assert_eq!(suggestions[0].message_count, 3);
+    assert_eq!(suggestions[0].known_contact_ids.len(), 3);
+
+    let meta = backend
+        .meta_contacts()
+        .add(NewMetaContact {
+            name: "Project discussion".into(),
+            kind: MetaContactKind::MailingList,
+            list_id: Some(format!(" <{list_id}> ")),
+            warm_route: WarmRoute::Fyi,
+            show_in_main: false,
+            remote_folder_id: None,
+            member_contact_ids: contacts.iter().map(|contact| contact.id).collect(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(meta.list_id.as_deref(), Some(list_id));
+    assert!(backend
+        .meta_contacts()
+        .mailing_list_suggestions(3, 20)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Known list posters disappear from the ordinary Action/FYI queues when
+    // the list is configured as contact-view-only. The unknown poster remains
+    // Cold: a List-Id never grants sender trust.
+    for workflow in [WorkflowView::WarmAction, WorkflowView::WarmFyi] {
+        assert!(backend
+            .messages()
+            .list(MessageFilter {
+                workflow: Some(workflow),
+                page_size: 20,
+                ..MessageFilter::default()
+            })
+            .await
+            .unwrap()
+            .items
+            .is_empty());
+        assert!(backend
+            .threads()
+            .list(ThreadFilter {
+                workflow: Some(workflow),
+                page_size: 20,
+                ..ThreadFilter::default()
+            })
+            .await
+            .unwrap()
+            .items
+            .is_empty());
+    }
+    let cold = backend
+        .messages()
+        .list(MessageFilter {
+            inbox_class: Some(InboxClass::Cold),
+            page_size: 20,
+            ..MessageFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(cold.items.len(), 1);
+    assert_eq!(
+        cold.items[0].from_address.as_deref(),
+        Some("unknown@outside.test")
+    );
+
+    let visible_meta = backend
+        .meta_contacts()
+        .update(
+            meta.id,
+            NewMetaContact {
+                name: meta.name.clone(),
+                kind: meta.kind,
+                list_id: meta.list_id.clone(),
+                warm_route: WarmRoute::Fyi,
+                show_in_main: true,
+                remote_folder_id: None,
+                member_contact_ids: meta.member_contact_ids.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(backend
+        .threads()
+        .list(ThreadFilter {
+            workflow: Some(WorkflowView::WarmAction),
+            page_size: 20,
+            ..ThreadFilter::default()
+        })
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+    assert_eq!(
+        backend
+            .threads()
+            .list(ThreadFilter {
+                workflow: Some(WorkflowView::WarmFyi),
+                page_size: 20,
+                ..ThreadFilter::default()
+            })
+            .await
+            .unwrap()
+            .items
+            .len(),
+        3
+    );
+
+    let ordinary_people = backend
+        .messages()
+        .contact_message_groups(ContactMessageGroupFilter::default())
+        .await
+        .unwrap();
+    assert!(ordinary_people.is_empty());
+    let list_groups = backend
+        .messages()
+        .meta_contact_message_groups(MetaContactMessageGroupFilter {
+            workflow: Some(WorkflowView::WarmFyi),
+            ..MetaContactMessageGroupFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(list_groups.len(), 1);
+    assert_eq!(list_groups[0].meta_contact_id, visible_meta.id);
+    assert_eq!(list_groups[0].message_count, 4);
+
+    let list_messages = backend
+        .messages()
+        .list(MessageFilter {
+            list_ids: vec![list_id.into()],
+            direction: Some(MessageDirection::Incoming),
+            page_size: 20,
+            ..MessageFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(list_messages.items.len(), 4);
+}
+
+#[tokio::test]
+async fn contact_groups_overlap_until_server_projection_needs_unique_ownership() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let account = backend
+        .accounts()
+        .add(NewAccount {
+            name: "Personal".into(),
+            kind: AccountKind::Imap,
+            credential_ref: Some("test:personal".into()),
+            imap: Some(ImapSettings {
+                host: "imap.example.test".into(),
+                port: 993,
+                username: "reader@example.test".into(),
+                security: ImapSecurity::ImplicitTls,
+            }),
+        })
+        .await
+        .unwrap();
+    backend
+        .folders()
+        .add(NewFolder {
+            account_id: Some(account.id),
+            name: "Inbox".into(),
+            kind: FolderKind::Remote,
+            remote_name: Some("INBOX".into()),
+        })
+        .await
+        .unwrap();
+    let projected = backend
+        .folders()
+        .add(NewFolder {
+            account_id: Some(account.id),
+            name: "Family".into(),
+            kind: FolderKind::Remote,
+            remote_name: Some("Family".into()),
+        })
+        .await
+        .unwrap();
+    let other_projected = backend
+        .folders()
+        .add(NewFolder {
+            account_id: Some(account.id),
+            name: "Travel".into(),
+            kind: FolderKind::Remote,
+            remote_name: Some("Travel".into()),
+        })
+        .await
+        .unwrap();
+    let alice = backend
+        .contacts()
+        .add(NewContact {
+            display_name: "Alice".into(),
+            addresses: vec![ContactAddress {
+                address: "alice@example.test".into(),
+                accepted_name: None,
+            }],
+        })
+        .await
+        .unwrap();
+
+    let family = backend
+        .meta_contacts()
+        .add(NewMetaContact {
+            name: "Family".into(),
+            kind: MetaContactKind::ContactGroup,
+            list_id: None,
+            warm_route: WarmRoute::Action,
+            show_in_main: true,
+            remote_folder_id: None,
+            member_contact_ids: vec![alice.id],
+        })
+        .await
+        .unwrap();
+    let travel = backend
+        .meta_contacts()
+        .add(NewMetaContact {
+            name: "Travel".into(),
+            kind: MetaContactKind::ContactGroup,
+            list_id: None,
+            warm_route: WarmRoute::Action,
+            show_in_main: true,
+            remote_folder_id: None,
+            member_contact_ids: vec![alice.id],
+        })
+        .await
+        .unwrap();
+    assert_eq!(backend.meta_contacts().list().await.unwrap().len(), 2);
+
+    backend
+        .meta_contacts()
+        .update(
+            family.id,
+            NewMetaContact {
+                name: family.name,
+                kind: family.kind,
+                list_id: None,
+                warm_route: family.warm_route,
+                show_in_main: family.show_in_main,
+                remote_folder_id: Some(projected.id),
+                member_contact_ids: vec![alice.id],
+            },
+        )
+        .await
+        .unwrap();
+    let rules = backend.filter_rules().list().await.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert!(matches!(
+        rules[0].conditions.as_slice(),
+        [
+            FilterCondition::DeliveryFolder { .. },
+            FilterCondition::SenderAddressEquals { value }
+        ] if value == "alice@example.test"
+    ));
+    assert!(matches!(
+        rules[0].actions.as_slice(),
+        [FilterAction::MoveToRemoteFolder {
+            destination_folder_id,
+            ..
+        }] if *destination_folder_id == projected.id
+    ));
+
+    let conflict = backend
+        .meta_contacts()
+        .update(
+            travel.id,
+            NewMetaContact {
+                name: travel.name,
+                kind: travel.kind,
+                list_id: None,
+                warm_route: travel.warm_route,
+                show_in_main: travel.show_in_main,
+                remote_folder_id: Some(other_projected.id),
+                member_contact_ids: vec![alice.id],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(conflict.to_string().contains("already projected"));
+
+    backend
+        .contacts()
+        .update(
+            alice.id,
+            NewContact {
+                display_name: "Alice".into(),
+                addresses: vec![ContactAddress {
+                    address: "alice.new@example.test".into(),
+                    accepted_name: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let rules = backend.filter_rules().list().await.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert!(matches!(
+        rules[0].conditions.as_slice(),
+        [
+            FilterCondition::DeliveryFolder { .. },
+            FilterCondition::SenderAddressEquals { value }
+        ] if value == "alice.new@example.test"
+    ));
+
+    backend.contacts().remove(alice.id).await.unwrap();
+    assert!(backend.filter_rules().list().await.unwrap().is_empty());
+    assert!(backend
+        .meta_contacts()
+        .get(family.id)
+        .await
+        .unwrap()
+        .member_contact_ids
+        .is_empty());
+}
+
+#[tokio::test]
+async fn contact_merge_preserves_virtual_group_membership() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let target = backend
+        .contacts()
+        .add(NewContact {
+            display_name: "Alice".into(),
+            addresses: vec![ContactAddress {
+                address: "alice@example.test".into(),
+                accepted_name: None,
+            }],
+        })
+        .await
+        .unwrap();
+    let source = backend
+        .contacts()
+        .add(NewContact {
+            display_name: "Alice Work".into(),
+            addresses: vec![ContactAddress {
+                address: "alice@work.example".into(),
+                accepted_name: None,
+            }],
+        })
+        .await
+        .unwrap();
+    let group = backend
+        .meta_contacts()
+        .add(NewMetaContact {
+            name: "Coworkers".into(),
+            kind: MetaContactKind::ContactGroup,
+            list_id: None,
+            warm_route: WarmRoute::Action,
+            show_in_main: true,
+            remote_folder_id: None,
+            member_contact_ids: vec![source.id],
+        })
+        .await
+        .unwrap();
+
+    let merged = backend
+        .contacts()
+        .merge(target.id, source.id)
+        .await
+        .unwrap();
+    assert!(merged
+        .addresses
+        .iter()
+        .any(|address| address.address == "alice@work.example"));
+    assert_eq!(
+        backend
+            .meta_contacts()
+            .get(group.id)
+            .await
+            .unwrap()
+            .member_contact_ids,
+        [target.id]
+    );
+}
+
+#[tokio::test]
+async fn explicit_mail_tasks_are_one_line_message_anchors_not_workflow_mutations() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let message_id = backend
+        .ingest(IngestMessage::local(
+            b"From: sender@example.test\r\nSubject: Follow up\r\n\r\nPlease reply\r\n".to_vec(),
+        ))
+        .await
+        .unwrap();
+
+    let task = backend
+        .mail_tasks()
+        .upsert(NewMailTask {
+            message_id,
+            description: "Send the revised estimate".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.status, MailTaskStatus::Open);
+    assert_eq!(task.message_id, message_id);
+    assert_eq!(
+        backend
+            .mail_tasks()
+            .list(Some(MailTaskStatus::Open), 20)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let done = backend
+        .mail_tasks()
+        .set_status(task.id, MailTaskStatus::Done)
+        .await
+        .unwrap();
+    assert!(done.completed_at.is_some());
+    assert!(backend
+        .mail_tasks()
+        .list(Some(MailTaskStatus::Open), 20)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let reopened = backend
+        .mail_tasks()
+        .upsert(NewMailTask {
+            message_id,
+            description: "Send estimate and confirm delivery".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reopened.id, task.id);
+    assert_eq!(reopened.status, MailTaskStatus::Open);
+    assert!(reopened.completed_at.is_none());
+    assert!(backend
+        .mail_tasks()
+        .upsert(NewMailTask {
+            message_id,
+            description: "two\nlines".into(),
+        })
+        .await
+        .is_err());
 }

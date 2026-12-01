@@ -12,10 +12,11 @@ use crate::{
     ContentState, Folder, FolderId, FolderKind, FolderShortcut, ImapFetchedHeaders,
     ImapFetchedMessage, ImapSettings, InboxClass, IngestMessage, LocalSpamAssessment, Message,
     MessageContentAvailability, MessageContentStatus, MessageDirection, MessageFilter, MessageId,
-    MessageInstance, MessageLink, MessageLinkSource, MessageSort, MessageSummary, NewAccount,
-    NewContact, NewFolder, Page, ProviderSpamAssessment, ProviderSpamEvidence,
-    ProviderSpamEvidenceSource, ProviderSpamVerdict, RemoteMessageIdentity, Result, SearchPage,
-    SearchRequest, SpamEvidenceVerdict, SyncBatchResult, ThreadMembership, UserClassification,
+    MessageInstance, MessageLink, MessageLinkSource, MessageSort, MessageSummary,
+    MetaContactMessageGroup, MetaContactMessageGroupFilter, NewAccount, NewContact, NewFolder,
+    Page, ProviderSpamAssessment, ProviderSpamEvidence, ProviderSpamEvidenceSource,
+    ProviderSpamVerdict, RemoteMessageIdentity, Result, SearchPage, SearchRequest,
+    SpamEvidenceVerdict, SyncBatchResult, ThreadMembership, UserClassification,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
@@ -1036,6 +1037,14 @@ impl Backend {
 
     pub fn contacts(&self) -> Contacts {
         Contacts(self.clone())
+    }
+
+    pub fn meta_contacts(&self) -> crate::MetaContacts {
+        crate::MetaContacts::new(self.clone())
+    }
+
+    pub fn mail_tasks(&self) -> crate::MailTasks {
+        crate::MailTasks::new(self.clone())
     }
 
     pub fn onboarding(&self) -> crate::Onboarding {
@@ -3948,7 +3957,12 @@ impl Messages {
             filter.workflow,
             filter.direction,
             &filter.from_addresses,
+            &filter.list_ids,
+            filter.exclude_meta_mailing_lists,
         )?;
+        if filter.exclude_spam {
+            clauses.push(format!("NOT ({SPAM_PREDICATE})"));
+        }
         if let Some(snoozed) = filter.snoozed {
             if snoozed {
                 clauses.push("m.snoozed_until > ?".into());
@@ -3994,7 +4008,35 @@ impl Messages {
             filter.workflow,
             Some(MessageDirection::Incoming),
             &[],
+            &[],
+            true,
         )?;
+        if let Some(meta_contact_id) = filter.meta_contact_id {
+            clauses.push(
+                "EXISTS (SELECT 1 FROM meta_contact_members selected_group WHERE selected_group.meta_contact_id = ? AND selected_group.contact_id = ca.contact_id)"
+                    .into(),
+            );
+            parameters.push(Value::Text(meta_contact_id.to_string()));
+        }
+        if filter.contact_ids.len() > MAX_MESSAGE_FILTER_ADDRESSES {
+            return Err(BackendError::InvalidInput(format!(
+                "contact group filter exceeds {MAX_MESSAGE_FILTER_ADDRESSES} contacts"
+            )));
+        }
+        if !filter.contact_ids.is_empty() {
+            clauses.push(format!(
+                "ca.contact_id IN ({})",
+                std::iter::repeat_n("?", filter.contact_ids.len())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            parameters.extend(
+                filter
+                    .contact_ids
+                    .iter()
+                    .map(|id| Value::Text(id.to_string())),
+            );
+        }
         let where_clause = if clauses.is_empty() {
             String::new()
         } else {
@@ -4040,6 +4082,86 @@ impl Messages {
                 })?,
             });
         }
+        Ok(groups)
+    }
+
+    /// Aggregate virtual meta-contact rows. Contact groups follow the current
+    /// warm workflow. Mailing lists use their own Action/FYI route and include
+    /// unknown (blue) posters without promoting those senders to contacts.
+    pub async fn meta_contact_message_groups(
+        &self,
+        filter: MetaContactMessageGroupFilter,
+    ) -> Result<Vec<MetaContactMessageGroup>> {
+        let mut groups = Vec::new();
+
+        let mut group_clauses = Vec::new();
+        let mut group_parameters = Vec::new();
+        push_message_scope(
+            &mut group_clauses,
+            &mut group_parameters,
+            filter.account_id,
+            filter.folder_id,
+            None,
+            filter.workflow,
+            Some(MessageDirection::Incoming),
+            &[],
+            &[],
+            true,
+        )?;
+        group_clauses.push("mc.kind = 'contact_group'".into());
+        query_meta_groups(
+            &self.0,
+            r#"JOIN contact_addresses ca ON ca.address = m.from_address COLLATE NOCASE
+               JOIN meta_contact_members member ON member.contact_id = ca.contact_id
+               JOIN meta_contacts mc ON mc.id = member.meta_contact_id"#,
+            group_clauses,
+            group_parameters,
+            &mut groups,
+        )
+        .await?;
+
+        let mut list_clauses = Vec::new();
+        let mut list_parameters = Vec::new();
+        push_message_scope(
+            &mut list_clauses,
+            &mut list_parameters,
+            filter.account_id,
+            filter.folder_id,
+            None,
+            None,
+            Some(MessageDirection::Incoming),
+            &[],
+            &[],
+            false,
+        )?;
+        list_clauses.push("mc.kind = 'mailing_list'".into());
+        list_clauses.push(format!("NOT ({SPAM_PREDICATE})"));
+        match filter.workflow {
+            Some(crate::WorkflowView::WarmAction) => {
+                list_clauses.push("mc.warm_route = 'action'".into());
+                list_clauses.push("COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') IN ('active', 'done')".into());
+            }
+            Some(crate::WorkflowView::WarmFyi) => {
+                list_clauses.push("mc.warm_route = 'fyi'".into());
+                list_clauses.push("COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') IN ('active', 'done')".into());
+            }
+            Some(_) => return Ok(groups),
+            None => {}
+        }
+        query_meta_groups(
+            &self.0,
+            "JOIN meta_contacts mc ON mc.list_id = m.list_id COLLATE NOCASE",
+            list_clauses,
+            list_parameters,
+            &mut groups,
+        )
+        .await?;
+        groups.sort_by(|left, right| {
+            right
+                .latest_received_at
+                .cmp(&left.latest_received_at)
+                .then_with(|| left.meta_contact_id.cmp(&right.meta_contact_id))
+        });
         Ok(groups)
     }
 
@@ -4740,6 +4862,8 @@ impl Contacts {
         let now = Utc::now().timestamp();
         let mut connection = self.0.inner.connection.lock().await;
         let transaction = connection.transaction().await?;
+        let projection_groups =
+            crate::meta_contact::projected_groups_for_contact(&transaction, id).await?;
         let mut previous_rows = transaction
             .query(
                 "SELECT address, accepted_name FROM contact_addresses WHERE contact_id = ?1",
@@ -4828,6 +4952,8 @@ impl Contacts {
         for message_id in affected {
             enqueue_search_on(&transaction, message_id).await?;
         }
+        crate::meta_contact::rebuild_projection_rules_for(&transaction, &projection_groups, now)
+            .await?;
         let event = insert_event(
             &transaction,
             now,
@@ -4895,6 +5021,36 @@ impl Contacts {
         let _search_guard = self.0.inner.search_sync.write().await;
         let mut connection = self.0.inner.connection.lock().await;
         let transaction = connection.transaction().await?;
+        let mut projection_groups =
+            crate::meta_contact::projected_groups_for_contact(&transaction, target_id).await?;
+        projection_groups.extend(
+            crate::meta_contact::projected_groups_for_contact(&transaction, source_id).await?,
+        );
+        projection_groups.sort();
+        projection_groups.dedup();
+        if projection_groups.len() > 1 {
+            transaction.rollback().await?;
+            return Err(BackendError::Conflict(
+                "the contacts belong to different server-projected groups; remove one projection membership before merging"
+                    .into(),
+            ));
+        }
+        transaction
+            .execute(
+                r#"INSERT OR IGNORE INTO meta_contact_members(meta_contact_id, contact_id, added_at)
+                SELECT meta_contact_id, ?1, added_at
+                FROM meta_contact_members WHERE contact_id = ?2"#,
+                (target_id.to_string(), source_id.to_string()),
+            )
+            .await?;
+        transaction
+            .execute(
+                r#"INSERT OR IGNORE INTO meta_contact_remote_members(meta_contact_id, contact_id)
+                SELECT meta_contact_id, ?1
+                FROM meta_contact_remote_members WHERE contact_id = ?2"#,
+                (target_id.to_string(), source_id.to_string()),
+            )
+            .await?;
         transaction
             .execute(
                 "UPDATE contact_address_history SET contact_id = ?1 WHERE contact_id = ?2",
@@ -4942,6 +5098,8 @@ impl Contacts {
         for message_id in affected {
             enqueue_search_on(&transaction, message_id).await?;
         }
+        crate::meta_contact::rebuild_projection_rules_for(&transaction, &projection_groups, now)
+            .await?;
         let event = insert_event(
             &transaction,
             now,
@@ -5038,6 +5196,8 @@ impl Contacts {
         let now = Utc::now().timestamp();
         let mut connection = self.0.inner.connection.lock().await;
         let transaction = connection.transaction().await?;
+        let projection_groups =
+            crate::meta_contact::projected_groups_for_contact(&transaction, id).await?;
         let mut rows = transaction
             .query(
                 r#"SELECT m.id
@@ -5063,6 +5223,8 @@ impl Contacts {
         for message_id in affected {
             enqueue_search_on(&transaction, message_id).await?;
         }
+        crate::meta_contact::rebuild_projection_rules_for(&transaction, &projection_groups, now)
+            .await?;
         let event = insert_event(
             &transaction,
             now,
@@ -5647,7 +5809,7 @@ fn optional_database_u32(value: Option<i64>, field: &str) -> Result<Option<u32>>
 pub(crate) const WARM_PREDICATE: &str = "NOT (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) AND m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE)";
 pub(crate) const COLD_PREDICATE: &str = "NOT (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) AND (m.from_address IS NULL OR NOT EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE))";
 pub(crate) const SPAM_PREDICATE: &str = "(COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam'))))";
-const SUMMARY_COLUMNS: &str = "m.id, m.subject, m.from_address, m.from_name, m.preview, m.sent_at, m.received_at, m.size_bytes, m.has_attachment, m.is_read, m.is_starred, m.snoozed_until, m.muted, m.priority, CASE WHEN (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) THEN 'spam' WHEN m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE) THEN 'warm' ELSE 'cold' END, m.content_state, m.thread_id, m.content_availability";
+pub(crate) const SUMMARY_COLUMNS: &str = "m.id, m.subject, m.from_address, m.from_name, m.preview, m.sent_at, m.received_at, m.size_bytes, m.has_attachment, m.is_read, m.is_starred, m.snoozed_until, m.muted, m.priority, CASE WHEN (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) THEN 'spam' WHEN m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE) THEN 'warm' ELSE 'cold' END, m.content_state, m.thread_id, m.content_availability";
 const SUMMARY_COLUMN_COUNT: usize = 18;
 
 #[allow(clippy::too_many_arguments)]
@@ -5660,6 +5822,8 @@ fn push_message_scope(
     workflow: Option<crate::WorkflowView>,
     direction: Option<MessageDirection>,
     from_addresses: &[String],
+    list_ids: &[String],
+    exclude_meta_mailing_lists: bool,
 ) -> Result<()> {
     if let Some(account_id) = account_id {
         clauses.push("EXISTS (SELECT 1 FROM message_instances mi WHERE mi.message_id = m.id AND mi.account_id = ?)".into());
@@ -5718,6 +5882,77 @@ fn push_message_scope(
                 .join(" OR ")
         ));
         parameters.extend(normalized.into_iter().map(Value::Text));
+    }
+    if list_ids.len() > MAX_MESSAGE_FILTER_ADDRESSES {
+        return Err(BackendError::InvalidInput(format!(
+            "message List-Id filter exceeds {MAX_MESSAGE_FILTER_ADDRESSES} values"
+        )));
+    }
+    if !list_ids.is_empty() {
+        let mut normalized = list_ids
+            .iter()
+            .map(|value| value.trim().trim_matches(['<', '>']).to_lowercase())
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>();
+        normalized.sort();
+        normalized.dedup();
+        if normalized.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "message List-Id filter contains no value".into(),
+            ));
+        }
+        clauses.push(format!(
+            "({})",
+            std::iter::repeat_n("m.list_id = ? COLLATE NOCASE", normalized.len())
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        ));
+        parameters.extend(normalized.into_iter().map(Value::Text));
+    }
+    if exclude_meta_mailing_lists {
+        clauses.push(
+            "NOT EXISTS (SELECT 1 FROM meta_contacts represented_list WHERE represented_list.kind = 'mailing_list' AND represented_list.list_id = m.list_id COLLATE NOCASE)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+async fn query_meta_groups(
+    backend: &Backend,
+    joins: &str,
+    clauses: Vec<String>,
+    parameters: Vec<Value>,
+    groups: &mut Vec<MetaContactMessageGroup>,
+) -> Result<()> {
+    let where_clause = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        r#"SELECT mc.id, max(m.received_at), count(*),
+            sum(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END)
+        FROM messages m
+        {joins}
+        {where_clause}
+        GROUP BY mc.id"#
+    );
+    let connection = backend.inner.connection.lock().await;
+    let mut rows = connection.query(sql, params_from_iter(parameters)).await?;
+    while let Some(row) = rows.next().await? {
+        groups.push(MetaContactMessageGroup {
+            meta_contact_id: parse_id(row.get::<String>(0)?, "meta-contact")?,
+            latest_received_at: row.get(1)?,
+            message_count: u64::try_from(row.get::<i64>(2)?).map_err(|_| {
+                BackendError::InvalidInput("database contains invalid meta-contact count".into())
+            })?,
+            unread_count: u64::try_from(row.get::<i64>(3)?).map_err(|_| {
+                BackendError::InvalidInput(
+                    "database contains invalid meta-contact unread count".into(),
+                )
+            })?,
+        });
     }
     Ok(())
 }
@@ -6058,25 +6293,29 @@ async fn message_count_on(connection: &Connection) -> Result<u64> {
 }
 
 fn summary_from_row(row: &turso::Row) -> Result<MessageSummary> {
+    summary_from_row_at(row, 0)
+}
+
+pub(crate) fn summary_from_row_at(row: &turso::Row, offset: usize) -> Result<MessageSummary> {
     Ok(MessageSummary {
-        id: parse_id(row.get::<String>(0)?, "message")?,
-        thread_id: parse_id(row.get::<String>(16)?, "thread")?,
-        subject: row.get(1)?,
-        from_address: row.get(2)?,
-        from_name: row.get(3)?,
-        preview: row.get(4)?,
-        sent_at: row.get(5)?,
-        received_at: row.get(6)?,
-        size_bytes: row.get::<i64>(7)? as u64,
-        has_attachment: row.get(8)?,
-        is_read: row.get(9)?,
-        is_starred: row.get(10)?,
-        snoozed_until: row.get(11)?,
-        muted: row.get(12)?,
-        priority: parse_message_priority(&row.get::<String>(13)?)?,
-        inbox_class: parse_inbox_class(&row.get::<String>(14)?)?,
-        content_state: parse_content_state(&row.get::<String>(15)?)?,
-        content_availability: parse_content_availability(&row.get::<String>(17)?)?,
+        id: parse_id(row.get::<String>(offset)?, "message")?,
+        thread_id: parse_id(row.get::<String>(offset + 16)?, "thread")?,
+        subject: row.get(offset + 1)?,
+        from_address: row.get(offset + 2)?,
+        from_name: row.get(offset + 3)?,
+        preview: row.get(offset + 4)?,
+        sent_at: row.get(offset + 5)?,
+        received_at: row.get(offset + 6)?,
+        size_bytes: row.get::<i64>(offset + 7)? as u64,
+        has_attachment: row.get(offset + 8)?,
+        is_read: row.get(offset + 9)?,
+        is_starred: row.get(offset + 10)?,
+        snoozed_until: row.get(offset + 11)?,
+        muted: row.get(offset + 12)?,
+        priority: parse_message_priority(&row.get::<String>(offset + 13)?)?,
+        inbox_class: parse_inbox_class(&row.get::<String>(offset + 14)?)?,
+        content_state: parse_content_state(&row.get::<String>(offset + 15)?)?,
+        content_availability: parse_content_availability(&row.get::<String>(offset + 17)?)?,
     })
 }
 

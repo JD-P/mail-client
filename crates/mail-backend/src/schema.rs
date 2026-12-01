@@ -11,7 +11,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 version INTEGER NOT NULL
             );
             INSERT INTO schema_meta(version)
-                SELECT 28 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
+                SELECT 29 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
 
             CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY,
@@ -161,6 +161,19 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 route_override_rule_id TEXT,
                 updated_at INTEGER NOT NULL,
                 CHECK(status = 'snoozed' OR snoozed_until IS NULL)
+            );
+
+            CREATE TABLE IF NOT EXISTS mail_tasks (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+                thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                description TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open'
+                    CHECK(status IN ('open', 'done')),
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                completed_at INTEGER,
+                CHECK(status = 'done' OR completed_at IS NULL)
             );
 
             CREATE TABLE IF NOT EXISTS thread_participants (
@@ -428,6 +441,46 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 remote_content TEXT NOT NULL DEFAULT 'ask'
                     CHECK(remote_content IN ('ask', 'allow', 'block')),
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS meta_contacts (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('contact_group', 'mailing_list')),
+                list_id TEXT COLLATE NOCASE,
+                warm_route TEXT NOT NULL DEFAULT 'fyi'
+                    CHECK(warm_route IN ('action', 'fyi')),
+                show_in_main INTEGER NOT NULL DEFAULT 0,
+                remote_folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(list_id),
+                CHECK((kind = 'contact_group' AND list_id IS NULL)
+                    OR (kind = 'mailing_list' AND list_id IS NOT NULL))
+            );
+
+            CREATE TABLE IF NOT EXISTS meta_contact_members (
+                meta_contact_id TEXT NOT NULL REFERENCES meta_contacts(id) ON DELETE CASCADE,
+                contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+                added_at INTEGER NOT NULL,
+                PRIMARY KEY(meta_contact_id, contact_id)
+            );
+
+            -- This projection makes the one-server-folder-per-contact rule a
+            -- database invariant while still allowing unrestricted overlap
+            -- among purely virtual contact groups.
+            CREATE TABLE IF NOT EXISTS meta_contact_remote_members (
+                meta_contact_id TEXT NOT NULL REFERENCES meta_contacts(id) ON DELETE CASCADE,
+                contact_id TEXT PRIMARY KEY REFERENCES contacts(id) ON DELETE CASCADE,
+                FOREIGN KEY(meta_contact_id, contact_id)
+                    REFERENCES meta_contact_members(meta_contact_id, contact_id)
+                    ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS mailing_list_suggestion_decisions (
+                list_id TEXT PRIMARY KEY COLLATE NOCASE,
+                decision TEXT NOT NULL CHECK(decision IN ('accepted', 'dismissed')),
+                decided_at INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS onboarding_contact_decisions (
@@ -747,6 +800,12 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 PRIMARY KEY(rule_id, revision)
             );
 
+            CREATE TABLE IF NOT EXISTS meta_contact_projection_rules (
+                meta_contact_id TEXT NOT NULL REFERENCES meta_contacts(id) ON DELETE CASCADE,
+                rule_id TEXT NOT NULL UNIQUE REFERENCES filter_rules(id) ON DELETE CASCADE,
+                PRIMARY KEY(meta_contact_id, rule_id)
+            );
+
             CREATE TABLE IF NOT EXISTS heuristics (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -864,12 +923,36 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 ON calendar_events(calendar_id, uid, recurrence_id);
             CREATE INDEX IF NOT EXISTS thread_work_state_queue
                 ON thread_work_state(status, snoozed_until, updated_at, thread_id);
+            CREATE INDEX IF NOT EXISTS mail_tasks_queue
+                ON mail_tasks(status, updated_at DESC, id);
             CREATE INDEX IF NOT EXISTS contact_relationships_route
                 ON contact_relationships(warm_route, may_create_obligations, contact_id);
+            CREATE INDEX IF NOT EXISTS meta_contacts_kind_route
+                ON meta_contacts(kind, warm_route, show_in_main, id);
+            CREATE INDEX IF NOT EXISTS meta_contact_members_contact
+                ON meta_contact_members(contact_id, meta_contact_id);
+            CREATE INDEX IF NOT EXISTS meta_contact_projection_rules_meta
+                ON meta_contact_projection_rules(meta_contact_id, rule_id);
             CREATE INDEX IF NOT EXISTS onboarding_contact_decisions_account
                 ON onboarding_contact_decisions(account_id, decision, address);
             CREATE INDEX IF NOT EXISTS workflow_similarity_rules_sender
                 ON workflow_similarity_rules(sender_address, enabled, id);
+
+            -- A remote mailbox may disappear through IMAP deletion or account
+            -- removal. The SET NULL foreign-key action must also retire the
+            -- generated move rules and release unique projection ownership.
+            CREATE TRIGGER IF NOT EXISTS meta_contact_projection_folder_removed
+            AFTER UPDATE OF remote_folder_id ON meta_contacts
+            WHEN OLD.remote_folder_id IS NOT NULL AND NEW.remote_folder_id IS NULL
+            BEGIN
+                DELETE FROM filter_rules
+                WHERE id IN (
+                    SELECT rule_id FROM meta_contact_projection_rules
+                    WHERE meta_contact_id = NEW.id
+                );
+                DELETE FROM meta_contact_remote_members
+                WHERE meta_contact_id = NEW.id;
+            END;
             "#,
         )
         .await?;
@@ -1741,7 +1824,16 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             .await?;
         version = 28;
     }
-    if version != 28 {
+    if version == 28 {
+        // The idempotent bootstrap above creates these tables for both new
+        // and existing profiles. Advancing the version here records that the
+        // meta-contact and explicit mail-task contracts are available.
+        connection
+            .execute("UPDATE schema_meta SET version = 29", ())
+            .await?;
+        version = 29;
+    }
+    if version != 29 {
         return Err(crate::BackendError::InvalidInput(format!(
             "unsupported database schema version {version}"
         )));
@@ -1761,6 +1853,9 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 ON thread_participants(thread_id, address);
             CREATE INDEX IF NOT EXISTS messages_content_availability
                 ON messages(content_availability);
+            CREATE INDEX IF NOT EXISTS messages_list_id_received
+                ON messages(list_id COLLATE NOCASE, received_at DESC, id)
+                WHERE list_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS instances_account_message
                 ON message_instances(account_id, message_id);
             CREATE INDEX IF NOT EXISTS account_storage_reservations_message
@@ -2096,7 +2191,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 28);
+        assert_eq!(row.get::<i64>(0).unwrap(), 29);
         assert_eq!(row.get::<String>(1).unwrap(), r#"{"received_at":123}"#);
         drop(rows);
 
@@ -2139,7 +2234,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            28
+            29
         );
         drop(rows);
 
@@ -2276,7 +2371,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 28);
+        assert_eq!(row.get::<i64>(0).unwrap(), 29);
         assert_eq!(row.get::<String>(1).unwrap(), "CaseSensitive@example.test");
         assert!(row.get::<bool>(2).unwrap());
         assert!(row.get::<bool>(3).unwrap());
@@ -2325,7 +2420,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 28);
+        assert_eq!(row.get::<i64>(0).unwrap(), 29);
         assert_eq!(row.get::<String>(1).unwrap(), "action");
         assert_eq!(row.get::<String>(2).unwrap(), "manual");
         assert_eq!(row.get::<Option<String>>(3).unwrap(), None);
@@ -2381,7 +2476,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            28
+            29
         );
         drop(rows);
         let mut rows = connection
@@ -2443,7 +2538,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 28);
+        assert_eq!(row.get::<i64>(0).unwrap(), 29);
         assert_eq!(row.get::<String>(1).unwrap(), "folder-one");
     }
 
@@ -2501,8 +2596,149 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 28);
+        assert_eq!(row.get::<i64>(0).unwrap(), 29);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn version_twenty_eight_adds_meta_contacts_and_explicit_mail_tasks() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("mail.db");
+        let database = turso::Builder::new_local(path.to_str().unwrap())
+            .experimental_index_method(true)
+            .build()
+            .await
+            .unwrap();
+        let connection = database.connect().unwrap();
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE schema_meta (version INTEGER NOT NULL);
+                INSERT INTO schema_meta VALUES (28);
+                "#,
+            )
+            .await
+            .unwrap();
+
+        migrate(&connection).await.unwrap();
+        let mut rows = connection
+            .query(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('mail_tasks', 'meta_contacts', 'meta_contact_members', 'meta_contact_remote_members', 'mailing_list_suggestion_decisions', 'meta_contact_projection_rules') ORDER BY name",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut tables = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            tables.push(row.get::<String>(0).unwrap());
+        }
+        assert_eq!(
+            tables,
+            [
+                "mail_tasks",
+                "mailing_list_suggestion_decisions",
+                "meta_contact_members",
+                "meta_contact_projection_rules",
+                "meta_contact_remote_members",
+                "meta_contacts",
+            ]
+        );
+        drop(rows);
+        let mut rows = connection
+            .query("SELECT version FROM schema_meta", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            29
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_projected_remote_folder_retires_generated_rules() {
+        let profile = tempfile::tempdir().unwrap();
+        let backend = crate::Backend::open(crate::BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let account = backend
+            .accounts()
+            .add(crate::NewAccount {
+                name: "Projection cleanup".into(),
+                kind: crate::AccountKind::Imap,
+                credential_ref: Some("test:projection-cleanup".into()),
+                imap: Some(crate::ImapSettings {
+                    host: "imap.example.test".into(),
+                    port: 993,
+                    username: "reader@example.test".into(),
+                    security: crate::ImapSecurity::ImplicitTls,
+                }),
+            })
+            .await
+            .unwrap();
+        backend
+            .folders()
+            .add(crate::NewFolder {
+                account_id: Some(account.id),
+                name: "Inbox".into(),
+                kind: crate::FolderKind::Remote,
+                remote_name: Some("INBOX".into()),
+            })
+            .await
+            .unwrap();
+        let destination = backend
+            .folders()
+            .add(crate::NewFolder {
+                account_id: Some(account.id),
+                name: "Family".into(),
+                kind: crate::FolderKind::Remote,
+                remote_name: Some("Family".into()),
+            })
+            .await
+            .unwrap();
+        let contact = backend
+            .contacts()
+            .add(crate::NewContact {
+                display_name: "Alice".into(),
+                addresses: vec![crate::ContactAddress {
+                    address: "alice@example.test".into(),
+                    accepted_name: None,
+                }],
+            })
+            .await
+            .unwrap();
+        backend
+            .meta_contacts()
+            .add(crate::NewMetaContact {
+                name: "Family".into(),
+                kind: crate::MetaContactKind::ContactGroup,
+                list_id: None,
+                warm_route: crate::WarmRoute::Action,
+                show_in_main: true,
+                remote_folder_id: Some(destination.id),
+                member_contact_ids: vec![contact.id],
+            })
+            .await
+            .unwrap();
+
+        let connection = backend.inner.connection.lock().await;
+        connection
+            .execute(
+                "DELETE FROM folders WHERE id = ?1",
+                (destination.id.to_string(),),
+            )
+            .await
+            .unwrap();
+        let mut rows = connection
+            .query(
+                "SELECT remote_folder_id, (SELECT count(*) FROM filter_rules), (SELECT count(*) FROM meta_contact_remote_members) FROM meta_contacts LIMIT 1",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<Option<String>>(0).unwrap(), None);
+        assert_eq!(row.get::<i64>(1).unwrap(), 0);
+        assert_eq!(row.get::<i64>(2).unwrap(), 0);
     }
 
     #[tokio::test]
@@ -2595,7 +2831,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            28
+            29
         );
     }
 }

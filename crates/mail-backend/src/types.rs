@@ -499,6 +499,34 @@ pub struct ThreadWorkState {
     pub updated_at: i64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailTaskStatus {
+    Open,
+    Done,
+}
+
+/// A user-authored reminder anchored to one exact message. Tasks never grant
+/// sender trust, change workflow routing, or move the underlying mail.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MailTask {
+    pub id: crate::MailTaskId,
+    pub message_id: MessageId,
+    pub thread_id: ThreadId,
+    pub description: String,
+    pub status: MailTaskStatus,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub completed_at: Option<i64>,
+    pub message: MessageSummary,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NewMailTask {
+    pub message_id: MessageId,
+    pub description: String,
+}
+
 impl Default for ThreadWorkState {
     fn default() -> Self {
         Self {
@@ -1783,6 +1811,17 @@ pub struct MessageFilter {
     /// participants never satisfy this filter.
     #[serde(default)]
     pub from_addresses: Vec<String>,
+    /// Restrict results to exact normalized List-Id values.
+    #[serde(default)]
+    pub list_ids: Vec<String>,
+    /// Hide messages already represented by a mailing-list meta-contact so
+    /// ordinary contact rows do not duplicate the same mail.
+    #[serde(default)]
+    pub exclude_meta_mailing_lists: bool,
+    /// Exclude every provider-, local-, or user-classified spam message while
+    /// retaining both Warm and Cold mail.
+    #[serde(default)]
+    pub exclude_spam: bool,
     #[serde(default)]
     pub direction: Option<MessageDirection>,
     #[serde(default)]
@@ -1804,6 +1843,9 @@ impl Default for MessageFilter {
             inbox_class: None,
             workflow: None,
             from_addresses: Vec::new(),
+            list_ids: Vec::new(),
+            exclude_meta_mailing_lists: false,
+            exclude_spam: false,
             direction: None,
             snoozed: None,
             muted: None,
@@ -1844,6 +1886,72 @@ pub struct ContactMessageGroupFilter {
     pub folder_id: Option<FolderId>,
     pub inbox_class: Option<InboxClass>,
     /// When present this opinionated projection supersedes `inbox_class`.
+    pub workflow: Option<WorkflowView>,
+    /// Optional subset used by a nested contact-group view.
+    #[serde(default)]
+    pub contact_ids: Vec<ContactId>,
+    /// Efficient membership-backed subset for a persisted contact group.
+    #[serde(default)]
+    pub meta_contact_id: Option<crate::MetaContactId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetaContactKind {
+    ContactGroup,
+    MailingList,
+}
+
+/// A navigational identity above ordinary address-book contacts. Contact
+/// groups may overlap. Mailing lists additionally own one normalized List-Id
+/// and can route known-sender list mail without trusting unknown posters.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MetaContact {
+    pub id: crate::MetaContactId,
+    pub name: String,
+    pub kind: MetaContactKind,
+    pub list_id: Option<String>,
+    pub warm_route: WarmRoute,
+    pub show_in_main: bool,
+    pub remote_folder_id: Option<FolderId>,
+    pub member_contact_ids: Vec<ContactId>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NewMetaContact {
+    pub name: String,
+    pub kind: MetaContactKind,
+    pub list_id: Option<String>,
+    pub warm_route: WarmRoute,
+    pub show_in_main: bool,
+    pub remote_folder_id: Option<FolderId>,
+    pub member_contact_ids: Vec<ContactId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MailingListSuggestion {
+    pub list_id: String,
+    pub proposed_name: String,
+    pub known_sender_addresses: u64,
+    pub known_contact_ids: Vec<ContactId>,
+    pub message_count: u64,
+    pub latest_received_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MetaContactMessageGroup {
+    pub meta_contact_id: crate::MetaContactId,
+    pub latest_received_at: i64,
+    pub message_count: u64,
+    pub unread_count: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MetaContactMessageGroupFilter {
+    pub account_id: Option<AccountId>,
+    pub folder_id: Option<FolderId>,
     pub workflow: Option<WorkflowView>,
 }
 
@@ -2135,6 +2243,7 @@ pub struct SimilarityRuleApplication {
 pub enum FilterCondition {
     SenderAddressEquals { value: String },
     SenderDomainEquals { value: String },
+    ListIdEquals { value: String },
     SubjectContains { value: String },
     BodyContains { value: String },
     HasAttachment { value: bool },

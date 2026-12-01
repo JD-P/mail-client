@@ -103,6 +103,8 @@ async fn run(
                         | Screen::SavedViewEdit
                         | Screen::FilterRuleEdit
                         | Screen::HeuristicEdit
+                        | Screen::TaskEdit
+                        | Screen::MetaContactEdit
                         | Screen::ContactTransfer
                         | Screen::OpenPgpKeyEdit
                         | Screen::StorageTransfer
@@ -273,6 +275,33 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
         return match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => Some(AppCommand::SearchCancel),
             (KeyCode::Enter, _) => Some(AppCommand::SearchSubmit),
+            (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditCharacter(character))
+            }
+            _ => None,
+        };
+    }
+    if screen == Screen::TaskEdit {
+        return match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => Some(AppCommand::Back),
+            (KeyCode::Enter, _) => Some(AppCommand::TaskSave),
+            (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
+            (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                Some(AppCommand::EditCharacter(character))
+            }
+            _ => None,
+        };
+    }
+    if screen == Screen::MetaContactEdit {
+        return match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => Some(AppCommand::Back),
+            (KeyCode::Tab | KeyCode::Down, _) => Some(AppCommand::EditNextField),
+            (KeyCode::BackTab | KeyCode::Up, _) => Some(AppCommand::EditPreviousField),
+            (KeyCode::Char('s' | 'S'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(AppCommand::MetaContactSave)
+            }
+            (KeyCode::Char(' '), _) => Some(AppCommand::EditSpace),
             (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
             (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                 Some(AppCommand::EditCharacter(character))
@@ -943,8 +972,72 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::Enter | KeyCode::Char('e' | 'E') => Some(AppCommand::ContactEdit),
             KeyCode::Char('h' | 'H') => Some(AppCommand::ContactHistory),
             KeyCode::Char('K') => Some(AppCommand::ContactKeys),
+            KeyCode::Char('b' | 'B') => Some(AppCommand::ContactGroups),
             KeyCode::Char('m' | 'M') => Some(AppCommand::ContactMerge),
             KeyCode::Char('v' | 'V') => Some(AppCommand::ContactTransfer),
+            KeyCode::Char('g' | 'G') => Some(AppCommand::MetaContacts),
+            KeyCode::Char('?') => Some(AppCommand::Help),
+            _ => None,
+        };
+    }
+    if screen == Screen::ContactGroups {
+        return match key.code {
+            KeyCode::Char('q') => Some(AppCommand::Quit),
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Char(' ') | KeyCode::Enter => Some(AppCommand::ContactGroupToggle),
+            KeyCode::Char('?') => Some(AppCommand::Help),
+            _ => None,
+        };
+    }
+    if screen == Screen::MetaContacts {
+        return match key.code {
+            KeyCode::Char('q') => Some(AppCommand::Quit),
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Enter | KeyCode::Char('e' | 'E') => Some(AppCommand::MetaContactEdit),
+            KeyCode::Char('n' | 'N') => Some(AppCommand::MetaContactNewGroup),
+            KeyCode::Char('l' | 'L') => Some(AppCommand::MetaContactNewList),
+            KeyCode::Char('m' | 'M') => Some(AppCommand::MetaContactMembers),
+            KeyCode::Char('s' | 'S') => Some(AppCommand::MailingListSuggestions),
+            KeyCode::Char('d') => Some(AppCommand::MetaContactDelete),
+            KeyCode::Char('?') => Some(AppCommand::Help),
+            _ => None,
+        };
+    }
+    if screen == Screen::MetaContactMembers {
+        return match key.code {
+            KeyCode::Char('q') => Some(AppCommand::Quit),
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Char(' ') | KeyCode::Enter => Some(AppCommand::MetaContactToggleMember),
+            KeyCode::Char('?') => Some(AppCommand::Help),
+            _ => None,
+        };
+    }
+    if screen == Screen::MailingListSuggestions {
+        return match key.code {
+            KeyCode::Char('q') => Some(AppCommand::Quit),
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => Some(AppCommand::MailingListAccept),
+            KeyCode::Char('n' | 'N') => Some(AppCommand::MailingListDismiss),
+            KeyCode::Char('?') => Some(AppCommand::Help),
+            _ => None,
+        };
+    }
+    if screen == Screen::MetaContactPeople {
+        return match key.code {
+            KeyCode::Char('q') => Some(AppCommand::Quit),
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
+            KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
+            KeyCode::Enter => Some(AppCommand::Open),
+            KeyCode::Char('/') => Some(AppCommand::SearchStart),
             KeyCode::Char('?') => Some(AppCommand::Help),
             _ => None,
         };
@@ -982,6 +1075,7 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::Char('f' | 'F') => Some(AppCommand::Folders),
             KeyCode::Char('/') => Some(AppCommand::SearchStart),
             KeyCode::Char('m') => Some(AppCommand::MessageMoveStart),
+            KeyCode::Char('N') => Some(AppCommand::TaskStart),
             KeyCode::Delete | KeyCode::Char('x') => Some(AppCommand::TrashMessage),
             KeyCode::Char('!') => Some(AppCommand::ReportMalicious),
             KeyCode::Char('5') => Some(AppCommand::FolderOpenShortcut(5)),
@@ -1066,8 +1160,10 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
         KeyCode::Char('O') if screen != Screen::Reader => Some(AppCommand::OutgoingDrafts),
         KeyCode::Char('V') if screen != Screen::Reader => Some(AppCommand::SavedViews),
         KeyCode::Char('T') if screen != Screen::Reader => Some(AppCommand::Tags),
+        KeyCode::Char('R') if screen == Screen::SearchResults => Some(AppCommand::SearchCreateRule),
         KeyCode::Char('R') if screen != Screen::Reader => Some(AppCommand::Rules),
         KeyCode::Char('P') => Some(AppCommand::Settings),
+        KeyCode::Char('N') => Some(AppCommand::TaskStart),
         KeyCode::Char('n') if screen != Screen::Onboarding => Some(AppCommand::ComposeNew),
         KeyCode::Char('?') => Some(AppCommand::Help),
         KeyCode::Char('d') => Some(AppCommand::MarkDone),
@@ -1426,7 +1522,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_toggles_people_only_on_warm_collections_and_folders() {
+    fn tab_cycles_warm_presentations_only_on_warm_collections_and_folders() {
         let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
         assert!(matches!(
             command_for(Screen::Queue(WorkflowView::WarmAction), tab),
@@ -1442,6 +1538,28 @@ mod tests {
         ));
         assert!(command_for(Screen::Queue(WorkflowView::ColdReview), tab).is_none());
         assert!(command_for(Screen::Queue(WorkflowView::SpamQuarantine), tab).is_none());
+    }
+
+    #[test]
+    fn search_results_reserve_r_for_rule_creation() {
+        let key = KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT);
+        assert!(matches!(
+            command_for(Screen::SearchResults, key),
+            Some(AppCommand::SearchCreateRule)
+        ));
+        assert!(matches!(
+            command_for(Screen::Queue(WorkflowView::WarmAction), key),
+            Some(AppCommand::Rules)
+        ));
+    }
+
+    #[test]
+    fn tasks_can_be_started_from_folder_messages() {
+        let key = KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT);
+        assert!(matches!(
+            command_for(Screen::FolderMessages, key),
+            Some(AppCommand::TaskStart)
+        ));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use lizard_mail_backend::{
-    Account, AccountBodyPolicy, AccountId, AccountKind, ArchiveInspection, ArchiveLimits,
-    Attachment, Backend, BackendError, BodyRetentionPolicy, CalDavEngineConfig, CalendarAccount,
-    CalendarAccountId, CalendarCollection, CalendarDiscoveryReport, CalendarEvent,
+    parse_query, Account, AccountBodyPolicy, AccountId, AccountKind, ArchiveInspection,
+    ArchiveLimits, Attachment, Backend, BackendError, BodyRetentionPolicy, CalDavEngineConfig,
+    CalendarAccount, CalendarAccountId, CalendarCollection, CalendarDiscoveryReport, CalendarEvent,
     CalendarEventDraft, CalendarEventFilter, CalendarEventId, CalendarId, CalendarMoment,
     CalendarSyncReport, Contact, ContactAddress, ContactAddressHistoryEntry, ContactId,
     ContactMessageGroupFilter, ContactRelationship, ContactSuggestion, Draft,
@@ -10,18 +10,20 @@ use lizard_mail_backend::{
     FilterRuleId, FindingPresentation, FindingSeverity, Folder, FolderId, FolderKind, Heuristic,
     HeuristicEvaluation, HeuristicId, HeuristicSourceKind, ImapAccountEngineConfig,
     ImapAccountSyncReport, ImapAccountSyncState, ImapCredential, ImapMailboxSyncState,
-    ImapSecurity, InboxClass, IntegrityAuditOptions, MailExportFormat, MailSelection,
-    MailTransferLimits, Message, MessageContentAvailability, MessageDirection, MessageFilter,
-    MessageId, MessageInstance, MessagePriority, MessageSummary, MimeStructure, NewAccount,
-    NewCalendarAccount, NewContact, NewContactRelationship, NewDraftAttachment, NewFilterRule,
-    NewFolder, NewHeuristic, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
+    ImapSecurity, InboxClass, IntegrityAuditOptions, MailExportFormat, MailSelection, MailTask,
+    MailTaskId, MailTaskStatus, MailTransferLimits, MailingListSuggestion, Message,
+    MessageContentAvailability, MessageDirection, MessageFilter, MessageId, MessageInstance,
+    MessagePriority, MessageSummary, MetaContact, MetaContactId, MetaContactKind,
+    MetaContactMessageGroupFilter, MimeStructure, NewAccount, NewCalendarAccount, NewContact,
+    NewContactRelationship, NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic,
+    NewMailTask, NewMetaContact, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
     OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource, OpenPgpSearchPolicy,
-    OpenPgpSearchStatus, OpenPgpSecretKeyProvider, RelationshipKind, RemoteContentPolicy,
-    ReplyAudience, Result, SavedSearch, SavedSearchId, SearchRequest, SecretValue, SendingLimits,
-    SimilarityPreview, SimilarityRule, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
-    SmtpSettings, Submission, SubmissionId, SubmissionStatus, TagId, Thread, ThreadFilter,
-    ThreadId, ThreadSummary, ThreadWorkStatus, UserClassification, UserTag, WarmRoute,
-    WorkflowView, DEFAULT_SIMILARITY_CUTOFF_MILLIS,
+    OpenPgpSearchStatus, OpenPgpSecretKeyProvider, QueryExpr, QueryTerm, RelationshipKind,
+    RemoteContentPolicy, ReplyAudience, Result, SavedSearch, SavedSearchId, SearchRequest,
+    SecretValue, SendingLimits, SimilarityPreview, SimilarityRule, SmtpAccount, SmtpAuthMethod,
+    SmtpEngineConfig, SmtpSecurity, SmtpSettings, Submission, SubmissionId, SubmissionStatus,
+    TagId, Thread, ThreadFilter, ThreadId, ThreadSummary, ThreadWorkStatus, UserClassification,
+    UserTag, WarmRoute, WorkflowView, DEFAULT_SIMILARITY_CUTOFF_MILLIS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -74,6 +76,7 @@ pub enum Screen {
     Folders,
     FolderBind,
     FolderMessages,
+    MetaContactPeople,
     ContactMessages,
     MessageMove,
     FolderEdit,
@@ -89,7 +92,12 @@ pub enum Screen {
     ContactHistory,
     ContactMerge,
     ContactKeys,
+    ContactGroups,
     ContactTransfer,
+    MetaContacts,
+    MetaContactEdit,
+    MetaContactMembers,
+    MailingListSuggestions,
     SpamExplanation,
     SpamDeleteConfirm,
     SpamEmptyConfirm,
@@ -105,6 +113,7 @@ pub enum Screen {
     Rules,
     FilterRuleEdit,
     HeuristicEdit,
+    TaskEdit,
     Settings,
     EncryptionSettings,
     OpenPgpKeyEdit,
@@ -498,16 +507,23 @@ pub enum WarmListMode {
     #[default]
     Mail,
     People,
+    Tasks,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeopleRow {
-    pub contact_id: ContactId,
+    pub identity: PeopleIdentity,
     pub display_name: String,
     pub latest_address: String,
     pub latest_received_at: i64,
     pub message_count: u64,
     pub unread_count: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeopleIdentity {
+    Contact(ContactId),
+    MetaContact(MetaContactId),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -593,6 +609,9 @@ pub struct FilterEditor {
     pub actions: String,
     pub selected_field: usize,
     pub preview: Option<RulePreviewDisplay>,
+    /// Human-readable account of a mechanically translated search. This is
+    /// presentation only; the finite condition vector remains authoritative.
+    pub explanation: Option<String>,
 }
 
 pub struct HeuristicEditor {
@@ -607,6 +626,56 @@ pub struct HeuristicEditor {
 pub struct RulePreviewDisplay {
     pub summary: String,
     pub samples: Vec<String>,
+}
+
+pub struct TaskEditor {
+    pub task_id: Option<MailTaskId>,
+    pub message_id: MessageId,
+    pub description: String,
+    pub return_screen: Screen,
+    pub return_selected: usize,
+}
+
+pub struct MetaContactEditor {
+    pub id: Option<MetaContactId>,
+    pub name: String,
+    pub kind: MetaContactKind,
+    pub list_id: String,
+    pub warm_route: WarmRoute,
+    pub show_in_main: bool,
+    pub remote_folder_id: Option<FolderId>,
+    pub member_contact_ids: Vec<ContactId>,
+    pub selected_field: usize,
+}
+
+impl MetaContactEditor {
+    fn new(kind: MetaContactKind) -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            kind,
+            list_id: String::new(),
+            warm_route: WarmRoute::Fyi,
+            show_in_main: false,
+            remote_folder_id: None,
+            member_contact_ids: Vec::new(),
+            selected_field: 0,
+        }
+    }
+
+    fn from_meta_contact(value: &MetaContact) -> Self {
+        Self {
+            id: Some(value.id),
+            name: value.name.clone(),
+            kind: value.kind,
+            list_id: value.list_id.clone().unwrap_or_default(),
+            warm_route: value.warm_route,
+            show_in_main: value.show_in_main,
+            remote_folder_id: value.remote_folder_id,
+            member_contact_ids: value.member_contact_ids.clone(),
+            selected_field: 0,
+        }
+    }
 }
 
 pub struct ContactTransferEditor {
@@ -688,6 +757,8 @@ pub struct ManagementState {
     pub pending_spam_message: Option<MessageId>,
     pub heuristic_evaluations: Vec<HeuristicEvaluation>,
     pub filter_evaluations: Vec<FilterRuleEvaluation>,
+    pub mail_tasks: Vec<MailTask>,
+    pub task_editor: Option<TaskEditor>,
     pub spam_return_screen: Screen,
     pub preferences: TuiPreferences,
     pub settings_return_screen: Screen,
@@ -910,6 +981,12 @@ pub enum AppCommand {
     SearchSubmit,
     SearchCancel,
     SearchSave,
+    SearchCreateRule,
+    TaskStart,
+    TaskEdit,
+    TaskSave,
+    TaskComplete,
+    TaskDelete,
     SavedViews,
     SavedViewNew,
     SavedViewEdit,
@@ -994,6 +1071,8 @@ pub enum AppCommand {
     ContactSave,
     ContactHistory,
     ContactKeys,
+    ContactGroups,
+    ContactGroupToggle,
     ContactKeyAccept,
     ContactKeyRetire,
     ContactMerge,
@@ -1001,6 +1080,17 @@ pub enum AppCommand {
     ContactTransfer,
     ContactTransferToggle,
     ContactTransferConfirm,
+    MetaContacts,
+    MetaContactNewGroup,
+    MetaContactNewList,
+    MetaContactEdit,
+    MetaContactSave,
+    MetaContactDelete,
+    MetaContactMembers,
+    MetaContactToggleMember,
+    MailingListSuggestions,
+    MailingListAccept,
+    MailingListDismiss,
     Calendars,
     CalendarAccountNew,
     CalendarAccountEdit,
@@ -1119,6 +1209,10 @@ pub struct MailApp {
     pub contacts: Vec<Contact>,
     pub contact_relationships: HashMap<ContactId, ContactRelationship>,
     pub contact_editor: Option<ContactEditor>,
+    pub meta_contacts: Vec<MetaContact>,
+    pub mailing_list_suggestions: Vec<MailingListSuggestion>,
+    pub meta_contact_editor: Option<MetaContactEditor>,
+    pub active_meta_contact_id: Option<MetaContactId>,
     contact_return_screen: Screen,
     contact_source_thread_id: Option<ThreadId>,
     pub spam_explanation: Option<Message>,
@@ -1143,6 +1237,9 @@ pub struct MailApp {
     /// The selected person while drilling into an exact-sender virtual inbox.
     /// This is presentation state only; opening the view never moves mail.
     pub warm_people_contact_id: Option<ContactId>,
+    pub warm_people_meta_id: Option<MetaContactId>,
+    people_group_return_screen: Screen,
+    people_group_return_selected: usize,
     warm_people_list_selected: usize,
     pub warm_people_rows: Vec<PeopleRow>,
     pub contact_messages: Vec<MessageSummary>,
@@ -1185,6 +1282,7 @@ impl MailApp {
     pub async fn open(backend: Backend) -> Result<Self> {
         let accounts = backend.accounts().list().await?;
         let contacts = backend.contacts().list().await?;
+        let meta_contacts = backend.meta_contacts().list().await?;
         let contact_relationships = backend
             .contacts()
             .relationships()
@@ -1314,6 +1412,10 @@ impl MailApp {
             contacts,
             contact_relationships,
             contact_editor: None,
+            meta_contacts,
+            mailing_list_suggestions: Vec::new(),
+            meta_contact_editor: None,
+            active_meta_contact_id: None,
             contact_return_screen: Screen::Contacts,
             contact_source_thread_id: None,
             spam_explanation: None,
@@ -1340,6 +1442,9 @@ impl MailApp {
             },
             contact_names: HashMap::new(),
             warm_people_contact_id: None,
+            warm_people_meta_id: None,
+            people_group_return_screen: Screen::Queue(WorkflowView::WarmAction),
+            people_group_return_selected: 0,
             warm_people_list_selected: 0,
             warm_people_rows: Vec::new(),
             contact_messages: Vec::new(),
@@ -1405,10 +1510,30 @@ impl MailApp {
                 } else {
                     self.warm_people_rows.clear();
                 }
+                if self.management.preferences.warm_list_mode == WarmListMode::Tasks
+                    && matches!(workflow, WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                {
+                    self.refresh_mail_tasks().await?;
+                }
                 self.clamp_selection();
             }
             Screen::Contacts => {
                 self.refresh_contacts().await?;
+                self.refresh_meta_contacts().await?;
+                self.refresh_mailing_list_suggestions().await?;
+                self.clamp_selection();
+            }
+            Screen::MetaContacts | Screen::MetaContactMembers | Screen::ContactGroups => {
+                self.refresh_meta_contacts().await?;
+                self.refresh_contacts().await?;
+                self.clamp_selection();
+            }
+            Screen::MailingListSuggestions => {
+                self.refresh_mailing_list_suggestions().await?;
+                self.clamp_selection();
+            }
+            Screen::MetaContactPeople => {
+                self.refresh_people_rows_for_active_group().await?;
                 self.clamp_selection();
             }
             Screen::Folders | Screen::FolderBind => {
@@ -1476,6 +1601,7 @@ impl MailApp {
             | Screen::ContactMerge
             | Screen::ContactKeys
             | Screen::ContactTransfer
+            | Screen::MetaContactEdit
             | Screen::SimilarityPreview
             | Screen::MessageEvidence
             | Screen::SnoozeEdit
@@ -1484,6 +1610,7 @@ impl MailApp {
             | Screen::SavedViewEdit
             | Screen::FilterRuleEdit
             | Screen::HeuristicEdit
+            | Screen::TaskEdit
             | Screen::SpamDeleteConfirm
             | Screen::SpamEmptyConfirm
             | Screen::Settings
@@ -1553,6 +1680,12 @@ impl MailApp {
             AppCommand::SearchSubmit => self.submit_search().await?,
             AppCommand::SearchCancel => self.cancel_search().await?,
             AppCommand::SearchSave => self.begin_save_search(),
+            AppCommand::SearchCreateRule => self.begin_rule_from_search(),
+            AppCommand::TaskStart => self.begin_mail_task().await?,
+            AppCommand::TaskEdit => self.edit_selected_mail_task(),
+            AppCommand::TaskSave => self.save_mail_task().await?,
+            AppCommand::TaskComplete => self.complete_selected_mail_task().await?,
+            AppCommand::TaskDelete => self.delete_selected_mail_task().await?,
             AppCommand::SavedViews => self.open_saved_views().await?,
             AppCommand::SavedViewNew => self.begin_new_saved_view(),
             AppCommand::SavedViewEdit => self.begin_edit_saved_view(),
@@ -1570,7 +1703,13 @@ impl MailApp {
             AppCommand::FolderToggleSubscription => self.toggle_folder_subscription().await?,
             AppCommand::MessageMoveStart => self.begin_message_move().await?,
             AppCommand::MessageMoveConfirm => self.confirm_message_move().await?,
-            AppCommand::TrashMessage => self.trash_selected_message().await?,
+            AppCommand::TrashMessage => {
+                if self.tasks_mode() {
+                    self.delete_selected_mail_task().await?;
+                } else {
+                    self.trash_selected_message().await?;
+                }
+            }
             AppCommand::ReportMalicious => self.report_selected_malicious().await?,
             AppCommand::RescueSpam => self.rescue_selected_spam().await?,
             AppCommand::ExplainSpam => self.explain_selected_spam().await?,
@@ -1607,7 +1746,13 @@ impl MailApp {
                 self.screen = Screen::Help;
                 self.reset_reader_scroll();
             }
-            AppCommand::MarkDone => self.set_selected_work_state(ThreadWorkStatus::Done).await?,
+            AppCommand::MarkDone => {
+                if self.tasks_mode() {
+                    self.complete_selected_mail_task().await?;
+                } else {
+                    self.set_selected_work_state(ThreadWorkStatus::Done).await?;
+                }
+            }
             AppCommand::Reopen => {
                 self.set_selected_work_state(ThreadWorkStatus::Active)
                     .await?
@@ -1661,6 +1806,8 @@ impl MailApp {
             AppCommand::ContactSave => self.save_contact().await?,
             AppCommand::ContactHistory => self.open_contact_history().await?,
             AppCommand::ContactKeys => self.open_contact_keys().await?,
+            AppCommand::ContactGroups => self.open_contact_groups().await?,
+            AppCommand::ContactGroupToggle => self.toggle_selected_contact_group().await?,
             AppCommand::ContactKeyAccept => {
                 self.set_selected_contact_key(OpenPgpBindingState::Accepted)
                     .await?
@@ -1674,6 +1821,21 @@ impl MailApp {
             AppCommand::ContactTransfer => self.begin_contact_transfer(),
             AppCommand::ContactTransferToggle => self.toggle_contact_transfer(),
             AppCommand::ContactTransferConfirm => self.confirm_contact_transfer().await?,
+            AppCommand::MetaContacts => self.open_meta_contacts().await?,
+            AppCommand::MetaContactNewGroup => {
+                self.begin_new_meta_contact(MetaContactKind::ContactGroup)
+            }
+            AppCommand::MetaContactNewList => {
+                self.begin_new_meta_contact(MetaContactKind::MailingList)
+            }
+            AppCommand::MetaContactEdit => self.begin_edit_meta_contact(),
+            AppCommand::MetaContactSave => self.save_meta_contact().await?,
+            AppCommand::MetaContactDelete => self.delete_meta_contact().await?,
+            AppCommand::MetaContactMembers => self.open_meta_contact_members(),
+            AppCommand::MetaContactToggleMember => self.toggle_meta_contact_member().await?,
+            AppCommand::MailingListSuggestions => self.open_mailing_list_suggestions().await?,
+            AppCommand::MailingListAccept => self.accept_mailing_list_suggestion(),
+            AppCommand::MailingListDismiss => self.dismiss_mailing_list_suggestion().await?,
             AppCommand::Calendars => self.open_calendar_accounts().await?,
             AppCommand::CalendarAccountNew => self.begin_new_calendar_account(),
             AppCommand::CalendarAccountEdit => self.begin_calendar_account_edit().await?,
@@ -2297,7 +2459,7 @@ impl MailApp {
     }
 
     pub fn selected_thread(&self) -> Option<&ThreadSummary> {
-        if self.management.preferences.warm_list_mode == WarmListMode::People
+        if self.management.preferences.warm_list_mode != WarmListMode::Mail
             && matches!(
                 self.screen,
                 Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
@@ -2319,8 +2481,17 @@ impl MailApp {
         self.contact_messages.get(self.selected)
     }
 
+    pub fn selected_mail_task(&self) -> Option<&MailTask> {
+        self.management.mail_tasks.get(self.selected)
+    }
+
     fn selected_mail_thread_id(&self) -> Option<ThreadId> {
         match self.screen {
+            Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                if self.management.preferences.warm_list_mode == WarmListMode::Tasks =>
+            {
+                self.selected_mail_task().map(|task| task.thread_id)
+            }
             Screen::Queue(_) => self.selected_thread().map(|thread| thread.id),
             Screen::ContactMessages => self
                 .selected_contact_message()
@@ -2333,11 +2504,28 @@ impl MailApp {
         self.management.preferences.warm_list_mode
     }
 
+    fn tasks_mode(&self) -> bool {
+        self.management.preferences.warm_list_mode == WarmListMode::Tasks
+            && (matches!(
+                self.screen,
+                Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+            ) || (self.screen == Screen::Reader
+                && matches!(
+                    self.previous_screen,
+                    Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                )))
+    }
+
     pub fn people_contact(&self) -> Option<&Contact> {
         let contact_id = self.warm_people_contact_id?;
         self.contacts
             .iter()
             .find(|contact| contact.id == contact_id)
+    }
+
+    pub fn people_meta_contact(&self) -> Option<&MetaContact> {
+        let id = self.warm_people_meta_id?;
+        self.meta_contacts.iter().find(|meta| meta.id == id)
     }
 
     pub fn people_rows(&self) -> &[PeopleRow] {
@@ -2353,10 +2541,14 @@ impl MailApp {
     }
 
     fn restore_people_selection(&mut self, contact_id: ContactId) {
+        self.restore_people_identity(PeopleIdentity::Contact(contact_id));
+    }
+
+    fn restore_people_identity(&mut self, identity: PeopleIdentity) {
         self.selected = self
             .people_rows()
             .iter()
-            .position(|person| person.contact_id == contact_id)
+            .position(|person| person.identity == identity)
             .unwrap_or(self.warm_people_list_selected);
         self.clamp_selection();
     }
@@ -2526,6 +2718,309 @@ impl MailApp {
         Ok(())
     }
 
+    async fn refresh_meta_contacts(&mut self) -> Result<()> {
+        self.meta_contacts = self.backend.meta_contacts().list().await?;
+        Ok(())
+    }
+
+    async fn refresh_mailing_list_suggestions(&mut self) -> Result<()> {
+        self.mailing_list_suggestions = self
+            .backend
+            .meta_contacts()
+            .mailing_list_suggestions(3, 200)
+            .await?;
+        Ok(())
+    }
+
+    async fn open_meta_contacts(&mut self) -> Result<()> {
+        self.previous_screen = self.screen;
+        self.screen = Screen::MetaContacts;
+        self.selected = 0;
+        self.refresh_meta_contacts().await?;
+        self.refresh_mailing_list_suggestions().await?;
+        Ok(())
+    }
+
+    fn begin_new_meta_contact(&mut self, kind: MetaContactKind) {
+        self.meta_contact_editor = Some(MetaContactEditor::new(kind));
+        self.screen = Screen::MetaContactEdit;
+    }
+
+    fn begin_edit_meta_contact(&mut self) {
+        let Some(meta) = self.meta_contacts.get(self.selected) else {
+            return;
+        };
+        self.meta_contact_editor = Some(MetaContactEditor::from_meta_contact(meta));
+        self.screen = Screen::MetaContactEdit;
+    }
+
+    async fn save_meta_contact(&mut self) -> Result<()> {
+        let Some(editor) = self.meta_contact_editor.take() else {
+            return Ok(());
+        };
+        let value = NewMetaContact {
+            name: editor.name.clone(),
+            kind: editor.kind,
+            list_id: (editor.kind == MetaContactKind::MailingList).then(|| editor.list_id.clone()),
+            warm_route: editor.warm_route,
+            show_in_main: editor.show_in_main,
+            remote_folder_id: editor.remote_folder_id,
+            member_contact_ids: editor.member_contact_ids.clone(),
+        };
+        let saved = match editor.id {
+            Some(id) => self.backend.meta_contacts().update(id, value).await,
+            None => self.backend.meta_contacts().add(value).await,
+        };
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.meta_contact_editor = Some(editor);
+                return Err(error);
+            }
+        };
+        self.refresh_meta_contacts().await?;
+        self.selected = self
+            .meta_contacts
+            .iter()
+            .position(|meta| meta.id == saved.id)
+            .unwrap_or(0);
+        self.screen = Screen::MetaContacts;
+        self.status = Some(match saved.kind {
+            MetaContactKind::ContactGroup => {
+                "Contact group saved; press m to choose overlapping members".into()
+            }
+            MetaContactKind::MailingList => {
+                "Mailing-list contact saved; unknown posters remain Cold".into()
+            }
+        });
+        Ok(())
+    }
+
+    async fn delete_meta_contact(&mut self) -> Result<()> {
+        let Some(meta) = self.meta_contacts.get(self.selected).cloned() else {
+            return Ok(());
+        };
+        self.backend.meta_contacts().remove(meta.id).await?;
+        self.refresh_meta_contacts().await?;
+        self.clamp_selection();
+        self.status = Some(format!(
+            "Removed virtual {} {:?}; contacts and messages were not deleted",
+            meta.name, meta.kind
+        ));
+        Ok(())
+    }
+
+    fn open_meta_contact_members(&mut self) {
+        let Some(meta) = self.meta_contacts.get(self.selected) else {
+            return;
+        };
+        self.active_meta_contact_id = Some(meta.id);
+        self.screen = Screen::MetaContactMembers;
+        self.selected = 0;
+    }
+
+    async fn toggle_meta_contact_member(&mut self) -> Result<()> {
+        let (Some(meta_id), Some(contact)) = (
+            self.active_meta_contact_id,
+            self.contacts.get(self.selected).cloned(),
+        ) else {
+            return Ok(());
+        };
+        let Some(meta) = self
+            .meta_contacts
+            .iter()
+            .find(|meta| meta.id == meta_id)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let mut member_contact_ids = meta.member_contact_ids.clone();
+        if let Some(position) = member_contact_ids.iter().position(|id| *id == contact.id) {
+            member_contact_ids.remove(position);
+        } else {
+            member_contact_ids.push(contact.id);
+        }
+        let value = NewMetaContact {
+            name: meta.name,
+            kind: meta.kind,
+            list_id: meta.list_id,
+            warm_route: meta.warm_route,
+            show_in_main: meta.show_in_main,
+            remote_folder_id: meta.remote_folder_id,
+            member_contact_ids,
+        };
+        if let Err(error) = self.backend.meta_contacts().update(meta_id, value).await {
+            self.status = Some(error.to_string());
+            return Ok(());
+        }
+        self.refresh_meta_contacts().await?;
+        self.status =
+            Some("Meta-contact membership updated; overlapping virtual groups are allowed".into());
+        Ok(())
+    }
+
+    async fn open_mailing_list_suggestions(&mut self) -> Result<()> {
+        self.refresh_mailing_list_suggestions().await?;
+        self.screen = Screen::MailingListSuggestions;
+        self.selected = 0;
+        Ok(())
+    }
+
+    fn accept_mailing_list_suggestion(&mut self) {
+        let Some(suggestion) = self.mailing_list_suggestions.get(self.selected).cloned() else {
+            return;
+        };
+        let mut editor = MetaContactEditor::new(MetaContactKind::MailingList);
+        editor.name = suggestion.proposed_name;
+        editor.list_id = suggestion.list_id;
+        editor.member_contact_ids = suggestion.known_contact_ids;
+        self.meta_contact_editor = Some(editor);
+        self.screen = Screen::MetaContactEdit;
+        self.status = Some(
+            "Choose Action/FYI and whether list mail belongs in the ordinary mail view, then Ctrl-S"
+                .into(),
+        );
+    }
+
+    async fn dismiss_mailing_list_suggestion(&mut self) -> Result<()> {
+        let Some(suggestion) = self.mailing_list_suggestions.get(self.selected).cloned() else {
+            return Ok(());
+        };
+        self.backend
+            .meta_contacts()
+            .dismiss_mailing_list_suggestion(&suggestion.list_id)
+            .await?;
+        self.refresh_mailing_list_suggestions().await?;
+        self.clamp_selection();
+        self.status = Some("Mailing-list suggestion dismissed".into());
+        Ok(())
+    }
+
+    async fn refresh_mail_tasks(&mut self) -> Result<()> {
+        self.management.mail_tasks = self
+            .backend
+            .mail_tasks()
+            .list(Some(MailTaskStatus::Open), 500)
+            .await?;
+        Ok(())
+    }
+
+    async fn begin_mail_task(&mut self) -> Result<()> {
+        let Some((message_id, _)) = self.selected_message_identity() else {
+            self.status = Some("Select a message before adding a task".into());
+            return Ok(());
+        };
+        let existing = self.backend.mail_tasks().for_message(message_id).await?;
+        self.management.task_editor = Some(TaskEditor {
+            task_id: existing.as_ref().map(|task| task.id),
+            message_id,
+            description: existing.map(|task| task.description).unwrap_or_default(),
+            return_screen: self.screen,
+            return_selected: self.selected,
+        });
+        self.screen = Screen::TaskEdit;
+        self.status = Some("Describe the concrete next step in one line".into());
+        Ok(())
+    }
+
+    fn edit_selected_mail_task(&mut self) {
+        let Some(task) = self.selected_mail_task().cloned() else {
+            return;
+        };
+        self.management.task_editor = Some(TaskEditor {
+            task_id: Some(task.id),
+            message_id: task.message_id,
+            description: task.description,
+            return_screen: self.screen,
+            return_selected: self.selected,
+        });
+        self.screen = Screen::TaskEdit;
+    }
+
+    async fn save_mail_task(&mut self) -> Result<()> {
+        let Some(editor) = self.management.task_editor.take() else {
+            return Ok(());
+        };
+        let return_screen = editor.return_screen;
+        let return_selected = editor.return_selected;
+        let description = editor.description.trim().to_owned();
+        if description.is_empty() {
+            self.status = Some("A task needs a one-line description".into());
+            self.management.task_editor = Some(editor);
+            return Ok(());
+        }
+        if let Err(error) = self
+            .backend
+            .mail_tasks()
+            .upsert(NewMailTask {
+                message_id: editor.message_id,
+                description,
+            })
+            .await
+        {
+            self.management.task_editor = Some(editor);
+            return Err(error);
+        }
+        self.screen = return_screen;
+        self.selected = return_selected;
+        if self.management.preferences.warm_list_mode == WarmListMode::Tasks {
+            self.refresh_mail_tasks().await?;
+            self.clamp_selection();
+        }
+        self.status = Some(if editor.task_id.is_some() {
+            "Task updated".into()
+        } else {
+            "Task added to the Tasks view".into()
+        });
+        Ok(())
+    }
+
+    async fn complete_selected_mail_task(&mut self) -> Result<()> {
+        let Some(task) = self.selected_mail_task().cloned() else {
+            return Ok(());
+        };
+        self.backend
+            .mail_tasks()
+            .set_status(task.id, MailTaskStatus::Done)
+            .await?;
+        self.management.mail_tasks.remove(self.selected);
+        self.advance_after_task_removal();
+        self.status = Some("Task completed; the underlying conversation was not changed".into());
+        Ok(())
+    }
+
+    async fn delete_selected_mail_task(&mut self) -> Result<()> {
+        let Some(task) = self.selected_mail_task().cloned() else {
+            return Ok(());
+        };
+        self.backend.mail_tasks().remove(task.id).await?;
+        self.management.mail_tasks.remove(self.selected);
+        self.advance_after_task_removal();
+        self.status = Some("Task removed; the underlying message was not deleted".into());
+        Ok(())
+    }
+
+    fn advance_after_task_removal(&mut self) {
+        self.selected = self
+            .selected
+            .min(self.management.mail_tasks.len().saturating_sub(1));
+        if self.screen != Screen::Reader {
+            return;
+        }
+        self.cancel_reader_tasks();
+        self.current_thread = None;
+        self.security_override = false;
+        self.reset_reader_scroll();
+        self.clear_reader_html();
+        if let Some(task) = self.selected_mail_task().cloned() {
+            self.reader_target_message_id = Some(task.message_id);
+            self.start_reader_load(task.thread_id);
+        } else {
+            self.reader_target_message_id = None;
+            self.screen = self.previous_screen;
+        }
+    }
+
     async fn refresh_folders(&mut self) -> Result<()> {
         self.folders = self.backend.folders().list(None).await?;
         self.folder_shortcuts = self
@@ -2633,12 +3128,106 @@ impl MailApp {
             .iter()
             .map(|contact| (contact.id, contact))
             .collect::<HashMap<_, _>>();
+        let mut rows = groups
+            .into_iter()
+            .filter_map(|group| {
+                let contact = contacts.get(&group.contact_id)?;
+                Some(PeopleRow {
+                    identity: PeopleIdentity::Contact(group.contact_id),
+                    display_name: contact.display_name.clone(),
+                    latest_address: group.latest_from_address,
+                    latest_received_at: group.latest_received_at,
+                    message_count: group.message_count,
+                    unread_count: group.unread_count,
+                })
+            })
+            .collect::<Vec<_>>();
+        let meta_groups = self
+            .backend
+            .messages()
+            .meta_contact_message_groups(MetaContactMessageGroupFilter {
+                folder_id,
+                workflow,
+                ..MetaContactMessageGroupFilter::default()
+            })
+            .await?;
+        let meta_contacts = self
+            .meta_contacts
+            .iter()
+            .map(|meta| (meta.id, meta))
+            .collect::<HashMap<_, _>>();
+        rows.extend(meta_groups.into_iter().filter_map(|group| {
+            let meta = meta_contacts.get(&group.meta_contact_id)?;
+            let latest_address = match meta.kind {
+                MetaContactKind::ContactGroup => {
+                    format!("contact group · {} members", meta.member_contact_ids.len())
+                }
+                MetaContactKind::MailingList => meta
+                    .list_id
+                    .clone()
+                    .unwrap_or_else(|| "mailing list".into()),
+            };
+            Some(PeopleRow {
+                identity: PeopleIdentity::MetaContact(meta.id),
+                display_name: meta.name.clone(),
+                latest_address,
+                latest_received_at: group.latest_received_at,
+                message_count: group.message_count,
+                unread_count: group.unread_count,
+            })
+        }));
+        rows.sort_by(|left, right| {
+            right
+                .latest_received_at
+                .cmp(&left.latest_received_at)
+                .then_with(|| left.display_name.cmp(&right.display_name))
+        });
+        self.warm_people_rows = rows;
+        Ok(())
+    }
+
+    async fn refresh_people_rows_for_active_group(&mut self) -> Result<()> {
+        let Some(meta_id) = self.active_meta_contact_id else {
+            self.warm_people_rows.clear();
+            return Ok(());
+        };
+        let Some(meta) = self.meta_contacts.iter().find(|meta| meta.id == meta_id) else {
+            self.warm_people_rows.clear();
+            return Ok(());
+        };
+        if meta.kind != MetaContactKind::ContactGroup {
+            self.warm_people_rows.clear();
+            return Ok(());
+        }
+        let (workflow, folder_id, inbox_class) = match self.people_group_return_screen {
+            Screen::Queue(workflow @ (WorkflowView::WarmAction | WorkflowView::WarmFyi)) => {
+                (Some(workflow), None, None)
+            }
+            Screen::FolderMessages => (None, self.current_folder_id, Some(InboxClass::Warm)),
+            _ => (None, None, Some(InboxClass::Warm)),
+        };
+        let groups = self
+            .backend
+            .messages()
+            .contact_message_groups(ContactMessageGroupFilter {
+                folder_id,
+                inbox_class,
+                workflow,
+                meta_contact_id: Some(meta.id),
+                ..ContactMessageGroupFilter::default()
+            })
+            .await?;
+        let contacts = self
+            .contacts
+            .iter()
+            .map(|contact| (contact.id, contact))
+            .collect::<HashMap<_, _>>();
         self.warm_people_rows = groups
             .into_iter()
             .filter_map(|group| {
                 let contact = contacts.get(&group.contact_id)?;
                 Some(PeopleRow {
-                    contact_id: group.contact_id,
+                    identity: PeopleIdentity::Contact(group.contact_id),
                     display_name: contact.display_name.clone(),
                     latest_address: group.latest_from_address,
                     latest_received_at: group.latest_received_at,
@@ -2651,6 +3240,38 @@ impl MailApp {
     }
 
     async fn refresh_contact_messages(&mut self) -> Result<()> {
+        if let Some(meta_id) = self.warm_people_meta_id {
+            let Some(meta) = self.meta_contacts.iter().find(|meta| meta.id == meta_id) else {
+                self.contact_messages.clear();
+                self.contact_messages_has_more = false;
+                return Ok(());
+            };
+            let Some(list_id) = meta.list_id.clone() else {
+                self.contact_messages.clear();
+                self.contact_messages_has_more = false;
+                return Ok(());
+            };
+            let folder_id = match self.contact_messages_return_screen {
+                Screen::FolderMessages => self.contact_messages_folder_id,
+                _ => None,
+            };
+            let page = self
+                .backend
+                .messages()
+                .list(MessageFilter {
+                    folder_id,
+                    list_ids: vec![list_id],
+                    direction: Some(MessageDirection::Incoming),
+                    exclude_spam: true,
+                    page_size: 200,
+                    ..MessageFilter::default()
+                })
+                .await?;
+            self.contact_messages_has_more = page.next_cursor.is_some();
+            self.contact_messages = page.items;
+            self.clamp_selection();
+            return Ok(());
+        }
         let Some(contact_id) = self.warm_people_contact_id else {
             self.contact_messages.clear();
             self.contact_messages_has_more = false;
@@ -2674,6 +3295,17 @@ impl MailApp {
                 self.contact_messages_folder_id,
                 Some(InboxClass::Warm),
             ),
+            Screen::MetaContactPeople => match self.people_group_return_screen {
+                Screen::Queue(workflow @ (WorkflowView::WarmAction | WorkflowView::WarmFyi)) => {
+                    (Some(workflow), None, None)
+                }
+                Screen::FolderMessages => (
+                    None,
+                    self.contact_messages_folder_id,
+                    Some(InboxClass::Warm),
+                ),
+                _ => (None, None, Some(InboxClass::Warm)),
+            },
             _ => (None, None, Some(InboxClass::Warm)),
         };
         let page = self
@@ -2689,6 +3321,7 @@ impl MailApp {
                     .map(|address| address.address.clone())
                     .collect(),
                 direction: Some(MessageDirection::Incoming),
+                exclude_meta_mailing_lists: true,
                 page_size: 200,
                 ..MessageFilter::default()
             })
@@ -2708,6 +3341,7 @@ impl MailApp {
                 self.refresh_people_rows(None, self.contact_messages_folder_id)
                     .await
             }
+            Screen::MetaContactPeople => self.refresh_people_rows_for_active_group().await,
             _ => {
                 self.warm_people_rows.clear();
                 Ok(())
@@ -2759,6 +3393,10 @@ impl MailApp {
             self.folder_return_selected = self.selected;
         }
         self.cancel_reader_tasks();
+        if self.management.preferences.warm_list_mode == WarmListMode::Tasks {
+            self.management.preferences.warm_list_mode = WarmListMode::Mail;
+            self.persist_tui_preferences().await?;
+        }
         self.current_folder_id = Some(folder_id);
         self.folder_list_selected = self
             .folders
@@ -3017,11 +3655,23 @@ impl MailApp {
     fn selected_message_identity(&self) -> Option<(MessageId, ThreadId)> {
         match self.screen {
             Screen::Reader => self.current_thread.as_ref().and_then(|thread| {
-                thread
-                    .messages
-                    .last()
-                    .map(|message| (message.summary.id, message.summary.thread_id))
+                let message = self
+                    .reader_target_message_id
+                    .and_then(|id| {
+                        thread
+                            .messages
+                            .iter()
+                            .find(|message| message.summary.id == id)
+                    })
+                    .or_else(|| thread.messages.last())?;
+                Some((message.summary.id, message.summary.thread_id))
             }),
+            Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                if self.management.preferences.warm_list_mode == WarmListMode::Tasks =>
+            {
+                self.selected_mail_task()
+                    .map(|task| (task.message_id, task.thread_id))
+            }
             Screen::Queue(_) => self
                 .selected_thread()
                 .map(|thread| (thread.latest_message_id, thread.id)),
@@ -3652,6 +4302,48 @@ impl MailApp {
         Ok(())
     }
 
+    async fn open_contact_groups(&mut self) -> Result<()> {
+        let Some(contact) = self.selected_contact().cloned() else {
+            return Ok(());
+        };
+        self.management.active_contact_id = Some(contact.id);
+        self.refresh_meta_contacts().await?;
+        self.screen = Screen::ContactGroups;
+        self.selected = 0;
+        Ok(())
+    }
+
+    async fn toggle_selected_contact_group(&mut self) -> Result<()> {
+        let (Some(contact_id), Some(meta)) = (
+            self.management.active_contact_id,
+            self.meta_contacts.get(self.selected).cloned(),
+        ) else {
+            return Ok(());
+        };
+        let mut member_contact_ids = meta.member_contact_ids.clone();
+        if let Some(position) = member_contact_ids.iter().position(|id| *id == contact_id) {
+            member_contact_ids.remove(position);
+        } else {
+            member_contact_ids.push(contact_id);
+        }
+        let value = NewMetaContact {
+            name: meta.name,
+            kind: meta.kind,
+            list_id: meta.list_id,
+            warm_route: meta.warm_route,
+            show_in_main: meta.show_in_main,
+            remote_folder_id: meta.remote_folder_id,
+            member_contact_ids,
+        };
+        if let Err(error) = self.backend.meta_contacts().update(meta.id, value).await {
+            self.status = Some(error.to_string());
+            return Ok(());
+        }
+        self.refresh_meta_contacts().await?;
+        self.status = Some("Contact group membership updated".into());
+        Ok(())
+    }
+
     async fn set_selected_contact_key(&mut self, state: OpenPgpBindingState) -> Result<()> {
         let (Some(contact_id), Some(certificate)) = (
             self.management.active_contact_id,
@@ -3891,6 +4583,44 @@ impl MailApp {
         }
         self.status = Some(status);
         Ok(())
+    }
+
+    fn begin_rule_from_search(&mut self) {
+        let (conditions, explanation) = match filter_conditions_from_search(
+            &self.search_query,
+            &self.accounts,
+            &self.folders,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                self.status = Some(format!(
+                    "This search cannot become a safe filter yet: {error}"
+                ));
+                return;
+            }
+        };
+        let mut name = format!("Search: {}", self.search_query.trim());
+        if name.chars().count() > 96 {
+            name = name.chars().take(95).collect::<String>();
+            name.push('…');
+        }
+        self.management.rule_tab = 0;
+        self.management.filter_editor = Some(FilterEditor {
+            id: None,
+            name,
+            priority: "100".into(),
+            enabled: true,
+            conditions: format_filter_conditions(&conditions),
+            actions: String::new(),
+            selected_field: 4,
+            preview: None,
+            explanation: Some(explanation),
+        });
+        self.screen = Screen::FilterRuleEdit;
+        self.status = Some(
+            "Search translated into finite checks; choose an action, then Ctrl-S for an affected-message preview"
+                .into(),
+        );
     }
 
     async fn cancel_search(&mut self) -> Result<()> {
@@ -4879,6 +5609,7 @@ impl MailApp {
                     actions: String::new(),
                     selected_field: 0,
                     preview: None,
+                    explanation: None,
                 });
                 self.screen = Screen::FilterRuleEdit;
             }
@@ -4917,6 +5648,7 @@ impl MailApp {
                     actions: format_filter_actions(&rule.actions, &self.folders),
                     selected_field: 0,
                     preview: None,
+                    explanation: None,
                 });
                 self.screen = Screen::FilterRuleEdit;
             }
@@ -5138,7 +5870,13 @@ impl MailApp {
                 .as_deref()
                 .unwrap_or("unknown sender");
             let subject = message.summary.subject.as_deref().unwrap_or("(no subject)");
-            labels.insert(message.summary.id, format!("{sender} · {subject}"));
+            labels.insert(
+                message.summary.id,
+                format!(
+                    "{} · {sender} · {subject}",
+                    format_app_timestamp(message.summary.received_at)
+                ),
+            );
         }
         Ok(labels)
     }
@@ -5875,12 +6613,20 @@ impl MailApp {
         if !available {
             return Ok(());
         }
-        self.management.preferences.warm_list_mode =
+        self.management.preferences.warm_list_mode = if self.screen == Screen::FolderMessages {
             match self.management.preferences.warm_list_mode {
                 WarmListMode::Mail => WarmListMode::People,
-                WarmListMode::People => WarmListMode::Mail,
-            };
+                WarmListMode::People | WarmListMode::Tasks => WarmListMode::Mail,
+            }
+        } else {
+            match self.management.preferences.warm_list_mode {
+                WarmListMode::Mail => WarmListMode::People,
+                WarmListMode::People => WarmListMode::Tasks,
+                WarmListMode::Tasks => WarmListMode::Mail,
+            }
+        };
         self.warm_people_contact_id = None;
+        self.warm_people_meta_id = None;
         self.warm_people_list_selected = 0;
         self.selected = 0;
         self.persist_tui_preferences().await?;
@@ -5893,6 +6639,9 @@ impl MailApp {
             }
             WarmListMode::People => {
                 "People view: contacts are sorted by their newest incoming message".into()
+            }
+            WarmListMode::Tasks => {
+                "Tasks view: explicit next steps, anchored to exact messages".into()
             }
         });
         self.clamp_selection();
@@ -6848,6 +7597,21 @@ impl MailApp {
             if let Some(editor) = &mut self.management.saved_view_editor {
                 editor.selected_field = editor.selected_field.saturating_add_signed(delta).min(1);
             }
+        } else if self.screen == Screen::MetaContactEdit {
+            if let Some(editor) = &mut self.meta_contact_editor {
+                let fields: &[usize] = match (editor.id.is_none(), editor.kind) {
+                    (true, MetaContactKind::ContactGroup) => &[0, 1, 5],
+                    (true, MetaContactKind::MailingList) => &[0, 1, 2, 3, 4, 5],
+                    (false, MetaContactKind::ContactGroup) => &[0, 5],
+                    (false, MetaContactKind::MailingList) => &[0, 2, 3, 4, 5],
+                };
+                let index = fields
+                    .iter()
+                    .position(|field| *field == editor.selected_field)
+                    .unwrap_or(0);
+                editor.selected_field =
+                    fields[index.saturating_add_signed(delta).min(fields.len() - 1)];
+            }
         } else if self.screen == Screen::FilterRuleEdit {
             if let Some(editor) = &mut self.management.filter_editor {
                 editor.selected_field = editor.selected_field.saturating_add_signed(delta).min(4);
@@ -6947,6 +7711,32 @@ impl MailApp {
     }
 
     fn toggle_editor_choice(&mut self) {
+        if self.screen == Screen::MetaContactEdit {
+            if let Some(editor) = &mut self.meta_contact_editor {
+                match editor.selected_field {
+                    1 if editor.id.is_none() => {
+                        editor.kind = match editor.kind {
+                            MetaContactKind::ContactGroup => MetaContactKind::MailingList,
+                            MetaContactKind::MailingList => MetaContactKind::ContactGroup,
+                        };
+                    }
+                    3 => {
+                        if editor.kind == MetaContactKind::MailingList {
+                            editor.warm_route = match editor.warm_route {
+                                WarmRoute::Action => WarmRoute::Fyi,
+                                WarmRoute::Fyi => WarmRoute::Action,
+                            };
+                        }
+                    }
+                    4 if editor.kind == MetaContactKind::MailingList => {
+                        editor.show_in_main = !editor.show_in_main
+                    }
+                    5 => cycle_meta_remote_folder(editor, &self.folders),
+                    _ => {}
+                }
+            }
+            return;
+        }
         if let Some(editor) = &mut self.calendar_event_editor {
             if editor.selected_field == CalendarEventField::Calendar {
                 cycle_event_calendar(editor, &self.calendar_collections, 1);
@@ -6992,6 +7782,15 @@ impl MailApp {
     }
 
     fn edit_space(&mut self) {
+        if self.screen == Screen::MetaContactEdit
+            && self
+                .meta_contact_editor
+                .as_ref()
+                .is_some_and(|editor| matches!(editor.selected_field, 1 | 3 | 4 | 5))
+        {
+            self.toggle_editor_choice();
+            return;
+        }
         if self.screen == Screen::OpenPgpKeyEdit
             && self
                 .management
@@ -7087,6 +7886,26 @@ impl MailApp {
                 }
                 return;
             }
+            Screen::TaskEdit => {
+                if let Some(editor) = &mut self.management.task_editor {
+                    editor.description.pop();
+                }
+                return;
+            }
+            Screen::MetaContactEdit => {
+                if let Some(editor) = &mut self.meta_contact_editor {
+                    match editor.selected_field {
+                        0 => {
+                            editor.name.pop();
+                        }
+                        2 => {
+                            editor.list_id.pop();
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
             Screen::FilterRuleEdit => {
                 if let Some(editor) = &mut self.management.filter_editor {
                     editor.preview = None;
@@ -7099,6 +7918,7 @@ impl MailApp {
                         }
                         3 => {
                             editor.conditions.pop();
+                            editor.explanation = None;
                         }
                         4 => {
                             editor.actions.pop();
@@ -7346,9 +8166,32 @@ impl MailApp {
                             editor.priority.push(character)
                         }
                         3 if editor.conditions.len() < 64 * 1024 => {
-                            editor.conditions.push(character)
+                            editor.conditions.push(character);
+                            editor.explanation = None;
                         }
                         4 if editor.actions.len() < 64 * 1024 => editor.actions.push(character),
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            Screen::TaskEdit => {
+                if let Some(editor) = &mut self.management.task_editor {
+                    if editor.description.len() < 500 && !character.is_control() {
+                        editor.description.push(character);
+                    }
+                }
+                return;
+            }
+            Screen::MetaContactEdit => {
+                if let Some(editor) = &mut self.meta_contact_editor {
+                    match editor.selected_field {
+                        0 if editor.name.len() < 256 && !character.is_control() => {
+                            editor.name.push(character)
+                        }
+                        2 if editor.list_id.len() < 998 && !character.is_whitespace() => {
+                            editor.list_id.push(character)
+                        }
                         _ => {}
                     }
                 }
@@ -7591,6 +8434,8 @@ impl MailApp {
                 | Screen::ContactTransfer
                 | Screen::SavedViewEdit
                 | Screen::FilterRuleEdit
+                | Screen::TaskEdit
+                | Screen::MetaContactEdit
                 | Screen::OpenPgpKeyEdit
                 | Screen::StorageTransfer
                 | Screen::ExternalEditorEdit
@@ -7656,6 +8501,7 @@ impl MailApp {
     async fn switch_queue(&mut self, workflow: WorkflowView) -> Result<()> {
         self.cancel_reader_tasks();
         self.warm_people_contact_id = None;
+        self.warm_people_meta_id = None;
         self.warm_people_list_selected = 0;
         self.screen = Screen::Queue(workflow);
         self.previous_screen = self.screen;
@@ -7667,19 +8513,77 @@ impl MailApp {
         self.refresh().await
     }
 
+    async fn open_selected_people_row(
+        &mut self,
+        return_screen: Screen,
+        folder_id: Option<FolderId>,
+    ) -> Result<()> {
+        let Some(person) = self.people_rows().get(self.selected).cloned() else {
+            return Ok(());
+        };
+        self.warm_people_list_selected = self.selected;
+        match person.identity {
+            PeopleIdentity::Contact(contact_id) => {
+                self.warm_people_contact_id = Some(contact_id);
+                self.warm_people_meta_id = None;
+                self.contact_messages_return_screen = return_screen;
+                self.contact_messages_folder_id = folder_id;
+                self.screen = Screen::ContactMessages;
+                self.selected = 0;
+                self.refresh_contact_messages().await?;
+            }
+            PeopleIdentity::MetaContact(meta_id) => {
+                let Some(meta) = self
+                    .meta_contacts
+                    .iter()
+                    .find(|meta| meta.id == meta_id)
+                    .cloned()
+                else {
+                    return Ok(());
+                };
+                match meta.kind {
+                    MetaContactKind::ContactGroup => {
+                        self.active_meta_contact_id = Some(meta_id);
+                        self.people_group_return_screen = return_screen;
+                        self.people_group_return_selected = self.warm_people_list_selected;
+                        self.screen = Screen::MetaContactPeople;
+                        self.selected = 0;
+                        self.refresh_people_rows_for_active_group().await?;
+                    }
+                    MetaContactKind::MailingList => {
+                        self.warm_people_contact_id = None;
+                        self.warm_people_meta_id = Some(meta_id);
+                        self.contact_messages_return_screen = return_screen;
+                        self.contact_messages_folder_id = folder_id;
+                        self.screen = Screen::ContactMessages;
+                        self.selected = 0;
+                        self.refresh_contact_messages().await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn open_selected(&mut self) -> Result<()> {
         match self.screen {
             Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
                 if self.management.preferences.warm_list_mode == WarmListMode::People =>
             {
-                if let Some(person) = self.people_rows().get(self.selected) {
-                    self.warm_people_contact_id = Some(person.contact_id);
-                    self.warm_people_list_selected = self.selected;
-                    self.contact_messages_return_screen = self.screen;
-                    self.contact_messages_folder_id = None;
-                    self.screen = Screen::ContactMessages;
-                    self.selected = 0;
-                    self.refresh_contact_messages().await?;
+                self.open_selected_people_row(self.screen, None).await?;
+            }
+            Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                if self.management.preferences.warm_list_mode == WarmListMode::Tasks =>
+            {
+                if let Some(task) = self.selected_mail_task().cloned() {
+                    self.previous_screen = self.screen;
+                    self.screen = Screen::Reader;
+                    self.current_thread = None;
+                    self.reader_target_message_id = Some(task.message_id);
+                    self.security_override = false;
+                    self.reset_reader_scroll();
+                    self.clear_reader_html();
+                    self.start_reader_load(task.thread_id);
                 }
             }
             Screen::Queue(_) => {
@@ -7707,8 +8611,12 @@ impl MailApp {
                 }
             }
             Screen::Folders => {
-                if let Some(folder) = self.folders.get(self.selected) {
-                    self.current_folder_id = Some(folder.id);
+                if let Some(folder_id) = self.folders.get(self.selected).map(|folder| folder.id) {
+                    if self.management.preferences.warm_list_mode == WarmListMode::Tasks {
+                        self.management.preferences.warm_list_mode = WarmListMode::Mail;
+                        self.persist_tui_preferences().await?;
+                    }
+                    self.current_folder_id = Some(folder_id);
                     self.folder_list_selected = self.selected;
                     self.screen = Screen::FolderMessages;
                     self.selected = 0;
@@ -7717,15 +8625,8 @@ impl MailApp {
             }
             Screen::FolderMessages => {
                 if self.management.preferences.warm_list_mode == WarmListMode::People {
-                    if let Some(person) = self.people_rows().get(self.selected) {
-                        self.warm_people_contact_id = Some(person.contact_id);
-                        self.warm_people_list_selected = self.selected;
-                        self.contact_messages_return_screen = Screen::FolderMessages;
-                        self.contact_messages_folder_id = self.current_folder_id;
-                        self.screen = Screen::ContactMessages;
-                        self.selected = 0;
-                        self.refresh_contact_messages().await?;
-                    }
+                    self.open_selected_people_row(Screen::FolderMessages, self.current_folder_id)
+                        .await?;
                 } else if let Some(result) = self.selected_folder_message().cloned() {
                     self.previous_screen = Screen::FolderMessages;
                     self.screen = Screen::Reader;
@@ -7748,6 +8649,13 @@ impl MailApp {
                     self.clear_reader_html();
                     self.start_reader_load(result.thread_id);
                 }
+            }
+            Screen::MetaContactPeople => {
+                let folder_id = (self.people_group_return_screen == Screen::FolderMessages)
+                    .then_some(self.current_folder_id)
+                    .flatten();
+                self.open_selected_people_row(Screen::MetaContactPeople, folder_id)
+                    .await?;
             }
             Screen::SavedViews => {
                 if let Some(view) = self.management.saved_views.get(self.selected).cloned() {
@@ -7781,12 +8689,24 @@ impl MailApp {
             }
             Screen::ContactMessages => {
                 let contact_id = self.warm_people_contact_id.take();
+                let meta_id = self.warm_people_meta_id.take();
                 self.screen = self.contact_messages_return_screen;
                 if self.screen == Screen::FolderMessages {
                     self.current_folder_id = self.contact_messages_folder_id;
                 }
                 if let Some(contact_id) = contact_id {
                     self.restore_people_selection(contact_id);
+                } else if let Some(meta_id) = meta_id {
+                    self.restore_people_identity(PeopleIdentity::MetaContact(meta_id));
+                }
+            }
+            Screen::MetaContactPeople => {
+                let meta_id = self.active_meta_contact_id.take();
+                self.screen = self.people_group_return_screen;
+                self.selected = self.people_group_return_selected;
+                self.refresh().await?;
+                if let Some(meta_id) = meta_id {
+                    self.restore_people_identity(PeopleIdentity::MetaContact(meta_id));
                 }
             }
             Screen::Folders => {
@@ -7897,6 +8817,12 @@ impl MailApp {
                 self.management.heuristic_editor = None;
                 self.screen = Screen::Rules;
             }
+            Screen::TaskEdit => {
+                if let Some(editor) = self.management.task_editor.take() {
+                    self.screen = editor.return_screen;
+                    self.selected = editor.return_selected;
+                }
+            }
             Screen::Settings => {
                 self.screen = self.management.settings_return_screen;
                 self.refresh().await?;
@@ -7920,6 +8846,20 @@ impl MailApp {
             Screen::ExternalEditorEdit => {
                 self.management.external_editor_value = None;
                 self.screen = Screen::AppearanceSettings;
+            }
+            Screen::MetaContacts => {
+                self.screen = self.previous_screen;
+                self.refresh().await?;
+            }
+            Screen::MetaContactEdit => {
+                self.meta_contact_editor = None;
+                self.screen = Screen::MetaContacts;
+            }
+            Screen::MetaContactMembers | Screen::MailingListSuggestions => {
+                self.active_meta_contact_id = None;
+                self.screen = Screen::MetaContacts;
+                self.refresh_meta_contacts().await?;
+                self.clamp_selection();
             }
             Screen::Reader | Screen::Contacts | Screen::Help | Screen::Accounts => {
                 if self.screen == Screen::Reader {
@@ -7945,7 +8885,10 @@ impl MailApp {
                     self.refresh_contacts().await?;
                 }
             }
-            Screen::ContactHistory | Screen::ContactMerge | Screen::ContactKeys => {
+            Screen::ContactHistory
+            | Screen::ContactMerge
+            | Screen::ContactKeys
+            | Screen::ContactGroups => {
                 self.screen = Screen::Contacts;
                 self.management.active_contact_id = None;
                 self.management.merge_target = None;
@@ -8722,9 +9665,18 @@ impl MailApp {
             Screen::ComposeAccount => self.compose_account_candidates.len(),
             Screen::Onboarding => self.suggestions.len(),
             Screen::Contacts => self.contacts.len(),
+            Screen::MetaContacts => self.meta_contacts.len(),
+            Screen::MetaContactMembers => self.contacts.len(),
+            Screen::MailingListSuggestions => self.mailing_list_suggestions.len(),
+            Screen::MetaContactPeople => self.people_rows().len(),
             Screen::CalendarAccounts => self.calendar_accounts.len(),
             Screen::Calendars => self.calendar_collections.len(),
             Screen::CalendarEvents => self.calendar_events.len(),
+            Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                if self.management.preferences.warm_list_mode == WarmListMode::Tasks =>
+            {
+                self.management.mail_tasks.len()
+            }
             Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
                 if self.management.preferences.warm_list_mode == WarmListMode::People =>
             {
@@ -8748,6 +9700,7 @@ impl MailApp {
             Screen::ContactHistory => self.management.contact_history.len(),
             Screen::ContactMerge => self.contacts.len(),
             Screen::ContactKeys => self.management.contact_certificates.len(),
+            Screen::ContactGroups => self.meta_contacts.len(),
             Screen::Rules => match self.management.rule_tab {
                 0 => self.management.filter_rules.len(),
                 1 => self.management.heuristics.len(),
@@ -8774,6 +9727,34 @@ impl MailApp {
 
     fn open_adjacent_reader(&mut self, delta: isize) {
         if self.screen != Screen::Reader {
+            return;
+        }
+        if self.tasks_mode() {
+            let tasks = &self.management.mail_tasks;
+            if tasks.is_empty() {
+                return;
+            }
+            let next = self
+                .selected
+                .saturating_add_signed(delta)
+                .min(tasks.len().saturating_sub(1));
+            if next == self.selected {
+                self.status = Some(if delta < 0 {
+                    "Already at the first task".into()
+                } else {
+                    "Already at the last task".into()
+                });
+                return;
+            }
+            let task = tasks[next].clone();
+            self.selected = next;
+            self.cancel_reader_tasks();
+            self.reader_target_message_id = Some(task.message_id);
+            self.current_thread = None;
+            self.security_override = false;
+            self.reset_reader_scroll();
+            self.clear_reader_html();
+            self.start_reader_load(task.thread_id);
             return;
         }
         if self.previous_screen == Screen::SearchResults {
@@ -9036,9 +10017,18 @@ impl MailApp {
             Screen::ComposeAccount => self.compose_account_candidates.len(),
             Screen::Onboarding => self.suggestions.len(),
             Screen::Contacts => self.contacts.len(),
+            Screen::MetaContacts => self.meta_contacts.len(),
+            Screen::MetaContactMembers => self.contacts.len(),
+            Screen::MailingListSuggestions => self.mailing_list_suggestions.len(),
+            Screen::MetaContactPeople => self.people_rows().len(),
             Screen::CalendarAccounts => self.calendar_accounts.len(),
             Screen::Calendars => self.calendar_collections.len(),
             Screen::CalendarEvents => self.calendar_events.len(),
+            Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
+                if self.management.preferences.warm_list_mode == WarmListMode::Tasks =>
+            {
+                self.management.mail_tasks.len()
+            }
             Screen::Queue(WorkflowView::WarmAction | WorkflowView::WarmFyi)
                 if self.management.preferences.warm_list_mode == WarmListMode::People =>
             {
@@ -9062,6 +10052,7 @@ impl MailApp {
             Screen::ContactHistory => self.management.contact_history.len(),
             Screen::ContactMerge => self.contacts.len(),
             Screen::ContactKeys => self.management.contact_certificates.len(),
+            Screen::ContactGroups => self.meta_contacts.len(),
             Screen::Rules => match self.management.rule_tab {
                 0 => self.management.filter_rules.len(),
                 1 => self.management.heuristics.len(),
@@ -9569,9 +10560,210 @@ fn split_rule_parts(value: &str) -> impl Iterator<Item = &str> {
         .filter(|part| !part.is_empty())
 }
 
+fn cycle_meta_remote_folder(editor: &mut MetaContactEditor, folders: &[Folder]) {
+    let candidates = folders
+        .iter()
+        .filter(|folder| {
+            folder.kind == FolderKind::Remote
+                && folder
+                    .remote_name
+                    .as_deref()
+                    .is_some_and(|name| !name.eq_ignore_ascii_case("INBOX"))
+        })
+        .map(|folder| folder.id)
+        .collect::<Vec<_>>();
+    editor.remote_folder_id = match editor.remote_folder_id {
+        None => candidates.first().copied(),
+        Some(current) => candidates
+            .iter()
+            .position(|folder| *folder == current)
+            .and_then(|position| candidates.get(position + 1).copied()),
+    };
+}
+
 fn rule_assignment<'a>(part: &'a str, operator: &str) -> Option<(&'a str, &'a str)> {
     let (left, right) = part.split_once(operator)?;
     Some((left.trim(), right.trim()))
+}
+
+fn filter_conditions_from_search(
+    source: &str,
+    accounts: &[Account],
+    folders: &[Folder],
+) -> Result<(Vec<FilterCondition>, String)> {
+    fn collect(
+        expression: QueryExpr,
+        accounts: &[Account],
+        folders: &[Folder],
+        conditions: &mut Vec<FilterCondition>,
+        explanations: &mut Vec<String>,
+    ) -> Result<()> {
+        match expression {
+            QueryExpr::And(items) => {
+                for item in items {
+                    collect(item, accounts, folders, conditions, explanations)?;
+                }
+            }
+            QueryExpr::Or(_) => {
+                return Err(BackendError::InvalidInput(
+                    "OR searches cannot be represented by one implicit-AND filter; make one rule for each branch"
+                        .into(),
+                ));
+            }
+            QueryExpr::Not(_) => {
+                return Err(BackendError::InvalidInput(
+                    "negative search terms are not in the finite filter vocabulary".into(),
+                ));
+            }
+            QueryExpr::Term(term) => {
+                let (condition, explanation) =
+                    filter_condition_from_search_term(&term, accounts, folders)?;
+                conditions.push(condition);
+                explanations.push(explanation);
+            }
+        }
+        Ok(())
+    }
+
+    let expression = parse_query(source).map_err(|error| {
+        BackendError::InvalidInput(format!("the search query is invalid: {error}"))
+    })?;
+    let mut conditions = Vec::new();
+    let mut explanations = Vec::new();
+    collect(
+        expression,
+        accounts,
+        folders,
+        &mut conditions,
+        &mut explanations,
+    )?;
+    if conditions.is_empty() {
+        return Err(BackendError::InvalidInput(
+            "the search contains no translatable checks".into(),
+        ));
+    }
+    Ok((
+        conditions,
+        format!(
+            "This rule matches only when {}.",
+            explanations.join(" AND ")
+        ),
+    ))
+}
+
+fn filter_condition_from_search_term(
+    term: &QueryTerm,
+    accounts: &[Account],
+    folders: &[Folder],
+) -> Result<(FilterCondition, String)> {
+    let value = term.value.trim();
+    if value.is_empty() {
+        return Err(BackendError::InvalidInput(
+            "a search check has an empty value".into(),
+        ));
+    }
+    let quoted = |value: &str| format!("{value:?}");
+    match term.field.as_deref() {
+        None => Ok((
+            FilterCondition::BodyContains {
+                value: value.to_owned(),
+            },
+            format!("the searchable message body contains {}", quoted(value)),
+        )),
+        Some("subject") => Ok((
+            FilterCondition::SubjectContains {
+                value: value.to_owned(),
+            },
+            format!("the subject contains {}", quoted(value)),
+        )),
+        Some("from") if looks_like_complete_address(value) => Ok((
+            FilterCondition::SenderAddressEquals {
+                value: value.to_owned(),
+            },
+            format!("the sender address is exactly {}", quoted(value)),
+        )),
+        Some("from") => Err(BackendError::InvalidInput(
+            "from: is a contains search; enter a complete email address before converting it into an exact sender rule"
+                .into(),
+        )),
+        Some("list") if !value.chars().any(char::is_whitespace) => {
+            let value = value.trim_matches(['<', '>']).to_ascii_lowercase();
+            Ok((
+                FilterCondition::ListIdEquals {
+                    value: value.clone(),
+                },
+                format!("the normalized List-Id is exactly {}", quoted(&value)),
+            ))
+        }
+        Some("has") if value.eq_ignore_ascii_case("attachment") => Ok((
+            FilterCondition::HasAttachment { value: true },
+            "the message has an attachment".into(),
+        )),
+        Some("larger") => {
+            let exclusive = parse_search_bytes(value)?;
+            let bytes = exclusive.checked_add(1).ok_or_else(|| {
+                BackendError::InvalidInput("larger: value is too large".into())
+            })?;
+            Ok((
+                FilterCondition::SizeAtLeast { bytes },
+                format!("the message is larger than {exclusive} bytes"),
+            ))
+        }
+        Some("smaller") => {
+            let exclusive = parse_search_bytes(value)?;
+            let bytes = exclusive.checked_sub(1).ok_or_else(|| {
+                BackendError::InvalidInput("smaller:0 can never match a message".into())
+            })?;
+            Ok((
+                FilterCondition::SizeAtMost { bytes },
+                format!("the message is smaller than {exclusive} bytes"),
+            ))
+        }
+        Some("size") => {
+            let bytes = parse_search_bytes(value)?;
+            Err(BackendError::InvalidInput(format!(
+                "size:{bytes} is exact, but filters expose minimum/maximum checks; use larger: or smaller:"
+            )))
+        }
+        Some("account") => {
+            let id = resolve_account(value, accounts)?;
+            let name = accounts
+                .iter()
+                .find(|account| account.id == id)
+                .map(|account| account.name.as_str())
+                .unwrap_or(value);
+            Ok((
+                FilterCondition::Account { id },
+                format!("the delivery account is {}", quoted(name)),
+            ))
+        }
+        Some("in" | "label") => {
+            let id = resolve_folder(value, folders)?;
+            let name = folders
+                .iter()
+                .find(|folder| folder.id == id)
+                .map(|folder| folder.name.as_str())
+                .unwrap_or(value);
+            Ok((
+                FilterCondition::DeliveryFolder { id },
+                format!("the delivery folder is {}", quoted(name)),
+            ))
+        }
+        Some(field) => Err(BackendError::InvalidInput(format!(
+            "{field}: is meaningful for search but has no equivalent side-effect-free filter check"
+        ))),
+    }
+}
+
+fn looks_like_complete_address(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !value.chars().any(char::is_whitespace)
 }
 
 fn parse_filter_conditions(
@@ -9597,6 +10789,9 @@ fn parse_filter_conditions(
                     value: required_rule_value(key, value)?,
                 },
                 "domain" => FilterCondition::SenderDomainEquals {
+                    value: required_rule_value(key, value)?,
+                },
+                "list-id" | "list" => FilterCondition::ListIdEquals {
                     value: required_rule_value(key, value)?,
                 },
                 "attachment" => FilterCondition::HasAttachment {
@@ -9717,6 +10912,35 @@ fn parse_rule_bytes(value: &str) -> Result<u64> {
         .ok_or_else(|| BackendError::InvalidInput("invalid or oversized byte count".into()))
 }
 
+/// Parse the Gmail-shaped search size syntax with exactly the same binary
+/// multipliers used by the Tantivy query compiler. The manual rule editor
+/// intentionally also accepts explicit SI/IEC suffixes, so it must not be
+/// reused for lossless search-to-rule conversion.
+fn parse_search_bytes(value: &str) -> Result<u64> {
+    let value = value.trim();
+    let split = value
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(value.len());
+    let amount = value[..split]
+        .parse::<u64>()
+        .map_err(|_| BackendError::InvalidInput("invalid search byte count".into()))?;
+    let multiplier = match value[split..].to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1024,
+        "m" | "mb" => 1024 * 1024,
+        "g" | "gb" => 1024 * 1024 * 1024,
+        _ => {
+            return Err(BackendError::InvalidInput(
+                "search byte sizes use b, k/kb, m/mb, or g/gb".into(),
+            ))
+        }
+    };
+    amount
+        .checked_mul(multiplier)
+        .filter(|value| *value <= i64::MAX as u64)
+        .ok_or_else(|| BackendError::InvalidInput("invalid or oversized search byte count".into()))
+}
+
 fn resolve_account(value: &str, accounts: &[Account]) -> Result<AccountId> {
     if let Ok(id) = value.trim().parse::<AccountId>() {
         if accounts.iter().any(|account| account.id == id) {
@@ -9771,6 +10995,7 @@ fn format_filter_conditions(conditions: &[FilterCondition]) -> String {
         .map(|condition| match condition {
             FilterCondition::SenderAddressEquals { value } => format!("from={value}"),
             FilterCondition::SenderDomainEquals { value } => format!("domain={value}"),
+            FilterCondition::ListIdEquals { value } => format!("list-id={value}"),
             FilterCondition::SubjectContains { value } => format!("subject~{value}"),
             FilterCondition::BodyContains { value } => format!("body~{value}"),
             FilterCondition::HasAttachment { value } => format!("attachment={value}"),
@@ -9892,7 +11117,7 @@ mod tests {
         app.rebuild_contact_names();
         app.warm_people_rows = vec![
             PeopleRow {
-                contact_id: alice.id,
+                identity: PeopleIdentity::Contact(alice.id),
                 display_name: alice.display_name,
                 latest_address: "alice@example.test".into(),
                 latest_received_at: 200,
@@ -9900,7 +11125,7 @@ mod tests {
                 unread_count: 1,
             },
             PeopleRow {
-                contact_id: bob.id,
+                identity: PeopleIdentity::Contact(bob.id),
                 display_name: bob.display_name.clone(),
                 latest_address: "bob@example.test".into(),
                 latest_received_at: 100,
@@ -9923,7 +11148,62 @@ mod tests {
         app.dispatch(AppCommand::Back).await.unwrap();
         assert_eq!(app.warm_people_contact_id, None);
         assert_eq!(app.selected, 0);
-        assert_eq!(app.people_rows()[app.selected].contact_id, bob.id);
+        assert_eq!(
+            app.people_rows()[app.selected].identity,
+            PeopleIdentity::Contact(bob.id)
+        );
+    }
+
+    #[test]
+    fn search_to_filter_preserves_supported_conjunction_semantics() {
+        let (conditions, explanation) = filter_conditions_from_search(
+            "from:billing@example.test subject:invoice has:attachment larger:10kb",
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(matches!(
+            conditions.as_slice(),
+            [
+                FilterCondition::SenderAddressEquals { value: sender },
+                FilterCondition::SubjectContains { value: subject },
+                FilterCondition::HasAttachment { value: true },
+                FilterCondition::SizeAtLeast { bytes: 10_241 }
+            ] if sender == "billing@example.test" && subject == "invoice"
+        ));
+        assert!(explanation.contains("sender address is exactly"));
+        assert!(explanation.contains("message has an attachment"));
+    }
+
+    #[test]
+    fn search_to_filter_rejects_semantic_widening() {
+        let or_error = filter_conditions_from_search(
+            "from:alice@example.test OR from:bob@example.test",
+            &[],
+            &[],
+        )
+        .unwrap_err();
+        assert!(or_error.to_string().contains("OR searches"));
+
+        let partial_sender =
+            filter_conditions_from_search("from:example.test", &[], &[]).unwrap_err();
+        assert!(partial_sender
+            .to_string()
+            .contains("complete email address"));
+    }
+
+    #[test]
+    fn list_id_search_becomes_an_exact_normalized_filter() {
+        let (conditions, _) =
+            filter_conditions_from_search("list:<PROJECT.Example.Test>", &[], &[]).unwrap();
+        assert!(matches!(
+            conditions.as_slice(),
+            [FilterCondition::ListIdEquals { value }] if value == "project.example.test"
+        ));
+        assert_eq!(
+            format_filter_conditions(&conditions),
+            "list-id=project.example.test"
+        );
     }
 
     #[tokio::test]

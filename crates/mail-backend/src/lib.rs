@@ -25,6 +25,7 @@ mod imap_engine;
 mod imap_mutation;
 mod imap_worker;
 mod lifecycle;
+mod meta_contact;
 mod mime;
 mod mime_api;
 mod onboarding;
@@ -42,6 +43,7 @@ mod smtp;
 mod spam;
 mod storage;
 mod tags;
+mod tasks;
 mod thread;
 mod types;
 mod worker_path;
@@ -57,8 +59,8 @@ pub use heuristic::compile_heuristic;
 pub use id::{
     AccountId, AccountIdentityId, CalendarAccountId, CalendarEventId, CalendarId, ContactId,
     DraftAttachmentId, DraftId, FilterRuleId, FindingId, FolderId, HeuristicId,
-    ImapMutationConflictId, ImapMutationId, MessageId, SavedSearchId, SimilarityRuleId,
-    SubmissionId, TagId, ThreadId,
+    ImapMutationConflictId, ImapMutationId, MailTaskId, MessageId, MetaContactId, SavedSearchId,
+    SimilarityRuleId, SubmissionId, TagId, ThreadId,
 };
 pub use identity::AccountIdentities;
 pub use imap::imap_fetch_message;
@@ -71,6 +73,7 @@ pub use imap_engine::{
 pub use imap_mutation::ImapMutations;
 pub use imap_worker::{ImapSyncIsolationConfig, IsolatedImapAccountEngine};
 pub use lifecycle::{restore_profile_backup, DataLifecycle};
+pub use meta_contact::MetaContacts;
 pub use mime_api::{Mime, SandboxedDocumentExtractor};
 pub use onboarding::Onboarding;
 pub use openpgp::OpenPgp;
@@ -86,6 +89,7 @@ pub use storage::{
     IntegrityIssueKind, IntegritySeverity, Storage, StorageLimits, StorageUsage,
 };
 pub use tags::Tags;
+pub use tasks::MailTasks;
 pub use thread::Threads;
 pub use types::*;
 
