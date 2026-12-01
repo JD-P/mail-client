@@ -133,8 +133,15 @@ not implemented merely because it is described there.
 - Warm Action can be viewed chronologically, grouped by sender, or ordered by
   priority. The preference is durable and never changes security
   classification.
-- Drafts, Outbox, and Sent screens expose draft resume/delete and durable
-  submission retry/cancel state.
+- Warm Action, FYI, and Warm folder projections have a durable People/Mail
+  presentation toggle. People uses a backend exact-From incoming-message
+  aggregate, displays unread counts with bright/dark red contrast, and opens a
+  non-mutating virtual sender folder whose reader navigation stays within that
+  contact. Recipients, arbitrary participants, and the user's own sent copies
+  cannot affect contact grouping.
+- Drafts and Outbox expose draft resume/delete and durable submission
+  retry/cancel state. Outgoing — Sent currently exposes the local submission
+  ledger and reconciliation status.
 - Spam supports Rescue, explanation, recoverable Trash, confirmed Delete Now,
   confirmed Empty Spam, and configurable 7/30/90-day or disabled retention.
   The queue shows the next deletion date and expiry work runs in the background.
@@ -160,3 +167,9 @@ not implemented merely because it is described there.
 
 - JMAP account transport. It is specified as deferred work and is not part of
   the current implementation phase.
+
+## Known remaining TUI work
+
+- A first-class Sent mailbox view over reconciled local/IMAP `\Sent` messages.
+  The current Outgoing — Sent screen is a submission ledger, while generic
+  folder browsing is the only way to inspect the actual Sent mailbox.

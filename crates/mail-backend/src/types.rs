@@ -1775,6 +1775,16 @@ pub struct MessageFilter {
     pub account_id: Option<AccountId>,
     pub folder_id: Option<FolderId>,
     pub inbox_class: Option<InboxClass>,
+    /// When present this opinionated projection supersedes `inbox_class`.
+    #[serde(default)]
+    pub workflow: Option<WorkflowView>,
+    /// Restrict results to messages authored by one of these exact RFC 5322
+    /// addresses. Matching is case-insensitive; recipients and other thread
+    /// participants never satisfy this filter.
+    #[serde(default)]
+    pub from_addresses: Vec<String>,
+    #[serde(default)]
+    pub direction: Option<MessageDirection>,
     #[serde(default)]
     pub snoozed: Option<bool>,
     #[serde(default)]
@@ -1792,6 +1802,9 @@ impl Default for MessageFilter {
             account_id: None,
             folder_id: None,
             inbox_class: None,
+            workflow: None,
+            from_addresses: Vec::new(),
+            direction: None,
             snoozed: None,
             muted: None,
             priority: None,
@@ -1800,6 +1813,38 @@ impl Default for MessageFilter {
             cursor: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDirection {
+    /// A non-empty From address that is not one of the user's configured
+    /// account identities.
+    Incoming,
+    /// A From address matching one of the user's configured account
+    /// identities.
+    Outgoing,
+}
+
+/// Aggregate used by sender-centric virtual inboxes. A group is based solely
+/// on the exact author address of incoming messages; To, Cc, Reply-To and
+/// thread participants have no bearing on contact ownership.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ContactMessageGroup {
+    pub contact_id: ContactId,
+    pub latest_from_address: String,
+    pub latest_received_at: i64,
+    pub message_count: u64,
+    pub unread_count: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ContactMessageGroupFilter {
+    pub account_id: Option<AccountId>,
+    pub folder_id: Option<FolderId>,
+    pub inbox_class: Option<InboxClass>,
+    /// When present this opinionated projection supersedes `inbox_class`.
+    pub workflow: Option<WorkflowView>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

@@ -1007,7 +1007,7 @@ const NOT_TRASHED: &str = r#"
     )
 "#;
 
-fn workflow_predicate(view: WorkflowView) -> String {
+pub(crate) fn workflow_predicate(view: WorkflowView) -> String {
     const ACTIVE: &str = "COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') = 'active'";
     const ACTIVE_OR_DONE: &str = "COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') IN ('active', 'done')";
     const HAS_INBOUND: &str = "EXISTS (SELECT 1 FROM messages inbound WHERE inbound.thread_id = m.thread_id AND inbound.from_address IS NOT NULL AND trim(inbound.from_address) != '' AND NOT EXISTS (SELECT 1 FROM account_identities own_identity WHERE own_identity.email_address = inbound.from_address COLLATE NOCASE))";

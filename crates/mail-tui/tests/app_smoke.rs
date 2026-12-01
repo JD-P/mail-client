@@ -91,7 +91,9 @@ async fn warm_people_view_groups_contacts_and_round_trips_the_selected_person() 
     let people = app.people_rows();
     assert_eq!(people.len(), 2);
     assert_eq!(people[0].display_name, "Alice");
-    assert_eq!(people[0].item_count, 2);
+    assert_eq!(people[0].message_count, 2);
+    assert_eq!(people[0].unread_count, 2);
+    assert_eq!(people[0].latest_address, "alice@work.test");
     assert_eq!(people[1].display_name, "Bob");
 
     let terminal_backend = TestBackend::new(120, 32);
@@ -107,12 +109,44 @@ async fn warm_people_view_groups_contacts_and_round_trips_the_selected_person() 
         .map(|cell| cell.symbol())
         .collect::<String>();
     assert!(screen.contains("WARM / ACTION / PEOPLE"));
-    assert!(screen.contains("2 conversations"));
-    assert!(screen.contains("Alice newest"));
+    assert!(screen.contains("(2) Alice [alice@work.test]"));
+    assert!(screen.contains("2 messages"));
 
     app.dispatch(AppCommand::Open).await.unwrap();
+    assert_eq!(app.screen, Screen::ContactMessages);
     assert_eq!(app.people_contact().unwrap().display_name, "Alice");
-    assert_eq!(app.visible_threads().len(), 2);
+    assert_eq!(app.contact_messages.len(), 2);
+    assert!(app.contact_messages.iter().all(|message| message
+        .from_address
+        .as_deref()
+        .is_some_and(|address| { matches!(address, "alice@example.test" | "alice@work.test") })));
+    app.dispatch(AppCommand::Open).await.unwrap();
+    wait_for_reader_metadata(&mut app).await;
+    assert_eq!(app.screen, Screen::Reader);
+    assert_eq!(
+        app.current_thread
+            .as_ref()
+            .and_then(|thread| thread.messages.last())
+            .and_then(|message| message.summary.from_address.as_deref()),
+        Some("alice@work.test")
+    );
+    app.dispatch(AppCommand::ReaderNext).await.unwrap();
+    wait_for_reader_metadata(&mut app).await;
+    assert_eq!(
+        app.current_thread
+            .as_ref()
+            .and_then(|thread| thread.messages.last())
+            .and_then(|message| message.summary.from_address.as_deref()),
+        Some("alice@example.test")
+    );
+    app.dispatch(AppCommand::Back).await.unwrap();
+    assert_eq!(app.screen, Screen::ContactMessages);
+    app.dispatch(AppCommand::Folders).await.unwrap();
+    assert_eq!(app.screen, Screen::Folders);
+    app.dispatch(AppCommand::Back).await.unwrap();
+    assert_eq!(app.screen, Screen::ContactMessages);
+    assert_eq!(app.people_contact().unwrap().display_name, "Alice");
+    assert_eq!(app.contact_messages.len(), 2);
     app.dispatch(AppCommand::Back).await.unwrap();
     assert!(app.people_contact().is_none());
     assert_eq!(app.selected, 0);

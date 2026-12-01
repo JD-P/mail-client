@@ -8,11 +8,12 @@ use crate::schema;
 use crate::search_index::{QueuedSearchDocument, SearchDocument, SearchIndex};
 use crate::{
     Account, AccountId, AccountKind, Attachment, BackendConfig, BackendError, BackendEvent,
-    Contact, ContactAddress, ContactId, ContentState, Folder, FolderId, FolderKind, FolderShortcut,
-    ImapFetchedHeaders, ImapFetchedMessage, ImapSettings, InboxClass, IngestMessage,
-    LocalSpamAssessment, Message, MessageContentAvailability, MessageContentStatus, MessageFilter,
-    MessageId, MessageInstance, MessageLink, MessageLinkSource, MessageSort, MessageSummary,
-    NewAccount, NewContact, NewFolder, Page, ProviderSpamAssessment, ProviderSpamEvidence,
+    Contact, ContactAddress, ContactId, ContactMessageGroup, ContactMessageGroupFilter,
+    ContentState, Folder, FolderId, FolderKind, FolderShortcut, ImapFetchedHeaders,
+    ImapFetchedMessage, ImapSettings, InboxClass, IngestMessage, LocalSpamAssessment, Message,
+    MessageContentAvailability, MessageContentStatus, MessageDirection, MessageFilter, MessageId,
+    MessageInstance, MessageLink, MessageLinkSource, MessageSort, MessageSummary, NewAccount,
+    NewContact, NewFolder, Page, ProviderSpamAssessment, ProviderSpamEvidence,
     ProviderSpamEvidenceSource, ProviderSpamVerdict, RemoteMessageIdentity, Result, SearchPage,
     SearchRequest, SpamEvidenceVerdict, SyncBatchResult, ThreadMembership, UserClassification,
 };
@@ -40,6 +41,7 @@ const MAX_INGEST_BATCH_MESSAGES: usize = 1_000;
 const MAX_INGEST_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PREPARE_CONCURRENCY: usize = 16;
 const MAX_MESSAGE_LOAD_BATCH: usize = 100;
+const MAX_MESSAGE_FILTER_ADDRESSES: usize = 256;
 const MAX_IMAP_METADATA_UIDS: usize = 100;
 const IMAP_BODY_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_TEMPORARY_DKIM_RETRIES: usize = 256;
@@ -3937,25 +3939,16 @@ impl Messages {
     pub async fn list(&self, filter: MessageFilter) -> Result<Page<MessageSummary>> {
         let mut clauses = Vec::new();
         let mut parameters = Vec::new();
-        if let Some(account_id) = filter.account_id {
-            clauses.push("EXISTS (SELECT 1 FROM message_instances mi WHERE mi.message_id = m.id AND mi.account_id = ?)".into());
-            parameters.push(Value::Text(account_id.to_string()));
-        }
-        if let Some(folder_id) = filter.folder_id {
-            clauses.push("(EXISTS (SELECT 1 FROM message_instances mi WHERE mi.message_id = m.id AND mi.folder_id = ?) OR EXISTS (SELECT 1 FROM local_folder_memberships lm WHERE lm.message_id = m.id AND lm.folder_id = ?))".into());
-            parameters.push(Value::Text(folder_id.to_string()));
-            parameters.push(Value::Text(folder_id.to_string()));
-        }
-        if let Some(class) = filter.inbox_class {
-            clauses.push(
-                match class {
-                    InboxClass::Warm => WARM_PREDICATE,
-                    InboxClass::Cold => COLD_PREDICATE,
-                    InboxClass::Spam => SPAM_PREDICATE,
-                }
-                .into(),
-            );
-        }
+        push_message_scope(
+            &mut clauses,
+            &mut parameters,
+            filter.account_id,
+            filter.folder_id,
+            filter.inbox_class,
+            filter.workflow,
+            filter.direction,
+            &filter.from_addresses,
+        )?;
         if let Some(snoozed) = filter.snoozed {
             if snoozed {
                 clauses.push("m.snoozed_until > ?".into());
@@ -3980,6 +3973,74 @@ impl Messages {
         )?;
         self.query_page(clauses, parameters, filter.page_size, filter.sort)
             .await
+    }
+
+    /// Group incoming messages by the address-book contact that owns their
+    /// exact From address. This deliberately ignores every recipient and
+    /// thread-participant field so an unrelated message cannot appear under a
+    /// familiar person merely by mentioning them.
+    pub async fn contact_message_groups(
+        &self,
+        filter: ContactMessageGroupFilter,
+    ) -> Result<Vec<ContactMessageGroup>> {
+        let mut clauses = Vec::new();
+        let mut parameters = Vec::new();
+        push_message_scope(
+            &mut clauses,
+            &mut parameters,
+            filter.account_id,
+            filter.folder_id,
+            filter.inbox_class,
+            filter.workflow,
+            Some(MessageDirection::Incoming),
+            &[],
+        )?;
+        let where_clause = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            r#"WITH contact_mail AS (
+                SELECT ca.contact_id, m.from_address, m.received_at, m.id,
+                    COUNT(*) OVER (PARTITION BY ca.contact_id) AS message_count,
+                    SUM(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END)
+                        OVER (PARTITION BY ca.contact_id) AS unread_count,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY ca.contact_id
+                        ORDER BY m.received_at DESC, m.id DESC
+                    ) AS newest
+                FROM messages m
+                JOIN contact_addresses ca
+                    ON ca.address = m.from_address COLLATE NOCASE
+                {where_clause}
+            )
+            SELECT contact_id, from_address, received_at, message_count, unread_count
+            FROM contact_mail
+            WHERE newest = 1
+            ORDER BY received_at DESC, contact_id"#
+        );
+        let connection = self.0.inner.connection.lock().await;
+        let mut rows = connection.query(sql, params_from_iter(parameters)).await?;
+        let mut groups = Vec::new();
+        while let Some(row) = rows.next().await? {
+            groups.push(ContactMessageGroup {
+                contact_id: parse_id(row.get::<String>(0)?, "contact")?,
+                latest_from_address: row.get(1)?,
+                latest_received_at: row.get(2)?,
+                message_count: u64::try_from(row.get::<i64>(3)?).map_err(|_| {
+                    BackendError::InvalidInput(
+                        "database contains invalid contact message count".into(),
+                    )
+                })?,
+                unread_count: u64::try_from(row.get::<i64>(4)?).map_err(|_| {
+                    BackendError::InvalidInput(
+                        "database contains invalid contact unread count".into(),
+                    )
+                })?,
+            });
+        }
+        Ok(groups)
     }
 
     pub async fn classify(
@@ -5588,6 +5649,78 @@ pub(crate) const COLD_PREDICATE: &str = "NOT (COALESCE(m.user_classification = '
 pub(crate) const SPAM_PREDICATE: &str = "(COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam'))))";
 const SUMMARY_COLUMNS: &str = "m.id, m.subject, m.from_address, m.from_name, m.preview, m.sent_at, m.received_at, m.size_bytes, m.has_attachment, m.is_read, m.is_starred, m.snoozed_until, m.muted, m.priority, CASE WHEN (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) THEN 'spam' WHEN m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE) THEN 'warm' ELSE 'cold' END, m.content_state, m.thread_id, m.content_availability";
 const SUMMARY_COLUMN_COUNT: usize = 18;
+
+#[allow(clippy::too_many_arguments)]
+fn push_message_scope(
+    clauses: &mut Vec<String>,
+    parameters: &mut Vec<Value>,
+    account_id: Option<AccountId>,
+    folder_id: Option<FolderId>,
+    inbox_class: Option<InboxClass>,
+    workflow: Option<crate::WorkflowView>,
+    direction: Option<MessageDirection>,
+    from_addresses: &[String],
+) -> Result<()> {
+    if let Some(account_id) = account_id {
+        clauses.push("EXISTS (SELECT 1 FROM message_instances mi WHERE mi.message_id = m.id AND mi.account_id = ?)".into());
+        parameters.push(Value::Text(account_id.to_string()));
+    }
+    if let Some(folder_id) = folder_id {
+        clauses.push("(EXISTS (SELECT 1 FROM message_instances mi WHERE mi.message_id = m.id AND mi.folder_id = ?) OR EXISTS (SELECT 1 FROM local_folder_memberships lm WHERE lm.message_id = m.id AND lm.folder_id = ?))".into());
+        parameters.push(Value::Text(folder_id.to_string()));
+        parameters.push(Value::Text(folder_id.to_string()));
+    }
+    if let Some(workflow) = workflow {
+        clauses.push(crate::thread::workflow_predicate(workflow));
+    } else if let Some(class) = inbox_class {
+        clauses.push(
+            match class {
+                InboxClass::Warm => WARM_PREDICATE,
+                InboxClass::Cold => COLD_PREDICATE,
+                InboxClass::Spam => SPAM_PREDICATE,
+            }
+            .into(),
+        );
+    }
+    match direction {
+        Some(MessageDirection::Incoming) => clauses.push(
+            "m.from_address IS NOT NULL AND trim(m.from_address) != '' AND NOT EXISTS (SELECT 1 FROM account_identities own_identity WHERE own_identity.email_address = m.from_address COLLATE NOCASE)"
+                .into(),
+        ),
+        Some(MessageDirection::Outgoing) => clauses.push(
+            "m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM account_identities own_identity WHERE own_identity.email_address = m.from_address COLLATE NOCASE)"
+                .into(),
+        ),
+        None => {}
+    }
+    if from_addresses.len() > MAX_MESSAGE_FILTER_ADDRESSES {
+        return Err(BackendError::InvalidInput(format!(
+            "message sender filter exceeds {MAX_MESSAGE_FILTER_ADDRESSES} addresses"
+        )));
+    }
+    if !from_addresses.is_empty() {
+        let mut normalized = from_addresses
+            .iter()
+            .map(|address| address.trim().to_lowercase())
+            .filter(|address| !address.is_empty())
+            .collect::<Vec<_>>();
+        normalized.sort();
+        normalized.dedup();
+        if normalized.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "message sender filter contains no address".into(),
+            ));
+        }
+        clauses.push(format!(
+            "({})",
+            std::iter::repeat_n("m.from_address = ? COLLATE NOCASE", normalized.len())
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        ));
+        parameters.extend(normalized.into_iter().map(Value::Text));
+    }
+    Ok(())
+}
 
 async fn query_page_on(
     backend: &Backend,

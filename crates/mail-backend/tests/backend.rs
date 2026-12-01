@@ -1,9 +1,10 @@
 use lizard_mail_backend::{
     AccountId, AccountKind, Backend, BackendConfig, ChangeCursor, ContactAddress,
-    DkimAuthenticationStatus, DkimSignatureStatus, FolderId, FolderKind, ImapFetchedMessage,
-    ImapSecurity, ImapSettings, InboxClass, IngestMessage, MessageFilter, MessageSort, NewAccount,
-    NewContact, NewFolder, ProviderSpamEvidenceSource, ProviderSpamVerdict, RemoteMessageIdentity,
-    SearchPage, SearchRequest, SpamEvidenceVerdict, UserClassification,
+    ContactMessageGroupFilter, DkimAuthenticationStatus, DkimSignatureStatus, FolderId, FolderKind,
+    ImapFetchedMessage, ImapSecurity, ImapSettings, InboxClass, IngestMessage, MessageDirection,
+    MessageFilter, MessageSort, NewAccount, NewContact, NewFolder, ProviderSpamEvidenceSource,
+    ProviderSpamVerdict, RemoteMessageIdentity, SearchPage, SearchRequest, SpamEvidenceVerdict,
+    UserClassification,
 };
 
 async fn search_after_projection(backend: &Backend, query: &str) -> SearchPage {
@@ -58,6 +59,157 @@ fn message(subject: &str, body: &str) -> Vec<u8> {
         subject, body
     )
     .into_bytes()
+}
+
+#[tokio::test]
+async fn contact_message_groups_use_only_incoming_from_addresses() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let account = backend
+        .accounts()
+        .add(NewAccount {
+            name: "Personal".into(),
+            kind: AccountKind::Imap,
+            credential_ref: Some("test:personal".into()),
+            imap: Some(ImapSettings {
+                host: "imap.example.test".into(),
+                port: 993,
+                username: "reader@example.test".into(),
+                security: ImapSecurity::ImplicitTls,
+            }),
+        })
+        .await
+        .unwrap();
+    let inbox = backend
+        .folders()
+        .add(NewFolder {
+            account_id: Some(account.id),
+            name: "Inbox".into(),
+            kind: FolderKind::Remote,
+            remote_name: Some("INBOX".into()),
+        })
+        .await
+        .unwrap();
+    let alice = backend
+        .contacts()
+        .add(NewContact {
+            display_name: "Alice".into(),
+            addresses: vec![
+                ContactAddress {
+                    address: "alice@example.test".into(),
+                    accepted_name: None,
+                },
+                ContactAddress {
+                    address: "alice@work.test".into(),
+                    accepted_name: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let bob = backend
+        .contacts()
+        .add(NewContact {
+            display_name: "Bob".into(),
+            addresses: vec![ContactAddress {
+                address: "bob@example.test".into(),
+                accepted_name: None,
+            }],
+        })
+        .await
+        .unwrap();
+    backend
+        .contacts()
+        .add(NewContact {
+            display_name: "Me".into(),
+            addresses: vec![ContactAddress {
+                address: "reader@example.test".into(),
+                accepted_name: None,
+            }],
+        })
+        .await
+        .unwrap();
+
+    for (uid, from, to, received_at, seen) in [
+        (1, "alice@example.test", "reader@example.test", 100, false),
+        (2, "bob@example.test", "reader@example.test", 200, false),
+        (3, "alice@work.test", "reader@example.test", 300, true),
+        // A sent copy must not become a People row even if the user's own
+        // address was also added to contacts.
+        (4, "reader@example.test", "alice@example.test", 400, true),
+        // Mentioning Alice as a recipient cannot make this unknown sender
+        // appear under Alice.
+        (5, "intruder@evil.test", "alice@example.test", 500, false),
+    ] {
+        backend
+            .ingest(IngestMessage {
+                raw: format!(
+                    "From: {from}\r\nTo: {to}\r\nMessage-ID: <people-{uid}@example.test>\r\nSubject: Message {uid}\r\n\r\nBody {uid}\r\n"
+                )
+                .into_bytes(),
+                remote: Some(RemoteMessageIdentity {
+                    account_id: account.id,
+                    folder_id: inbox.id,
+                    uid_validity: 1,
+                    uid,
+                    mod_sequence: None,
+                    flags: if seen { vec!["\\Seen".into()] } else { Vec::new() },
+                }),
+                received_at: Some(received_at),
+                user_classification: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let groups = backend
+        .messages()
+        .contact_message_groups(ContactMessageGroupFilter {
+            folder_id: Some(inbox.id),
+            inbox_class: Some(InboxClass::Warm),
+            ..ContactMessageGroupFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].contact_id, alice.id);
+    assert_eq!(groups[0].latest_from_address, "alice@work.test");
+    assert_eq!(groups[0].latest_received_at, 300);
+    assert_eq!(groups[0].message_count, 2);
+    assert_eq!(groups[0].unread_count, 1);
+    assert_eq!(groups[1].contact_id, bob.id);
+    assert_eq!(groups[1].message_count, 1);
+    assert_eq!(groups[1].unread_count, 1);
+
+    let alice_messages = backend
+        .messages()
+        .list(MessageFilter {
+            folder_id: Some(inbox.id),
+            inbox_class: Some(InboxClass::Warm),
+            from_addresses: alice
+                .addresses
+                .iter()
+                .map(|address| address.address.clone())
+                .collect(),
+            direction: Some(MessageDirection::Incoming),
+            page_size: 20,
+            ..MessageFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(alice_messages.items.len(), 2);
+    assert_eq!(
+        alice_messages.items[0].from_address.as_deref(),
+        Some("alice@work.test")
+    );
+    assert!(alice_messages.items.iter().all(|message| {
+        matches!(
+            message.from_address.as_deref(),
+            Some("alice@example.test" | "alice@work.test")
+        )
+    }));
 }
 
 #[tokio::test]

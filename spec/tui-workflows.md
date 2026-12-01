@@ -57,6 +57,18 @@ navigation. Its terminal surface retains the Warm red palette because it is a
 sub-workflow of known-sender mail; only its compact navigation hint may use
 amber to make the secondary route discoverable.
 
+Warm Action and FYI, and the Warm projection of an ordinary folder, offer a
+People presentation alongside the chronological Mail presentation. People is
+a sender-centric virtual view: it groups only incoming messages by the contact
+which owns their exact RFC 5322 From address, sorts contacts by their newest
+incoming message, and shows the number of unread incoming messages in
+parentheses. Contacts with unread mail use a brighter red; fully read contacts
+use a darker red. To, Cc, Reply-To, other thread participants, and the user's
+own sent messages never affect grouping. Enter opens a virtual message list
+filtered to that contact and collection; this never creates an IMAP folder or
+moves mail. Reader previous/next navigation remains inside that exact virtual
+list until the user leaves it.
+
 ## Message and security screens
 
 | Screen | Functions | What it implies the user wants |
