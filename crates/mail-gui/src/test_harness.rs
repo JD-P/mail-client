@@ -1,0 +1,357 @@
+//! Display-server-free driver for the real Iced application state machine.
+//!
+//! This module is feature-gated so production packages do not expose test
+//! controls or depend directly on `iced_runtime`. It executes every async
+//! [`Task`] emitted by `update`, then feeds its output back through `update`
+//! exactly as the native event loop does. Window, clipboard, and widget
+//! effects are intentionally ignored; protocol, storage, keyboard, and
+//! security-policy effects are not.
+
+use super::*;
+use iced::futures::StreamExt;
+use iced::keyboard::{key, Key, Location, Modifiers};
+use iced_runtime::{task::into_stream, Action};
+use std::collections::VecDeque;
+use std::path::Path;
+
+const MAX_TASK_OUTPUTS: usize = 16_384;
+
+/// Stable, assertion-friendly view of security-sensitive GUI state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    pub screen: &'static str,
+    pub queue: &'static str,
+    pub mode: &'static str,
+    pub status: String,
+    pub subjects: Vec<String>,
+    pub selected_count: usize,
+    pub active_subject: Option<String>,
+    pub active_sender: Option<String>,
+    pub active_finding_codes: Vec<String>,
+    pub active_message_blocked: bool,
+    pub security_interstitial_visible: bool,
+    pub restricted_override: bool,
+    pub calendar_accounts: usize,
+    pub calendars: usize,
+    pub calendar_events: usize,
+    pub outbox: usize,
+    pub sent_submissions: usize,
+}
+
+/// Keys understood by the application's global keyboard handler.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TestKey {
+    Character(char),
+    Enter,
+    Escape,
+    ArrowUp,
+    ArrowDown,
+    PageUp,
+    PageDown,
+}
+
+/// Bulk commands correspond to the actual toolbar actions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TestBulkAction {
+    MarkRead,
+    MarkUnread,
+    Done,
+    ReportSpam,
+    Trash,
+}
+
+/// Headless owner of the real GUI model and update loop.
+pub struct GuiHarness {
+    app: App,
+}
+
+impl GuiHarness {
+    /// Open a profile and run startup exactly as the native application does,
+    /// including its initial background synchronization attempt.
+    pub async fn open(profile: impl AsRef<Path>) -> Result<Self, String> {
+        let (app, task) = App::new(profile.as_ref().to_path_buf());
+        let mut harness = Self { app };
+        harness.run_task(task).await?;
+        Ok(harness)
+    }
+
+    /// Stop autonomous workers when a test needs to deterministically drive
+    /// a single SMTP or synchronization attempt itself. Durable state and
+    /// backend-event handling remain available.
+    pub fn stop_smtp_worker(&mut self) {
+        self.app.smtp_worker = None;
+    }
+
+    /// Feed a literal keyboard press through the application's keyboard
+    /// handler and settle every async task it produces.
+    pub async fn press(&mut self, key: TestKey) -> Result<(), String> {
+        let logical = match key {
+            TestKey::Character(value) => Key::Character(value.to_string().into()),
+            TestKey::Enter => Key::Named(key::Named::Enter),
+            TestKey::Escape => Key::Named(key::Named::Escape),
+            TestKey::ArrowUp => Key::Named(key::Named::ArrowUp),
+            TestKey::ArrowDown => Key::Named(key::Named::ArrowDown),
+            TestKey::PageUp => Key::Named(key::Named::PageUp),
+            TestKey::PageDown => Key::Named(key::Named::PageDown),
+        };
+        let text = match key {
+            TestKey::Character(value) => Some(value.to_string().into()),
+            _ => None,
+        };
+        let event = keyboard::Event::KeyPressed {
+            key: logical.clone(),
+            modified_key: logical,
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers: Modifiers::default(),
+            text,
+        };
+        self.dispatch(UiMessage::Keyboard(event)).await
+    }
+
+    /// Select every row currently visible using the same `a` shortcut a user
+    /// presses in the native client.
+    pub async fn select_all_visible(&mut self) -> Result<(), String> {
+        self.press(TestKey::Character('a')).await
+    }
+
+    /// Activate one of the visible bulk-action toolbar commands.
+    pub async fn apply_bulk(&mut self, action: TestBulkAction) -> Result<(), String> {
+        let action = match action {
+            TestBulkAction::MarkRead => BulkAction::MarkRead,
+            TestBulkAction::MarkUnread => BulkAction::MarkUnread,
+            TestBulkAction::Done => BulkAction::Done,
+            TestBulkAction::ReportSpam => BulkAction::ReportSpam,
+            TestBulkAction::Trash => BulkAction::Trash,
+        };
+        self.dispatch(UiMessage::BulkApply(action)).await
+    }
+
+    /// Compose through the GUI draft/review/outbox flow. Test code supplies
+    /// text directly to the editor model because Iced's native text widget is
+    /// the one display-server effect the headless runtime cannot execute.
+    pub async fn compose_and_enqueue(
+        &mut self,
+        account_id: AccountId,
+        to: impl Into<String>,
+        subject: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Result<(), String> {
+        self.dispatch(UiMessage::StartCompose).await?;
+        if self.app.screen == Screen::ComposeAccount {
+            self.dispatch(UiMessage::ChooseComposeAccount(account_id))
+                .await?;
+        }
+        if self.app.screen != Screen::Compose {
+            return Err(format!("composer did not open: {}", self.app.status));
+        }
+        self.dispatch(UiMessage::ComposeToChanged(to.into()))
+            .await?;
+        self.dispatch(UiMessage::ComposeSubjectChanged(subject.into()))
+            .await?;
+        if let Some(composer) = self.app.composer.as_mut() {
+            composer.body = text_editor::Content::with_text(&body.into());
+            composer.dirty = true;
+            composer.last_edit = Instant::now();
+        }
+        self.dispatch(UiMessage::ComposeSave(DraftSaveIntent::Review))
+            .await?;
+        if self.app.screen != Screen::ComposeReview {
+            return Err(format!("compose review did not open: {}", self.app.status));
+        }
+        self.dispatch(UiMessage::ComposeSend).await
+    }
+
+    pub async fn open_outgoing_sent(&mut self) -> Result<(), String> {
+        self.dispatch(UiMessage::OpenOutgoing(OutgoingView::Sent))
+            .await
+    }
+
+    /// Continue past a security interstitial through the explicit restricted
+    /// reader command. This never weakens link policy.
+    pub async fn read_restricted(&mut self) -> Result<(), String> {
+        let id = self
+            .app
+            .active_tab
+            .ok_or_else(|| "no active message".to_owned())?;
+        self.dispatch(UiMessage::ReadRestricted(id)).await
+    }
+
+    /// Open the calendar-management screen and settle its backend load.
+    pub async fn open_calendars(&mut self) -> Result<(), String> {
+        self.dispatch(UiMessage::OpenCalendars).await
+    }
+
+    /// Override only transport trust and resource bounds for a controlled
+    /// test server. Production clients retain the fail-closed defaults.
+    pub fn set_caldav_config(&mut self, config: CalDavEngineConfig) {
+        self.app.caldav_config = config;
+    }
+
+    /// Run discovery for an already-configured calendar account.
+    pub async fn discover_calendar_account(&mut self, id: CalendarAccountId) -> Result<(), String> {
+        self.dispatch(UiMessage::CalendarDiscover(id)).await
+    }
+
+    /// Synchronize an already-discovered calendar through the GUI action.
+    pub async fn sync_calendar(&mut self, id: CalendarId) -> Result<(), String> {
+        self.dispatch(UiMessage::CalendarSync(id)).await
+    }
+
+    pub async fn open_calendar(&mut self, id: CalendarId) -> Result<(), String> {
+        self.dispatch(UiMessage::OpenCalendar(id)).await
+    }
+
+    /// Reopen queue state from durable storage, equivalent to the refresh
+    /// caused by a backend event or mutation completion.
+    pub async fn refresh_mail(&mut self) -> Result<(), String> {
+        let tasks = reload_all_queues(&mut self.app);
+        self.run_task(Task::batch(tasks)).await
+    }
+
+    pub fn backend(&self) -> Option<Backend> {
+        self.app.backend.clone()
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let active = self.app.active_message();
+        let mut finding_codes = active
+            .map(|message| {
+                message
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.dismissed_at.is_none())
+                    .map(|finding| finding.code.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        finding_codes.sort();
+        let active_message_blocked = active.is_some_and(message_is_blocked);
+        let restricted_override = self
+            .app
+            .active_tab
+            .is_some_and(|id| self.app.restricted_overrides.contains(&id));
+        Snapshot {
+            screen: screen_name(self.app.screen),
+            queue: self.app.queue.label(),
+            mode: self.app.mode.label(),
+            status: self.app.status.clone(),
+            subjects: self
+                .app
+                .messages
+                .iter()
+                .map(|message| {
+                    message
+                        .subject
+                        .clone()
+                        .unwrap_or_else(|| "(no subject)".into())
+                })
+                .collect(),
+            selected_count: self.app.selected_messages.len(),
+            active_subject: active.and_then(|message| message.summary.subject.clone()),
+            active_sender: active.and_then(|message| message.summary.from_address.clone()),
+            active_finding_codes: finding_codes,
+            active_message_blocked,
+            security_interstitial_visible: active_message_blocked && !restricted_override,
+            restricted_override,
+            calendar_accounts: self.app.calendar_accounts.len(),
+            calendars: self.app.calendars.len(),
+            calendar_events: self.app.calendar_events.len(),
+            outbox: self.app.submissions.len(),
+            sent_submissions: self
+                .app
+                .submissions
+                .iter()
+                .filter(|submission| submission.status == SubmissionStatus::Sent)
+                .count(),
+        }
+    }
+
+    async fn dispatch(&mut self, message: UiMessage) -> Result<(), String> {
+        let task = update(&mut self.app, message);
+        self.run_task(task).await
+    }
+
+    async fn run_task(&mut self, task: Task<UiMessage>) -> Result<(), String> {
+        let mut tasks = VecDeque::from([task]);
+        let mut outputs = 0_usize;
+        while let Some(task) = tasks.pop_front() {
+            let Some(mut stream) = into_stream(task) else {
+                continue;
+            };
+            loop {
+                let action = tokio::time::timeout(Duration::from_secs(30), stream.next())
+                    .await
+                    .map_err(|_| "GUI task did not settle within 30 seconds".to_owned())?;
+                let Some(action) = action else {
+                    break;
+                };
+                match action {
+                    Action::Output(message) => {
+                        outputs += 1;
+                        if outputs > MAX_TASK_OUTPUTS {
+                            return Err("GUI task output limit exceeded".into());
+                        }
+                        tasks.push_back(update(&mut self.app, message));
+                    }
+                    Action::LoadFont { channel, .. } => {
+                        let _ = channel.send(Ok(()));
+                    }
+                    Action::Widget(_)
+                    | Action::Clipboard(_)
+                    | Action::Window(_)
+                    | Action::System(_)
+                    | Action::Exit => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn screen_name(screen: Screen) -> &'static str {
+    match screen {
+        Screen::Mail => "mail",
+        Screen::Accounts => "accounts",
+        Screen::AccountEdit => "account_edit",
+        Screen::ComposeAccount => "compose_account",
+        Screen::Compose => "compose",
+        Screen::ComposeReview => "compose_review",
+        Screen::Outgoing(OutgoingView::Drafts) => "drafts",
+        Screen::Outgoing(OutgoingView::Outbox) => "outbox",
+        Screen::Outgoing(OutgoingView::Sent) => "sent",
+        Screen::MessageAttachments => "attachments",
+        Screen::RawMessage => "raw_message",
+        Screen::Export => "export",
+        Screen::MessageMove => "move",
+        Screen::MessageTags => "tags",
+        Screen::SecurityEvidence => "security_evidence",
+        Screen::Snooze => "snooze",
+        Screen::Folders => "folders",
+        Screen::FolderEdit => "folder_edit",
+        Screen::Contacts => "contacts",
+        Screen::ContactEdit => "contact_edit",
+        Screen::ContactHistory => "contact_history",
+        Screen::ContactKeys => "contact_keys",
+        Screen::ContactMerge => "contact_merge",
+        Screen::ContactTransfer => "contact_transfer",
+        Screen::ContactGroups => "contact_groups",
+        Screen::MetaContacts => "meta_contacts",
+        Screen::MetaContactEdit => "meta_contact_edit",
+        Screen::MetaContactMembers => "meta_contact_members",
+        Screen::MailingListSuggestions => "mailing_list_suggestions",
+        Screen::Organization => "organization",
+        Screen::SavedSearchEdit => "saved_search_edit",
+        Screen::FilterRuleEdit => "filter_rule_edit",
+        Screen::HeuristicEdit => "heuristic_edit",
+        Screen::TaskEdit => "task_edit",
+        Screen::Calendars => "calendars",
+        Screen::CalendarAccountEdit => "calendar_account_edit",
+        Screen::CalendarEvents => "calendar_events",
+        Screen::CalendarEventEdit => "calendar_event_edit",
+        Screen::OpenPgpSettings => "openpgp",
+        Screen::Storage => "storage",
+        Screen::Preferences => "preferences",
+        Screen::Help => "help",
+    }
+}

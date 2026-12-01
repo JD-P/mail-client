@@ -5394,12 +5394,17 @@ dependencies = [
 name = "lizard-mail-gui"
 version = "0.1.0"
 dependencies = [
+ "async-imap",
+ "base64 0.22.1",
  "chrono",
  "iced",
+ "iced_runtime",
  "lizard",
  "lizard-mail-backend",
+ "rcgen",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "zeroize",
 ]

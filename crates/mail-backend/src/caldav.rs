@@ -419,13 +419,45 @@ impl CalDavEngine {
         config: CalDavEngineConfig,
     ) -> Result<Self> {
         validate_engine_config(&config)?;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .user_agent(concat!("lizard-mail/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|error| {
-                BackendError::CalDav(format!("could not initialize HTTP client: {error}"))
-            })?;
+        let certificates = config
+            .additional_root_certificates_der
+            .iter()
+            .map(|der| {
+                reqwest::Certificate::from_der(der).map_err(|error| {
+                    BackendError::InvalidInput(format!(
+                        "invalid additional CalDAV TLS root certificate: {error}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let redirect = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > 5 {
+                attempt.error(std::io::Error::other(
+                    "CalDAV redirect chain exceeded five hops",
+                ))
+            } else if attempt
+                .previous()
+                .first()
+                .is_some_and(|initial| same_origin(initial, attempt.url()))
+            {
+                attempt.follow()
+            } else {
+                attempt.error(std::io::Error::other(
+                    "CalDAV redirect attempted to leave the configured origin",
+                ))
+            }
+        });
+        let mut client = reqwest::Client::builder()
+            .redirect(redirect)
+            .user_agent(concat!("lizard-mail/", env!("CARGO_PKG_VERSION")));
+        client = if config.use_webpki_roots {
+            client.tls_certs_merge(certificates)
+        } else {
+            client.tls_certs_only(certificates)
+        };
+        let client = client.build().map_err(|error| {
+            BackendError::CalDav(format!("could not initialize HTTP client: {error}"))
+        })?;
         Ok(Self {
             backend,
             credentials,
@@ -2365,6 +2397,11 @@ fn validate_engine_config(config: &CalDavEngineConfig) -> Result<()> {
             "CalDAV resource limits exceed the backend safety ceiling".into(),
         ));
     }
+    if !config.use_webpki_roots && config.additional_root_certificates_der.is_empty() {
+        return Err(BackendError::InvalidInput(
+            "CalDAV needs at least one TLS trust root when public roots are disabled".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -2397,16 +2434,19 @@ fn origin_root(url: &Url) -> Result<Url> {
 
 fn ensure_account_origin(account: &CalendarAccount, candidate: &Url) -> Result<()> {
     let configured = validated_endpoint(&account.base_url)?;
-    if configured.scheme() != candidate.scheme()
-        || configured.host_str() != candidate.host_str()
-        || configured.port_or_known_default() != candidate.port_or_known_default()
-    {
+    if !same_origin(&configured, candidate) {
         return Err(BackendError::CalDav(
             "server supplied a cross-origin CalDAV URL; configure that canonical HTTPS origin explicitly before sending credentials"
                 .into(),
         ));
     }
     Ok(())
+}
+
+fn same_origin(left: &Url, right: &Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
 }
 
 fn validated_response_url(account: &CalendarAccount, value: &Url) -> Result<Url> {

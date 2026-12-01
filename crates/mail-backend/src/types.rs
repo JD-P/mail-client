@@ -287,6 +287,14 @@ pub struct CalDavEngineConfig {
     pub max_icalendar_resource_bytes: usize,
     pub max_resources_per_response: usize,
     pub max_xml_nodes: usize,
+    /// Retain the platform/web trust roots in addition to any account-local
+    /// roots below. Tests and private PKI deployments may disable this.
+    #[serde(default = "default_true")]
+    pub use_webpki_roots: bool,
+    /// DER-encoded trust anchors for private CalDAV deployments. These are
+    /// roots, not a switch for accepting arbitrary server certificates.
+    #[serde(default)]
+    pub additional_root_certificates_der: Vec<Vec<u8>>,
 }
 
 impl Default for CalDavEngineConfig {
@@ -297,6 +305,8 @@ impl Default for CalDavEngineConfig {
             max_icalendar_resource_bytes: 4 * 1024 * 1024,
             max_resources_per_response: 20_000,
             max_xml_nodes: 250_000,
+            use_webpki_roots: true,
+            additional_root_certificates_der: Vec::new(),
         }
     }
 }

@@ -46,6 +46,9 @@ use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+#[cfg(feature = "test-harness")]
+pub mod test_harness;
+
 const MESSAGE_PAGE_SIZE: usize = 100;
 const MAX_OPEN_TABS: usize = 8;
 const RENDER_WIDTH: u32 = 920;
@@ -1025,6 +1028,7 @@ struct App {
     calendar_event_editor: Option<CalendarEventEditor>,
     calendar_delete_pending: Option<CalendarAccountId>,
     calendar_event_delete_pending: Option<CalendarEventId>,
+    caldav_config: CalDavEngineConfig,
     openpgp_search: OpenPgpSearchStatus,
     openpgp_providers: HashMap<AccountId, Vec<OpenPgpSecretKeyProvider>>,
     openpgp_editor: OpenPgpEditor,
@@ -1136,6 +1140,7 @@ impl App {
             calendar_event_editor: None,
             calendar_delete_pending: None,
             calendar_event_delete_pending: None,
+            caldav_config: CalDavEngineConfig::default(),
             openpgp_search: OpenPgpSearchStatus::default(),
             openpgp_providers: HashMap::new(),
             openpgp_editor: OpenPgpEditor {
@@ -4656,7 +4661,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             };
             app.status = "Discovering CalDAV principal and collections…".into();
             Task::perform(
-                discover_calendars(backend, id),
+                discover_calendars(backend, id, app.caldav_config.clone()),
                 UiMessage::CalendarDiscovered,
             )
         }
@@ -4736,7 +4741,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             };
             app.status = "Synchronizing calendar…".into();
-            Task::perform(sync_calendar(backend, id), UiMessage::CalendarSynced)
+            Task::perform(
+                sync_calendar(backend, id, app.caldav_config.clone()),
+                UiMessage::CalendarSynced,
+            )
         }
         UiMessage::CalendarSynced(result) => {
             match result {
@@ -4820,7 +4828,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             };
             app.status = "Saving event to CalDAV…".into();
             Task::perform(
-                save_calendar_event(backend, editor),
+                save_calendar_event(backend, editor, app.caldav_config.clone()),
                 UiMessage::CalendarEventSaved,
             )
         }
@@ -4853,9 +4861,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             else {
                 return Task::none();
             };
-            Task::perform(delete_calendar_event(backend, id), move |result| {
-                UiMessage::CalendarEventDeleted(id, result)
-            })
+            Task::perform(
+                delete_calendar_event(backend, id, app.caldav_config.clone()),
+                move |result| UiMessage::CalendarEventDeleted(id, result),
+            )
         }
         UiMessage::CalendarEventDeleted(id, result) => {
             match result {
@@ -13357,9 +13366,13 @@ async fn delete_calendar_account(backend: Backend, id: CalendarAccountId) -> Res
         .map_err(|error| error.to_string())
 }
 
-async fn discover_calendars(backend: Backend, id: CalendarAccountId) -> Result<String, String> {
+async fn discover_calendars(
+    backend: Backend,
+    id: CalendarAccountId,
+    config: CalDavEngineConfig,
+) -> Result<String, String> {
     let report = backend
-        .managed_caldav_engine(CalDavEngineConfig::default())
+        .managed_caldav_engine(config)
         .map_err(|error| error.to_string())?
         .discover(id)
         .await
@@ -13388,9 +13401,13 @@ async fn load_calendar_events(
     Ok((page.items, page.next_cursor))
 }
 
-async fn sync_calendar(backend: Backend, id: CalendarId) -> Result<String, String> {
+async fn sync_calendar(
+    backend: Backend,
+    id: CalendarId,
+    config: CalDavEngineConfig,
+) -> Result<String, String> {
     let report = backend
-        .managed_caldav_engine(CalDavEngineConfig::default())
+        .managed_caldav_engine(config)
         .map_err(|error| error.to_string())?
         .sync_calendar(id)
         .await
@@ -13553,10 +13570,11 @@ fn calendar_draft_from_editor(editor: &CalendarEventEditor) -> Result<CalendarEv
 async fn save_calendar_event(
     backend: Backend,
     editor: CalendarEventEditor,
+    config: CalDavEngineConfig,
 ) -> Result<CalendarEvent, String> {
     let draft = calendar_draft_from_editor(&editor)?;
     let engine = backend
-        .managed_caldav_engine(CalDavEngineConfig::default())
+        .managed_caldav_engine(config)
         .map_err(|error| error.to_string())?;
     match editor.id {
         Some(id) => engine.update_event(id, draft).await,
@@ -13565,9 +13583,13 @@ async fn save_calendar_event(
     .map_err(|error| error.to_string())
 }
 
-async fn delete_calendar_event(backend: Backend, id: CalendarEventId) -> Result<(), String> {
+async fn delete_calendar_event(
+    backend: Backend,
+    id: CalendarEventId,
+    config: CalDavEngineConfig,
+) -> Result<(), String> {
     backend
-        .managed_caldav_engine(CalDavEngineConfig::default())
+        .managed_caldav_engine(config)
         .map_err(|error| error.to_string())?
         .delete_event(id)
         .await

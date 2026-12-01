@@ -100,6 +100,10 @@ Calendar integration therefore uses its CalDAV endpoint and a broker-issued
 OAuth token with calendar access rather than introducing Google-only backend
 objects.
 
+CalDAV's current bounded in-process threat boundary and the planned
+fail-closed disposable worker are specified in
+[caldav-sync-isolation.md](caldav-sync-isolation.md).
+
 ## Local database
 
 Use local Turso as the authoritative metadata store and a separate native

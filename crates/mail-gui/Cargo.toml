@@ -6,9 +6,14 @@ license = "MIT OR Apache-2.0"
 description = "Lizard's Iced desktop mail client"
 default-run = "lizard-mail-gui"
 
+[features]
+default = []
+test-harness = ["dep:iced_runtime"]
+
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 iced = { version = "=0.13.1", features = ["advanced", "image", "tokio"] }
+iced_runtime = { version = "=0.13.2", optional = true }
 lizard = { path = "../.." }
 lizard-mail-backend = { path = "../mail-backend" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
@@ -16,5 +21,15 @@ tokio-util = { version = "0.7", features = ["rt"] }
 zeroize = "1"
 
 [dev-dependencies]
+async-imap = { path = "../../vendor/async-imap", default-features = false, features = ["runtime-tokio"] }
+base64 = "0.22"
+rcgen = "0.14"
 tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[[test]]
+name = "gui_workflows"
+path = "tests/gui_workflows.rs"
+required-features = ["test-harness"]
 

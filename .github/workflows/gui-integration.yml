@@ -1,0 +1,44 @@
+name: gui-integration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gui-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  desktop-workflows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install renderer build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libfreetype-dev pkg-config
+
+      - name: Build the fail-closed IMAP worker
+        run: cargo build --locked -p lizard-mail-backend --bin lizard-mail-sync-worker
+
+      - name: Drive GUI keyboard, SMTP, OAuth, and CalDAV workflows
+        run: >-
+          cargo test --locked -p lizard-mail-gui --features test-harness
+          --test gui_workflows -- --nocapture --test-threads=1
+
+      - name: Prove cached mail survives Dovecot loss
+        run: >-
+          cargo test --locked -p lizard-mail-gui --features test-harness
+          --test gui_workflows -- --ignored --nocapture --test-threads=1
