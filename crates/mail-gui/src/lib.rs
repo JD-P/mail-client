@@ -1,25 +1,34 @@
 use chrono::{Local, TimeZone, Utc};
 use iced::{
-    alignment, border,
+    alignment, border, time,
     widget::{
         button, column, container, horizontal_rule, image as image_widget, row, scrollable, text,
-        text_input, Space,
+        text_editor, text_input, Space,
     },
-    Background, Border, Color, Element, Length, Shadow, Size, Task, Theme,
+    Background, Border, Color, Element, Length, Padding, Shadow, Size, Subscription, Task, Theme,
 };
 use lizard::runtime::{render_isolated, RenderJob};
 use lizard_mail_backend::{
-    Backend, BackendConfig, Contact, ContactId, ContactMessageGroup, ContactMessageGroupFilter,
-    DkimAuthenticationStatus, DkimSignatureStatus, FindingPresentation, FindingSeverity, Folder,
-    FolderId, InboxClass, MailTask, MailTaskStatus, Message, MessageFilter, MessageId,
-    MessageSummary, NewMailTask, ReplyAudience, SearchRequest, ThreadId, ThreadWorkStatus,
-    WarmRoute, WorkflowView,
+    Account, AccountId, AccountKind, Backend, BackendConfig, Contact, ContactId,
+    ContactMessageGroup, ContactMessageGroupFilter, DkimAuthenticationStatus, DkimSignatureStatus,
+    Draft, DraftAttachmentDisposition, DraftContent, DraftId, DraftStatus, FindingPresentation,
+    FindingSeverity, Folder, FolderId, ImapAccountEngineConfig, ImapAccountSyncReport,
+    ImapAccountSyncState, ImapAccountSyncStatus, ImapCredential, ImapSecurity, ImapSettings,
+    InboxClass, MailTask, MailTaskStatus, Message, MessageFilter, MessageId, MessageSummary,
+    NewAccount, NewDraftAttachment, NewMailTask, ReplyAudience, SearchRequest, SendingLimits,
+    SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity, SmtpSettings, Submission,
+    SubmissionId, SubmissionStatus, ThreadId, ThreadWorkStatus, WarmRoute, WorkflowView,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     env, fmt,
     path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
 };
+use tokio::task::AbortHandle;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 const MAX_LIST_MESSAGES: usize = 500;
 const MAX_OPEN_TABS: usize = 8;
@@ -48,6 +57,7 @@ pub fn run() -> iced::Result {
         .antialiasing(true)
         .window_size(Size::new(1_480.0, 920.0))
         .centered()
+        .subscription(subscription)
         .run_with(move || App::new(profile))
 }
 
@@ -116,6 +126,212 @@ impl ViewMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Screen {
+    Mail,
+    Accounts,
+    AccountEdit,
+    ComposeAccount,
+    Compose,
+    ComposeReview,
+    Outgoing(OutgoingView),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OutgoingView {
+    Drafts,
+    Outbox,
+    Sent,
+}
+
+impl OutgoingView {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Drafts => "Drafts",
+            Self::Outbox => "Outbox",
+            Self::Sent => "Sent",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AccountAuthentication {
+    Password,
+    OAuthAccessToken,
+}
+
+impl AccountAuthentication {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Password => "Password / app password",
+            Self::OAuthAccessToken => "OAuth access token",
+        }
+    }
+
+    fn credential(self, secret: String) -> ImapCredential {
+        match self {
+            Self::Password => {
+                ImapCredential::Password(lizard_mail_backend::SecretValue::new(secret))
+            }
+            Self::OAuthAccessToken => ImapCredential::OAuth2 {
+                access_token: lizard_mail_backend::SecretValue::new(secret),
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AccountEditor {
+    account_id: Option<AccountId>,
+    name: String,
+    username: String,
+    imap_host: String,
+    imap_port: String,
+    imap_security: ImapSecurity,
+    authentication: AccountAuthentication,
+    original_authentication: Option<AccountAuthentication>,
+    secret: Zeroizing<String>,
+    credential_ref: Option<String>,
+    trusted_authserv_ids: String,
+    smtp_host: String,
+    smtp_port: String,
+    smtp_security: SmtpSecurity,
+    had_smtp: bool,
+}
+
+impl AccountEditor {
+    fn new() -> Self {
+        Self {
+            account_id: None,
+            name: "Personal".into(),
+            username: String::new(),
+            imap_host: String::new(),
+            imap_port: "993".into(),
+            imap_security: ImapSecurity::ImplicitTls,
+            authentication: AccountAuthentication::Password,
+            original_authentication: None,
+            secret: Zeroizing::new(String::new()),
+            credential_ref: None,
+            trusted_authserv_ids: String::new(),
+            smtp_host: String::new(),
+            smtp_port: "465".into(),
+            smtp_security: SmtpSecurity::ImplicitTls,
+            had_smtp: false,
+        }
+    }
+
+    fn from_account(
+        account: &Account,
+        authentication: AccountAuthentication,
+        smtp: Option<&SmtpAccount>,
+    ) -> Option<Self> {
+        let imap = account.imap.as_ref()?;
+        Some(Self {
+            account_id: Some(account.id),
+            name: account.name.clone(),
+            username: imap.username.clone(),
+            imap_host: imap.host.clone(),
+            imap_port: imap.port.to_string(),
+            imap_security: imap.security,
+            authentication,
+            original_authentication: Some(authentication),
+            secret: Zeroizing::new(String::new()),
+            credential_ref: account.credential_ref.clone(),
+            trusted_authserv_ids: account.trusted_authserv_ids.join(", "),
+            smtp_host: smtp
+                .map(|value| value.settings.host.clone())
+                .unwrap_or_default(),
+            smtp_port: smtp
+                .map(|value| value.settings.port.to_string())
+                .unwrap_or_else(|| "465".into()),
+            smtp_security: smtp
+                .map(|value| value.settings.security)
+                .unwrap_or(SmtpSecurity::ImplicitTls),
+            had_smtp: smtp.is_some(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AccountField {
+    Name,
+    Username,
+    ImapHost,
+    ImapPort,
+    Secret,
+    TrustedAuthservIds,
+    SmtpHost,
+    SmtpPort,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ComposeMode {
+    New,
+    Reply,
+    ReplyAll,
+    Forward,
+    Resumed,
+}
+
+impl ComposeMode {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::New => "New message",
+            Self::Reply => "Reply",
+            Self::ReplyAll => "Reply all",
+            Self::Forward => "Forward",
+            Self::Resumed => "Saved draft",
+        }
+    }
+}
+
+struct Composer {
+    draft: Draft,
+    mode: ComposeMode,
+    to: String,
+    cc: String,
+    bcc: String,
+    subject: String,
+    body: text_editor::Content,
+    attachment_path: String,
+    dirty: bool,
+    busy: bool,
+    last_edit: Instant,
+}
+
+impl Composer {
+    fn from_draft(draft: Draft, mode: ComposeMode) -> Self {
+        Self {
+            to: draft.content.to_addresses.join(", "),
+            cc: draft.content.cc_addresses.join(", "),
+            bcc: draft.content.bcc_addresses.join(", "),
+            subject: draft.content.subject.clone(),
+            body: text_editor::Content::with_text(&draft.content.body_text),
+            draft,
+            mode,
+            attachment_path: String::new(),
+            dirty: false,
+            busy: false,
+            last_edit: Instant::now(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DraftSaveIntent {
+    Stay,
+    Review,
+    Close,
+}
+
+struct BackgroundWorker(AbortHandle);
+
+impl Drop for BackgroundWorker {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ListScope {
     Queue,
@@ -146,25 +362,59 @@ struct RenderedPixels {
 }
 
 #[derive(Clone)]
+struct AccountSaveOutput {
+    account: Account,
+    smtp: Option<SmtpAccount>,
+    warning: Option<String>,
+}
+
+#[derive(Clone)]
+struct OutgoingData {
+    drafts: Vec<Draft>,
+    submissions: Vec<Submission>,
+}
+
+#[derive(Clone)]
 struct Bootstrap {
     backend: Backend,
-    accounts: usize,
+    accounts: Vec<Account>,
+    smtp_accounts: HashMap<AccountId, SmtpAccount>,
+    account_states: HashMap<AccountId, ImapAccountSyncState>,
     folders: Vec<Folder>,
     contacts: Vec<Contact>,
     tasks: Vec<MailTask>,
+    drafts: Vec<Draft>,
+    submissions: Vec<Submission>,
     queues: HashMap<Queue, Vec<MessageSummary>>,
+    smtp_worker: Arc<BackgroundWorker>,
 }
 
 struct App {
     profile: PathBuf,
     backend: Option<Backend>,
-    accounts: usize,
+    screen: Screen,
+    accounts: Vec<Account>,
+    smtp_accounts: HashMap<AccountId, SmtpAccount>,
+    account_states: HashMap<AccountId, ImapAccountSyncState>,
+    syncing_accounts: HashSet<AccountId>,
+    sync_queue: VecDeque<AccountId>,
+    last_auto_sync: Instant,
+    account_editor: Option<AccountEditor>,
+    account_saving: bool,
+    account_delete_pending: Option<AccountId>,
+    account_delete_text: String,
+    smtp_worker: Option<Arc<BackgroundWorker>>,
     queue: Queue,
     mode: ViewMode,
     scope: ListScope,
     folders: Vec<Folder>,
     contacts: Vec<Contact>,
     tasks: Vec<MailTask>,
+    drafts: Vec<Draft>,
+    submissions: Vec<Submission>,
+    composer: Option<Composer>,
+    compose_account_candidates: Vec<AccountId>,
+    compose_return_screen: Screen,
     queue_cache: HashMap<Queue, Vec<MessageSummary>>,
     messages: Vec<MessageSummary>,
     people: Vec<ContactMessageGroup>,
@@ -186,13 +436,29 @@ impl App {
         let app = Self {
             profile: profile.clone(),
             backend: None,
-            accounts: 0,
+            screen: Screen::Mail,
+            accounts: Vec::new(),
+            smtp_accounts: HashMap::new(),
+            account_states: HashMap::new(),
+            syncing_accounts: HashSet::new(),
+            sync_queue: VecDeque::new(),
+            last_auto_sync: Instant::now(),
+            account_editor: None,
+            account_saving: false,
+            account_delete_pending: None,
+            account_delete_text: String::new(),
+            smtp_worker: None,
             queue: Queue::Action,
             mode: ViewMode::Inbox,
             scope: ListScope::Queue,
             folders: Vec::new(),
             contacts: Vec::new(),
             tasks: Vec::new(),
+            drafts: Vec::new(),
+            submissions: Vec::new(),
+            composer: None,
+            compose_account_candidates: Vec::new(),
+            compose_return_screen: Screen::Mail,
             queue_cache: HashMap::new(),
             messages: Vec::new(),
             people: Vec::new(),
@@ -245,7 +511,28 @@ impl App {
 
 #[derive(Clone)]
 enum UiMessage {
+    Tick,
     Bootstrapped(Result<Bootstrap, String>),
+    OpenAccounts,
+    AccountNew,
+    AccountEdit(AccountId),
+    AccountEditorLoaded(Result<AccountEditor, String>),
+    AccountCancel,
+    AccountFieldChanged(AccountField, String),
+    AccountToggleImapSecurity,
+    AccountToggleSmtpSecurity,
+    AccountToggleAuthentication,
+    AccountSave,
+    AccountSaved(Result<AccountSaveOutput, String>),
+    AccountSync(AccountId),
+    AccountSynced(AccountId, Result<ImapAccountSyncReport, String>),
+    AccountStatesLoaded(Result<HashMap<AccountId, ImapAccountSyncState>, String>),
+    FoldersReloaded(Result<Vec<Folder>, String>),
+    AccountDelete(AccountId),
+    AccountDeleteTextChanged(String),
+    AccountConfirmDelete,
+    AccountCancelDelete,
+    AccountDeleted(AccountId, Result<(), String>),
     SelectQueue(Queue),
     SelectMode(ViewMode),
     QueueLoaded(Queue, Result<Vec<MessageSummary>, String>),
@@ -272,20 +559,66 @@ enum UiMessage {
     WorkSet(Result<String, String>),
     RouteThread(ThreadId, WarmRoute),
     RouteSet(Result<String, String>),
-    Reply(MessageId),
-    ReplyCreated(Result<String, String>),
+    StartCompose,
+    ChooseComposeAccount(AccountId),
+    Reply(MessageId, ReplyAudience),
+    Forward(MessageId),
+    ComposerOpened(ComposeMode, Result<Draft, String>),
+    ComposeToChanged(String),
+    ComposeCcChanged(String),
+    ComposeBccChanged(String),
+    ComposeSubjectChanged(String),
+    ComposeBodyAction(text_editor::Action),
+    ComposeAttachmentPathChanged(String),
+    ComposeAddAttachment,
+    ComposeAttachmentAdded(Result<Draft, String>),
+    ComposeRemoveAttachment(lizard_mail_backend::DraftAttachmentId),
+    ComposeAttachmentRemoved(Result<Draft, String>),
+    ComposeSave(DraftSaveIntent),
+    ComposeSaved(DraftSaveIntent, Result<Draft, String>),
+    ComposeBack,
+    ComposeSend,
+    ComposeEnqueued(Result<Submission, String>),
+    OpenOutgoing(OutgoingView),
+    OutgoingLoaded(OutgoingView, Result<OutgoingData, String>),
+    ResumeDraft(DraftId),
+    DeleteDraft(DraftId, u32),
+    DraftDeleted(DraftId, Result<(), String>),
+    RetrySubmission(SubmissionId),
+    CancelSubmission(SubmissionId),
+    SubmissionChanged(Result<Submission, String>),
     TaskInputChanged(String),
     SaveTask(MessageId),
     TaskSaved(Result<MailTask, String>),
     CompleteTask(lizard_mail_backend::MailTaskId),
     TaskCompleted(Result<MailTask, String>),
-    ShowStatus(String),
 }
 
 impl fmt::Debug for UiMessage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
+            Self::Tick => "Tick",
             Self::Bootstrapped(_) => "Bootstrapped",
+            Self::OpenAccounts => "OpenAccounts",
+            Self::AccountNew => "AccountNew",
+            Self::AccountEdit(_) => "AccountEdit",
+            Self::AccountEditorLoaded(_) => "AccountEditorLoaded",
+            Self::AccountCancel => "AccountCancel",
+            Self::AccountFieldChanged(_, _) => "AccountFieldChanged",
+            Self::AccountToggleImapSecurity => "AccountToggleImapSecurity",
+            Self::AccountToggleSmtpSecurity => "AccountToggleSmtpSecurity",
+            Self::AccountToggleAuthentication => "AccountToggleAuthentication",
+            Self::AccountSave => "AccountSave",
+            Self::AccountSaved(_) => "AccountSaved",
+            Self::AccountSync(_) => "AccountSync",
+            Self::AccountSynced(_, _) => "AccountSynced",
+            Self::AccountStatesLoaded(_) => "AccountStatesLoaded",
+            Self::FoldersReloaded(_) => "FoldersReloaded",
+            Self::AccountDelete(_) => "AccountDelete",
+            Self::AccountDeleteTextChanged(_) => "AccountDeleteTextChanged",
+            Self::AccountConfirmDelete => "AccountConfirmDelete",
+            Self::AccountCancelDelete => "AccountCancelDelete",
+            Self::AccountDeleted(_, _) => "AccountDeleted",
             Self::SelectQueue(_) => "SelectQueue",
             Self::SelectMode(_) => "SelectMode",
             Self::QueueLoaded(_, _) => "QueueLoaded",
@@ -307,14 +640,39 @@ impl fmt::Debug for UiMessage {
             Self::WorkSet(_) => "WorkSet",
             Self::RouteThread(_, _) => "RouteThread",
             Self::RouteSet(_) => "RouteSet",
-            Self::Reply(_) => "Reply",
-            Self::ReplyCreated(_) => "ReplyCreated",
+            Self::StartCompose => "StartCompose",
+            Self::ChooseComposeAccount(_) => "ChooseComposeAccount",
+            Self::Reply(_, _) => "Reply",
+            Self::Forward(_) => "Forward",
+            Self::ComposerOpened(_, _) => "ComposerOpened",
+            Self::ComposeToChanged(_) => "ComposeToChanged",
+            Self::ComposeCcChanged(_) => "ComposeCcChanged",
+            Self::ComposeBccChanged(_) => "ComposeBccChanged",
+            Self::ComposeSubjectChanged(_) => "ComposeSubjectChanged",
+            Self::ComposeBodyAction(_) => "ComposeBodyAction",
+            Self::ComposeAttachmentPathChanged(_) => "ComposeAttachmentPathChanged",
+            Self::ComposeAddAttachment => "ComposeAddAttachment",
+            Self::ComposeAttachmentAdded(_) => "ComposeAttachmentAdded",
+            Self::ComposeRemoveAttachment(_) => "ComposeRemoveAttachment",
+            Self::ComposeAttachmentRemoved(_) => "ComposeAttachmentRemoved",
+            Self::ComposeSave(_) => "ComposeSave",
+            Self::ComposeSaved(_, _) => "ComposeSaved",
+            Self::ComposeBack => "ComposeBack",
+            Self::ComposeSend => "ComposeSend",
+            Self::ComposeEnqueued(_) => "ComposeEnqueued",
+            Self::OpenOutgoing(_) => "OpenOutgoing",
+            Self::OutgoingLoaded(_, _) => "OutgoingLoaded",
+            Self::ResumeDraft(_) => "ResumeDraft",
+            Self::DeleteDraft(_, _) => "DeleteDraft",
+            Self::DraftDeleted(_, _) => "DraftDeleted",
+            Self::RetrySubmission(_) => "RetrySubmission",
+            Self::CancelSubmission(_) => "CancelSubmission",
+            Self::SubmissionChanged(_) => "SubmissionChanged",
             Self::TaskInputChanged(_) => "TaskInputChanged",
             Self::SaveTask(_) => "SaveTask",
             Self::TaskSaved(_) => "TaskSaved",
             Self::CompleteTask(_) => "CompleteTask",
             Self::TaskCompleted(_) => "TaskCompleted",
-            Self::ShowStatus(_) => "ShowStatus",
         };
         formatter.write_str(name)
     }
@@ -322,28 +680,362 @@ impl fmt::Debug for UiMessage {
 
 fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
     match message {
+        UiMessage::Tick => {
+            let mut tasks = Vec::new();
+            if app.last_auto_sync.elapsed() >= Duration::from_secs(5 * 60) {
+                app.last_auto_sync = Instant::now();
+                let ids = app
+                    .accounts
+                    .iter()
+                    .map(|account| account.id)
+                    .collect::<Vec<_>>();
+                for id in ids {
+                    queue_account_sync(app, id);
+                }
+                tasks.push(start_next_account_sync(app));
+            }
+            if !app.syncing_accounts.is_empty() {
+                if let Some(backend) = app.backend.clone() {
+                    let accounts = app.accounts.iter().map(|account| account.id).collect();
+                    tasks.push(Task::perform(
+                        load_account_states(backend, accounts),
+                        UiMessage::AccountStatesLoaded,
+                    ));
+                }
+            }
+            if let (Screen::Outgoing(view), Some(backend)) = (app.screen, app.backend.clone()) {
+                tasks.push(Task::perform(load_outgoing(backend), move |result| {
+                    UiMessage::OutgoingLoaded(view, result)
+                }));
+            }
+            if app.composer.as_ref().is_some_and(|composer| {
+                composer.dirty
+                    && !composer.busy
+                    && composer.last_edit.elapsed() >= Duration::from_secs(2)
+            }) {
+                tasks.push(begin_save_compose(app, DraftSaveIntent::Stay));
+            }
+            Task::batch(tasks)
+        }
         UiMessage::Bootstrapped(result) => {
             app.loading_list = false;
+            let mut begin_sync = false;
             match result {
                 Ok(data) => {
                     app.accounts = data.accounts;
+                    app.smtp_accounts = data.smtp_accounts;
+                    app.account_states = data.account_states;
                     app.folders = data.folders;
                     app.contacts = data.contacts;
                     app.tasks = data.tasks;
+                    app.drafts = data.drafts;
+                    app.submissions = data.submissions;
                     app.queue_cache = data.queues;
+                    app.smtp_worker = Some(data.smtp_worker);
                     app.backend = Some(data.backend);
                     app.reset_to_queue();
-                    app.status = if app.accounts == 0 {
-                        "No mail account yet — add one from Accounts".into()
+                    app.status = if app.accounts.is_empty() {
+                        app.account_editor = Some(AccountEditor::new());
+                        app.screen = Screen::AccountEdit;
+                        "Connect your first mail account".into()
                     } else {
+                        let ids = app
+                            .accounts
+                            .iter()
+                            .map(|account| account.id)
+                            .collect::<Vec<_>>();
+                        for id in ids {
+                            queue_account_sync(app, id);
+                        }
+                        begin_sync = true;
                         format!("Ready · {} messages need action", app.messages.len())
                     };
                 }
                 Err(error) => app.status = format!("Could not open profile: {error}"),
             }
+            if begin_sync {
+                start_next_account_sync(app)
+            } else {
+                Task::none()
+            }
+        }
+        UiMessage::OpenAccounts => {
+            app.screen = Screen::Accounts;
+            app.account_delete_pending = None;
+            Task::none()
+        }
+        UiMessage::AccountNew => {
+            app.account_editor = Some(AccountEditor::new());
+            app.screen = Screen::AccountEdit;
+            Task::none()
+        }
+        UiMessage::AccountEdit(id) => {
+            if app.syncing_accounts.contains(&id) || app.sync_queue.contains(&id) {
+                app.status =
+                    "Wait for synchronization to finish before editing this account".into();
+                return Task::none();
+            }
+            let Some(account) = app
+                .accounts
+                .iter()
+                .find(|account| account.id == id)
+                .cloned()
+            else {
+                return Task::none();
+            };
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            let smtp = app.smtp_accounts.get(&id).cloned();
+            app.status = "Opening account settings…".into();
+            Task::perform(
+                load_account_editor(backend, account, smtp),
+                UiMessage::AccountEditorLoaded,
+            )
+        }
+        UiMessage::AccountEditorLoaded(result) => {
+            match result {
+                Ok(editor) => {
+                    app.account_editor = Some(editor);
+                    app.screen = Screen::AccountEdit;
+                }
+                Err(error) => app.status = format!("Could not open account settings: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::AccountCancel => {
+            app.account_editor = None;
+            app.screen = if app.accounts.is_empty() {
+                Screen::AccountEdit
+            } else {
+                Screen::Accounts
+            };
+            if app.accounts.is_empty() {
+                app.account_editor = Some(AccountEditor::new());
+                app.status = "A mail account is required to synchronize mail".into();
+            }
+            Task::none()
+        }
+        UiMessage::AccountFieldChanged(field, value) => {
+            if let Some(editor) = app.account_editor.as_mut() {
+                match field {
+                    AccountField::Name => editor.name = value,
+                    AccountField::Username => editor.username = value,
+                    AccountField::ImapHost => editor.imap_host = value,
+                    AccountField::ImapPort => editor.imap_port = value,
+                    AccountField::Secret => editor.secret = Zeroizing::new(value),
+                    AccountField::TrustedAuthservIds => editor.trusted_authserv_ids = value,
+                    AccountField::SmtpHost => editor.smtp_host = value,
+                    AccountField::SmtpPort => editor.smtp_port = value,
+                }
+            }
+            Task::none()
+        }
+        UiMessage::AccountToggleImapSecurity => {
+            if let Some(editor) = app.account_editor.as_mut() {
+                editor.imap_security = match editor.imap_security {
+                    ImapSecurity::ImplicitTls => ImapSecurity::StartTls,
+                    ImapSecurity::StartTls => ImapSecurity::ImplicitTls,
+                };
+                editor.imap_port = match editor.imap_security {
+                    ImapSecurity::ImplicitTls => "993".into(),
+                    ImapSecurity::StartTls => "143".into(),
+                };
+            }
+            Task::none()
+        }
+        UiMessage::AccountToggleSmtpSecurity => {
+            if let Some(editor) = app.account_editor.as_mut() {
+                editor.smtp_security = match editor.smtp_security {
+                    SmtpSecurity::ImplicitTls => SmtpSecurity::StartTls,
+                    SmtpSecurity::StartTls => SmtpSecurity::ImplicitTls,
+                };
+                editor.smtp_port = match editor.smtp_security {
+                    SmtpSecurity::ImplicitTls => "465".into(),
+                    SmtpSecurity::StartTls => "587".into(),
+                };
+            }
+            Task::none()
+        }
+        UiMessage::AccountToggleAuthentication => {
+            if let Some(editor) = app.account_editor.as_mut() {
+                editor.authentication = match editor.authentication {
+                    AccountAuthentication::Password => AccountAuthentication::OAuthAccessToken,
+                    AccountAuthentication::OAuthAccessToken => AccountAuthentication::Password,
+                };
+                editor.secret.clear();
+            }
+            Task::none()
+        }
+        UiMessage::AccountSave => {
+            let (Some(backend), Some(editor)) = (app.backend.clone(), app.account_editor.clone())
+            else {
+                return Task::none();
+            };
+            if editor.account_id.is_some_and(|id| {
+                app.syncing_accounts.contains(&id) || app.sync_queue.contains(&id)
+            }) {
+                app.status = "Wait for synchronization to finish before saving this account".into();
+                return Task::none();
+            }
+            app.account_saving = true;
+            app.status = "Saving account credentials securely…".into();
+            Task::perform(save_account(backend, editor), UiMessage::AccountSaved)
+        }
+        UiMessage::AccountSaved(result) => {
+            app.account_saving = false;
+            match result {
+                Ok(output) => {
+                    let id = output.account.id;
+                    app.accounts.retain(|account| account.id != id);
+                    app.accounts.push(output.account);
+                    app.accounts
+                        .sort_by(|left, right| left.name.cmp(&right.name));
+                    if let Some(smtp) = output.smtp {
+                        app.smtp_accounts.insert(id, smtp);
+                    } else {
+                        app.smtp_accounts.remove(&id);
+                    }
+                    app.account_editor = None;
+                    app.screen = Screen::Accounts;
+                    app.status = output.warning.map_or_else(
+                        || "Account saved · starting isolated synchronization".into(),
+                        |warning| format!("Account saved with a warning: {warning}"),
+                    );
+                    queue_account_sync(app, id);
+                    start_next_account_sync(app)
+                }
+                Err(error) => {
+                    app.status = format!("Could not save account: {error}");
+                    Task::none()
+                }
+            }
+        }
+        UiMessage::AccountSync(id) => {
+            if app.syncing_accounts.contains(&id) || app.sync_queue.contains(&id) {
+                app.status = "That account is already synchronizing".into();
+                return Task::none();
+            }
+            queue_account_sync(app, id);
+            if app.syncing_accounts.is_empty() {
+                app.status = "Starting isolated mail synchronization…".into();
+            } else {
+                app.status = "Synchronization queued behind the active account".into();
+            }
+            start_next_account_sync(app)
+        }
+        UiMessage::AccountSynced(id, result) => {
+            app.syncing_accounts.remove(&id);
+            match result {
+                Ok(report) => {
+                    app.status = format!(
+                        "Synchronization complete · {} folders · {} full messages downloaded",
+                        report.folders.len(),
+                        report.offline_downloaded_messages
+                    )
+                }
+                Err(error) => app.status = format!("Synchronization failed: {error}"),
+            }
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            let account_ids = app.accounts.iter().map(|account| account.id).collect();
+            let mut tasks = vec![
+                Task::perform(
+                    load_account_states(backend.clone(), account_ids),
+                    UiMessage::AccountStatesLoaded,
+                ),
+                Task::perform(load_folders(backend.clone()), UiMessage::FoldersReloaded),
+                start_next_account_sync(app),
+            ];
+            for queue in Queue::ALL {
+                tasks.push(Task::perform(
+                    load_queue(backend.clone(), queue),
+                    move |value| UiMessage::QueueLoaded(queue, value),
+                ));
+            }
+            Task::batch(tasks)
+        }
+        UiMessage::AccountStatesLoaded(result) => {
+            match result {
+                Ok(states) => app.account_states = states,
+                Err(error) => {
+                    app.status = format!("Could not read synchronization progress: {error}")
+                }
+            }
+            Task::none()
+        }
+        UiMessage::FoldersReloaded(result) => {
+            match result {
+                Ok(folders) => app.folders = folders,
+                Err(error) => app.status = format!("Could not refresh folders: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::AccountDelete(id) => {
+            if app.syncing_accounts.contains(&id) || app.sync_queue.contains(&id) {
+                app.status =
+                    "Wait for synchronization to finish before removing this account".into();
+                return Task::none();
+            }
+            app.account_delete_pending = Some(id);
+            app.account_delete_text.clear();
+            Task::none()
+        }
+        UiMessage::AccountDeleteTextChanged(value) => {
+            app.account_delete_text = value;
+            Task::none()
+        }
+        UiMessage::AccountCancelDelete => {
+            app.account_delete_pending = None;
+            app.account_delete_text.clear();
+            Task::none()
+        }
+        UiMessage::AccountConfirmDelete => {
+            let (Some(backend), Some(id)) = (app.backend.clone(), app.account_delete_pending)
+            else {
+                return Task::none();
+            };
+            if app.syncing_accounts.contains(&id) || app.sync_queue.contains(&id) {
+                app.status =
+                    "Wait for synchronization to finish before removing this account".into();
+                return Task::none();
+            }
+            let expected = app
+                .accounts
+                .iter()
+                .find(|account| account.id == id)
+                .map(|account| account.name.as_str());
+            if expected != Some(app.account_delete_text.trim()) {
+                app.status = "Type the account name exactly before removing it".into();
+                return Task::none();
+            }
+            app.status = "Removing account and its stored credentials…".into();
+            Task::perform(delete_account(backend, id), move |result| {
+                UiMessage::AccountDeleted(id, result)
+            })
+        }
+        UiMessage::AccountDeleted(id, result) => {
+            match result {
+                Ok(()) => {
+                    app.accounts.retain(|account| account.id != id);
+                    app.smtp_accounts.remove(&id);
+                    app.account_states.remove(&id);
+                    app.sync_queue.retain(|candidate| *candidate != id);
+                    app.account_delete_pending = None;
+                    app.account_delete_text.clear();
+                    app.status = "Account and managed credentials removed".into();
+                    if app.accounts.is_empty() {
+                        app.account_editor = Some(AccountEditor::new());
+                        app.screen = Screen::AccountEdit;
+                    }
+                }
+                Err(error) => app.status = format!("Could not remove account: {error}"),
+            }
             Task::none()
         }
         UiMessage::SelectQueue(queue) => {
+            app.screen = Screen::Mail;
             app.queue = queue;
             app.mode = ViewMode::Inbox;
             app.reset_to_queue();
@@ -438,6 +1130,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::OpenFolder(id) => {
+            app.screen = Screen::Mail;
             let Some(folder) = app.folders.iter().find(|folder| folder.id == id).cloned() else {
                 return Task::none();
             };
@@ -614,10 +1307,38 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::perform(route_thread(backend, thread, route), UiMessage::RouteSet)
         }
         UiMessage::RouteSet(result) => finish_mutation(app, result),
-        UiMessage::Reply(id) => {
+        UiMessage::StartCompose => {
+            let candidates = app
+                .accounts
+                .iter()
+                .filter(|account| account.kind == AccountKind::Imap && account.imap.is_some())
+                .map(|account| account.id)
+                .collect::<Vec<_>>();
+            if candidates.is_empty() {
+                app.status = "Connect a mail account before composing".into();
+                app.account_editor = Some(AccountEditor::new());
+                app.screen = Screen::AccountEdit;
+                return Task::none();
+            }
+            app.compose_return_screen = app.screen;
+            if candidates.len() == 1 {
+                return create_new_composer(app, candidates[0]);
+            }
+            app.compose_account_candidates = candidates;
+            app.screen = Screen::ComposeAccount;
+            Task::none()
+        }
+        UiMessage::ChooseComposeAccount(id) => create_new_composer(app, id),
+        UiMessage::Reply(id, audience) => {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
+            if app.loaded.get(&id).is_some_and(|message| {
+                message_is_blocked(message) && !app.restricted_overrides.contains(&id)
+            }) {
+                app.status = "Read the restricted copy before choosing reply recipients".into();
+                return Task::none();
+            }
             let account = app
                 .loaded
                 .get(&id)
@@ -627,10 +1348,331 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 app.status = "This local message has no account to reply through".into();
                 return Task::none();
             };
-            Task::perform(create_reply(backend, account, id), UiMessage::ReplyCreated)
+            app.compose_return_screen = Screen::Mail;
+            let mode = if audience == ReplyAudience::All {
+                ComposeMode::ReplyAll
+            } else {
+                ComposeMode::Reply
+            };
+            Task::perform(open_reply(backend, account, id, audience), move |result| {
+                UiMessage::ComposerOpened(mode, result)
+            })
         }
-        UiMessage::ReplyCreated(result) => {
-            app.status = result.unwrap_or_else(|error| format!("Could not create reply: {error}"));
+        UiMessage::Forward(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            if app.loaded.get(&id).is_some_and(|message| {
+                message_is_blocked(message) && !app.restricted_overrides.contains(&id)
+            }) {
+                app.status = "Read the restricted copy before forwarding".into();
+                return Task::none();
+            }
+            let Some(account) = app
+                .loaded
+                .get(&id)
+                .and_then(|message| message.instances.first())
+                .map(|instance| instance.account_id)
+            else {
+                app.status = "This local message has no account to forward through".into();
+                return Task::none();
+            };
+            app.compose_return_screen = Screen::Mail;
+            Task::perform(open_forward(backend, account, id), |result| {
+                UiMessage::ComposerOpened(ComposeMode::Forward, result)
+            })
+        }
+        UiMessage::ComposerOpened(mode, result) => {
+            match result {
+                Ok(draft) => {
+                    app.drafts.retain(|candidate| candidate.id != draft.id);
+                    app.drafts.push(draft.clone());
+                    app.composer = Some(Composer::from_draft(draft, mode));
+                    app.screen = Screen::Compose;
+                    app.status = format!("{} draft opened", mode.title());
+                }
+                Err(error) => app.status = format!("Could not open composer: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::ComposeToChanged(value) => {
+            update_composer_text(app, |composer| composer.to = value)
+        }
+        UiMessage::ComposeCcChanged(value) => {
+            update_composer_text(app, |composer| composer.cc = value)
+        }
+        UiMessage::ComposeBccChanged(value) => {
+            update_composer_text(app, |composer| composer.bcc = value)
+        }
+        UiMessage::ComposeSubjectChanged(value) => {
+            update_composer_text(app, |composer| composer.subject = value)
+        }
+        UiMessage::ComposeBodyAction(action) => {
+            if let Some(composer) = app.composer.as_mut() {
+                composer.body.perform(action);
+                composer.dirty = true;
+                composer.last_edit = Instant::now();
+            }
+            Task::none()
+        }
+        UiMessage::ComposeAttachmentPathChanged(value) => {
+            if let Some(composer) = app.composer.as_mut() {
+                composer.attachment_path = value;
+            }
+            Task::none()
+        }
+        UiMessage::ComposeAddAttachment => {
+            let (Some(backend), Some(composer)) = (app.backend.clone(), app.composer.as_mut())
+            else {
+                return Task::none();
+            };
+            if composer.attachment_path.trim().is_empty() || composer.busy {
+                app.status = "Enter the path of a file to attach".into();
+                return Task::none();
+            }
+            composer.busy = true;
+            let path = PathBuf::from(composer.attachment_path.trim());
+            let id = composer.draft.id;
+            let revision = composer.draft.revision;
+            Task::perform(
+                add_draft_attachment(backend, id, revision, path),
+                UiMessage::ComposeAttachmentAdded,
+            )
+        }
+        UiMessage::ComposeAttachmentAdded(result) => {
+            if let Some(composer) = app.composer.as_mut() {
+                composer.busy = false;
+                match result {
+                    Ok(draft) => {
+                        composer.draft = draft.clone();
+                        composer.attachment_path.clear();
+                        app.drafts.retain(|candidate| candidate.id != draft.id);
+                        app.drafts.push(draft);
+                        app.status = "Attachment added".into();
+                    }
+                    Err(error) => app.status = format!("Could not add attachment: {error}"),
+                }
+            }
+            Task::none()
+        }
+        UiMessage::ComposeRemoveAttachment(attachment_id) => {
+            let (Some(backend), Some(composer)) = (app.backend.clone(), app.composer.as_mut())
+            else {
+                return Task::none();
+            };
+            if composer.busy {
+                return Task::none();
+            }
+            composer.busy = true;
+            let id = composer.draft.id;
+            let revision = composer.draft.revision;
+            Task::perform(
+                async move {
+                    backend
+                        .drafts()
+                        .remove_attachment(id, revision, attachment_id)
+                        .await
+                        .map_err(|error| error.to_string())
+                },
+                UiMessage::ComposeAttachmentRemoved,
+            )
+        }
+        UiMessage::ComposeAttachmentRemoved(result) => {
+            if let Some(composer) = app.composer.as_mut() {
+                composer.busy = false;
+                match result {
+                    Ok(draft) => {
+                        composer.draft = draft.clone();
+                        app.drafts.retain(|candidate| candidate.id != draft.id);
+                        app.drafts.push(draft);
+                        app.status = "Attachment removed".into();
+                    }
+                    Err(error) => app.status = format!("Could not remove attachment: {error}"),
+                }
+            }
+            Task::none()
+        }
+        UiMessage::ComposeSave(intent) => begin_save_compose(app, intent),
+        UiMessage::ComposeSaved(intent, result) => {
+            let Some(composer) = app.composer.as_mut() else {
+                return Task::none();
+            };
+            composer.busy = false;
+            match result {
+                Ok(draft) => {
+                    composer.draft = draft.clone();
+                    composer.dirty = false;
+                    app.drafts.retain(|candidate| candidate.id != draft.id);
+                    app.drafts.push(draft);
+                    match intent {
+                        DraftSaveIntent::Stay => app.status = "Draft autosaved".into(),
+                        DraftSaveIntent::Review => {
+                            if composer.draft.content.to_addresses.is_empty()
+                                && composer.draft.content.cc_addresses.is_empty()
+                                && composer.draft.content.bcc_addresses.is_empty()
+                            {
+                                app.status = "Add at least one recipient before reviewing".into();
+                            } else {
+                                app.screen = Screen::ComposeReview;
+                                app.status =
+                                    "Review recipients and attachments before sending".into();
+                            }
+                        }
+                        DraftSaveIntent::Close => {
+                            app.composer = None;
+                            app.screen = app.compose_return_screen;
+                            app.status = "Draft saved".into();
+                        }
+                    }
+                }
+                Err(error) => app.status = format!("Could not save draft: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::ComposeBack => {
+            if app.screen == Screen::ComposeReview {
+                app.screen = Screen::Compose;
+                return Task::none();
+            }
+            if app.composer.as_ref().is_some_and(|composer| composer.dirty) {
+                begin_save_compose(app, DraftSaveIntent::Close)
+            } else {
+                app.composer = None;
+                app.screen = app.compose_return_screen;
+                Task::none()
+            }
+        }
+        UiMessage::ComposeSend => {
+            let (Some(backend), Some(composer)) = (app.backend.clone(), app.composer.as_mut())
+            else {
+                return Task::none();
+            };
+            if composer.busy {
+                return Task::none();
+            }
+            composer.busy = true;
+            let id = composer.draft.id;
+            let revision = composer.draft.revision;
+            app.status = "Building a durable MIME snapshot…".into();
+            Task::perform(
+                enqueue_draft(backend, id, revision),
+                UiMessage::ComposeEnqueued,
+            )
+        }
+        UiMessage::ComposeEnqueued(result) => {
+            if let Some(composer) = app.composer.as_mut() {
+                composer.busy = false;
+            }
+            match result {
+                Ok(submission) => {
+                    app.drafts.retain(|draft| draft.id != submission.draft_id);
+                    app.submissions
+                        .retain(|candidate| candidate.id != submission.id);
+                    app.submissions.insert(0, submission);
+                    app.composer = None;
+                    app.screen = app.compose_return_screen;
+                    app.status = "Message queued for encrypted SMTP submission".into();
+                }
+                Err(error) => app.status = format!("Could not queue message: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::OpenOutgoing(view) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.screen = Screen::Outgoing(view);
+            Task::perform(load_outgoing(backend), move |result| {
+                UiMessage::OutgoingLoaded(view, result)
+            })
+        }
+        UiMessage::OutgoingLoaded(view, result) => {
+            if app.screen != Screen::Outgoing(view) {
+                return Task::none();
+            }
+            match result {
+                Ok(data) => {
+                    app.drafts = data.drafts;
+                    app.submissions = data.submissions;
+                }
+                Err(error) => app.status = format!("Could not load outgoing mail: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::ResumeDraft(id) => {
+            let Some(draft) = app.drafts.iter().find(|draft| draft.id == id).cloned() else {
+                return Task::none();
+            };
+            app.compose_return_screen = app.screen;
+            app.composer = Some(Composer::from_draft(draft, ComposeMode::Resumed));
+            app.screen = Screen::Compose;
+            Task::none()
+        }
+        UiMessage::DeleteDraft(id, revision) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                async move {
+                    backend
+                        .drafts()
+                        .delete(id, revision)
+                        .await
+                        .map_err(|error| error.to_string())
+                },
+                move |result| UiMessage::DraftDeleted(id, result),
+            )
+        }
+        UiMessage::DraftDeleted(id, result) => {
+            match result {
+                Ok(()) => {
+                    app.drafts.retain(|draft| draft.id != id);
+                    app.status = "Draft deleted".into();
+                }
+                Err(error) => app.status = format!("Could not delete draft: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::RetrySubmission(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                async move {
+                    backend
+                        .outbox()
+                        .retry(id)
+                        .await
+                        .map_err(|error| error.to_string())
+                },
+                UiMessage::SubmissionChanged,
+            )
+        }
+        UiMessage::CancelSubmission(id) => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                async move {
+                    backend
+                        .outbox()
+                        .cancel(id)
+                        .await
+                        .map_err(|error| error.to_string())
+                },
+                UiMessage::SubmissionChanged,
+            )
+        }
+        UiMessage::SubmissionChanged(result) => {
+            match result {
+                Ok(submission) => {
+                    app.submissions
+                        .retain(|candidate| candidate.id != submission.id);
+                    app.submissions.insert(0, submission);
+                    app.status = "Outbox updated".into();
+                }
+                Err(error) => app.status = format!("Could not update submission: {error}"),
+            }
             Task::none()
         }
         UiMessage::TaskInputChanged(value) => {
@@ -676,15 +1718,23 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::none()
         }
-        UiMessage::ShowStatus(status) => {
-            app.status = status;
-            Task::none()
-        }
     }
 }
 
 fn view(app: &App) -> Element<'_, UiMessage> {
-    let main = row![sidebar(app), message_list(app), reader(app)]
+    let content: Element<'_, UiMessage> = match app.screen {
+        Screen::Mail => row![message_list(app), reader(app)]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+        Screen::Accounts => accounts_view(app),
+        Screen::AccountEdit => account_editor_view(app),
+        Screen::ComposeAccount => compose_account_view(app),
+        Screen::Compose => compose_view(app),
+        Screen::ComposeReview => compose_review_view(app),
+        Screen::Outgoing(view) => outgoing_view(app, view),
+    };
+    let main = row![sidebar(app), content]
         .width(Length::Fill)
         .height(Length::Fill);
     let status = container(
@@ -731,9 +1781,7 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
     .padding([10, 14])
     .width(Length::Fill)
     .style(nav_button(true, ACTION))
-    .on_press(UiMessage::ShowStatus(
-        "Composer will open as a new message tab".into(),
-    ));
+    .on_press(UiMessage::StartCompose);
     let mut queues = column![text("WORKFLOWS").size(10).color(MUTED)].spacing(5);
     for queue in Queue::ALL {
         queues = queues.push(
@@ -772,9 +1820,43 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
                 .color(MUTED),
         );
     }
-    let account_copy = if app.accounts == 0 {
+    let outgoing = column![
+        text("MAILBOX").size(10).color(MUTED),
+        button(text(format!("Drafts  {}", app.drafts.len())).size(13))
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(nav_button(
+                matches!(app.screen, Screen::Outgoing(OutgoingView::Drafts)),
+                FYI
+            ))
+            .on_press(UiMessage::OpenOutgoing(OutgoingView::Drafts)),
+        button(
+            text(format!(
+                "Outbox  {}",
+                pending_submission_count(&app.submissions)
+            ))
+            .size(13)
+        )
+        .width(Length::Fill)
+        .padding([6, 10])
+        .style(nav_button(
+            matches!(app.screen, Screen::Outgoing(OutgoingView::Outbox)),
+            COLD
+        ))
+        .on_press(UiMessage::OpenOutgoing(OutgoingView::Outbox)),
+        button(text(format!("Sent  {}", sent_submission_count(&app.submissions))).size(13))
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(nav_button(
+                matches!(app.screen, Screen::Outgoing(OutgoingView::Sent)),
+                SUCCESS
+            ))
+            .on_press(UiMessage::OpenOutgoing(OutgoingView::Sent)),
+    ]
+    .spacing(3);
+    let account_copy = if app.accounts.is_empty() {
         "Add an account"
-    } else if app.accounts == 1 {
+    } else if app.accounts.len() == 1 {
         "1 account"
     } else {
         "Accounts"
@@ -782,10 +1864,11 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
     let account_button = button(text(account_copy).size(13))
         .width(Length::Fill)
         .padding([8, 10])
-        .style(nav_button(false, SUCCESS))
-        .on_press(UiMessage::ShowStatus(
-            "Account management is available in the TUI and backend".into(),
-        ));
+        .style(nav_button(
+            matches!(app.screen, Screen::Accounts | Screen::AccountEdit),
+            SUCCESS,
+        ))
+        .on_press(UiMessage::OpenAccounts);
     container(
         column![
             brand,
@@ -794,6 +1877,7 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
             horizontal_rule(1).style(rule_style(LINE)),
             scrollable(folders).height(Length::Fill),
             horizontal_rule(1).style(rule_style(LINE)),
+            outgoing,
             account_button
         ]
         .spacing(16),
@@ -802,6 +1886,813 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
     .width(Length::Fixed(220.0))
     .height(Length::Fill)
     .style(panel(SIDEBAR, LINE))
+    .into()
+}
+
+fn management_header<'a>(title: &'a str, subtitle: &'a str) -> Element<'a, UiMessage> {
+    container(
+        column![
+            text(title).size(26).color(Color::WHITE),
+            text(subtitle).size(12).color(MUTED),
+        ]
+        .spacing(5),
+    )
+    .padding([20, 24])
+    .width(Length::Fill)
+    .style(panel(READER_CHROME, LINE))
+    .into()
+}
+
+fn accounts_view(app: &App) -> Element<'_, UiMessage> {
+    let mut cards = column![].spacing(10);
+    if app.accounts.is_empty() {
+        cards = cards.push(empty_state(
+            "No mail accounts",
+            "Connect an IMAP account to begin synchronizing mail.",
+        ));
+    }
+    for account in &app.accounts {
+        let imap = account.imap.as_ref();
+        let address = imap
+            .map(|settings| settings.username.as_str())
+            .unwrap_or("local account");
+        let server = imap
+            .map(|settings| {
+                format!(
+                    "{}:{} · {}",
+                    settings.host,
+                    settings.port,
+                    imap_security_label(settings.security)
+                )
+            })
+            .unwrap_or_else(|| "Local storage".into());
+        let state = app.account_states.get(&account.id);
+        let state_copy = state
+            .map(sync_state_label)
+            .unwrap_or_else(|| "Not synchronized yet".into());
+        let progress = state
+            .filter(|state| state.hydration_total_messages > 0)
+            .map(|state| {
+                format!(
+                    " · verified {}/{}",
+                    state.hydration_completed_messages, state.hydration_total_messages
+                )
+            })
+            .unwrap_or_default();
+        let deleting = app.account_delete_pending == Some(account.id);
+        let controls: Element<'_, UiMessage> = if deleting {
+            column![
+                text(format!(
+                    "This removes local mail and managed credentials. Type {:?} to confirm.",
+                    account.name
+                ))
+                .size(11)
+                .color(DANGER),
+                row![
+                    text_input("Account name", &app.account_delete_text)
+                        .on_input(UiMessage::AccountDeleteTextChanged)
+                        .padding(7)
+                        .size(11)
+                        .style(search_style),
+                    button(text("Cancel").size(11))
+                        .padding([7, 10])
+                        .style(nav_button(false, MUTED))
+                        .on_press(UiMessage::AccountCancelDelete),
+                    button(text("Remove account").size(11))
+                        .padding([7, 10])
+                        .style(nav_button(true, DANGER))
+                        .on_press(UiMessage::AccountConfirmDelete),
+                ]
+                .spacing(7),
+            ]
+            .spacing(7)
+            .into()
+        } else {
+            let sync_label = if app.syncing_accounts.contains(&account.id) {
+                "Synchronizing…"
+            } else {
+                "Synchronize"
+            };
+            let mut sync = button(text(sync_label).size(11))
+                .padding([7, 10])
+                .style(nav_button(false, COLD));
+            if !app.syncing_accounts.contains(&account.id) {
+                sync = sync.on_press(UiMessage::AccountSync(account.id));
+            }
+            row![
+                text(format!("{state_copy}{progress}"))
+                    .size(11)
+                    .color(MUTED),
+                Space::with_width(Length::Fill),
+                sync,
+                button(text("Edit").size(11))
+                    .padding([7, 10])
+                    .style(nav_button(false, FYI))
+                    .on_press(UiMessage::AccountEdit(account.id)),
+                button(text("Remove").size(11))
+                    .padding([7, 10])
+                    .style(nav_button(false, DANGER))
+                    .on_press(UiMessage::AccountDelete(account.id)),
+            ]
+            .spacing(7)
+            .align_y(alignment::Vertical::Center)
+            .into()
+        };
+        cards = cards.push(
+            container(
+                column![
+                    row![
+                        column![
+                            text(&account.name).size(17).color(Color::WHITE),
+                            text(address)
+                                .size(12)
+                                .color(Color::from_rgb(0.77, 0.80, 0.85)),
+                            text(server).size(11).color(MUTED),
+                        ]
+                        .spacing(3),
+                        Space::with_width(Length::Fill),
+                        text(if app.smtp_accounts.contains_key(&account.id) {
+                            "IMAP + SMTP"
+                        } else {
+                            "IMAP only"
+                        })
+                        .size(10)
+                        .color(
+                            if app.smtp_accounts.contains_key(&account.id) {
+                                SUCCESS
+                            } else {
+                                FYI
+                            }
+                        ),
+                    ],
+                    controls,
+                ]
+                .spacing(12),
+            )
+            .padding(16)
+            .width(Length::Fill)
+            .style(panel(LIST_BG, LINE)),
+        );
+    }
+    let controls = row![
+        button(text("← Mail").size(12))
+            .padding([8, 12])
+            .style(nav_button(false, MUTED))
+            .on_press(UiMessage::SelectQueue(app.queue)),
+        Space::with_width(Length::Fill),
+        button(text("+ Add account").size(12))
+            .padding([9, 14])
+            .style(nav_button(true, SUCCESS))
+            .on_press(UiMessage::AccountNew),
+    ];
+    column![
+        management_header("Accounts", "Credentials are stored in the OS keychain when available; synchronization runs in an isolated worker."),
+        container(controls).padding([12, 24]).width(Length::Fill),
+        scrollable(container(cards).padding(Padding { top: 0.0, right: 24.0, bottom: 24.0, left: 24.0 })).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(editor) = app.account_editor.as_ref() else {
+        return empty_state(
+            "No account editor",
+            "Return to Accounts and choose an account.",
+        );
+    };
+    let title = if editor.account_id.is_some() {
+        "Edit account"
+    } else {
+        "Connect mail account"
+    };
+    let secret_placeholder = if editor.account_id.is_some() {
+        "Leave blank to keep the stored credential"
+    } else {
+        match editor.authentication {
+            AccountAuthentication::Password => "Password or provider app password",
+            AccountAuthentication::OAuthAccessToken => "OAuth access token",
+        }
+    };
+    let form = column![
+        form_field(
+            "Account name",
+            "Personal",
+            &editor.name,
+            AccountField::Name,
+            false
+        ),
+        form_field(
+            "Email / username",
+            "you@example.com",
+            &editor.username,
+            AccountField::Username,
+            false
+        ),
+        row![
+            form_field(
+                "IMAP server",
+                "imap.example.com",
+                &editor.imap_host,
+                AccountField::ImapHost,
+                false
+            ),
+            form_field(
+                "Port",
+                "993",
+                &editor.imap_port,
+                AccountField::ImapPort,
+                false
+            ),
+        ]
+        .spacing(10),
+        row![
+            setting_button(
+                format!(
+                    "IMAP security · {}",
+                    imap_security_label(editor.imap_security)
+                ),
+                UiMessage::AccountToggleImapSecurity,
+                COLD,
+            ),
+            setting_button(
+                format!("Authentication · {}", editor.authentication.label()),
+                UiMessage::AccountToggleAuthentication,
+                FYI,
+            ),
+        ]
+        .spacing(10),
+        form_field(
+            "Credential",
+            secret_placeholder,
+            editor.secret.as_str(),
+            AccountField::Secret,
+            true
+        ),
+        form_field(
+            "Trusted delivery authentication services (optional, comma separated)",
+            "mx.example.com",
+            &editor.trusted_authserv_ids,
+            AccountField::TrustedAuthservIds,
+            false,
+        ),
+        horizontal_rule(1).style(rule_style(LINE)),
+        text("Outgoing SMTP").size(16).color(Color::WHITE),
+        text("Leave the server blank to save drafts without enabling sending.")
+            .size(11)
+            .color(MUTED),
+        row![
+            form_field(
+                "SMTP server",
+                "smtp.example.com",
+                &editor.smtp_host,
+                AccountField::SmtpHost,
+                false
+            ),
+            form_field(
+                "Port",
+                "465",
+                &editor.smtp_port,
+                AccountField::SmtpPort,
+                false
+            ),
+        ]
+        .spacing(10),
+        setting_button(
+            format!(
+                "SMTP security · {}",
+                smtp_security_label(editor.smtp_security)
+            ),
+            UiMessage::AccountToggleSmtpSecurity,
+            SUCCESS,
+        ),
+    ]
+    .spacing(11);
+    let mut save = button(
+        text(if app.account_saving {
+            "Saving…"
+        } else {
+            "Save and synchronize"
+        })
+        .size(12),
+    )
+    .padding([10, 16])
+    .style(nav_button(true, SUCCESS));
+    if !app.account_saving {
+        save = save.on_press(UiMessage::AccountSave);
+    }
+    let controls = row![
+        button(text("Cancel").size(12))
+            .padding([10, 14])
+            .style(nav_button(false, MUTED))
+            .on_press(UiMessage::AccountCancel),
+        Space::with_width(Length::Fill),
+        save,
+    ];
+    column![
+        management_header(
+            title,
+            "TLS is mandatory. Plaintext IMAP and SMTP are not representable."
+        ),
+        scrollable(
+            container(column![form, controls].spacing(18))
+                .padding(24)
+                .max_width(850)
+                .width(Length::Fill)
+        )
+        .height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn form_field<'a>(
+    label: &'a str,
+    placeholder: &'a str,
+    value: &'a str,
+    field: AccountField,
+    secure: bool,
+) -> Element<'a, UiMessage> {
+    column![
+        text(label).size(11).color(MUTED),
+        text_input(placeholder, value)
+            .on_input(move |value| UiMessage::AccountFieldChanged(field, value))
+            .secure(secure)
+            .padding(9)
+            .size(13)
+            .style(search_style),
+    ]
+    .spacing(4)
+    .width(Length::Fill)
+    .into()
+}
+
+fn setting_button(label: String, message: UiMessage, accent: Color) -> Element<'static, UiMessage> {
+    button(text(label).size(11))
+        .padding([9, 12])
+        .style(nav_button(false, accent))
+        .on_press(message)
+        .into()
+}
+
+fn compose_account_view(app: &App) -> Element<'_, UiMessage> {
+    let mut choices = column![].spacing(8);
+    for id in &app.compose_account_candidates {
+        if let Some(account) = app.accounts.iter().find(|account| account.id == *id) {
+            let address = account
+                .imap
+                .as_ref()
+                .map(|imap| imap.username.as_str())
+                .unwrap_or("");
+            choices = choices.push(
+                button(row![
+                    column![
+                        text(&account.name).size(15),
+                        text(address).size(11).color(MUTED)
+                    ]
+                    .spacing(2),
+                    Space::with_width(Length::Fill),
+                    text("Compose →").size(11),
+                ])
+                .padding(14)
+                .width(Length::Fill)
+                .style(nav_button(false, ACTION))
+                .on_press(UiMessage::ChooseComposeAccount(*id)),
+            );
+        }
+    }
+    column![
+        management_header(
+            "Choose sending account",
+            "The draft will use this account's identity and SMTP configuration."
+        ),
+        container(choices)
+            .padding(24)
+            .max_width(720)
+            .width(Length::Fill),
+        container(
+            button(text("Cancel"))
+                .padding([8, 12])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::ComposeBack)
+        )
+        .padding([0, 24]),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn compose_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(composer) = app.composer.as_ref() else {
+        return empty_state(
+            "No draft open",
+            "Choose New message or resume a saved draft.",
+        );
+    };
+    let account = app
+        .accounts
+        .iter()
+        .find(|account| account.id == composer.draft.content.account_id);
+    let from = account
+        .and_then(|account| account.imap.as_ref())
+        .map(|imap| imap.username.as_str())
+        .unwrap_or("unknown account");
+    let fields = column![
+        text(format!("From · {from}")).size(11).color(MUTED),
+        text_input("To — comma separated addresses", &composer.to)
+            .on_input(UiMessage::ComposeToChanged)
+            .padding(9)
+            .size(13)
+            .style(search_style),
+        text_input("Cc", &composer.cc)
+            .on_input(UiMessage::ComposeCcChanged)
+            .padding(9)
+            .size(13)
+            .style(search_style),
+        text_input("Bcc", &composer.bcc)
+            .on_input(UiMessage::ComposeBccChanged)
+            .padding(9)
+            .size(13)
+            .style(search_style),
+        text_input("Subject", &composer.subject)
+            .on_input(UiMessage::ComposeSubjectChanged)
+            .padding(10)
+            .size(15)
+            .style(search_style),
+        text_editor(&composer.body)
+            .placeholder("Write your message…")
+            .on_action(UiMessage::ComposeBodyAction)
+            .height(Length::Fill)
+            .padding(12),
+    ]
+    .spacing(8)
+    .height(Length::Fill);
+    let mut attachments = column![text("Attachments").size(12).color(MUTED)].spacing(5);
+    for attachment in &composer.draft.attachments {
+        attachments = attachments.push(
+            row![
+                text(format!(
+                    "{} · {}",
+                    attachment.name,
+                    human_bytes(attachment.size_bytes)
+                ))
+                .size(11)
+                .color(Color::WHITE),
+                Space::with_width(Length::Fill),
+                button(text("Remove").size(10))
+                    .padding([5, 8])
+                    .style(nav_button(false, DANGER))
+                    .on_press(UiMessage::ComposeRemoveAttachment(attachment.id)),
+            ]
+            .align_y(alignment::Vertical::Center),
+        );
+    }
+    attachments = attachments.push(
+        row![
+            text_input("/path/to/attachment.pdf", &composer.attachment_path)
+                .on_input(UiMessage::ComposeAttachmentPathChanged)
+                .padding(8)
+                .size(11)
+                .style(search_style),
+            button(text("Attach file").size(11))
+                .padding([8, 10])
+                .style(nav_button(false, FYI))
+                .on_press(UiMessage::ComposeAddAttachment),
+        ]
+        .spacing(7),
+    );
+    let mut save = button(
+        text(if composer.busy {
+            "Working…"
+        } else {
+            "Save draft"
+        })
+        .size(11),
+    )
+    .padding([8, 11])
+    .style(nav_button(false, FYI));
+    let mut review = button(text("Review send →").size(11))
+        .padding([8, 12])
+        .style(nav_button(true, ACTION));
+    if !composer.busy {
+        save = save.on_press(UiMessage::ComposeSave(DraftSaveIntent::Stay));
+        review = review.on_press(UiMessage::ComposeSave(DraftSaveIntent::Review));
+    }
+    column![
+        management_header(
+            composer.mode.title(),
+            "Drafts autosave after you pause. Attachments are streamed into bounded local storage."
+        ),
+        container(
+            row![
+                button(text("← Save and close").size(11))
+                    .padding([8, 11])
+                    .style(nav_button(false, MUTED))
+                    .on_press(UiMessage::ComposeBack),
+                Space::with_width(Length::Fill),
+                save,
+                review,
+            ]
+            .spacing(8)
+        )
+        .padding([10, 20])
+        .width(Length::Fill),
+        container(fields)
+            .padding([0, 20])
+            .height(Length::Fill)
+            .width(Length::Fill),
+        container(attachments)
+            .padding(Padding {
+                top: 10.0,
+                right: 20.0,
+                bottom: 18.0,
+                left: 20.0
+            })
+            .width(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn compose_review_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(composer) = app.composer.as_ref() else {
+        return empty_state("No draft open", "Return to the composer.");
+    };
+    let recipients = [
+        (!composer.draft.content.to_addresses.is_empty())
+            .then(|| format!("To · {}", composer.draft.content.to_addresses.join(", "))),
+        (!composer.draft.content.cc_addresses.is_empty())
+            .then(|| format!("Cc · {}", composer.draft.content.cc_addresses.join(", "))),
+        (!composer.draft.content.bcc_addresses.is_empty())
+            .then(|| format!("Bcc · {}", composer.draft.content.bcc_addresses.join(", "))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
+    let attachment_copy = if composer.draft.attachments.is_empty() {
+        "No attachments".into()
+    } else {
+        composer
+            .draft
+            .attachments
+            .iter()
+            .map(|attachment| {
+                format!(
+                    "{} ({})",
+                    attachment.name,
+                    human_bytes(attachment.size_bytes)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let smtp_ready = app
+        .smtp_accounts
+        .contains_key(&composer.draft.content.account_id);
+    let mut send = button(
+        text(if composer.busy {
+            "Queueing…"
+        } else {
+            "Send message"
+        })
+        .size(13),
+    )
+    .padding([11, 18])
+    .style(nav_button(true, SUCCESS));
+    if !composer.busy && smtp_ready {
+        send = send.on_press(UiMessage::ComposeSend);
+    }
+    let warning = if smtp_ready {
+        "A durable MIME snapshot will enter the outbox. The SMTP worker retries transient failures without duplicating successful delivery."
+    } else {
+        "Sending is disabled because this account has no SMTP server. Go to Accounts to configure one."
+    };
+    column![
+        management_header("Review before sending", "Verify recipients—especially Bcc—and attachment names before the message leaves your computer."),
+        scrollable(
+            container(
+                column![
+                    text(&composer.draft.content.subject).size(22).color(Color::WHITE),
+                    text(recipients).size(13).color(Color::from_rgb(0.80, 0.83, 0.88)),
+                    horizontal_rule(1).style(rule_style(LINE)),
+                    text("Attachments").size(11).color(MUTED),
+                    text(attachment_copy).size(12).color(Color::WHITE),
+                    horizontal_rule(1).style(rule_style(LINE)),
+                    text("Plain-text preview").size(11).color(MUTED),
+                    text(shorten(&composer.draft.content.body_text, 4_000)).size(13).color(Color::WHITE),
+                ]
+                .spacing(12)
+            )
+            .padding(24)
+            .max_width(900)
+            .width(Length::Fill)
+        )
+        .height(Length::Fill),
+        container(
+            row![
+                button(text("← Edit").size(12)).padding([10, 14]).style(nav_button(false, MUTED)).on_press(UiMessage::ComposeBack),
+                text(warning).size(10).color(if smtp_ready { MUTED } else { DANGER }),
+                Space::with_width(Length::Fill),
+                send,
+            ]
+            .spacing(12)
+            .align_y(alignment::Vertical::Center)
+        )
+        .padding([12, 20])
+        .width(Length::Fill)
+        .style(panel(READER_CHROME, LINE)),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn outgoing_view(app: &App, view: OutgoingView) -> Element<'_, UiMessage> {
+    let tabs = row![
+        outgoing_tab(OutgoingView::Drafts, view, app.drafts.len()),
+        outgoing_tab(
+            OutgoingView::Outbox,
+            view,
+            pending_submission_count(&app.submissions)
+        ),
+        outgoing_tab(
+            OutgoingView::Sent,
+            view,
+            sent_submission_count(&app.submissions)
+        ),
+        Space::with_width(Length::Fill),
+        button(text("← Mail").size(11))
+            .padding([7, 10])
+            .style(nav_button(false, MUTED))
+            .on_press(UiMessage::SelectQueue(app.queue)),
+    ]
+    .spacing(6);
+    let mut rows = column![].spacing(8);
+    let mut has_rows = false;
+    match view {
+        OutgoingView::Drafts => {
+            for draft in app
+                .drafts
+                .iter()
+                .filter(|draft| draft.status == DraftStatus::Editing)
+            {
+                has_rows = true;
+                rows = rows.push(draft_row(draft));
+            }
+        }
+        OutgoingView::Outbox => {
+            for submission in app
+                .submissions
+                .iter()
+                .filter(|submission| submission.status != SubmissionStatus::Sent)
+            {
+                has_rows = true;
+                rows = rows.push(submission_row(submission, false));
+            }
+        }
+        OutgoingView::Sent => {
+            for submission in app
+                .submissions
+                .iter()
+                .filter(|submission| submission.status == SubmissionStatus::Sent)
+            {
+                has_rows = true;
+                rows = rows.push(submission_row(submission, true));
+            }
+        }
+    }
+    let empty = match view {
+        OutgoingView::Drafts => "No saved drafts.",
+        OutgoingView::Outbox => "The outbox is clear.",
+        OutgoingView::Sent => "No messages have been submitted from this profile yet.",
+    };
+    if !has_rows {
+        rows = rows.push(empty_state(view.label(), empty));
+    }
+    column![
+        management_header(view.label(), "Durable local sending state survives restarts and records ambiguous or failed delivery explicitly."),
+        container(tabs).padding([10, 20]).width(Length::Fill),
+        scrollable(container(rows).padding(Padding { top: 0.0, right: 20.0, bottom: 20.0, left: 20.0 })).height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn outgoing_tab(
+    view: OutgoingView,
+    active: OutgoingView,
+    count: usize,
+) -> Element<'static, UiMessage> {
+    button(text(format!("{}  {count}", view.label())).size(12))
+        .padding([8, 12])
+        .style(nav_button(view == active, ACTION))
+        .on_press(UiMessage::OpenOutgoing(view))
+        .into()
+}
+
+fn draft_row(draft: &Draft) -> Element<'_, UiMessage> {
+    container(
+        row![
+            column![
+                text(if draft.content.subject.trim().is_empty() {
+                    "(no subject)"
+                } else {
+                    &draft.content.subject
+                })
+                .size(15)
+                .color(Color::WHITE),
+                text(format!(
+                    "To: {} · updated {}",
+                    draft.content.to_addresses.join(", "),
+                    format_full_time(draft.updated_at)
+                ))
+                .size(11)
+                .color(MUTED),
+            ]
+            .spacing(3),
+            Space::with_width(Length::Fill),
+            button(text("Resume").size(11))
+                .padding([7, 10])
+                .style(nav_button(false, ACTION))
+                .on_press(UiMessage::ResumeDraft(draft.id)),
+            button(text("Delete").size(11))
+                .padding([7, 10])
+                .style(nav_button(false, DANGER))
+                .on_press(UiMessage::DeleteDraft(draft.id, draft.revision)),
+        ]
+        .spacing(7)
+        .align_y(alignment::Vertical::Center),
+    )
+    .padding(14)
+    .width(Length::Fill)
+    .style(panel(LIST_BG, LINE))
+    .into()
+}
+
+fn submission_row(submission: &Submission, sent: bool) -> Element<'_, UiMessage> {
+    let status = format!("{:?}", submission.status).replace('_', " ");
+    let detail = submission
+        .last_error
+        .as_deref()
+        .or(submission.smtp_response.as_deref())
+        .unwrap_or("Awaiting the SMTP worker");
+    let mut controls = row![].spacing(6);
+    if !sent
+        && matches!(
+            submission.status,
+            SubmissionStatus::Failed | SubmissionStatus::Cancelled
+        )
+    {
+        controls = controls.push(
+            button(text("Retry").size(11))
+                .padding([7, 10])
+                .style(nav_button(false, SUCCESS))
+                .on_press(UiMessage::RetrySubmission(submission.id)),
+        );
+    }
+    if !sent
+        && matches!(
+            submission.status,
+            SubmissionStatus::Pending | SubmissionStatus::RetryScheduled | SubmissionStatus::Failed
+        )
+    {
+        controls = controls.push(
+            button(text("Cancel").size(11))
+                .padding([7, 10])
+                .style(nav_button(false, DANGER))
+                .on_press(UiMessage::CancelSubmission(submission.id)),
+        );
+    }
+    container(
+        row![
+            column![
+                text(format!("{} · {}", status, submission.rfc_message_id))
+                    .size(14)
+                    .color(if sent { SUCCESS } else { Color::WHITE }),
+                text(shorten(detail, 160)).size(11).color(MUTED),
+                text(format!(
+                    "attempts {} · {}",
+                    submission.attempts,
+                    format_full_time(submission.updated_at)
+                ))
+                .size(10)
+                .color(MUTED),
+            ]
+            .spacing(3),
+            Space::with_width(Length::Fill),
+            controls,
+        ]
+        .align_y(alignment::Vertical::Center),
+    )
+    .padding(14)
+    .width(Length::Fill)
+    .style(panel(LIST_BG, LINE))
     .into()
 }
 
@@ -1190,7 +3081,17 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
                         dkim_color
                     )),
                 Space::with_width(Length::Fill),
-                reader_action("Reply", ACTION, UiMessage::Reply(message.summary.id)),
+                reader_action(
+                    "Reply",
+                    ACTION,
+                    UiMessage::Reply(message.summary.id, ReplyAudience::Sender),
+                ),
+                reader_action(
+                    "Reply all",
+                    ACTION,
+                    UiMessage::Reply(message.summary.id, ReplyAudience::All),
+                ),
+                reader_action("Forward", FYI, UiMessage::Forward(message.summary.id)),
                 reader_action(
                     "Done",
                     SUCCESS,
@@ -1462,6 +3363,415 @@ fn finish_mutation(app: &mut App, result: Result<String, String>) -> Task<UiMess
     })
 }
 
+fn subscription(_: &App) -> Subscription<UiMessage> {
+    time::every(Duration::from_secs(1)).map(|_| UiMessage::Tick)
+}
+
+fn queue_account_sync(app: &mut App, id: AccountId) {
+    if !app.syncing_accounts.contains(&id) && !app.sync_queue.contains(&id) {
+        app.sync_queue.push_back(id);
+    }
+}
+
+fn start_next_account_sync(app: &mut App) -> Task<UiMessage> {
+    if !app.syncing_accounts.is_empty() {
+        return Task::none();
+    }
+    let Some(id) = app.sync_queue.pop_front() else {
+        return Task::none();
+    };
+    let Some(backend) = app.backend.clone() else {
+        return Task::none();
+    };
+    app.syncing_accounts.insert(id);
+    Task::perform(sync_account(backend, id), move |result| {
+        UiMessage::AccountSynced(id, result)
+    })
+}
+
+fn create_new_composer(app: &mut App, account_id: AccountId) -> Task<UiMessage> {
+    let Some(backend) = app.backend.clone() else {
+        return Task::none();
+    };
+    app.status = "Creating durable draft…".into();
+    Task::perform(create_new_draft(backend, account_id), |result| {
+        UiMessage::ComposerOpened(ComposeMode::New, result)
+    })
+}
+
+fn update_composer_text(app: &mut App, update: impl FnOnce(&mut Composer)) -> Task<UiMessage> {
+    if let Some(composer) = app.composer.as_mut() {
+        update(composer);
+        composer.dirty = true;
+        composer.last_edit = Instant::now();
+    }
+    Task::none()
+}
+
+fn begin_save_compose(app: &mut App, intent: DraftSaveIntent) -> Task<UiMessage> {
+    let (Some(backend), Some(composer)) = (app.backend.clone(), app.composer.as_mut()) else {
+        return Task::none();
+    };
+    if composer.busy {
+        return Task::none();
+    }
+    let to = match parse_recipient_list(&composer.to) {
+        Ok(value) => value,
+        Err(error) => {
+            app.status = error;
+            return Task::none();
+        }
+    };
+    let cc = match parse_recipient_list(&composer.cc) {
+        Ok(value) => value,
+        Err(error) => {
+            app.status = error;
+            return Task::none();
+        }
+    };
+    let bcc = match parse_recipient_list(&composer.bcc) {
+        Ok(value) => value,
+        Err(error) => {
+            app.status = error;
+            return Task::none();
+        }
+    };
+    let mut content = composer.draft.content.clone();
+    content.to_addresses = to;
+    content.cc_addresses = cc;
+    content.bcc_addresses = bcc;
+    content.subject = composer.subject.clone();
+    content.body_text = composer.body.text().trim_end_matches('\n').to_owned();
+    content.body_html = None;
+    let id = composer.draft.id;
+    let revision = composer.draft.revision;
+    composer.busy = true;
+    Task::perform(save_draft(backend, id, revision, content), move |result| {
+        UiMessage::ComposeSaved(intent, result)
+    })
+}
+
+async fn save_account(
+    backend: Backend,
+    mut editor: AccountEditor,
+) -> Result<AccountSaveOutput, String> {
+    let name = editor.name.trim().to_owned();
+    let username = editor.username.trim().to_owned();
+    let host = editor.imap_host.trim().to_owned();
+    if name.is_empty() || username.is_empty() || host.is_empty() {
+        return Err("Account name, email/username, and IMAP server are required".into());
+    }
+    let imap_port = parse_port(&editor.imap_port, "IMAP")?;
+    let smtp_host = editor.smtp_host.trim().to_owned();
+    let smtp_port = if smtp_host.is_empty() {
+        None
+    } else {
+        Some(parse_port(&editor.smtp_port, "SMTP")?)
+    };
+    let trusted_authserv_ids = parse_trusted_authserv_ids(&editor.trusted_authserv_ids)?;
+    let authentication_changed = editor
+        .original_authentication
+        .is_some_and(|original| original != editor.authentication);
+    if (editor.account_id.is_none() || authentication_changed) && editor.secret.is_empty() {
+        return Err(format!(
+            "Enter the {}",
+            editor.authentication.label().to_ascii_lowercase()
+        ));
+    }
+    let account_value = NewAccount {
+        name,
+        kind: AccountKind::Imap,
+        credential_ref: editor.credential_ref.clone(),
+        imap: Some(ImapSettings {
+            host,
+            port: imap_port,
+            username: username.clone(),
+            security: editor.imap_security,
+        }),
+    };
+    let account = if let Some(id) = editor.account_id {
+        let mut saved = backend
+            .accounts()
+            .update(id, account_value)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !editor.secret.is_empty() {
+            let secret = std::mem::take(&mut *editor.secret);
+            saved = backend
+                .accounts()
+                .set_credential(id, editor.authentication.credential(secret))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        saved
+    } else {
+        let secret = std::mem::take(&mut *editor.secret);
+        backend
+            .accounts()
+            .add_with_credential(
+                NewAccount {
+                    credential_ref: None,
+                    ..account_value
+                },
+                editor.authentication.credential(secret),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+    };
+    let mut warning = None;
+    let account = match backend
+        .accounts()
+        .set_trusted_authserv_ids(account.id, trusted_authserv_ids)
+        .await
+    {
+        Ok(account) => account,
+        Err(error) => {
+            record_warning(
+                &mut warning,
+                format!("trusted authentication services were not saved: {error}"),
+            );
+            account
+        }
+    };
+    let smtp = if smtp_host.is_empty() {
+        if editor.had_smtp {
+            if let Err(error) = backend.sending().remove_smtp(account.id).await {
+                record_warning(&mut warning, format!("SMTP removal failed: {error}"));
+                let smtp = backend.sending().smtp_account(account.id).await.ok();
+                return Ok(AccountSaveOutput {
+                    account,
+                    smtp,
+                    warning,
+                });
+            }
+        }
+        None
+    } else if let Some(credential_ref) = account.credential_ref.clone() {
+        let smtp_port = smtp_port.ok_or_else(|| "SMTP port is required".to_owned())?;
+        let settings = SmtpSettings {
+            host: smtp_host,
+            port: smtp_port,
+            username,
+            security: editor.smtp_security,
+            auth: match editor.authentication {
+                AccountAuthentication::Password => SmtpAuthMethod::Password,
+                AccountAuthentication::OAuthAccessToken => SmtpAuthMethod::XOAuth2,
+            },
+        };
+        match backend
+            .sending()
+            .configure_smtp(account.id, settings, credential_ref)
+            .await
+        {
+            Ok(smtp) => Some(smtp),
+            Err(error) => {
+                record_warning(&mut warning, format!("SMTP was not configured: {error}"));
+                backend.sending().smtp_account(account.id).await.ok()
+            }
+        }
+    } else {
+        record_warning(
+            &mut warning,
+            "the account has no credential reference for SMTP",
+        );
+        None
+    };
+    Ok(AccountSaveOutput {
+        account,
+        smtp,
+        warning,
+    })
+}
+
+fn record_warning(warning: &mut Option<String>, message: impl Into<String>) {
+    let message = message.into();
+    match warning {
+        Some(existing) => {
+            existing.push_str("; ");
+            existing.push_str(&message);
+        }
+        None => *warning = Some(message),
+    }
+}
+
+async fn load_account_editor(
+    backend: Backend,
+    account: Account,
+    smtp: Option<SmtpAccount>,
+) -> Result<AccountEditor, String> {
+    let authentication = match account.credential_ref.as_deref() {
+        Some(reference) => match backend
+            .credentials()
+            .resolve(reference)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            ImapCredential::Password(_) => AccountAuthentication::Password,
+            ImapCredential::OAuth2 { .. } => AccountAuthentication::OAuthAccessToken,
+        },
+        None => AccountAuthentication::Password,
+    };
+    AccountEditor::from_account(&account, authentication, smtp.as_ref())
+        .ok_or_else(|| "account is missing IMAP settings".into())
+}
+
+async fn sync_account(
+    backend: Backend,
+    account_id: AccountId,
+) -> Result<ImapAccountSyncReport, String> {
+    backend
+        .managed_imap_account_engine(ImapAccountEngineConfig::default())
+        .map_err(|error| error.to_string())?
+        .sync_once(account_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn load_account_states(
+    backend: Backend,
+    account_ids: Vec<AccountId>,
+) -> Result<HashMap<AccountId, ImapAccountSyncState>, String> {
+    let engine = backend
+        .managed_imap_account_engine_in_process(ImapAccountEngineConfig::default())
+        .map_err(|error| error.to_string())?;
+    let mut states = HashMap::new();
+    for id in account_ids {
+        let state = engine.state(id).await.map_err(|error| error.to_string())?;
+        states.insert(id, state);
+    }
+    Ok(states)
+}
+
+async fn delete_account(backend: Backend, id: AccountId) -> Result<(), String> {
+    backend
+        .accounts()
+        .remove(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn create_new_draft(backend: Backend, account_id: AccountId) -> Result<Draft, String> {
+    backend
+        .drafts()
+        .create(DraftContent {
+            account_id,
+            identity_id: None,
+            thread_id: ThreadId::new(),
+            parent_message_id: None,
+            to_addresses: Vec::new(),
+            cc_addresses: Vec::new(),
+            bcc_addresses: Vec::new(),
+            subject: String::new(),
+            body_text: String::new(),
+            body_html: None,
+            in_reply_to: None,
+            references: Vec::new(),
+        })
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn open_reply(
+    backend: Backend,
+    account_id: AccountId,
+    message_id: MessageId,
+    audience: ReplyAudience,
+) -> Result<Draft, String> {
+    if let Some(draft) = backend
+        .drafts()
+        .editing_reply(account_id, message_id)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(draft);
+    }
+    backend
+        .drafts()
+        .create_reply(account_id, message_id, audience)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn open_forward(
+    backend: Backend,
+    account_id: AccountId,
+    message_id: MessageId,
+) -> Result<Draft, String> {
+    backend
+        .drafts()
+        .create_forward(account_id, message_id, SendingLimits::default())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn save_draft(
+    backend: Backend,
+    id: DraftId,
+    revision: u32,
+    content: DraftContent,
+) -> Result<Draft, String> {
+    backend
+        .drafts()
+        .save(id, revision, content)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn add_draft_attachment(
+    backend: Backend,
+    id: DraftId,
+    revision: u32,
+    path: PathBuf,
+) -> Result<Draft, String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "attachment path has no file name".to_owned())?
+        .to_owned();
+    let mut file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    backend
+        .drafts()
+        .add_attachment(
+            id,
+            revision,
+            NewDraftAttachment {
+                name,
+                media_type: media_type_for_path(&path).into(),
+                disposition: DraftAttachmentDisposition::Attachment,
+                content_id: None,
+            },
+            &mut file,
+            SendingLimits::default(),
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn enqueue_draft(backend: Backend, id: DraftId, revision: u32) -> Result<Submission, String> {
+    backend
+        .outbox()
+        .enqueue(id, revision, SendingLimits::default())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn load_outgoing(backend: Backend) -> Result<OutgoingData, String> {
+    let drafts_api = backend.drafts();
+    let outbox = backend.outbox();
+    let (drafts, submissions) =
+        tokio::try_join!(drafts_api.list(), outbox.list()).map_err(|error| error.to_string())?;
+    Ok(OutgoingData {
+        drafts: drafts
+            .into_iter()
+            .filter(|draft| draft.status == DraftStatus::Editing)
+            .collect(),
+        submissions,
+    })
+}
+
 async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
     let backend = Backend::open(BackendConfig::new(profile))
         .await
@@ -1494,25 +3804,76 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
             .await
             .map_err(|error| error.to_string())
     };
+    let drafts = async {
+        backend
+            .drafts()
+            .list()
+            .await
+            .map_err(|error| error.to_string())
+    };
+    let submissions = async {
+        backend
+            .outbox()
+            .list()
+            .await
+            .map_err(|error| error.to_string())
+    };
     let action = load_queue(backend.clone(), Queue::Action);
     let fyi = load_queue(backend.clone(), Queue::Fyi);
     let cold = load_queue(backend.clone(), Queue::Cold);
     let spam = load_queue(backend.clone(), Queue::Spam);
-    let (accounts, folders, contacts, tasks, action, fyi, cold, spam) =
-        tokio::try_join!(accounts, folders, contacts, tasks, action, fyi, cold, spam)
-            .map_err(|error| error.to_string())?;
+    let (accounts, folders, contacts, tasks, drafts, submissions, action, fyi, cold, spam) =
+        tokio::try_join!(
+            accounts,
+            folders,
+            contacts,
+            tasks,
+            drafts,
+            submissions,
+            action,
+            fyi,
+            cold,
+            spam
+        )
+        .map_err(|error| error.to_string())?;
+    let mut smtp_accounts = HashMap::new();
+    for account in &accounts {
+        if let Ok(smtp) = backend.sending().smtp_account(account.id).await {
+            smtp_accounts.insert(account.id, smtp);
+        }
+    }
+    let account_ids = accounts.iter().map(|account| account.id).collect();
+    let account_states = load_account_states(backend.clone(), account_ids).await?;
+    let smtp_engine = backend
+        .managed_smtp_engine(SmtpEngineConfig::default())
+        .await
+        .map_err(|error| error.to_string())?;
+    let cancellation = CancellationToken::new();
+    let worker = tokio::spawn(async move {
+        let _ = smtp_engine.run(cancellation).await;
+    });
+    let smtp_worker = Arc::new(BackgroundWorker(worker.abort_handle()));
+    drop(worker);
     Ok(Bootstrap {
         backend,
-        accounts: accounts.len(),
+        accounts,
+        smtp_accounts,
+        account_states,
         folders,
         contacts,
         tasks,
+        drafts: drafts
+            .into_iter()
+            .filter(|draft| draft.status == DraftStatus::Editing)
+            .collect(),
+        submissions,
         queues: HashMap::from([
             (Queue::Action, action),
             (Queue::Fyi, fyi),
             (Queue::Cold, cold),
             (Queue::Spam, spam),
         ]),
+        smtp_worker,
     })
 }
 
@@ -1568,6 +3929,14 @@ async fn load_folder(backend: Backend, id: FolderId) -> Result<Vec<MessageSummar
         })
         .await
         .map(|page| page.items)
+        .map_err(|error| error.to_string())
+}
+
+async fn load_folders(backend: Backend) -> Result<Vec<Folder>, String> {
+    backend
+        .folders()
+        .list(None)
+        .await
         .map_err(|error| error.to_string())
 }
 
@@ -1642,19 +4011,6 @@ async fn route_thread(
         WarmRoute::Action => "Moved conversation to Action".into(),
         WarmRoute::Fyi => "Moved conversation to FYI".into(),
     })
-}
-
-async fn create_reply(
-    backend: Backend,
-    account: lizard_mail_backend::AccountId,
-    message: MessageId,
-) -> Result<String, String> {
-    let draft = backend
-        .drafts()
-        .create_reply(account, message, ReplyAudience::Sender)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(format!("Reply draft created · {}", draft.id))
 }
 
 async fn save_task(
@@ -1764,6 +4120,150 @@ fn format_full_time(timestamp: i64) -> String {
         .single()
         .map(|value| value.format("%a, %b %-d · %-I:%M %p").to_string())
         .unwrap_or_else(|| "unknown time".into())
+}
+
+fn parse_port(value: &str, protocol: &str) -> Result<u16, String> {
+    value
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port > 0)
+        .ok_or_else(|| format!("{protocol} port must be a number from 1 through 65535"))
+}
+
+fn parse_recipient_list(value: &str) -> Result<Vec<String>, String> {
+    let mut recipients = Vec::new();
+    for raw in value.split([',', ';']) {
+        let address = raw.trim();
+        if address.is_empty() {
+            continue;
+        }
+        if address.len() > 320 || address.chars().any(char::is_control) || !address.contains('@') {
+            return Err(format!("Invalid recipient address: {address:?}"));
+        }
+        if !recipients
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(address))
+        {
+            recipients.push(address.to_owned());
+        }
+    }
+    Ok(recipients)
+}
+
+fn parse_trusted_authserv_ids(value: &str) -> Result<Vec<String>, String> {
+    let mut values = Vec::new();
+    for raw in value.split(',') {
+        let normalized = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if normalized.is_empty() {
+            continue;
+        }
+        if normalized.len() > 255
+            || !normalized.is_ascii()
+            || normalized
+                .bytes()
+                .any(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'.' | b'-' | b'_'))
+        {
+            return Err(format!(
+                "Trusted authentication service ID {raw:?} is invalid"
+            ));
+        }
+        if !values.contains(&normalized) {
+            values.push(normalized);
+        }
+    }
+    if values.len() > 32 {
+        return Err("At most 32 trusted authentication service IDs may be configured".into());
+    }
+    values.sort_unstable();
+    Ok(values)
+}
+
+const fn imap_security_label(value: ImapSecurity) -> &'static str {
+    match value {
+        ImapSecurity::ImplicitTls => "TLS",
+        ImapSecurity::StartTls => "STARTTLS",
+    }
+}
+
+const fn smtp_security_label(value: SmtpSecurity) -> &'static str {
+    match value {
+        SmtpSecurity::ImplicitTls => "TLS",
+        SmtpSecurity::StartTls => "STARTTLS",
+    }
+}
+
+fn sync_state_label(state: &ImapAccountSyncState) -> String {
+    match state.status {
+        ImapAccountSyncStatus::Idle => "Idle".into(),
+        ImapAccountSyncStatus::Connecting => "Connecting securely…".into(),
+        ImapAccountSyncStatus::Authenticating => "Authenticating…".into(),
+        ImapAccountSyncStatus::Discovering => "Discovering mailboxes…".into(),
+        ImapAccountSyncStatus::Synchronizing => "Synchronizing newest headers first…".into(),
+        ImapAccountSyncStatus::Hydrating => "Downloading and verifying local copies…".into(),
+        ImapAccountSyncStatus::Waiting => "Waiting for server changes".into(),
+        ImapAccountSyncStatus::Backoff => "Waiting before retry".into(),
+        ImapAccountSyncStatus::Error => state.last_error.as_ref().map_or_else(
+            || "Synchronization error".into(),
+            |error| format!("Error · {}", shorten(error, 90)),
+        ),
+        ImapAccountSyncStatus::Stopped => "Stopped".into(),
+    }
+}
+
+fn pending_submission_count(values: &[Submission]) -> usize {
+    values
+        .iter()
+        .filter(|submission| submission.status != SubmissionStatus::Sent)
+        .count()
+}
+
+fn sent_submission_count(values: &[Submission]) -> usize {
+    values
+        .iter()
+        .filter(|submission| submission.status == SubmissionStatus::Sent)
+        .count()
+}
+
+fn human_bytes(value: u64) -> String {
+    if value >= 1024 * 1024 {
+        format!("{:.1} MiB", value as f64 / (1024.0 * 1024.0))
+    } else if value >= 1024 {
+        format!("{:.1} KiB", value as f64 / 1024.0)
+    } else {
+        format!("{value} B")
+    }
+}
+
+fn media_type_for_path(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("txt" | "log" | "md") => "text/plain",
+        Some("html" | "htm") => "text/html",
+        Some("csv") => "text/csv",
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("ics") => "text/calendar",
+        Some("eml") => "message/rfc822",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
 }
 
 fn shorten(value: &str, maximum: usize) -> String {
@@ -1996,12 +4496,77 @@ mod tests {
         let data = runtime
             .block_on(bootstrap(profile.path().to_owned()))
             .expect("empty profile should open");
-        assert_eq!(data.accounts, 0);
+        assert!(data.accounts.is_empty());
         assert!(data.folders.is_empty());
         assert!(data.contacts.is_empty());
         assert!(data.tasks.is_empty());
+        assert!(data.drafts.is_empty());
+        assert!(data.submissions.is_empty());
         assert!(Queue::ALL
             .into_iter()
             .all(|queue| data.queues.get(&queue).is_some_and(Vec::is_empty)));
+    }
+
+    #[test]
+    fn recipient_and_authserv_inputs_are_bounded_and_deduplicated() {
+        assert_eq!(
+            parse_recipient_list("alice@example.com; ALICE@example.com, bob@example.net")
+                .expect("valid recipients"),
+            vec!["alice@example.com", "bob@example.net"]
+        );
+        assert!(parse_recipient_list("not an address").is_err());
+        assert_eq!(
+            parse_trusted_authserv_ids("MX.Example.COM., mx.example.com")
+                .expect("valid authserv IDs"),
+            vec!["mx.example.com"]
+        );
+        assert!(parse_trusted_authserv_ids("bad auth service").is_err());
+    }
+
+    #[test]
+    fn account_setup_and_sending_state_are_durable() {
+        let profile = tempfile::tempdir().expect("temporary profile");
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            let backend = Backend::open(BackendConfig::new(profile.path()))
+                .await
+                .expect("open profile");
+            let mut editor = AccountEditor::new();
+            editor.name = "Test account".into();
+            editor.username = "me@example.com".into();
+            editor.imap_host = "imap.example.com".into();
+            editor.smtp_host = "smtp.example.com".into();
+            editor.secret = Zeroizing::new("correct horse battery staple".into());
+            let saved = save_account(backend.clone(), editor)
+                .await
+                .expect("save account");
+            assert_eq!(saved.account.name, "Test account");
+            assert!(saved.smtp.is_some());
+
+            let mut draft = create_new_draft(backend.clone(), saved.account.id)
+                .await
+                .expect("create draft");
+            let mut content = draft.content.clone();
+            content.to_addresses = vec!["friend@example.net".into()];
+            content.subject = "Durable hello".into();
+            content.body_text = "Hello from the GUI".into();
+            draft = save_draft(backend.clone(), draft.id, draft.revision, content)
+                .await
+                .expect("save draft");
+            let submission = enqueue_draft(backend.clone(), draft.id, draft.revision)
+                .await
+                .expect("queue draft");
+            assert_eq!(submission.status, SubmissionStatus::Pending);
+            assert_eq!(backend.outbox().list().await.expect("list outbox").len(), 1);
+            assert!(backend
+                .drafts()
+                .list()
+                .await
+                .expect("list drafts")
+                .iter()
+                .any(
+                    |candidate| candidate.id == draft.id && candidate.status == DraftStatus::Queued
+                ));
+        });
     }
 }

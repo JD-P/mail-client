@@ -12,6 +12,8 @@ iced = { version = "=0.13.1", features = ["advanced", "image", "tokio"] }
 lizard = { path = "../.." }
 lizard-mail-backend = { path = "../mail-backend" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+zeroize = "1"
 
 [dev-dependencies]
 tempfile = "3"
