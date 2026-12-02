@@ -24,7 +24,8 @@ fn gui_binary_serves_one_disposable_renderer_job() {
         .spawn()
         .expect("start GUI renderer worker");
 
-    let packet = br#"{"html":"<p>Hello from the GUI</p>","width":64,"height":64}"#;
+    let packet =
+        br#"{"html":"<p>Hello from the GUI</p>","width":64,"height":64,"selection_geometry":true}"#;
     let mut input = child.stdin.take().expect("worker stdin");
     input
         .write_all(&(packet.len() as u64).to_le_bytes())
@@ -46,7 +47,10 @@ fn gui_binary_serves_one_disposable_renderer_job() {
     assert!(metadata_length > 0);
     let mut metadata = vec![0; metadata_length];
     output.read_exact(&mut metadata).expect("metadata");
-    assert!(String::from_utf8_lossy(&metadata).contains("readable_text"));
+    let metadata = String::from_utf8_lossy(&metadata);
+    assert!(metadata.contains("readable_text"));
+    assert!(metadata.contains("selection_fragments"));
+    assert!(metadata.contains("Hello"));
 
     let result = child.wait_with_output().expect("wait for renderer worker");
     assert!(

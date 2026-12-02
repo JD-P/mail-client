@@ -6,9 +6,9 @@
 //! their long-lived UI process.
 
 use crate::{
-    core::{image_len, px, Budget, Error, Limits, Result},
+    core::{image_len, px, Au, Budget, Error, Limits, Rect, Result},
     dom::Document,
-    layout::{Engine, ImageResource},
+    layout::{Draw, Engine, ImageResource, Scene},
     text::Fonts,
 };
 use serde::{Deserialize, Serialize};
@@ -17,9 +17,12 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_JOB_BYTES: u64 = 20_000_000;
 const MAX_TRACE_BYTES: usize = 16_777_216;
+const MAX_SELECTION_FRAGMENTS: usize = 100_000;
+const MAX_SELECTION_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RenderJob {
@@ -34,6 +37,11 @@ pub struct RenderJob {
     pub resources: Vec<ImageResource>,
     #[serde(default)]
     pub diagnostic_trace: bool,
+    /// Emit bounded per-grapheme hit geometry for a native selection overlay.
+    /// Frontends that only need pixels leave this disabled to avoid paying for
+    /// additional worker metadata.
+    #[serde(default)]
+    pub selection_geometry: bool,
 }
 
 impl RenderJob {
@@ -45,6 +53,7 @@ impl RenderJob {
             scroll: 0,
             resources: Vec::new(),
             diagnostic_trace: false,
+            selection_geometry: false,
         }
     }
 }
@@ -55,6 +64,34 @@ pub struct RenderFrame {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub metadata: serde_json::Value,
+    /// Bounded, worker-produced hit geometry for visible rendered text. The
+    /// long-lived frontend must still call [`validate_selection_fragments`]
+    /// before using geometry received from any other producer.
+    pub selection_fragments: Vec<SelectionFragment>,
+    /// False when an unusually large document exceeded the independent text
+    /// selection metadata budget. Raster rendering remains available.
+    pub selection_complete: bool,
+}
+
+/// One logical selectable cluster in the rendered surface. Geometry is in
+/// Lizard app units (1/60 CSS pixel), matching the exact layout that produced
+/// the raster without requiring the frontend to parse hostile HTML.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SelectionFragment {
+    pub text: String,
+    pub x: Au,
+    pub y: Au,
+    pub width: Au,
+    pub height: Au,
+    pub rtl: bool,
+}
+
+#[derive(Deserialize)]
+struct SelectionMetadata {
+    #[serde(default)]
+    selection_fragments: Vec<SelectionFragment>,
+    #[serde(default)]
+    selection_complete: bool,
 }
 
 const fn default_width() -> u32 {
@@ -125,6 +162,14 @@ pub fn render_job(
         px(job.height as i64),
     )
     .run()?;
+    let (selection_fragments, selection_complete) = if job.selection_geometry {
+        selection_fragments(
+            &scene,
+            Rect::new(0, 0, px(job.width as i64), px(job.height as i64)),
+        )
+    } else {
+        (Vec::new(), true)
+    };
     let rgba = crate::paint::render(
         &scene,
         &fonts,
@@ -139,6 +184,8 @@ pub fn render_job(
             "styles": styles,
             "scene": scene,
             "limits": limits,
+            "selection_fragments": selection_fragments,
+            "selection_complete": selection_complete,
             "verified": false,
         })
     } else {
@@ -148,6 +195,8 @@ pub fn render_job(
             "links": scene.links,
             "accessible": scene.accessible,
             "readable_text": scene.readable_text,
+            "selection_fragments": selection_fragments,
+            "selection_complete": selection_complete,
             "work_remaining": scene.work_remaining,
             "verified": false,
         })
@@ -160,14 +209,156 @@ pub fn render_isolated(job: &RenderJob) -> Result<RenderFrame> {
     let packet = serde_json::to_vec(job)
         .map_err(|error| Error::Resource(format!("serialize render job: {error}")))?;
     let (rgba, metadata) = crate::worker::render(&packet, job.width, job.height)?;
-    let metadata = serde_json::from_slice(&metadata)
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata)
         .map_err(|error| Error::Resource(format!("decode worker metadata: {error}")))?;
+    let selection: SelectionMetadata = serde_json::from_value(metadata.clone())
+        .map_err(|error| Error::Resource(format!("decode worker text geometry: {error}")))?;
+    validate_selection_fragments(&selection.selection_fragments, job.width, job.height)?;
     Ok(RenderFrame {
         width: job.width,
         height: job.height,
         rgba,
         metadata,
+        selection_fragments: selection.selection_fragments,
+        selection_complete: selection.selection_complete,
     })
+}
+
+fn selection_fragments(scene: &Scene, viewport: Rect) -> (Vec<SelectionFragment>, bool) {
+    let mut fragments = Vec::new();
+    let mut text_bytes = 0usize;
+    let mut complete = true;
+
+    'primitives: for primitive in &scene.primitives {
+        let Draw::Text {
+            x,
+            baseline,
+            run,
+            color,
+            ..
+        } = &primitive.draw
+        else {
+            continue;
+        };
+        if primitive.opacity == 0 || color & 0xff == 0 || run.text.is_empty() {
+            continue;
+        }
+
+        let grapheme_boundaries = run
+            .text
+            .grapheme_indices(true)
+            .map(|(offset, _)| offset)
+            .chain(std::iter::once(run.text.len()))
+            .collect::<Vec<_>>();
+        let mut boundaries = run
+            .glyphs
+            .iter()
+            .filter_map(|glyph| usize::try_from(glyph.cluster).ok())
+            .filter(|offset| {
+                *offset <= run.text.len()
+                    && run.text.is_char_boundary(*offset)
+                    && grapheme_boundaries.binary_search(offset).is_ok()
+            })
+            .collect::<Vec<_>>();
+        boundaries.push(0);
+        boundaries.push(run.text.len());
+        boundaries.sort_unstable();
+        boundaries.dedup();
+
+        let clusters_descend = run
+            .glyphs
+            .windows(2)
+            .filter(|pair| pair[0].cluster != pair[1].cluster)
+            .all(|pair| pair[0].cluster > pair[1].cluster);
+        let clusters_ascend = run
+            .glyphs
+            .windows(2)
+            .filter(|pair| pair[0].cluster != pair[1].cluster)
+            .all(|pair| pair[0].cluster < pair[1].cluster);
+        let rtl = !clusters_ascend && clusters_descend;
+
+        for offsets in boundaries.windows(2) {
+            let start = offsets[0];
+            let end = offsets[1];
+            if start == end {
+                continue;
+            }
+            let text = &run.text[start..end];
+            let Some(width) = run.contextual_range_width(start, end) else {
+                continue;
+            };
+            let Some(prefix) = run.contextual_range_width(0, start) else {
+                continue;
+            };
+            let offset = if rtl {
+                run.width.saturating_sub(prefix).saturating_sub(width)
+            } else {
+                prefix
+            };
+            let rect = Rect::new(
+                x.saturating_add(offset),
+                baseline.saturating_sub(run.ascent),
+                width,
+                run.ascent.saturating_add(run.descent),
+            )
+            .intersect(primitive.clip)
+            .intersect(primitive.fixed_clip.unwrap_or(viewport))
+            .intersect(viewport);
+            if rect.w == 0 || rect.h == 0 {
+                continue;
+            }
+
+            let next_bytes = text_bytes.saturating_add(text.len());
+            if fragments.len() >= MAX_SELECTION_FRAGMENTS || next_bytes > MAX_SELECTION_TEXT_BYTES {
+                complete = false;
+                break 'primitives;
+            }
+            text_bytes = next_bytes;
+            fragments.push(SelectionFragment {
+                text: text.to_owned(),
+                x: rect.x,
+                y: rect.y,
+                width: rect.w,
+                height: rect.h,
+                rtl,
+            });
+        }
+    }
+    (fragments, complete)
+}
+
+/// Validate all worker-produced selection geometry before it reaches a GUI
+/// hit-test or clipboard path.
+pub fn validate_selection_fragments(
+    fragments: &[SelectionFragment],
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    if fragments.len() > MAX_SELECTION_FRAGMENTS {
+        return Err(Error::Budget("selection fragments"));
+    }
+    let max_x = px(i64::from(width));
+    let max_y = px(i64::from(height));
+    let mut text_bytes = 0usize;
+    for fragment in fragments {
+        text_bytes = text_bytes
+            .checked_add(fragment.text.len())
+            .ok_or(Error::Budget("selection text"))?;
+        if text_bytes > MAX_SELECTION_TEXT_BYTES {
+            return Err(Error::Budget("selection text"));
+        }
+        if fragment.text.is_empty()
+            || fragment.x < 0
+            || fragment.y < 0
+            || fragment.width < 0
+            || fragment.height < 0
+            || fragment.x.saturating_add(fragment.width) > max_x
+            || fragment.y.saturating_add(fragment.height) > max_y
+        {
+            return Err(Error::Invalid("selection geometry"));
+        }
+    }
+    Ok(())
 }
 
 /// Handle the `worker-stdio` mode before a frontend initializes its UI runtime.
@@ -217,6 +408,17 @@ pub fn write_png(
 mod tests {
     use super::*;
 
+    fn fragment(text: &str, x: Au, y: Au, width: Au, height: Au) -> SelectionFragment {
+        SelectionFragment {
+            text: text.into(),
+            x,
+            y,
+            width,
+            height,
+            rtl: false,
+        }
+    }
+
     #[test]
     fn constructor_uses_bounded_empty_capabilities() {
         let job = RenderJob::new("<p>Hello</p>", 640, 480);
@@ -225,5 +427,34 @@ mod tests {
         assert!(job.resources.is_empty());
         assert_eq!(job.scroll, 0);
         assert!(!job.diagnostic_trace);
+        assert!(!job.selection_geometry);
+    }
+
+    #[test]
+    fn selection_geometry_accepts_the_viewport_boundary() {
+        let fragments = [fragment("edge", px(639), px(479), px(1), px(1))];
+        validate_selection_fragments(&fragments, 640, 480).expect("boundary is valid");
+    }
+
+    #[test]
+    fn selection_geometry_rejects_invalid_worker_output() {
+        assert!(validate_selection_fragments(
+            &[fragment("outside", px(639), px(479), px(2), px(1))],
+            640,
+            480,
+        )
+        .is_err());
+        assert!(validate_selection_fragments(
+            &[fragment("", px(1), px(1), px(1), px(1))],
+            640,
+            480,
+        )
+        .is_err());
+        assert!(validate_selection_fragments(
+            &[fragment("negative", -1, px(1), px(1), px(1))],
+            640,
+            480,
+        )
+        .is_err());
     }
 }

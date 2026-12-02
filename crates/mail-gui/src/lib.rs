@@ -2,12 +2,12 @@ use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use iced::{
     alignment, border, event, keyboard, time,
     widget::{
-        button, column, container, horizontal_rule, image as image_widget, row, scrollable, text,
-        text_editor, text_input, Space,
+        button, column, container, horizontal_rule, image as image_widget, row, scrollable, stack,
+        text, text_editor, text_input, Space,
     },
     Background, Border, Color, Element, Length, Padding, Shadow, Size, Subscription, Task, Theme,
 };
-use lizard::runtime::{render_isolated, RenderJob};
+use lizard::runtime::{render_isolated, RenderJob, SelectionFragment};
 use lizard_mail_backend::{
     parse_query, restore_profile_backup, Account, AccountBodyPolicy, AccountId, AccountKind,
     Attachment, AutomationEvaluationStatus, Backend, BackendConfig, BackendEvent,
@@ -46,12 +46,14 @@ use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+mod selectable_image;
+
 #[cfg(feature = "test-harness")]
 pub mod test_harness;
 
 const MESSAGE_PAGE_SIZE: usize = 100;
 const MAX_OPEN_TABS: usize = 8;
-const RENDER_WIDTH: u32 = 920;
+const DEFAULT_RENDER_WIDTH: u32 = 920;
 const RENDER_HEIGHT: u32 = 3_200;
 const RAW_VIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
 const EXPORT_MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -437,6 +439,7 @@ struct RenderedMail {
     handle: iced::widget::image::Handle,
     width: u32,
     height: u32,
+    selection_fragments: Arc<Vec<SelectionFragment>>,
 }
 
 #[derive(Clone)]
@@ -445,6 +448,8 @@ struct RenderedPixels {
     rgba: Vec<u8>,
     width: u32,
     height: u32,
+    selection_fragments: Vec<SelectionFragment>,
+    selection_complete: bool,
 }
 
 #[derive(Clone)]
@@ -1046,6 +1051,7 @@ struct App {
     task_input: String,
     loading_list: bool,
     loading_reader: bool,
+    reader_render_width: u32,
     loading_people: bool,
     status: String,
 }
@@ -1173,6 +1179,7 @@ impl App {
             task_input: String::new(),
             loading_list: true,
             loading_reader: false,
+            reader_render_width: DEFAULT_RENDER_WIDTH,
             loading_people: false,
             status: format!("Opening {}", profile.display()),
         };
@@ -1270,6 +1277,7 @@ enum UiMessage {
     CloseTab(MessageId),
     MessageLoaded(MessageId, Result<Box<Message>, String>),
     MessageRendered(Result<RenderedPixels, String>),
+    ReaderViewportObserved(u32),
     ReadRestricted(MessageId),
     NavigateMessage(i8),
     OpenLink(String),
@@ -2267,24 +2275,49 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.loading_reader = false;
             match result {
                 Ok(frame) => {
+                    if frame.width != app.reader_render_width {
+                        app.status =
+                            "Reader resized; refreshing the HTML at native resolution…".into();
+                        return maybe_render_active(app, frame.id);
+                    }
                     let handle = iced::widget::image::Handle::from_rgba(
                         frame.width,
                         frame.height,
                         frame.rgba,
                     );
+                    let selection_complete = frame.selection_complete;
                     app.rendered.insert(
                         frame.id,
                         RenderedMail {
                             handle,
                             width: frame.width,
                             height: frame.height,
+                            selection_fragments: Arc::new(frame.selection_fragments),
                         },
                     );
-                    app.status = "Rendered in the isolated Lizard worker".into();
+                    app.status = if selection_complete {
+                        "Rendered at the reader viewport width · drag to select text".into()
+                    } else {
+                        "Rendered · text selection is partial because this message exceeded its metadata budget".into()
+                    };
                 }
                 Err(error) => app.status = format!("HTML render failed; showing text: {error}"),
             }
             Task::none()
+        }
+        UiMessage::ReaderViewportObserved(width) => {
+            let width = width.clamp(320, 4096);
+            if app.reader_render_width.abs_diff(width) <= 1 {
+                return Task::none();
+            }
+            app.reader_render_width = width;
+            app.rendered
+                .retain(|_, rendered| rendered.width == app.reader_render_width);
+            let Some(id) = app.active_tab else {
+                return Task::none();
+            };
+            app.status = format!("Fitting HTML to the {width}px reader viewport…");
+            maybe_render_active(app, id)
         }
         UiMessage::ReadRestricted(id) => {
             app.restricted_overrides.insert(id);
@@ -9306,16 +9339,25 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
         ),
         ListScope::Search(query) => format!("Search · {query}"),
     };
-    let queue_tabs = Queue::ALL
-        .into_iter()
-        .fold(row![].spacing(4), |tabs, queue| {
-            tabs.push(
-                button(text(queue.label()).size(12))
-                    .padding([6, 10])
-                    .style(nav_button(app.queue == queue, queue.accent()))
-                    .on_press(UiMessage::SelectQueue(queue)),
-            )
-        });
+    let queue_tab = |queue: Queue| {
+        button(text(queue.label()).size(12).wrapping(text::Wrapping::None))
+            .padding([6, 10])
+            .style(nav_button(app.queue == queue, queue.accent()))
+            .on_press(UiMessage::SelectQueue(queue))
+    };
+    let queue_tabs = row![
+        queue_tab(Queue::Action),
+        queue_tab(Queue::Fyi),
+        queue_tab(Queue::Cold),
+        queue_tab(Queue::Spam),
+    ]
+    .spacing(4);
+    let work_tabs = row![
+        queue_tab(Queue::Waiting),
+        queue_tab(Queue::Snoozed),
+        queue_tab(Queue::Done),
+    ]
+    .spacing(4);
     let mode_tabs = [ViewMode::Inbox, ViewMode::People, ViewMode::Tasks]
         .into_iter()
         .fold(row![].spacing(4), |tabs, mode| {
@@ -9342,6 +9384,7 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
     .style(search_style);
     let header = column![
         queue_tabs,
+        work_tabs,
         row![
             column![
                 text(scope_title).size(20).color(Color::WHITE),
@@ -9834,8 +9877,16 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
                         dkim_color
                     )),
                 Space::with_width(Length::Fill),
+            ]
+            .align_y(alignment::Vertical::Center),
+            row![
                 reader_action("← Previous", MUTED, UiMessage::NavigateMessage(-1)),
                 reader_action("Next →", MUTED, UiMessage::NavigateMessage(1)),
+                Space::with_width(Length::Fill),
+            ]
+            .spacing(6)
+            .align_y(alignment::Vertical::Center),
+            row![
                 reader_action(
                     "Reply",
                     ACTION,
@@ -9847,6 +9898,7 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
                     UiMessage::Reply(message.summary.id, ReplyAudience::All),
                 ),
                 reader_action("Forward", FYI, UiMessage::Forward(message.summary.id)),
+                Space::with_width(Length::Fill),
             ]
             .spacing(6)
             .align_y(alignment::Vertical::Center),
@@ -9874,6 +9926,10 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
                 active_action,
                 route_action,
                 Space::with_width(Length::Fill),
+            ]
+            .spacing(6)
+            .align_y(alignment::Vertical::Center),
+            row![
                 if message.attachments.is_empty() {
                     Space::with_width(Length::Shrink).into()
                 } else {
@@ -9891,6 +9947,7 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
                     dkim_color,
                     UiMessage::OpenSecurityEvidence(message.summary.id),
                 ),
+                Space::with_width(Length::Fill),
                 spam_action,
                 reader_action("Trash", DANGER, UiMessage::TrashMessage(message.summary.id),),
             ]
@@ -9921,11 +9978,16 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
         scrollable(
             column![
                 safety_findings(message),
-                image_widget(rendered.handle.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fixed(
-                        rendered.height as f32 * (760.0 / rendered.width as f32).min(1.0)
-                    )),
+                stack![
+                    image_widget(rendered.handle.clone()).width(Length::Fill),
+                    selectable_image::overlay(
+                        message.summary.id.to_string(),
+                        rendered.width,
+                        rendered.height,
+                        Arc::clone(&rendered.selection_fragments),
+                    ),
+                ]
+                .width(Length::Fill),
                 link_safety_section(message),
             ]
             .spacing(0),
@@ -10509,9 +10571,14 @@ fn dkim_summary(message: &Message) -> String {
 }
 
 fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
-    if app.rendered.contains_key(&id) {
+    if app
+        .rendered
+        .get(&id)
+        .is_some_and(|rendered| rendered.width == app.reader_render_width)
+    {
         return Task::none();
     }
+    app.rendered.remove(&id);
     let Some(message) = app.loaded.get(&id) else {
         return Task::none();
     };
@@ -10519,8 +10586,9 @@ fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
         return Task::none();
     }
     let html = email_document(message);
+    let width = app.reader_render_width;
     app.loading_reader = true;
-    Task::perform(render_mail(id, html), UiMessage::MessageRendered)
+    Task::perform(render_mail(id, html, width), UiMessage::MessageRendered)
 }
 
 fn finish_mutation(app: &mut App, result: Result<String, String>) -> Task<UiMessage> {
@@ -12649,15 +12717,18 @@ fn security_evidence_text(message: &Message) -> String {
     sections.join("\n\n")
 }
 
-async fn render_mail(id: MessageId, html: String) -> Result<RenderedPixels, String> {
+async fn render_mail(id: MessageId, html: String, width: u32) -> Result<RenderedPixels, String> {
     tokio::task::spawn_blocking(move || {
-        let frame = render_isolated(&RenderJob::new(html, RENDER_WIDTH, RENDER_HEIGHT))
-            .map_err(|error| error.to_string())?;
+        let mut job = RenderJob::new(html, width, RENDER_HEIGHT);
+        job.selection_geometry = true;
+        let frame = render_isolated(&job).map_err(|error| error.to_string())?;
         Ok(RenderedPixels {
             id,
             rgba: frame.rgba,
             width: frame.width,
             height: frame.height,
+            selection_fragments: frame.selection_fragments,
+            selection_complete: frame.selection_complete,
         })
     })
     .await
@@ -14256,7 +14327,7 @@ fn reader_action(
     accent: Color,
     message: UiMessage,
 ) -> Element<'static, UiMessage> {
-    button(text(label).size(11))
+    button(text(label).size(11).wrapping(text::Wrapping::None))
         .padding([7, 9])
         .style(nav_button(false, accent))
         .on_press(message)
