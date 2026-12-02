@@ -144,6 +144,165 @@ impl SelectableOverlay {
         };
         Some(if before { index } else { index + 1 })
     }
+
+    fn begin_selection(&self, state: &mut State, bounds: Rectangle, point: Point) -> bool {
+        state.focused = true;
+        state.anchor = self.selection_boundary(bounds, point);
+        state.extent = state.anchor;
+        state.dragging = state.anchor.is_some();
+        state.dragging
+    }
+
+    fn extend_selection(&self, state: &mut State, bounds: Rectangle, point: Point) {
+        if let Some(boundary) = self.selection_boundary(bounds, point) {
+            state.extent = Some(boundary);
+        }
+    }
+
+    fn finish_selection(
+        &self,
+        state: &mut State,
+        bounds: Rectangle,
+        point: Option<Point>,
+    ) -> Option<String> {
+        if let Some(point) = point {
+            self.extend_selection(state, bounds, point);
+        }
+        state.dragging = false;
+        self.selected_text(state)
+    }
+
+    fn handle_pointer_event(
+        &self,
+        state: &mut State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+        clipboard: &mut dyn Clipboard,
+    ) -> Option<(event::Status, bool)> {
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let Some(point) = cursor.position_over(bounds) else {
+                    state.focused = false;
+                    state.dragging = false;
+                    return Some((event::Status::Ignored, false));
+                };
+                self.begin_selection(state, bounds, point);
+                Some((event::Status::Captured, true))
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
+                // Scrollable translates the cursor into content coordinates;
+                // the position embedded in the raw event remains in window
+                // coordinates and is wrong after the reader has scrolled.
+                let redraw = cursor.position_over(bounds).is_some_and(|point| {
+                    self.extend_selection(state, bounds, point);
+                    true
+                });
+                Some((event::Status::Captured, redraw))
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
+                // Use the release position too. Under load, window systems may
+                // coalesce intermediate motion events; relying on CursorMoved
+                // alone made a real drag occasionally collapse to zero bytes.
+                if let Some(selected) =
+                    self.finish_selection(state, bounds, cursor.position_over(bounds))
+                {
+                    write_drag_selection(clipboard, &selected);
+                }
+                Some((event::Status::Captured, true))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn write_drag_selection(clipboard: &mut dyn Clipboard, selected: &str) {
+    // Primary selection is convenient on Unix, while the standard clipboard
+    // is the portable Ctrl/Cmd+V destination. Populate both so a completed
+    // drag is useful even when the platform does not expose Primary.
+    clipboard.write(clipboard::Kind::Primary, selected.to_owned());
+    clipboard.write(clipboard::Kind::Standard, selected.to_owned());
+}
+
+#[cfg(any(test, feature = "test-harness"))]
+#[derive(Default)]
+struct MemoryClipboard {
+    writes: Vec<(clipboard::Kind, String)>,
+}
+
+#[cfg(any(test, feature = "test-harness"))]
+impl Clipboard for MemoryClipboard {
+    fn read(&self, kind: clipboard::Kind) -> Option<String> {
+        self.writes
+            .iter()
+            .rev()
+            .find_map(|(written_kind, text)| (*written_kind == kind).then(|| text.clone()))
+    }
+
+    fn write(&mut self, kind: clipboard::Kind, contents: String) {
+        self.writes.push((kind, contents));
+    }
+}
+
+#[cfg(feature = "test-harness")]
+pub(super) fn drag_selection_for_test(
+    source_width: u32,
+    source_height: u32,
+    fragments: Vec<SelectionFragment>,
+    start: (f32, f32),
+    end: (f32, f32),
+) -> Option<(String, Option<String>, Option<String>)> {
+    let selectable = SelectableOverlay {
+        message_key: "integration-test".into(),
+        source_width: source_width.max(1),
+        source_height: source_height.max(1),
+        fragments: Arc::new(fragments),
+    };
+    let bounds = Rectangle::new(
+        Point::ORIGIN,
+        Size::new(source_width as f32, source_height as f32),
+    );
+    let mut state = State::default();
+    selectable.reset_if_needed(&mut state);
+    let mut clipboard = MemoryClipboard::default();
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let move_with_window_coordinates = Event::Mouse(mouse::Event::CursorMoved {
+        // Intentionally unrelated to the translated content cursor below. A
+        // scrolled reader must use the cursor Iced gives the child widget, not
+        // the raw window-space position embedded in this event.
+        position: Point::new(-10_000.0, -10_000.0),
+    });
+    let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    selectable.handle_pointer_event(
+        &mut state,
+        &press,
+        bounds,
+        mouse::Cursor::Available(Point::new(start.0, start.1)),
+        &mut clipboard,
+    );
+    selectable.handle_pointer_event(
+        &mut state,
+        &move_with_window_coordinates,
+        bounds,
+        mouse::Cursor::Available(Point::new(end.0, end.1)),
+        &mut clipboard,
+    );
+    // The move already established the translated end point. Making the
+    // cursor unavailable on release ensures this test catches any regression
+    // back to the raw CursorMoved position.
+    selectable.handle_pointer_event(
+        &mut state,
+        &release,
+        bounds,
+        mouse::Cursor::Unavailable,
+        &mut clipboard,
+    );
+    let selected = selectable.selected_text(&state)?;
+    Some((
+        selected,
+        clipboard.read(clipboard::Kind::Primary),
+        clipboard.read(clipboard::Kind::Standard),
+    ))
 }
 
 impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
@@ -188,41 +347,22 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
             shell.publish(UiMessage::ReaderViewportObserved(observed_width));
         }
 
+        if let Some((status, redraw)) =
+            self.handle_pointer_event(state, &event, bounds, cursor, clipboard)
+        {
+            if redraw {
+                shell.request_redraw(window::RedrawRequest::NextFrame);
+            }
+            return status;
+        }
+
         match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let Some(point) = cursor.position_over(bounds) else {
-                    state.focused = false;
-                    state.dragging = false;
-                    return event::Status::Ignored;
-                };
-                state.focused = true;
-                state.anchor = self.selection_boundary(bounds, point);
-                state.extent = state.anchor;
-                state.dragging = state.anchor.is_some();
-                shell.request_redraw(window::RedrawRequest::NextFrame);
-                event::Status::Captured
-            }
-            Event::Mouse(mouse::Event::CursorMoved { position }) if state.dragging => {
-                if let Some(boundary) = self.selection_boundary(bounds, position) {
-                    state.extent = Some(boundary);
-                    shell.request_redraw(window::RedrawRequest::NextFrame);
-                }
-                event::Status::Captured
-            }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
-                state.dragging = false;
-                if let Some(selected) = self.selected_text(state) {
-                    clipboard.write(clipboard::Kind::Primary, selected);
-                }
-                shell.request_redraw(window::RedrawRequest::NextFrame);
-                event::Status::Captured
-            }
             Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
                 if state.focused && (modifiers.control() || modifiers.logo()) =>
             {
                 use keyboard::Key;
                 match key.as_ref() {
-                    Key::Character("c") => {
+                    Key::Character(character) if character.eq_ignore_ascii_case("c") => {
                         if let Some(selected) = self.selected_text(state) {
                             clipboard.write(clipboard::Kind::Standard, selected);
                             event::Status::Captured
@@ -230,7 +370,7 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
                             event::Status::Ignored
                         }
                     }
-                    Key::Character("a") => {
+                    Key::Character(character) if character.eq_ignore_ascii_case("a") => {
                         state.anchor = Some(0);
                         state.extent = Some(self.fragments.len());
                         shell.request_redraw(window::RedrawRequest::NextFrame);
@@ -295,7 +435,7 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
                         border: Border::default(),
                         shadow: Shadow::default(),
                     },
-                    Background::Color(Color::from_rgba(0.18, 0.50, 0.98, 0.34)),
+                    Background::Color(Color::from_rgba(0.10, 0.42, 0.96, 0.52)),
                 );
             }
         });
@@ -340,6 +480,36 @@ mod tests {
         assert_eq!(
             selectable.selected_text(&state).as_deref(),
             Some("Hello world")
+        );
+    }
+
+    #[test]
+    fn release_position_completes_drag_and_populates_both_clipboards() {
+        let selectable = selectable(vec![
+            fragment("Ordinary", 10, 32, false),
+            fragment(" prose", 42, 30, false),
+        ]);
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let mut state = State::default();
+        selectable.reset_if_needed(&mut state);
+        assert!(selectable.begin_selection(&mut state, bounds, Point::new(11.0, 20.0)));
+
+        // Deliberately omit a CursorMoved event. The release itself must
+        // establish the other end of the selection.
+        let selected = selectable
+            .finish_selection(&mut state, bounds, Some(Point::new(71.0, 20.0)))
+            .expect("dragged ordinary prose");
+        assert_eq!(selected, "Ordinary prose");
+
+        let mut clipboard = MemoryClipboard::default();
+        write_drag_selection(&mut clipboard, &selected);
+        assert_eq!(
+            clipboard.read(clipboard::Kind::Primary).as_deref(),
+            Some("Ordinary prose")
+        );
+        assert_eq!(
+            clipboard.read(clipboard::Kind::Standard).as_deref(),
+            Some("Ordinary prose")
         );
     }
 

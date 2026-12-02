@@ -1,11 +1,12 @@
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use iced::{
-    alignment, border, event, keyboard, time,
+    alignment, border, event, font, keyboard, time,
     widget::{
         button, column, container, horizontal_rule, image as image_widget, row, scrollable, stack,
         text, text_editor, text_input, Space,
     },
-    Background, Border, Color, Element, Length, Padding, Shadow, Size, Subscription, Task, Theme,
+    Background, Border, Color, Element, Font, Length, Padding, Shadow, Size, Subscription, Task,
+    Theme,
 };
 use lizard::runtime::{render_isolated, RenderJob, SelectionFragment};
 use lizard_mail_backend::{
@@ -9880,13 +9881,6 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
             ]
             .align_y(alignment::Vertical::Center),
             row![
-                reader_action("← Previous", MUTED, UiMessage::NavigateMessage(-1)),
-                reader_action("Next →", MUTED, UiMessage::NavigateMessage(1)),
-                Space::with_width(Length::Fill),
-            ]
-            .spacing(6)
-            .align_y(alignment::Vertical::Center),
-            row![
                 reader_action(
                     "Reply",
                     ACTION,
@@ -9966,9 +9960,9 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
             .padding(8)
             .size(12)
             .style(search_style),
-        button(text("Add to-do").size(11))
+        button(text("Add to-do").size(12).font(reader_control_font()))
             .padding([8, 10])
-            .style(nav_button(true, ACTION))
+            .style(reader_control_button(ACTION))
             .on_press(UiMessage::SaveTask(message.summary.id)),
     ]
     .spacing(7);
@@ -10051,13 +10045,46 @@ fn restricted_view(message: &Message) -> Element<'_, UiMessage> {
                 .style(panel(Color::from_rgb(1.0, 0.91, 0.68), FYI)),
             )
         });
-    container(column![
-        text("This message needs a deliberate choice").size(23).color(DANGER),
-        text(format!("The message claims to be from {domain}, but its security evidence is unsafe or contradictory.")).size(14).color(INK),
-        explanations,
-        text("The safest option is to close this message. If you continue, links remain ordinary untrusted message content.").size(12).color(Color::from_rgb(0.34, 0.35, 0.37)),
-        button(text("Read restricted copy").size(13)).padding([10, 14]).style(nav_button(true, DANGER)).on_press(UiMessage::ReadRestricted(message.summary.id)),
-    ].spacing(16)).padding(28).width(Length::Fill).height(Length::Fill).style(panel(Color::from_rgb(1.0, 0.96, 0.82), DANGER)).into()
+    let warnings = scrollable(
+        column![
+            text("This message needs a deliberate choice")
+                .size(23)
+                .color(DANGER),
+            text(format!(
+                "The message claims to be from {domain}, but its security evidence is unsafe or contradictory."
+            ))
+            .size(14)
+            .color(INK),
+            explanations,
+            text("The safest option is to close this message. If you continue, links remain ordinary untrusted message content.")
+                .size(12)
+                .color(Color::from_rgb(0.25, 0.26, 0.28)),
+        ]
+        .spacing(16),
+    )
+    .height(Length::Fill);
+    let action = container(
+        button(
+            text("Read restricted copy")
+                .size(13)
+                .font(reader_control_font()),
+        )
+        .padding([10, 14])
+        .style(reader_control_button(DANGER))
+        .on_press(UiMessage::ReadRestricted(message.summary.id)),
+    )
+    .padding(Padding::new(12.0).top(14.0))
+    .width(Length::Fill);
+    container(
+        column![warnings, horizontal_rule(1), action]
+            .spacing(0)
+            .height(Length::Fill),
+    )
+    .padding(28)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(panel(Color::from_rgb(1.0, 0.96, 0.82), DANGER))
+    .into()
 }
 
 fn safety_findings(message: &Message) -> Element<'_, UiMessage> {
@@ -14327,11 +14354,47 @@ fn reader_action(
     accent: Color,
     message: UiMessage,
 ) -> Element<'static, UiMessage> {
-    button(text(label).size(11).wrapping(text::Wrapping::None))
-        .padding([7, 9])
-        .style(nav_button(false, accent))
-        .on_press(message)
-        .into()
+    button(
+        text(label)
+            .size(12)
+            .font(reader_control_font())
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([8, 10])
+    .style(reader_control_button(accent))
+    .on_press(message)
+    .into()
+}
+
+const fn reader_control_font() -> Font {
+    Font {
+        weight: font::Weight::Semibold,
+        ..Font::DEFAULT
+    }
+}
+
+fn reader_control_button(accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let active = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(Color::from_rgba(
+                accent.r,
+                accent.g,
+                accent.b,
+                if active { 0.22 } else { 0.10 },
+            ))),
+            // Reader controls sit on a light paper surface. The general nav
+            // style is intentionally light-on-dark and was nearly invisible
+            // here, especially for orange and green accents.
+            text_color: INK,
+            border: Border {
+                color: accent,
+                width: if active { 1.5 } else { 1.0 },
+                radius: border::Radius::from(6.0),
+            },
+            shadow: Shadow::default(),
+        }
+    }
 }
 
 fn panel(background: Color, line: Color) -> impl Fn(&Theme) -> container::Style {

@@ -10,6 +10,8 @@ not a screenshot or accessibility-tree test.
 The ordinary test run exercises:
 
 - queue switching and row navigation through literal keyboard events;
+- ordinary HTML body text through the disposable renderer worker and the
+  production pointer hit-test/copy path (separately from link controls);
 - the security interstitial for an interactive credential form and the
   explicit restricted-reader transition;
 - multi-message selection plus a durable bulk Done action;

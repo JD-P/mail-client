@@ -5402,6 +5402,7 @@ dependencies = [
  "lizard",
  "lizard-mail-backend",
  "rcgen",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-rustls",

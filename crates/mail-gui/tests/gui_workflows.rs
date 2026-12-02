@@ -4,14 +4,19 @@ mod support;
 #[path = "../../mail-backend/tests/support/dovecot.rs"]
 mod dovecot;
 
+use lizard::runtime::{RenderJob, SelectionFragment};
 use lizard_mail_backend::{
     AccountKind, Backend, BackendConfig, CalDavEngineConfig, CredentialStoragePolicy,
     ImapAccountEngineConfig, ImapCredential, ImapSecurity, ImapSettings, IngestMessage,
     MessageFilter, NewAccount, SecretValue, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
     SmtpSettings, SubmissionStatus, UserClassification, WorkflowView,
 };
-use lizard_mail_gui::test_harness::{GuiHarness, TestBulkAction, TestKey};
+use lizard_mail_gui::test_harness::{
+    drag_select_rendered_text, GuiHarness, TestBulkAction, TestKey,
+};
+use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 use support::{caldav::CalDavServer, smtp::SmtpOAuthServer};
@@ -110,6 +115,112 @@ fn message(id: &str, subject: &str, body: &str, html: bool) -> Vec<u8> {
         body = body,
     )
     .into_bytes()
+}
+
+fn worker_selection_fragments(html: &str, width: u32, height: u32) -> Vec<SelectionFragment> {
+    let mut job = RenderJob::new(html, width, height);
+    job.selection_geometry = true;
+    let packet = serde_json::to_vec(&job).expect("encode renderer job");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lizard-mail-gui"))
+        .arg("worker-stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start disposable GUI renderer");
+    let mut input = child.stdin.take().expect("renderer stdin");
+    input
+        .write_all(&(packet.len() as u64).to_le_bytes())
+        .expect("renderer job length");
+    input.write_all(&packet).expect("renderer job");
+    drop(input);
+
+    let mut output = child.stdout.take().expect("renderer stdout");
+    let mut length = [0_u8; 8];
+    output.read_exact(&mut length).expect("RGBA length");
+    let rgba_length = u64::from_le_bytes(length) as usize;
+    assert_eq!(rgba_length, width as usize * height as usize * 4);
+    let mut rgba = vec![0_u8; rgba_length];
+    output.read_exact(&mut rgba).expect("RGBA pixels");
+    output.read_exact(&mut length).expect("metadata length");
+    let metadata_length = usize::try_from(u64::from_le_bytes(length))
+        .expect("renderer metadata length fits this platform");
+    assert!(
+        metadata_length <= 32 * 1024 * 1024,
+        "renderer metadata exceeded the integration-test budget"
+    );
+    let mut metadata = vec![0_u8; metadata_length];
+    output.read_exact(&mut metadata).expect("renderer metadata");
+    let result = child.wait_with_output().expect("wait for renderer");
+    assert!(
+        result.status.success(),
+        "renderer worker failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&metadata).expect("decode renderer metadata");
+    serde_json::from_value(metadata["selection_fragments"].clone())
+        .expect("decode selection fragments")
+}
+
+fn phrase_fragment_range(fragments: &[SelectionFragment], phrase: &str) -> (usize, usize) {
+    let rendered = fragments
+        .iter()
+        .map(|fragment| fragment.text.as_str())
+        .collect::<String>();
+    let phrase_start = rendered.find(phrase).expect("ordinary prose in metadata");
+    let phrase_end = phrase_start + phrase.len();
+    let mut byte = 0_usize;
+    let mut start = None;
+    let mut end = None;
+    for (index, fragment) in fragments.iter().enumerate() {
+        let next = byte + fragment.text.len();
+        if start.is_none() && phrase_start < next {
+            start = Some(index);
+        }
+        if phrase_end <= next {
+            end = Some(index);
+            break;
+        }
+        byte = next;
+    }
+    (start.expect("phrase start"), end.expect("phrase end"))
+}
+
+#[test]
+fn rendered_body_prose_is_drag_selectable_end_to_end() {
+    const WIDTH: u32 = 480;
+    const HEIGHT: u32 = 240;
+    const PHRASE: &str = "Ordinary body prose survives a real drag.";
+    let fragments = worker_selection_fragments(
+        concat!(
+            "<!doctype html><style>body{font:16px sans-serif}</style>",
+            "<p>Ordinary body prose survives a real drag.</p>",
+            "<p><a href=\"https://links.example.test\">https://links.example.test</a></p>"
+        ),
+        WIDTH,
+        HEIGHT,
+    );
+    let (start_index, end_index) = phrase_fragment_range(&fragments, PHRASE);
+    let point = |fragment: &SelectionFragment, fraction: f32| {
+        (
+            (fragment.x as f32 + fragment.width as f32 * fraction) / 60.0,
+            (fragment.y as f32 + fragment.height as f32 * 0.5) / 60.0,
+        )
+    };
+    let copied = drag_select_rendered_text(
+        WIDTH,
+        HEIGHT,
+        fragments.clone(),
+        point(&fragments[start_index], 0.25),
+        point(&fragments[end_index], 0.75),
+    )
+    .expect("ordinary rendered text is selected by the pointer drag");
+
+    assert_eq!(copied.selected, PHRASE);
+    assert_eq!(copied.primary_clipboard.as_deref(), Some(PHRASE));
+    assert_eq!(copied.standard_clipboard.as_deref(), Some(PHRASE));
+    assert!(!copied.selected.contains("links.example.test"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

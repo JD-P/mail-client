@@ -16,6 +16,40 @@ use std::path::Path;
 
 const MAX_TASK_OUTPUTS: usize = 16_384;
 
+/// Result of copying ordinary rendered body text with a pointer drag.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DragSelectionCopy {
+    pub selected: String,
+    pub primary_clipboard: Option<String>,
+    pub standard_clipboard: Option<String>,
+}
+
+/// Drive the production reader hit-testing and clipboard path with a literal pointer drag.
+/// Integration tests feed this function geometry emitted by the disposable
+/// renderer worker, so the assertion covers ordinary HTML text all the way
+/// from layout metadata through the selection copied by the GUI.
+pub fn drag_select_rendered_text(
+    source_width: u32,
+    source_height: u32,
+    fragments: Vec<SelectionFragment>,
+    start: (f32, f32),
+    end: (f32, f32),
+) -> Option<DragSelectionCopy> {
+    let (selected, primary_clipboard, standard_clipboard) =
+        selectable_image::drag_selection_for_test(
+            source_width,
+            source_height,
+            fragments,
+            start,
+            end,
+        )?;
+    Some(DragSelectionCopy {
+        selected,
+        primary_clipboard,
+        standard_clipboard,
+    })
+}
+
 /// Stable, assertion-friendly view of security-sensitive GUI state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Snapshot {
