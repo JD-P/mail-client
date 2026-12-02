@@ -81,6 +81,7 @@ for binary in \
     lizard-mail-tui \
     lizard-mail-tui-render-worker \
     lizard-mail-sync-worker \
+    lizard-mail-caldav-worker \
     lizard-mail-archive-worker
 do
     path="$target_dir/$target/release/$binary"

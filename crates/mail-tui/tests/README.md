@@ -65,3 +65,10 @@ cargo test --locked -p lizard-mail-tui --test dovecot_pty -- \
 Do not replace state-based waits with fixed sleeps. The harness waits for
 meaningful rendered text and reports the complete last terminal screen if a
 transition times out or the process exits unexpectedly.
+
+`caldav_worker.rs` drives the TUI calendar commands against the same private-CA
+HTTPS/OAuth fixture as the desktop client. On a Landlock-capable Linux kernel
+it requires discovery and synchronization to cross the disposable CalDAV
+worker and renders the synchronized event. On an unsupported kernel it proves
+that the worker fails closed, that the TUI reports the failure, and that no
+request reaches the server; the TUI has no automatic in-process fallback.

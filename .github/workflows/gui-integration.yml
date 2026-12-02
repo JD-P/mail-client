@@ -30,8 +30,10 @@ jobs:
       - name: Install renderer build dependencies
         run: sudo apt-get update && sudo apt-get install -y libfreetype-dev pkg-config
 
-      - name: Build the fail-closed IMAP worker
-        run: cargo build --locked -p lizard-mail-backend --bin lizard-mail-sync-worker
+      - name: Build the fail-closed network workers
+        run: >-
+          cargo build --locked -p lizard-mail-backend
+          --bin lizard-mail-sync-worker --bin lizard-mail-caldav-worker
 
       - name: Drive GUI keyboard, SMTP, OAuth, and CalDAV workflows
         run: >-

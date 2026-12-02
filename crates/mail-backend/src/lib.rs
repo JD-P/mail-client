@@ -13,6 +13,7 @@ mod automation;
 mod backend;
 mod blob;
 mod caldav;
+mod caldav_worker;
 mod credential;
 mod delivery_auth;
 mod error;
@@ -52,6 +53,7 @@ pub use archive_worker::ArchiveIsolationConfig;
 pub use automation::{FilterRules, Heuristics};
 pub use backend::{Accounts, Backend, Contacts, Events, Folders, Messages, Search, Sync};
 pub use caldav::{CalDavCredentialProvider, CalDavEngine, CalendarAccounts, Calendars};
+pub use caldav_worker::{CalDavIsolationConfig, IsolatedCalDavEngine};
 pub use credential::{CredentialStorageKind, Credentials};
 pub use error::{BackendError, ErrorCode, Result};
 pub use event::{ChangeCursor, EventRecvError, EventSubscription};
@@ -96,6 +98,11 @@ pub use types::*;
 #[doc(hidden)]
 pub fn __run_imap_sync_worker() -> std::result::Result<(), String> {
     imap_worker::run_worker_process()
+}
+
+#[doc(hidden)]
+pub fn __run_caldav_worker() -> std::result::Result<(), String> {
+    caldav_worker::run_worker_process()
 }
 
 #[doc(hidden)]

@@ -100,8 +100,10 @@ Calendar integration therefore uses its CalDAV endpoint and a broker-issued
 OAuth token with calendar access rather than introducing Google-only backend
 objects.
 
-CalDAV's current bounded in-process threat boundary and the planned
-fail-closed disposable worker are specified in
+Managed CalDAV operations run in a fresh fail-closed worker with parent-side
+DNS resolution, pinned TLS server names and resolved addresses, and bounded
+versioned IPC. Both first-party frontends use this managed boundary. The
+worker and its explicit embedder-only in-process escape hatch are specified in
 [caldav-sync-isolation.md](caldav-sync-isolation.md).
 
 ## Local database

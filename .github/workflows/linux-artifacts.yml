@@ -70,13 +70,14 @@ jobs:
           printf '%s\n%s\n' "$deb_files" "$rpm_files" \
             | grep -q '/usr/bin/lizard-mail-tui$'
           if printf '%s\n%s\n' "$deb_files" "$rpm_files" \
-              | grep -Eq '/usr/bin/lizard-mail-(sync|archive|tui-render)-worker$'; then
+              | grep -Eq '/usr/bin/lizard-mail-(sync|caldav|archive|tui-render)-worker$'; then
             echo "internal worker unexpectedly installed in PATH" >&2
             exit 1
           fi
           for worker in \
               lizard-mail-tui-render-worker \
               lizard-mail-sync-worker \
+              lizard-mail-caldav-worker \
               lizard-mail-archive-worker; do
             printf '%s\n%s\n' "$deb_files" "$rpm_files" \
               | grep -q "/usr/libexec/lizard-mail/$worker$"
@@ -97,6 +98,7 @@ jobs:
               lizard-mail-tui \
               lizard-mail-tui-render-worker \
               lizard-mail-sync-worker \
+              lizard-mail-caldav-worker \
               lizard-mail-archive-worker; do
             test "$("$root/$binary" --version)" = "$binary $VERSION"
           done
@@ -120,12 +122,14 @@ jobs:
               for worker in \
                   lizard-mail-tui-render-worker \
                   lizard-mail-sync-worker \
+                  lizard-mail-caldav-worker \
                   lizard-mail-archive-worker; do
                 path="/usr/libexec/lizard-mail/$worker"
                 test -x "$path"
                 test "$("$path" --version)" = "$worker $VERSION"
               done
               test ! -e /usr/bin/lizard-mail-sync-worker
+              test ! -e /usr/bin/lizard-mail-caldav-worker
               test ! -e /usr/bin/lizard-mail-archive-worker
               test ! -e /usr/bin/lizard-mail-tui-render-worker
               /usr/libexec/lizard-mail/lizard-mail-tui-render-worker --seccomp-self-test
@@ -149,12 +153,14 @@ jobs:
               for worker in \
                   lizard-mail-tui-render-worker \
                   lizard-mail-sync-worker \
+                  lizard-mail-caldav-worker \
                   lizard-mail-archive-worker; do
                 path="/usr/libexec/lizard-mail/$worker"
                 test -x "$path"
                 test "$("$path" --version)" = "$worker $VERSION"
               done
               test ! -e /usr/bin/lizard-mail-sync-worker
+              test ! -e /usr/bin/lizard-mail-caldav-worker
               test ! -e /usr/bin/lizard-mail-archive-worker
               test ! -e /usr/bin/lizard-mail-tui-render-worker
               /usr/libexec/lizard-mail/lizard-mail-tui-render-worker --seccomp-self-test

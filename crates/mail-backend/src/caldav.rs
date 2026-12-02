@@ -22,7 +22,7 @@ use reqwest::{header, Method, StatusCode};
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::HashSet, str::FromStr, sync::Arc, time::Duration};
+use std::{collections::HashSet, net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 use turso::Connection;
 use url::Url;
 use uuid::Uuid;
@@ -418,7 +418,43 @@ impl CalDavEngine {
         credentials: Arc<dyn CalDavCredentialProvider>,
         config: CalDavEngineConfig,
     ) -> Result<Self> {
+        Self::new_inner(backend, credentials, config, None)
+    }
+
+    pub(crate) fn new_with_resolved_addresses(
+        backend: Backend,
+        credentials: Arc<dyn CalDavCredentialProvider>,
+        config: CalDavEngineConfig,
+        hostname: String,
+        addresses: Vec<SocketAddr>,
+    ) -> Result<Self> {
+        if hostname.is_empty() || addresses.is_empty() || addresses.len() > 16 {
+            return Err(BackendError::InvalidInput(
+                "isolated CalDAV resolution produced an invalid host or address count".into(),
+            ));
+        }
+        Self::new_inner(backend, credentials, config, Some((hostname, addresses)))
+    }
+
+    fn new_inner(
+        backend: Backend,
+        credentials: Arc<dyn CalDavCredentialProvider>,
+        config: CalDavEngineConfig,
+        resolved: Option<(String, Vec<SocketAddr>)>,
+    ) -> Result<Self> {
         validate_engine_config(&config)?;
+        // reqwest's `rustls-no-provider` feature deliberately leaves provider
+        // selection to the application. Install the same audited ring
+        // provider used by our IMAP/SMTP TLS stacks. The second check handles
+        // a benign race where another engine installed it first.
+        if tokio_rustls::rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        }
+        if tokio_rustls::rustls::crypto::CryptoProvider::get_default().is_none() {
+            return Err(BackendError::CalDav(
+                "could not initialize the Rustls crypto provider".into(),
+            ));
+        }
         let certificates = config
             .additional_root_certificates_der
             .iter()
@@ -450,6 +486,9 @@ impl CalDavEngine {
         let mut client = reqwest::Client::builder()
             .redirect(redirect)
             .user_agent(concat!("lizard-mail/", env!("CARGO_PKG_VERSION")));
+        if let Some((hostname, addresses)) = resolved {
+            client = client.resolve_to_addrs(&hostname, &addresses);
+        }
         client = if config.use_webpki_roots {
             client.tls_certs_merge(certificates)
         } else {
@@ -2405,7 +2444,7 @@ fn validate_engine_config(config: &CalDavEngineConfig) -> Result<()> {
     Ok(())
 }
 
-fn validated_endpoint(value: &str) -> Result<Url> {
+pub(crate) fn validated_endpoint(value: &str) -> Result<Url> {
     if value.len() > MAX_URL_BYTES {
         return Err(BackendError::InvalidInput("CalDAV URL is too long".into()));
     }

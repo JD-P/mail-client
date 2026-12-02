@@ -669,11 +669,11 @@ struct WorkerRequest {
 }
 
 #[derive(Serialize, Deserialize)]
-struct WorkerLimits {
-    memory_bytes: u64,
-    cpu_seconds: u64,
-    file_size_bytes: u64,
-    tcp_ports: Vec<u16>,
+pub(crate) struct WorkerLimits {
+    pub(crate) memory_bytes: u64,
+    pub(crate) cpu_seconds: u64,
+    pub(crate) file_size_bytes: u64,
+    pub(crate) tcp_ports: Vec<u16>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1052,7 +1052,7 @@ fn install_worker_sandbox(_request: &WorkerRequest) -> std::result::Result<(), S
 }
 
 #[cfg(target_os = "linux")]
-fn set_worker_limits(limits: &WorkerLimits) -> std::result::Result<(), String> {
+pub(crate) fn set_worker_limits(limits: &WorkerLimits) -> std::result::Result<(), String> {
     // libc uses c_uint here on glibc and c_int on musl. Keeping the resource
     // expression in this macro lets Rust infer the correct target type.
     macro_rules! set {
@@ -1095,6 +1095,17 @@ fn set_worker_limits(limits: &WorkerLimits) -> std::result::Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn enter_landlock(profile: &Path, tcp_ports: &[u16]) -> std::result::Result<(), String> {
+    let writable_data_paths = [profile.join("blobs"), profile.join("downloads")];
+    enter_landlock_with_data_paths(profile, tcp_ports, &writable_data_paths, &[])
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn enter_landlock_with_data_paths(
+    profile: &Path,
+    tcp_ports: &[u16],
+    writable_data_paths: &[PathBuf],
+    directory_only_paths: &[PathBuf],
+) -> std::result::Result<(), String> {
     use landlock::{
         Access, AccessFs, AccessNet, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr,
         RulesetCreatedAttr, RulesetStatus, Scope, ABI,
@@ -1149,10 +1160,10 @@ fn enter_landlock(profile: &Path, tcp_ports: &[u16]) -> std::result::Result<(), 
                 )
             })?;
     }
-    for path in [profile.join("blobs"), profile.join("downloads")] {
+    for path in writable_data_paths {
         created = created
             .add_rule(PathBeneath::new(
-                PathFd::new(&path).map_err(|error| {
+                PathFd::new(path).map_err(|error| {
                     format!(
                         "could not open worker data path {}: {error}",
                         path.display()
@@ -1163,6 +1174,24 @@ fn enter_landlock(profile: &Path, tcp_ports: &[u16]) -> std::result::Result<(), 
             .map_err(|error| {
                 format!(
                     "could not allow worker data path {}: {error}",
+                    path.display()
+                )
+            })?;
+    }
+    for path in directory_only_paths {
+        created = created
+            .add_rule(PathBeneath::new(
+                PathFd::new(path).map_err(|error| {
+                    format!(
+                        "could not open worker directory-only path {}: {error}",
+                        path.display()
+                    )
+                })?,
+                AccessFs::ReadDir,
+            ))
+            .map_err(|error| {
+                format!(
+                    "could not allow worker directory-only path {}: {error}",
                     path.display()
                 )
             })?;
@@ -1228,7 +1257,7 @@ fn enter_landlock(profile: &Path, tcp_ports: &[u16]) -> std::result::Result<(), 
 /// policy; this filter removes socket families/types Landlock cannot govern
 /// and process-introspection or namespace escape syscalls.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn enter_seccomp() -> std::result::Result<(), String> {
+pub(crate) fn enter_seccomp() -> std::result::Result<(), String> {
     // SAFETY: the BPF program is an initialized local array consumed
     // synchronously by prctl. Jump offsets are covered by the sandbox test.
     unsafe {
@@ -1269,9 +1298,23 @@ fn enter_seccomp() -> std::result::Result<(), String> {
             jump_set(X32_SYSCALL_BIT, 0, 1),
             stmt(RET, KILL),
         ];
+        // A timed-out worker must not leave a forked descendant holding the
+        // credential or protocol pipes. clone3 cannot be safely inspected by
+        // classic BPF because its flags live behind a pointer, so make libc
+        // fall back to clone. clone is allowed only for real threads, which
+        // are killed with the worker's process-wide SIGKILL.
+        code.push(jump(libc::SYS_clone3 as u32, 0, 1));
+        code.push(stmt(RET, ERRNO | libc::ENOSYS as u32));
+        code.push(jump(libc::SYS_clone as u32, 0, 4));
+        code.push(stmt(LD, 16));
+        code.push(jump_set(libc::CLONE_THREAD as u32, 1, 0));
+        code.push(stmt(RET, ERRNO | libc::EPERM as u32));
+        code.push(stmt(RET, ALLOW));
         for syscall in [
             libc::SYS_execve,
             libc::SYS_execveat,
+            libc::SYS_fork,
+            libc::SYS_vfork,
             libc::SYS_ptrace,
             libc::SYS_process_vm_readv,
             libc::SYS_process_vm_writev,
@@ -1342,7 +1385,7 @@ fn enter_seccomp() -> std::result::Result<(), String> {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn seccomp_x32_self_test() -> std::result::Result<(), String> {
+pub(crate) fn seccomp_x32_self_test() -> std::result::Result<(), String> {
     // SAFETY: PR_SET_NO_NEW_PRIVS takes an integer flag and is required before
     // an unprivileged process may install a seccomp filter directly.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
@@ -1362,8 +1405,49 @@ fn seccomp_x32_self_test() -> std::result::Result<(), String> {
     Err("seccomp accepted an x32-numbered syscall".into())
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn seccomp_process_self_test() -> std::result::Result<(), String> {
+    // SAFETY: PR_SET_NO_NEW_PRIVS takes an integer flag and is required before
+    // an unprivileged process may install a seccomp filter directly.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(format!(
+            "could not enable no-new-privileges for process self-test: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    enter_seccomp()?;
+    // SAFETY: fork takes no pointer arguments. The filter must reject it, so
+    // the child branch is only defensive evidence for a broken policy.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // SAFETY: _exit terminates the unexpected disposable child without
+        // running inherited Rust destructors.
+        unsafe { libc::_exit(125) };
+    }
+    if pid > 0 {
+        let mut status = 0;
+        // SAFETY: pid is the unexpected direct child returned by fork.
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        return Err("seccomp unexpectedly allowed worker process creation".into());
+    }
+    let fork_error = std::io::Error::last_os_error();
+    if fork_error.raw_os_error() != Some(libc::EPERM) {
+        return Err(format!("fork failed for the wrong reason: {fork_error}"));
+    }
+    let value = std::thread::Builder::new()
+        .name("seccomp-thread-self-test".into())
+        .spawn(|| 7_u8)
+        .map_err(|error| format!("seccomp blocked an ordinary worker thread: {error}"))?
+        .join()
+        .map_err(|_| "seccomp self-test thread panicked".to_owned())?;
+    if value != 7 {
+        return Err("seccomp self-test thread returned the wrong value".into());
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
-fn enter_seccomp() -> std::result::Result<(), String> {
+pub(crate) fn enter_seccomp() -> std::result::Result<(), String> {
     Err("isolated IMAP seccomp is not implemented for this architecture".into())
 }
 

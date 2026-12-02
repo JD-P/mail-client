@@ -188,6 +188,12 @@ impl GuiHarness {
         self.app.caldav_config = config;
     }
 
+    /// Use the explicit in-process adapter after a test has independently
+    /// proved that the production worker failed closed on this kernel.
+    pub fn use_in_process_caldav_for_test(&mut self) {
+        self.app.caldav_in_process_test_adapter = true;
+    }
+
     /// Run discovery for an already-configured calendar account.
     pub async fn discover_calendar_account(&mut self, id: CalendarAccountId) -> Result<(), String> {
         self.dispatch(UiMessage::CalendarDiscover(id)).await

@@ -15,7 +15,8 @@ The ordinary test run exercises:
 - multi-message selection plus a durable bulk Done action;
 - new-message composition, review, durable outbox enqueueing, SMTP STARTTLS,
   XOAUTH2 wire encoding, and the Sent view;
-- CalDAV discovery and full synchronization over certificate-validated HTTPS;
+- CalDAV discovery and full synchronization through the disposable worker over
+  certificate-validated HTTPS;
   and
 - OAuth bearer-token presentation to the CalDAV fixture.
 
@@ -32,6 +33,7 @@ merely an application-level "offline" flag; production never falls back.
 Run the display-server-free suite with:
 
 ```sh
+cargo build --locked -p lizard-mail-backend --bin lizard-mail-caldav-worker
 cargo test --locked -p lizard-mail-gui --features test-harness \
   --test gui_workflows -- --nocapture --test-threads=1
 ```
@@ -45,6 +47,8 @@ cargo test --locked -p lizard-mail-gui --features test-harness \
 ```
 
 The harness is not compiled into release packages unless the explicit
-`test-harness` feature is selected. Test CA certificates remain trust anchors:
-the production CalDAV transport never disables hostname or certificate
-verification.
+`test-harness` feature is selected. On a kernel without Landlock ABI 6, it
+first proves that the production worker failed closed and then uses its
+explicit in-process adapter to retain protocol/UI coverage. Test CA
+certificates remain trust anchors: the production CalDAV transport never
+disables hostname or certificate verification.

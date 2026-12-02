@@ -2,18 +2,18 @@ use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc}
 use lizard_mail_backend::{
     parse_query, Account, AccountBodyPolicy, AccountId, AccountKind, ArchiveInspection,
     ArchiveLimits, Attachment, Backend, BackendError, BodyRetentionPolicy, CalDavEngineConfig,
-    CalendarAccount, CalendarAccountId, CalendarCollection, CalendarDiscoveryReport, CalendarEvent,
-    CalendarEventDraft, CalendarEventFilter, CalendarEventId, CalendarId, CalendarMoment,
-    CalendarSyncReport, Contact, ContactAddress, ContactAddressHistoryEntry, ContactId,
-    ContactMessageGroupFilter, ContactRelationship, ContactSuggestion, Draft,
-    DraftAttachmentDisposition, FilterAction, FilterCondition, FilterRule, FilterRuleEvaluation,
-    FilterRuleId, FindingPresentation, FindingSeverity, Folder, FolderId, FolderKind, Heuristic,
-    HeuristicEvaluation, HeuristicId, HeuristicSourceKind, ImapAccountEngineConfig,
-    ImapAccountSyncReport, ImapAccountSyncState, ImapCredential, ImapMailboxSyncState,
-    ImapSecurity, InboxClass, IntegrityAuditOptions, MailExportFormat, MailSelection, MailTask,
-    MailTaskId, MailTaskStatus, MailTransferLimits, MailingListSuggestion, Message,
-    MessageContentAvailability, MessageDirection, MessageFilter, MessageId, MessageInstance,
-    MessagePriority, MessageSummary, MetaContact, MetaContactId, MetaContactKind,
+    CalDavIsolationConfig, CalendarAccount, CalendarAccountId, CalendarCollection,
+    CalendarDiscoveryReport, CalendarEvent, CalendarEventDraft, CalendarEventFilter,
+    CalendarEventId, CalendarId, CalendarMoment, CalendarSyncReport, Contact, ContactAddress,
+    ContactAddressHistoryEntry, ContactId, ContactMessageGroupFilter, ContactRelationship,
+    ContactSuggestion, Draft, DraftAttachmentDisposition, FilterAction, FilterCondition,
+    FilterRule, FilterRuleEvaluation, FilterRuleId, FindingPresentation, FindingSeverity, Folder,
+    FolderId, FolderKind, Heuristic, HeuristicEvaluation, HeuristicId, HeuristicSourceKind,
+    ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState, ImapCredential,
+    ImapMailboxSyncState, ImapSecurity, InboxClass, IntegrityAuditOptions, MailExportFormat,
+    MailSelection, MailTask, MailTaskId, MailTaskStatus, MailTransferLimits, MailingListSuggestion,
+    Message, MessageContentAvailability, MessageDirection, MessageFilter, MessageId,
+    MessageInstance, MessagePriority, MessageSummary, MetaContact, MetaContactId, MetaContactKind,
     MetaContactMessageGroupFilter, MimeStructure, NewAccount, NewCalendarAccount, NewContact,
     NewContactRelationship, NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic,
     NewMailTask, NewMetaContact, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
@@ -1232,6 +1232,8 @@ pub struct MailApp {
     calendar_collection_list_selected: usize,
     calendar_task: Option<CalendarTask>,
     pub calendar_background_status: Option<String>,
+    caldav_config: CalDavEngineConfig,
+    caldav_isolation: CalDavIsolationConfig,
     pub management: ManagementState,
     pub contact_names: HashMap<String, String>,
     /// The selected person while drilling into an exact-sender virtual inbox.
@@ -1435,6 +1437,8 @@ impl MailApp {
             calendar_collection_list_selected: 0,
             calendar_task: None,
             calendar_background_status: None,
+            caldav_config: CalDavEngineConfig::default(),
+            caldav_isolation: CalDavIsolationConfig::default(),
             management: ManagementState {
                 preferences,
                 onboarding_review: initial_onboarding_review,
@@ -1487,6 +1491,24 @@ impl MailApp {
         app.initialize_default_folder_shortcuts().await?;
         app.refresh().await?;
         Ok(app)
+    }
+
+    /// Override CalDAV protocol and isolation settings for an embedding or
+    /// integration harness. The normal TUI keeps the fail-closed defaults.
+    pub fn configure_caldav(
+        &mut self,
+        config: CalDavEngineConfig,
+        isolation: CalDavIsolationConfig,
+    ) {
+        self.caldav_config = config;
+        self.caldav_isolation = isolation;
+    }
+
+    fn caldav_engine(&self) -> Result<lizard_mail_backend::IsolatedCalDavEngine> {
+        self.backend.managed_caldav_engine_with_isolation(
+            self.caldav_config.clone(),
+            self.caldav_isolation.clone(),
+        )
     }
 
     pub async fn refresh(&mut self) -> Result<()> {
@@ -6912,9 +6934,7 @@ impl MailApp {
             return Ok(());
         };
         let selected_account = self.selected;
-        let engine = self
-            .backend
-            .managed_caldav_engine(CalDavEngineConfig::default())?;
+        let engine = self.caldav_engine()?;
         self.status = Some("Discovering CalDAV calendars…".into());
         self.calendar_background_status = Some("Discovering CalDAV calendars…".into());
         self.calendar_task = Some(CalendarTask {
@@ -6965,9 +6985,7 @@ impl MailApp {
         else {
             return Ok(());
         };
-        let engine = self
-            .backend
-            .managed_caldav_engine(CalDavEngineConfig::default())?;
+        let engine = self.caldav_engine()?;
         self.status = Some("Synchronizing calendar…".into());
         self.calendar_background_status = Some("Synchronizing calendar…".into());
         self.calendar_task = Some(CalendarTask {
@@ -7060,10 +7078,7 @@ impl MailApp {
         let Some(id) = self.management.pending_calendar_event_delete.take() else {
             return Ok(());
         };
-        self.backend
-            .managed_caldav_engine(CalDavEngineConfig::default())?
-            .delete_event(id)
-            .await?;
+        self.caldav_engine()?.delete_event(id).await?;
         self.management.selected_calendar_event = None;
         self.screen = Screen::CalendarEvents;
         self.refresh_calendar_events().await?;
@@ -7199,10 +7214,7 @@ impl MailApp {
         editor.draft.location = nonempty_value(&editor.location);
         editor.draft.description = nonempty_value(&editor.description);
         let return_screen = editor.return_screen;
-        let engine = match self
-            .backend
-            .managed_caldav_engine(CalDavEngineConfig::default())
-        {
+        let engine = match self.caldav_engine() {
             Ok(engine) => engine,
             Err(error) => {
                 self.calendar_event_editor = Some(editor);

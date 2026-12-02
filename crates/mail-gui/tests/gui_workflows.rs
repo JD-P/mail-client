@@ -11,6 +11,8 @@ use lizard_mail_backend::{
     SmtpSettings, SubmissionStatus, UserClassification, WorkflowView,
 };
 use lizard_mail_gui::test_harness::{GuiHarness, TestBulkAction, TestKey};
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 use support::{caldav::CalDavServer, smtp::SmtpOAuthServer};
 use tokio_util::sync::CancellationToken;
@@ -19,6 +21,61 @@ fn backend_config(path: &std::path::Path) -> BackendConfig {
     let mut config = BackendConfig::new(path);
     config.credential_storage = CredentialStoragePolicy::ProfileOnly;
     config
+}
+
+fn caldav_worker_path() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    executable
+        .parent()
+        .into_iter()
+        .flat_map(std::path::Path::ancestors)
+        .map(|directory| directory.join("lizard-mail-caldav-worker"))
+        .find(|candidate| candidate.is_file())
+}
+
+fn caldav_worker_sandbox_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        if !cfg!(target_os = "linux") {
+            eprintln!(
+                "the fail-closed CalDAV worker is Linux-only; using the explicit integration-test adapter"
+            );
+            return false;
+        }
+        let Some(worker) = caldav_worker_path() else {
+            eprintln!("CalDAV worker was not built; using the explicit integration-test adapter");
+            return false;
+        };
+        let profile = tempfile::tempdir().expect("create CalDAV worker self-test profile");
+        let output = std::process::Command::new(worker)
+            .arg("--sandbox-self-test")
+            .arg(profile.path())
+            .output()
+            .expect("run CalDAV worker sandbox self-test");
+        if output.status.success() {
+            return true;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Landlock sandbox was not fully enforced")
+                && (stderr.contains("NotImplemented")
+                    || stderr.contains("NotEnforced")
+                    || stderr.contains("NotEnabled")
+                    || stderr.contains("PartiallyEnforced")),
+            "CalDAV worker failed for an unexpected reason: {stderr}"
+        );
+        eprintln!(
+            "Landlock is unavailable; the worker failed closed and the GUI test is using the explicit in-process adapter"
+        );
+        false
+    })
+}
+
+fn configure_caldav_test(gui: &mut GuiHarness, config: CalDavEngineConfig) {
+    gui.set_caldav_config(config);
+    if !caldav_worker_sandbox_available() {
+        gui.use_in_process_caldav_for_test();
+    }
 }
 
 fn dummy_account() -> NewAccount {
@@ -254,12 +311,15 @@ async fn gui_discovers_and_syncs_caldav_with_oauth_and_private_tls() {
 
     let mut gui = GuiHarness::open(profile.path()).await.unwrap();
     gui.stop_smtp_worker();
-    gui.set_caldav_config(CalDavEngineConfig {
-        request_timeout_seconds: 3,
-        use_webpki_roots: false,
-        additional_root_certificates_der: vec![server.root_der.clone()],
-        ..CalDavEngineConfig::default()
-    });
+    configure_caldav_test(
+        &mut gui,
+        CalDavEngineConfig {
+            request_timeout_seconds: 3,
+            use_webpki_roots: false,
+            additional_root_certificates_der: vec![server.root_der.clone()],
+            ..CalDavEngineConfig::default()
+        },
+    );
     gui.open_calendars().await.unwrap();
     assert_eq!(gui.snapshot().calendar_accounts, 1);
     gui.discover_calendar_account(account.id).await.unwrap();
@@ -309,13 +369,16 @@ async fn hostile_caldav_response_is_bounded_before_it_reaches_gui_state() {
 
     let mut gui = GuiHarness::open(profile.path()).await.unwrap();
     gui.stop_smtp_worker();
-    gui.set_caldav_config(CalDavEngineConfig {
-        request_timeout_seconds: 3,
-        max_xml_response_bytes: 512,
-        use_webpki_roots: false,
-        additional_root_certificates_der: vec![server.root_der.clone()],
-        ..CalDavEngineConfig::default()
-    });
+    configure_caldav_test(
+        &mut gui,
+        CalDavEngineConfig {
+            request_timeout_seconds: 3,
+            max_xml_response_bytes: 512,
+            use_webpki_roots: false,
+            additional_root_certificates_der: vec![server.root_der.clone()],
+            ..CalDavEngineConfig::default()
+        },
+    );
     gui.open_calendars().await.unwrap();
     gui.discover_calendar_account(account.id).await.unwrap();
     let snapshot = gui.snapshot();
@@ -346,12 +409,15 @@ async fn caldav_oauth_credential_never_follows_a_cross_origin_redirect() {
 
     let mut gui = GuiHarness::open(profile.path()).await.unwrap();
     gui.stop_smtp_worker();
-    gui.set_caldav_config(CalDavEngineConfig {
-        request_timeout_seconds: 3,
-        use_webpki_roots: false,
-        additional_root_certificates_der: vec![server.root_der.clone()],
-        ..CalDavEngineConfig::default()
-    });
+    configure_caldav_test(
+        &mut gui,
+        CalDavEngineConfig {
+            request_timeout_seconds: 3,
+            use_webpki_roots: false,
+            additional_root_certificates_der: vec![server.root_der.clone()],
+            ..CalDavEngineConfig::default()
+        },
+    );
     gui.open_calendars().await.unwrap();
     gui.discover_calendar_account(account.id).await.unwrap();
     let snapshot = gui.snapshot();

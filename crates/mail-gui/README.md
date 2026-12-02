@@ -74,7 +74,8 @@ event refresh keep the GUI usable without requiring a restart or full-list
 reload after every change.
 
 The display-server-free integration harness and its Dovecot, SMTP/OAuth, and
-CalDAV fixtures are documented in [tests/README.md](tests/README.md). CalDAV
-currently enforces TLS, origin, redirect, response-size, resource-count, and
-parser limits in process; the disposable hostile-server boundary is specified
-in [../../spec/caldav-sync-isolation.md](../../spec/caldav-sync-isolation.md).
+CalDAV fixtures are documented in [tests/README.md](tests/README.md). Managed
+CalDAV discovery, synchronization, and event mutations run in a fresh
+fail-closed Linux worker in both frontends; its hostile-server boundary is
+specified in
+[../../spec/caldav-sync-isolation.md](../../spec/caldav-sync-isolation.md).

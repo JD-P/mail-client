@@ -8,11 +8,12 @@ Each tagged Lizard Mail release publishes four separate assets:
 - `SHA256SUMS` — checksums for the three payloads.
 
 There is deliberately no loose `lizard-mail-tui` download. A functioning and
-secure installation is a matched set of four executables: the interactive
-client plus the HTML-render, IMAP-sync and ZIP-inspection workers. Publishing
-the client alone would invite version skew at the process boundaries.
+secure installation is a matched set of five executables: the interactive
+client plus the HTML-render, IMAP-sync, CalDAV-sync and ZIP-inspection workers.
+Publishing the client alone would invite version skew at the process
+boundaries.
 
-The portable archive keeps all four executables beside one another. Run it as:
+The portable archive keeps all five executables beside one another. Run it as:
 
 ```sh
 tar -xzf lizard-mail-*-linux-x86_64-musl.tar.gz
@@ -45,7 +46,7 @@ the tarball, Debian package, RPM package and checksum file.
 Each disposable source copy is reduced to a virtual workspace containing only
 the backend, TUI, verified kernel and their vendored mail dependencies. This
 keeps the CLI release independent of the graphical renderer's patched graphics
-toolchain without changing any source compiled into the four executables. Its
+toolchain without changing any source compiled into the five executables. Its
 dependency graph is independently pinned by `packaging/Cargo.cli.lock`.
 
 Run the same gate locally with Docker:

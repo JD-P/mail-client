@@ -52,6 +52,10 @@ name = "lizard-mail-sync-worker"
 path = "src/bin/lizard-mail-sync-worker.rs"
 
 [[bin]]
+name = "lizard-mail-caldav-worker"
+path = "src/bin/lizard-mail-caldav-worker.rs"
+
+[[bin]]
 name = "lizard-mail-archive-worker"
 path = "src/bin/lizard-mail-archive-worker.rs"
 

@@ -68,6 +68,7 @@ binaries=(
     lizard-mail-tui
     lizard-mail-tui-render-worker
     lizard-mail-sync-worker
+    lizard-mail-caldav-worker
     lizard-mail-archive-worker
 )
 for binary in "${binaries[@]}"; do
@@ -135,7 +136,7 @@ Maintainer: Lizard contributors <noreply@github.com>
 Homepage: https://github.com/JD-P/mail-client
 Description: local-first terminal mail client with isolated content workers
  Lizard Mail is an opinionated terminal mail client with warm, cold and spam
- workflows. Hostile IMAP, ZIP and HTML inputs are handled by disposable,
+ workflows. Hostile IMAP, CalDAV, ZIP and HTML inputs are handled by disposable,
  capability-restricted worker processes.
 EOF
 find "$deb_root" -depth -exec touch -h -d "@$source_date_epoch" -- {} +
@@ -161,18 +162,19 @@ URL:            https://github.com/JD-P/mail-client
 Source0:        lizard-mail-tui
 Source1:        lizard-mail-tui-render-worker
 Source2:        lizard-mail-sync-worker
-Source3:        lizard-mail-archive-worker
-Source4:        PACKAGING.md
-Source5:        LICENSE
-Source6:        LICENSE-MPL-2.0.txt
-Source7:        LICENSE-SKIA.txt
-Source8:        THIRD-PARTY.md
+Source3:        lizard-mail-caldav-worker
+Source4:        lizard-mail-archive-worker
+Source5:        PACKAGING.md
+Source6:        LICENSE
+Source7:        LICENSE-MPL-2.0.txt
+Source8:        LICENSE-SKIA.txt
+Source9:        THIRD-PARTY.md
 BuildArch:      x86_64
 AutoReqProv:    no
 %global __os_install_post %{nil}
 
 %description
-Lizard Mail is an opinionated terminal mail client. Hostile IMAP, ZIP and HTML
+Lizard Mail is an opinionated terminal mail client. Hostile IMAP, CalDAV, ZIP and HTML
 inputs are handled by disposable, capability-restricted worker processes.
 
 %prep
@@ -183,18 +185,20 @@ inputs are handled by disposable, capability-restricted worker processes.
 install -Dm 0755 %{SOURCE0} %{buildroot}/usr/bin/lizard-mail-tui
 install -Dm 0755 %{SOURCE1} %{buildroot}/usr/libexec/lizard-mail/lizard-mail-tui-render-worker
 install -Dm 0755 %{SOURCE2} %{buildroot}/usr/libexec/lizard-mail/lizard-mail-sync-worker
-install -Dm 0755 %{SOURCE3} %{buildroot}/usr/libexec/lizard-mail/lizard-mail-archive-worker
-install -Dm 0644 %{SOURCE4} %{buildroot}/usr/share/doc/lizard-mail/PACKAGING.md
-install -Dm 0644 %{SOURCE5} %{buildroot}/usr/share/licenses/lizard-mail/LICENSE
-install -Dm 0644 %{SOURCE6} %{buildroot}/usr/share/licenses/lizard-mail/LICENSE-MPL-2.0.txt
-install -Dm 0644 %{SOURCE7} %{buildroot}/usr/share/licenses/lizard-mail/LICENSE-SKIA.txt
-install -Dm 0644 %{SOURCE8} %{buildroot}/usr/share/doc/lizard-mail/THIRD-PARTY.md
+install -Dm 0755 %{SOURCE3} %{buildroot}/usr/libexec/lizard-mail/lizard-mail-caldav-worker
+install -Dm 0755 %{SOURCE4} %{buildroot}/usr/libexec/lizard-mail/lizard-mail-archive-worker
+install -Dm 0644 %{SOURCE5} %{buildroot}/usr/share/doc/lizard-mail/PACKAGING.md
+install -Dm 0644 %{SOURCE6} %{buildroot}/usr/share/licenses/lizard-mail/LICENSE
+install -Dm 0644 %{SOURCE7} %{buildroot}/usr/share/licenses/lizard-mail/LICENSE-MPL-2.0.txt
+install -Dm 0644 %{SOURCE8} %{buildroot}/usr/share/licenses/lizard-mail/LICENSE-SKIA.txt
+install -Dm 0644 %{SOURCE9} %{buildroot}/usr/share/doc/lizard-mail/THIRD-PARTY.md
 find %{buildroot} -depth -exec touch -h -d '@${source_date_epoch}' -- {} +
 
 %files
 %attr(0755,root,root) /usr/bin/lizard-mail-tui
 %attr(0755,root,root) /usr/libexec/lizard-mail/lizard-mail-tui-render-worker
 %attr(0755,root,root) /usr/libexec/lizard-mail/lizard-mail-sync-worker
+%attr(0755,root,root) /usr/libexec/lizard-mail/lizard-mail-caldav-worker
 %attr(0755,root,root) /usr/libexec/lizard-mail/lizard-mail-archive-worker
 %doc /usr/share/doc/lizard-mail/PACKAGING.md
 %doc /usr/share/doc/lizard-mail/THIRD-PARTY.md

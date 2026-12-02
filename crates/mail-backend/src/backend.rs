@@ -884,6 +884,33 @@ impl Backend {
     pub fn managed_caldav_engine(
         &self,
         config: crate::CalDavEngineConfig,
+    ) -> Result<crate::IsolatedCalDavEngine> {
+        self.managed_caldav_engine_with_isolation(config, crate::CalDavIsolationConfig::default())
+    }
+
+    pub fn managed_caldav_engine_with_isolation(
+        &self,
+        config: crate::CalDavEngineConfig,
+        isolation: crate::CalDavIsolationConfig,
+    ) -> Result<crate::IsolatedCalDavEngine> {
+        self.isolated_caldav_engine(Arc::new(self.credentials()), config, isolation)
+    }
+
+    pub fn isolated_caldav_engine(
+        &self,
+        credentials: Arc<dyn crate::CalDavCredentialProvider>,
+        config: crate::CalDavEngineConfig,
+        isolation: crate::CalDavIsolationConfig,
+    ) -> Result<crate::IsolatedCalDavEngine> {
+        crate::IsolatedCalDavEngine::new(self.clone(), credentials, config, isolation)
+    }
+
+    /// Explicit escape hatch for embedders which cannot launch the fail-closed
+    /// worker. Applications should normally use
+    /// [`Backend::managed_caldav_engine`].
+    pub fn managed_caldav_engine_in_process(
+        &self,
+        config: crate::CalDavEngineConfig,
     ) -> Result<crate::CalDavEngine> {
         self.caldav_engine(Arc::new(self.credentials()), config)
     }

@@ -8,7 +8,7 @@ The exact implementation boundary is tracked in
 The Linux worker threat model and failure policy are documented in
 [`../../spec/tui-render-isolation.md`](../../spec/tui-render-isolation.md).
 
-Build the client and all three isolated workers, then run the client. By
+Build the client and all four isolated workers, then run the client. By
 default it opens the platform's per-user Lizard profile (`$XDG_DATA_HOME/lizard-mail`
 or `~/.local/share/lizard-mail` on Linux):
 
@@ -31,7 +31,7 @@ minutes in disposable workers; press `A` from the ordinary client to add, edit,
 synchronize on demand with `s`, diagnose, or remove accounts. Account removal
 requires confirmation and does not delete mail from the remote server.
 
-Cargo places the four executables together, which is also the portable release
+Cargo places the five executables together, which is also the portable release
 layout. Native packages install only `lizard-mail-tui` in `PATH` and place the
 workers under `/usr/libexec/lizard-mail`. See
 [`../../packaging/README.md`](../../packaging/README.md) for the reproducible
