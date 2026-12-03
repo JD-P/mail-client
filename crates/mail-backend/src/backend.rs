@@ -4576,7 +4576,38 @@ impl Contacts {
         contact: NewContact,
         provenance: crate::ContactProvenance,
     ) -> Result<Contact> {
+        self.create_contact(
+            contact,
+            provenance,
+            crate::NewContactRelationship::default(),
+        )
+        .await
+    }
+
+    /// Save the contact and its future-mail routing in one transaction.
+    pub async fn add_with_relationship(
+        &self,
+        contact: NewContact,
+        relationship: crate::NewContactRelationship,
+    ) -> Result<Contact> {
+        self.create_contact(contact, crate::ContactProvenance::manual(), relationship)
+            .await
+    }
+
+    async fn create_contact(
+        &self,
+        contact: NewContact,
+        provenance: crate::ContactProvenance,
+        relationship: crate::NewContactRelationship,
+    ) -> Result<Contact> {
         require_nonempty("contact name", &contact.display_name)?;
+        if (relationship.warm_route == crate::WarmRoute::Action)
+            != relationship.may_create_obligations
+        {
+            return Err(BackendError::InvalidInput(
+                "Warm Action routing and obligation permission must change together".into(),
+            ));
+        }
         if contact.addresses.is_empty() {
             return Err(BackendError::InvalidInput(
                 "a contact requires at least one address".into(),
@@ -4627,8 +4658,16 @@ impl Contacts {
             .await?;
         transaction
             .execute(
-                "INSERT INTO contact_relationships(contact_id, kind, warm_route, may_create_obligations, notify, remote_content, updated_at) VALUES (?1, 'person', 'action', 1, 1, 'ask', ?2)",
-                (value.id.to_string(), value.created_at),
+                "INSERT INTO contact_relationships(contact_id, kind, warm_route, may_create_obligations, notify, remote_content, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                turso::params![
+                    value.id.to_string(),
+                    relationship_kind_text(relationship.kind),
+                    warm_route_text(relationship.warm_route),
+                    relationship.may_create_obligations,
+                    relationship.notify,
+                    remote_content_policy_text(relationship.remote_content),
+                    value.created_at,
+                ],
             )
             .await?;
         for address in &value.addresses {

@@ -9,6 +9,7 @@ use iced::{
     Theme,
 };
 use lizard::runtime::{render_isolated, ReaderLink, RenderJob, SelectionFragment};
+use lizard_mail_backend::security_explanations::finding_summary;
 use lizard_mail_backend::{
     parse_query, restore_profile_backup, Account, AccountBodyPolicy, AccountId, AccountKind,
     Attachment, AutomationEvaluationStatus, Backend, BackendConfig, BackendEvent,
@@ -51,6 +52,7 @@ use zeroize::Zeroizing;
 mod reader_copy_menu;
 mod reader_fonts;
 mod reader_links;
+mod reader_security;
 mod selectable_image;
 
 #[cfg(feature = "test-harness")]
@@ -456,8 +458,22 @@ struct ReaderTab {
 
 struct LoadedMail {
     message: Message,
+    actionable_once: bool,
     fallback_text: OnceCell<text_editor::Content>,
     links: Vec<Arc<reader_links::Details>>,
+}
+
+impl LoadedMail {
+    fn needs_sender_review(&self) -> bool {
+        self.message.summary.inbox_class == InboxClass::Cold && !self.actionable_once
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BlueDecision {
+    TrustOnce,
+    Dismiss,
+    Restore,
 }
 
 #[derive(Clone)]
@@ -580,11 +596,13 @@ struct ContactManagementData {
 struct ContactSaveOutput {
     contact: Contact,
     relationship: ContactRelationship,
+    source_message: Option<MessageId>,
 }
 
 #[derive(Clone)]
 struct ContactEditor {
     id: Option<ContactId>,
+    source_message: Option<MessageId>,
     display_name: String,
     addresses: String,
     relationship: ContactRelationship,
@@ -594,6 +612,7 @@ impl ContactEditor {
     fn new() -> Self {
         Self {
             id: None,
+            source_message: None,
             display_name: String::new(),
             addresses: String::new(),
             relationship: ContactRelationship::personal(ContactId::new()),
@@ -603,6 +622,7 @@ impl ContactEditor {
     fn from_contact(contact: &Contact, relationship: ContactRelationship) -> Self {
         Self {
             id: Some(contact.id),
+            source_message: None,
             display_name: contact.display_name.clone(),
             addresses: contact
                 .addresses
@@ -689,6 +709,7 @@ enum BulkAction {
     MarkRead,
     MarkUnread,
     Done,
+    Dismiss,
     ReportSpam,
     Trash,
 }
@@ -1329,7 +1350,9 @@ enum UiMessage {
     OpenMessage(MessageSummary),
     SelectTab(MessageId),
     CloseTab(MessageId),
-    MessageLoaded(MessageId, Result<Box<Message>, String>),
+    MessageLoaded(MessageId, Result<(Box<Message>, bool), String>),
+    ReviewBlueMessage(MessageId, BlueDecision),
+    BlueMessageReviewed(MessageId, ThreadId, BlueDecision, Result<(), String>),
     MessageRendered(MessageId, Result<RenderedPixels, String>),
     ReaderTextAction(MessageId, text_editor::Action),
     CopyReaderText(MessageId),
@@ -1433,6 +1456,7 @@ enum UiMessage {
     ContactManagementLoaded(Result<ContactManagementData, String>),
     ContactManagementRefreshed(Screen, Result<ContactManagementData, String>),
     ContactNew,
+    AddSenderContact(MessageId),
     ContactEdit(ContactId),
     ContactNameChanged(String),
     ContactAddressesChanged(String),
@@ -2338,13 +2362,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 app.active_tab == Some(id),
             ));
             match result {
-                Ok(message) => {
+                Ok((message, actionable_once)) => {
                     app.status = "Opened verified local copy".into();
                     app.loaded.insert(
                         id,
                         LoadedMail {
                             links: reader_links::details(&message),
                             message: *message,
+                            actionable_once,
                             fallback_text: OnceCell::new(),
                         },
                     );
@@ -2355,6 +2380,61 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     Task::none()
                 }
             }
+        }
+        UiMessage::ReviewBlueMessage(id, decision) => {
+            let (Some(backend), Some(mail)) = (app.backend.clone(), app.loaded.get(&id)) else {
+                return Task::none();
+            };
+            if app.active_tab != Some(id) || !mail.needs_sender_review() {
+                return Task::none();
+            }
+            if matches!(decision, BlueDecision::TrustOnce)
+                && message_is_blocked(&mail.message)
+                && !app.restricted_overrides.contains(&id)
+            {
+                return Task::none();
+            }
+            let thread = mail.message.summary.thread_id;
+            Task::perform(
+                apply_blue_decision(backend, thread, decision),
+                move |result| UiMessage::BlueMessageReviewed(id, thread, decision, result),
+            )
+        }
+        UiMessage::BlueMessageReviewed(id, thread, decision, result) => {
+            if result.is_ok() {
+                match decision {
+                    BlueDecision::TrustOnce => {
+                        for mail in app
+                            .loaded
+                            .values_mut()
+                            .filter(|mail| mail.message.summary.thread_id == thread)
+                        {
+                            mail.actionable_once = true;
+                        }
+                        if app.screen == Screen::Mail && app.active_tab == Some(id) {
+                            app.queue = Queue::Action;
+                            app.mode = ViewMode::Inbox;
+                            app.reset_to_queue();
+                        }
+                    }
+                    BlueDecision::Dismiss => remove_message_from_view(app, id),
+                    BlueDecision::Restore => {
+                        if app.screen == Screen::Mail && app.active_tab == Some(id) {
+                            app.queue = Queue::Cold;
+                            app.mode = ViewMode::Inbox;
+                            app.reset_to_queue();
+                        }
+                    }
+                }
+            }
+            finish_mutation(
+                app,
+                result.map(|()| match decision {
+                    BlueDecision::TrustOnce => "Moved this conversation to Action once".into(),
+                    BlueDecision::Dismiss => "Dismissed this conversation from Blue".into(),
+                    BlueDecision::Restore => "Restored this conversation to Blue".into(),
+                }),
+            )
         }
         UiMessage::MessageRendered(id, result) => {
             app.loading_reader = false;
@@ -3516,6 +3596,33 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.screen = Screen::ContactEdit;
             Task::none()
         }
+        UiMessage::AddSenderContact(id) => {
+            let Some(mail) = app.loaded.get(&id) else {
+                return Task::none();
+            };
+            if app.active_tab != Some(id)
+                || !mail.needs_sender_review()
+                || (message_is_blocked(&mail.message) && !app.restricted_overrides.contains(&id))
+            {
+                return Task::none();
+            }
+            let Some(address) = mail.message.summary.from_address.as_ref() else {
+                app.status = "This message has no unambiguous From address".into();
+                return Task::none();
+            };
+            if app.contact_for_address(address).is_some() {
+                app.status = "This address is already in Contacts".into();
+                return Task::none();
+            }
+            let mut editor = ContactEditor::new();
+            editor.source_message = Some(id);
+            editor.addresses = address.clone();
+            editor.relationship =
+                ContactRelationship::fyi(editor.relationship.contact_id, RelationshipKind::Person);
+            app.contact_editor = Some(editor);
+            app.screen = Screen::ContactEdit;
+            Task::none()
+        }
         UiMessage::ContactEdit(id) => {
             let Some(contact) = app.contacts.iter().find(|contact| contact.id == id) else {
                 return Task::none();
@@ -3576,8 +3683,15 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::ContactEditCancel => {
-            app.contact_editor = None;
-            app.screen = Screen::Contacts;
+            app.screen = if app
+                .contact_editor
+                .take()
+                .is_some_and(|editor| editor.source_message.is_some())
+            {
+                Screen::Mail
+            } else {
+                Screen::Contacts
+            };
             Task::none()
         }
         UiMessage::ContactSave => {
@@ -3598,8 +3712,26 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.contact_relationships
                         .insert(output.contact.id, output.relationship);
                     app.contact_editor = None;
-                    app.screen = Screen::Contacts;
+                    app.screen = if output.source_message.is_some() {
+                        Screen::Mail
+                    } else {
+                        Screen::Contacts
+                    };
                     app.status = "Contact and future-mail workflow saved".into();
+                    if let Some(id) = output.source_message {
+                        let saved_sender = app
+                            .loaded_message(id)
+                            .and_then(|message| message.summary.from_address.as_deref())
+                            .is_some_and(|address| {
+                                output.contact.addresses.iter().any(|candidate| {
+                                    candidate.address.eq_ignore_ascii_case(address)
+                                })
+                            });
+                        if saved_sender {
+                            remove_message_from_view(app, id);
+                        }
+                    }
+                    return Task::batch(reload_all_queues(app));
                 }
                 Err(error) => app.status = format!("Could not save contact: {error}"),
             }
@@ -4060,6 +4192,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::SaveTask(id) => {
+            if app
+                .loaded
+                .get(&id)
+                .is_some_and(LoadedMail::needs_sender_review)
+            {
+                app.status = "Use Trust Once before adding a task from Blue mail".into();
+                return Task::none();
+            }
             let description = app.task_input.trim().to_owned();
             if description.is_empty() {
                 app.status = "Describe the thing you need to do first".into();
@@ -6706,7 +6846,11 @@ fn attachments_view(app: &App) -> Element<'_, UiMessage> {
         ]
         .spacing(3);
         if let Some(finding) = warning {
-            detail = detail.push(finding_banner(finding.severity, finding_summary(finding)));
+            detail = detail.push(finding_banner(
+                finding.severity,
+                finding_summary(finding),
+                reader_security::finding_explanation(finding),
+            ));
         }
         rows = rows.push(
             container(row![detail, Space::with_width(Length::Fill), export].spacing(10))
@@ -7413,13 +7557,19 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
     };
     let title = if editor.id.is_some() {
         "Edit contact"
+    } else if editor.source_message.is_some() {
+        "Add sender to Contacts"
     } else {
         "New contact"
     };
     column![
         management_header(
             title,
-            "A contact's display name is application-owned identity. Addresses may be comma-separated."
+            if editor.source_message.is_some() {
+                "Check the From address and enter a name you recognize. Future mail starts in FYI unless you choose Action."
+            } else {
+                "A contact's display name is application-owned identity. Addresses may be comma-separated."
+            }
         ),
         scrollable(
             container(
@@ -9710,6 +9860,7 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
         .align_y(alignment::Vertical::Center)
         .into();
     }
+    let blue = app.queue == Queue::Cold && matches!(app.scope, ListScope::Queue);
     row![
         text(format!("{count} selected"))
             .size(11)
@@ -9722,10 +9873,14 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
             .padding([4, 6])
             .style(nav_button(false, COLD))
             .on_press(UiMessage::BulkApply(BulkAction::MarkUnread)),
-        button(text("Done").size(10))
+        button(text(if blue { "Dismiss" } else { "Done" }).size(10))
             .padding([4, 6])
             .style(nav_button(false, SUCCESS))
-            .on_press(UiMessage::BulkApply(BulkAction::Done)),
+            .on_press(UiMessage::BulkApply(if blue {
+                BulkAction::Dismiss
+            } else {
+                BulkAction::Done
+            })),
         button(text("Spam").size(10))
             .padding([4, 6])
             .style(nav_button(false, SPAM))
@@ -10017,6 +10172,7 @@ fn reader_empty(app: &App) -> Element<'_, UiMessage> {
 
 fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessage> {
     let message = &mail.message;
+    let blue = mail.needs_sender_review();
     let blocked =
         message_is_blocked(message) && !app.restricted_overrides.contains(&message.summary.id);
     let identity = identity_presentation(app, message);
@@ -10028,29 +10184,6 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         DkimAuthenticationStatus::Unsigned | DkimAuthenticationStatus::TemporaryFailure => FYI,
         DkimAuthenticationStatus::NotEvaluated => MUTED,
     };
-    let route_action: Element<'_, UiMessage> = match app.queue {
-        Queue::Action => reader_action(
-            "Move to FYI",
-            FYI,
-            UiMessage::RouteThread(message.summary.thread_id, WarmRoute::Fyi),
-        ),
-        Queue::Fyi => reader_action(
-            "Move to Action",
-            ACTION,
-            UiMessage::RouteThread(message.summary.thread_id, WarmRoute::Action),
-        ),
-        _ => Space::with_width(Length::Shrink).into(),
-    };
-    let active_action: Element<'_, UiMessage> =
-        if matches!(app.queue, Queue::Waiting | Queue::Snoozed | Queue::Done) {
-            reader_action(
-                "Return active",
-                ACTION,
-                UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Active),
-            )
-        } else {
-            Space::with_width(Length::Shrink).into()
-        };
     let spam_action = if message.summary.inbox_class == InboxClass::Spam {
         reader_action("Rescue", SUCCESS, UiMessage::RescueSpam(message.summary.id))
     } else {
@@ -10080,58 +10213,28 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             ]
             .align_y(alignment::Vertical::Top),
             row![
-                container(text(dkim).size(11).color(dkim_color))
-                    .padding([5, 8])
-                    .style(panel(
-                        Color::from_rgba(dkim_color.r, dkim_color.g, dkim_color.b, 0.10),
-                        dkim_color
-                    )),
+                reader_security::hover(
+                    container(text(dkim).size(11).color(dkim_color))
+                        .padding([5, 8])
+                        .style(panel(
+                            Color::from_rgba(dkim_color.r, dkim_color.g, dkim_color.b, 0.10),
+                            dkim_color
+                        )),
+                    reader_security::signature_explanation(message),
+                ),
                 Space::with_width(Length::Fill),
             ]
             .align_y(alignment::Vertical::Center),
-            row![
-                reader_action(
-                    "Reply",
-                    ACTION,
-                    UiMessage::Reply(message.summary.id, ReplyAudience::Sender),
-                ),
-                reader_action(
-                    "Reply all",
-                    ACTION,
-                    UiMessage::Reply(message.summary.id, ReplyAudience::All),
-                ),
-                reader_action("Forward", FYI, UiMessage::Forward(message.summary.id)),
-                Space::with_width(Length::Fill),
-            ]
-            .spacing(6)
-            .align_y(alignment::Vertical::Center),
-            row![
-                reader_action(
-                    "Done",
-                    SUCCESS,
-                    UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Done)
-                ),
-                reader_action(
-                    "Waiting",
-                    FYI,
-                    UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Waiting)
-                ),
-                reader_action(
-                    "Later",
-                    COLD,
-                    UiMessage::OpenSnooze(message.summary.thread_id)
-                ),
-                reader_action(
-                    "Calendar",
-                    COLD,
-                    UiMessage::CalendarEventFromMessage(message.summary.id)
-                ),
-                active_action,
-                route_action,
-                Space::with_width(Length::Fill),
-            ]
-            .spacing(6)
-            .align_y(alignment::Vertical::Center),
+            if blue {
+                blue_sender_actions(app, message, blocked)
+            } else {
+                column![
+                    reader_reply_actions(message.summary.id),
+                    reader_work_actions(app, message)
+                ]
+                .spacing(12)
+                .into()
+            },
             row![
                 if message.attachments.is_empty() {
                     Space::with_width(Length::Shrink).into()
@@ -10162,19 +10265,17 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     .padding([16, 20])
     .width(Length::Fill)
     .style(panel(PAPER, accent));
-    let task_box = row![
-        text_input("Add a one-line next action…", &app.task_input)
-            .on_input(UiMessage::TaskInputChanged)
-            .on_submit(UiMessage::SaveTask(message.summary.id))
-            .padding(8)
-            .size(12)
-            .style(search_style),
-        button(text("Add to-do").size(12).font(reader_control_font()))
-            .padding([8, 10])
-            .style(reader_control_button(ACTION))
-            .on_press(UiMessage::SaveTask(message.summary.id)),
-    ]
-    .spacing(7);
+    let reply_footer = || -> Element<'_, UiMessage> {
+        if blue {
+            container(reader_reply_actions(message.summary.id))
+                .padding([12, 16])
+                .width(Length::Fill)
+                .style(panel(PAPER, LINE))
+                .into()
+        } else {
+            Space::with_height(Length::Shrink).into()
+        }
+    };
     let body: Element<'_, UiMessage> = if blocked {
         restricted_view(message)
     } else if let Some(rendered) = app.rendered.get(&message.summary.id) {
@@ -10202,6 +10303,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                 } else {
                     Space::with_height(Length::Shrink).into()
                 },
+                reply_footer(),
             ]
             .spacing(0),
         )
@@ -10222,17 +10324,178 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                 safety_findings(message),
                 reader_text_fallback(mail),
                 link_safety_section(mail),
+                reply_footer(),
             ]
             .spacing(0),
         )
         .height(Length::Fill)
         .into()
     };
-    column![header, task_box, body]
+    let mut reader = column![header];
+    if !blue {
+        reader = reader.push(reader_task_input(app, message.summary.id));
+    }
+    reader
+        .push(body)
         .spacing(0)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+fn reader_reply_actions(id: MessageId) -> Element<'static, UiMessage> {
+    row![
+        reader_action("Reply", ACTION, UiMessage::Reply(id, ReplyAudience::Sender)),
+        reader_action(
+            "Reply all",
+            ACTION,
+            UiMessage::Reply(id, ReplyAudience::All)
+        ),
+        reader_action("Forward", FYI, UiMessage::Forward(id)),
+    ]
+    .spacing(6)
+    .align_y(alignment::Vertical::Center)
+    .into()
+}
+
+fn reader_work_actions<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessage> {
+    let route_action: Element<'_, UiMessage> = match app.queue {
+        Queue::Action => reader_action(
+            "Move to FYI",
+            FYI,
+            UiMessage::RouteThread(message.summary.thread_id, WarmRoute::Fyi),
+        ),
+        Queue::Fyi => reader_action(
+            "Move to Action",
+            ACTION,
+            UiMessage::RouteThread(message.summary.thread_id, WarmRoute::Action),
+        ),
+        _ => Space::with_width(Length::Shrink).into(),
+    };
+    let active_action: Element<'_, UiMessage> =
+        if matches!(app.queue, Queue::Waiting | Queue::Snoozed | Queue::Done) {
+            reader_action(
+                "Return active",
+                ACTION,
+                UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Active),
+            )
+        } else {
+            Space::with_width(Length::Shrink).into()
+        };
+    row![
+        reader_action(
+            "Done",
+            SUCCESS,
+            UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Done)
+        ),
+        reader_action(
+            "Waiting",
+            FYI,
+            UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Waiting)
+        ),
+        reader_action(
+            "Later",
+            COLD,
+            UiMessage::OpenSnooze(message.summary.thread_id)
+        ),
+        reader_action(
+            "Calendar",
+            COLD,
+            UiMessage::CalendarEventFromMessage(message.summary.id)
+        ),
+        active_action,
+        route_action,
+        Space::with_width(Length::Fill),
+    ]
+    .spacing(6)
+    .align_y(alignment::Vertical::Center)
+    .into()
+}
+
+fn reader_task_input(app: &App, id: MessageId) -> Element<'_, UiMessage> {
+    row![
+        text_input("Add a one-line next action…", &app.task_input)
+            .on_input(UiMessage::TaskInputChanged)
+            .on_submit(UiMessage::SaveTask(id))
+            .padding(8)
+            .size(12)
+            .style(search_style),
+        button(text("Add to-do").size(12).font(reader_control_font()))
+            .padding([8, 10])
+            .style(reader_control_button(ACTION))
+            .on_press(UiMessage::SaveTask(id)),
+    ]
+    .spacing(7)
+    .into()
+}
+
+fn blue_sender_actions(app: &App, message: &Message, blocked: bool) -> Element<'static, UiMessage> {
+    let id = message.summary.id;
+    let can_add = !blocked
+        && message
+            .summary
+            .from_address
+            .as_deref()
+            .is_some_and(|address| app.contact_for_address(address).is_none());
+    let review_button = |label, color, action, enabled| {
+        button(text(label).size(12).font(reader_control_font()))
+            .padding([8, 10])
+            .style(reader_control_button(color))
+            .on_press_maybe(if enabled { Some(action) } else { None })
+    };
+    let trust_help = if blocked {
+        "Review the security warning before admitting this conversation to Action."
+    } else {
+        "Move this conversation to Action once. The sender stays out of Contacts, and link restrictions still apply."
+    };
+    let contact_help = if blocked {
+        "Review the security warning before saving this sender."
+    } else if message.summary.from_address.is_none() {
+        "This message has no unambiguous From address to save."
+    } else if !can_add {
+        "This address is already in Contacts."
+    } else {
+        "Review the From address and choose how to handle future mail. New contacts from Blue start in FYI."
+    };
+    row![
+        reader_security::hover(
+            review_button(
+                "Trust Once",
+                COLD,
+                UiMessage::ReviewBlueMessage(id, BlueDecision::TrustOnce),
+                !blocked
+            ),
+            trust_help.into(),
+        ),
+        reader_security::hover(
+            review_button(
+                "Add Contact",
+                SUCCESS,
+                UiMessage::AddSenderContact(id),
+                can_add
+            ),
+            contact_help.into(),
+        ),
+        reader_action(
+            if app.queue == Queue::Done {
+                "Restore to Blue"
+            } else {
+                "Dismiss"
+            },
+            MUTED,
+            UiMessage::ReviewBlueMessage(
+                id,
+                if app.queue == Queue::Done {
+                    BlueDecision::Restore
+                } else {
+                    BlueDecision::Dismiss
+                }
+            ),
+        ),
+    ]
+    .spacing(6)
+    .align_y(alignment::Vertical::Center)
+    .into()
 }
 
 fn reader_text_fallback(mail: &LoadedMail) -> Element<'_, UiMessage> {
@@ -10286,22 +10549,15 @@ fn restricted_view(message: &Message) -> Element<'_, UiMessage> {
         })
         .take(5)
         .fold(column![].spacing(7), |content, finding| {
-            content.push(
-                container(
-                    text(finding.text.as_deref().unwrap_or(finding.code.as_str()))
-                        .size(12)
-                        .color(INK),
-                )
-                .padding(9)
-                .width(Length::Fill)
-                .style(panel(Color::from_rgb(1.0, 0.91, 0.68), FYI)),
-            )
+            content.push(finding_banner(
+                finding.severity,
+                finding_summary(finding),
+                reader_security::finding_explanation(finding),
+            ))
         });
     let warnings = scrollable(
         column![
-            text("This message needs a deliberate choice")
-                .size(23)
-                .color(DANGER),
+            reader_security::hover(text("This message needs a deliberate choice").size(23).color(DANGER), reader_security::severity_explanation(FindingSeverity::Danger).into()),
             text(format!(
                 "The message claims to be from {domain}, but its security evidence is unsafe or contradictory."
             ))
@@ -10360,31 +10616,38 @@ fn safety_findings(message: &Message) -> Element<'_, UiMessage> {
         FindingSeverity::Warning => FYI,
         FindingSeverity::Danger => DANGER,
     };
-    let mut content = column![text(format!("Safety · {} finding(s)", active.len()))
-        .size(12)
-        .color(color)]
+    let mut content = column![reader_security::hover(
+        text(format!("Safety · {} finding(s)", active.len()))
+            .size(12)
+            .color(color),
+        reader_security::severity_explanation(highest).into()
+    )]
     .spacing(4);
     for finding in active
         .iter()
         .filter(|finding| finding.target_kind != FindingTargetKind::Link)
         .take(4)
     {
-        content = content.push(text(finding_summary(finding)).size(11).color(INK));
+        content = content.push(reader_security::hover(
+            text(finding_summary(finding)).size(11).color(INK),
+            reader_security::finding_explanation(finding),
+        ));
     }
-    let mut link_categories = BTreeMap::<&str, (FindingSeverity, BTreeSet<&str>)>::new();
+    let mut link_categories =
+        BTreeMap::<&str, (BTreeSet<&str>, Vec<&lizard_mail_backend::HeuristicFinding>)>::new();
     for finding in active
         .iter()
         .filter(|finding| finding.target_kind == FindingTargetKind::Link)
     {
         let entry = link_categories
             .entry(link_finding_category(&finding.code))
-            .or_insert((finding.severity, BTreeSet::new()));
-        entry.0 = entry.0.max(finding.severity);
+            .or_default();
+        entry.1.push(finding);
         if let Some(target) = finding.target_id.as_deref() {
-            entry.1.insert(target);
+            entry.0.insert(target);
         }
     }
-    for (category, (_, targets)) in link_categories {
+    for (category, (targets, findings)) in link_categories {
         let affected = if targets.is_empty() {
             "one or more links".into()
         } else if targets.len() == 1 {
@@ -10392,13 +10655,23 @@ fn safety_findings(message: &Message) -> Element<'_, UiMessage> {
         } else {
             format!("{} links", targets.len())
         };
-        content = content.push(
+        let mut explanation = findings
+            .iter()
+            .take(3)
+            .map(|finding| finding_summary(finding))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if findings.len() > 3 {
+            explanation.push_str("\n\nMore findings appear with their links.");
+        }
+        content = content.push(reader_security::hover(
             text(format!(
                 "{category} · {affected}; details appear beside each link"
             ))
             .size(11)
             .color(INK),
-        );
+            explanation,
+        ));
     }
     container(content)
         .padding([9, 16])
@@ -10522,7 +10795,11 @@ fn link_details_body(link: &reader_links::Details) -> iced::widget::Column<'_, U
         .color(INK),]
     .spacing(6);
     for (severity, summary) in &link.findings {
-        body = body.push(finding_banner(*severity, summary.clone()));
+        let explanation = format!(
+            "{summary}\n\n{}",
+            reader_security::severity_explanation(*severity)
+        );
+        body = body.push(finding_banner(*severity, summary.clone(), explanation));
     }
     body
 }
@@ -10619,16 +10896,22 @@ fn link_safety_section(mail: &LoadedMail) -> Element<'_, UiMessage> {
         .into()
 }
 
-fn finding_banner(severity: FindingSeverity, summary: String) -> Element<'static, UiMessage> {
+fn finding_banner(
+    severity: FindingSeverity,
+    summary: String,
+    explanation: String,
+) -> Element<'static, UiMessage> {
     let (label, color) = finding_level(severity);
-    container(text(format!("{label} — {summary}")).size(11).color(INK))
-        .padding([6, 8])
-        .width(Length::Fill)
-        .style(panel(
-            Color::from_rgba(color.r, color.g, color.b, 0.15),
-            color,
-        ))
-        .into()
+    reader_security::hover(
+        container(text(format!("{label} — {summary}")).size(11).color(INK))
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(panel(
+                Color::from_rgba(color.r, color.g, color.b, 0.15),
+                color,
+            )),
+        explanation,
+    )
 }
 
 fn finding_level(severity: FindingSeverity) -> (&'static str, Color) {
@@ -10654,103 +10937,6 @@ fn link_finding_category(code: &str) -> &'static str {
         | "nested_redirect"
         | "cross_domain_account_action" => "Unexpected link destinations",
         _ => "Suspicious links",
-    }
-}
-
-fn finding_summary(finding: &lizard_mail_backend::HeuristicFinding) -> String {
-    let string = |key: &str| {
-        finding
-            .evidence
-            .get(key)
-            .and_then(|value| value.as_str())
-            .map(safe_single_line)
-    };
-    let strings = |key: &str| {
-        finding
-            .evidence
-            .get(key)
-            .and_then(|value| value.as_array())
-            .map(|values| {
-                values
-                    .iter()
-                    .filter_map(|value| value.as_str())
-                    .map(safe_single_line)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .filter(|value| !value.is_empty())
-    };
-    let destination = || {
-        string("destination_host")
-            .or_else(|| string("destination_domain"))
-            .or_else(|| string("destination"))
-    };
-    match finding.code.as_str() {
-        "misleading_link_text" => format!(
-            "The link text says {}, but the link actually opens {}",
-            string("displayed_host").unwrap_or_else(|| "one site".into()),
-            destination().unwrap_or_else(|| "another site".into())
-        ),
-        "misleading_userinfo" => format!(
-            "The address puts {} before an @ sign, but actually opens {}",
-            string("username").unwrap_or_else(|| "a site name".into()),
-            destination().unwrap_or_else(|| "another site".into())
-        ),
-        "embedded_popular_link_domain" => format!(
-            "This opens {}, not {}; the familiar domain is only a subdomain label",
-            string("actual_registrable_domain").unwrap_or_else(|| "another domain".into()),
-            string("embedded_popular_domain").unwrap_or_else(|| "the site it resembles".into())
-        ),
-        "confusable_popular_link_domain" | "ascii_confusable_domain" | "unicode_confusable_domain" => format!(
-            "This opens {}, whose spelling resembles {} but is a different domain",
-            string("raw_host").or_else(destination).unwrap_or_else(|| "the shown domain".into()),
-            string("confusable_with").unwrap_or_else(|| "a familiar domain".into())
-        ),
-        "raw_ip_destination" => format!(
-            "This opens the numeric network address {} instead of a named site",
-            string("host").unwrap_or_else(|| "shown below".into())
-        ),
-        "unusual_port" => format!(
-            "This opens {} on an unusual network port",
-            destination().unwrap_or_else(|| "the shown site".into())
-        ),
-        "dangerous_scheme" => format!(
-            "This is not a normal web link; it uses the blocked {} link type",
-            string("scheme").unwrap_or_else(|| "unknown".into())
-        ),
-        "nested_redirect" => format!(
-            "This first opens {}, then contains a redirect toward {}",
-            destination().unwrap_or_else(|| "the shown site".into()),
-            string("nested_destination").unwrap_or_else(|| "another site".into())
-        ),
-        "cross_domain_account_action" => format!(
-            "This account-action link is in mail from {}, but opens {}. Use a bookmark, the official app, or an address you already know instead",
-            string("from_domain").unwrap_or_else(|| "one site".into()),
-            string("destination_domain").unwrap_or_else(|| "another site".into())
-        ),
-        "reply_to_mismatch" => format!(
-            "Visible From: {} · Replies go to: {}",
-            string("from").unwrap_or_else(|| "unknown address".into()),
-            strings("reply_to").unwrap_or_else(|| "unknown address".into())
-        ),
-        "unaligned_dkim" => format!(
-            "Expected a signature from {}, but the valid signature came from {}",
-            string("from_domain").unwrap_or_else(|| "the visible From domain".into()),
-            strings("signing_domains").unwrap_or_else(|| "an unrelated domain".into())
-        ),
-        "missing_aligned_dkim" => format!(
-            "There is no valid signature from {}",
-            string("from_domain").unwrap_or_else(|| "the visible From domain".into())
-        ),
-        "unsigned_dkim_provider_verified" => format!(
-            "Unsigned: your provider verified delivery through servers authorized by {}, but that domain did not sign this message",
-            string("from_domain").unwrap_or_else(|| "the visible From domain".into())
-        ),
-        _ => finding
-            .text
-            .as_deref()
-            .map(safe_single_line)
-            .unwrap_or_else(|| finding.code.replace('_', " ")),
     }
 }
 
@@ -11927,13 +12113,46 @@ async fn load_more(
     }
 }
 
-async fn load_message(backend: Backend, id: MessageId) -> Result<Box<Message>, String> {
-    backend
+async fn load_message(backend: Backend, id: MessageId) -> Result<(Box<Message>, bool), String> {
+    let message = backend
         .messages()
         .get(id)
         .await
-        .map(Box::new)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    let actionable_once = if message.summary.inbox_class == InboxClass::Cold {
+        backend
+            .threads()
+            .work_state(message.summary.thread_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .actionable_once
+    } else {
+        false
+    };
+    Ok((Box::new(message), actionable_once))
+}
+
+async fn apply_blue_decision(
+    backend: Backend,
+    thread: ThreadId,
+    decision: BlueDecision,
+) -> Result<(), String> {
+    let threads = backend.threads();
+    match decision {
+        BlueDecision::TrustOnce => threads.set_actionable_once(thread, true).await,
+        BlueDecision::Dismiss => {
+            threads
+                .set_work_state(thread, ThreadWorkStatus::Done, None)
+                .await
+        }
+        BlueDecision::Restore => {
+            threads
+                .set_work_state(thread, ThreadWorkStatus::Active, None)
+                .await
+        }
+    }
+    .map(|_| ())
+    .map_err(|error| error.to_string())
 }
 
 async fn open_default_browser(destination: String) -> Result<String, String> {
@@ -12232,7 +12451,7 @@ async fn apply_bulk_action(
                         .map_err(|error| error.to_string())?;
                 }
             }
-            BulkAction::Done => {
+            BulkAction::Done | BulkAction::Dismiss => {
                 if changed_threads.insert(message.summary.thread_id) {
                     backend
                         .threads()
@@ -12638,22 +12857,41 @@ async fn save_contact(
             })
             .collect(),
     };
-    let contact = match editor.id {
-        Some(id) => backend.contacts().update(id, new_contact).await,
-        None => backend.contacts().add(new_contact).await,
-    }
-    .map_err(|error| error.to_string())?;
     let mut relationship = editor.relationship;
-    relationship.contact_id = contact.id;
     relationship.may_create_obligations = relationship.warm_route == WarmRoute::Action;
-    let relationship = backend
-        .contacts()
-        .set_relationship(contact.id, relationship)
-        .await
-        .map_err(|error| error.to_string())?;
+    let contacts = backend.contacts();
+    let contact = if let Some(id) = editor.id {
+        let contact = contacts
+            .update(id, new_contact)
+            .await
+            .map_err(|error| error.to_string())?;
+        relationship = contacts
+            .set_relationship(id, relationship)
+            .await
+            .map_err(|error| error.to_string())?;
+        contact
+    } else {
+        let contact = contacts
+            .add_with_relationship(
+                new_contact,
+                lizard_mail_backend::NewContactRelationship {
+                    kind: relationship.kind,
+                    warm_route: relationship.warm_route,
+                    may_create_obligations: relationship.may_create_obligations,
+                    notify: relationship.notify,
+                    remote_content: relationship.remote_content,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        relationship.contact_id = contact.id;
+        relationship.updated_at = contact.updated_at;
+        contact
+    };
     Ok(ContactSaveOutput {
         contact,
         relationship,
+        source_message: editor.source_message,
     })
 }
 
@@ -14799,17 +15037,24 @@ const fn reader_control_font() -> Font {
 fn reader_control_button(accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let active = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let disabled = status == button::Status::Disabled;
         button::Style {
             background: Some(Background::Color(Color::from_rgba(
                 accent.r,
                 accent.g,
                 accent.b,
-                if active { 0.22 } else { 0.10 },
+                if disabled {
+                    0.04
+                } else if active {
+                    0.22
+                } else {
+                    0.10
+                },
             ))),
             // Reader controls sit on a light paper surface. The general nav
             // style is intentionally light-on-dark and was nearly invisible
             // here, especially for orange and green accents.
-            text_color: INK,
+            text_color: if disabled { MUTED } else { INK },
             border: Border {
                 color: accent,
                 width: if active { 1.5 } else { 1.0 },
@@ -14945,6 +15190,92 @@ fn rule_style(color: Color) -> impl Fn(&Theme) -> iced::widget::rule::Style {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn blue_sender_decisions_separate_one_conversation_from_future_mail() {
+        use lizard_mail_backend::IngestMessage;
+
+        let profile = tempfile::tempdir().unwrap();
+        let backend = Backend::open(BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let sender = "new@example.test";
+        let (mut app, _) = App::new(profile.path().to_path_buf());
+        app.backend = Some(backend.clone());
+        app.queue = Queue::Cold;
+
+        for (index, subject) in ["One request", "Unrelated note"].iter().enumerate() {
+            let msg = format!("From: Claimed Name <{sender}>\r\nTo: reader@example.test\r\nSubject: {subject}\r\nMessage-ID: <blue-{index}@example.test>\r\n\r\nHello there.");
+            let id = backend
+                .messages()
+                .ingest(IngestMessage::local(msg.into_bytes()))
+                .await
+                .unwrap();
+            let (message, actionable_once) = load_message(backend.clone(), id).await.unwrap();
+            assert_eq!(message.summary.inbox_class, InboxClass::Cold);
+            assert!(!actionable_once);
+            let thread = message.summary.thread_id;
+            app.loaded.insert(
+                id,
+                LoadedMail {
+                    links: reader_links::details(&message),
+                    message: *message,
+                    actionable_once,
+                    fallback_text: OnceCell::new(),
+                },
+            );
+            app.active_tab = Some(id);
+            app.restricted_overrides.insert(id);
+            app.task_input = "An unsolicited obligation".into();
+            let _ = update(&mut app, UiMessage::SaveTask(id));
+            assert!(app.status.starts_with("Use Trust Once"));
+
+            if index == 0 {
+                let result =
+                    apply_blue_decision(backend.clone(), thread, BlueDecision::TrustOnce).await;
+                assert!(result.is_ok());
+                let _ = update(
+                    &mut app,
+                    UiMessage::BlueMessageReviewed(id, thread, BlueDecision::TrustOnce, result),
+                );
+                assert_eq!(app.queue, Queue::Action);
+                assert!(!app.loaded[&id].needs_sender_review());
+                assert!(
+                    backend
+                        .threads()
+                        .work_state(thread)
+                        .await
+                        .unwrap()
+                        .actionable_once
+                );
+                assert!(backend.contacts().list().await.unwrap().is_empty());
+                app.queue = Queue::Cold;
+            } else {
+                let _ = update(&mut app, UiMessage::AddSenderContact(id));
+                assert_eq!(app.screen, Screen::ContactEdit);
+                let _ = update(&mut app, UiMessage::ContactEditCancel);
+                assert_eq!(app.screen, Screen::Mail);
+                assert!(backend.contacts().list().await.unwrap().is_empty());
+                let _ = update(&mut app, UiMessage::AddSenderContact(id));
+                let mut editor = app.contact_editor.take().unwrap();
+                assert_eq!(editor.addresses, sender);
+                assert!(editor.display_name.is_empty());
+                assert_eq!(editor.relationship.warm_route, WarmRoute::Fyi);
+                editor.display_name = "Verified Name".into();
+                let saved = save_contact(backend.clone(), editor).await.unwrap();
+                let persisted = backend
+                    .contacts()
+                    .relationship(saved.contact.id)
+                    .await
+                    .unwrap();
+                assert_eq!(persisted.warm_route, WarmRoute::Fyi);
+                assert!(!persisted.may_create_obligations);
+                let _ = update(&mut app, UiMessage::ContactSaved(Ok(saved)));
+                assert_eq!(app.screen, Screen::Mail);
+                assert!(!app.loaded.contains_key(&id));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn reader_link_review_and_opening_require_the_current_message_policy() {
         use super::*;
         use lizard_mail_backend::{FindingId, HeuristicFinding, HeuristicId, IngestMessage};
@@ -14991,6 +15322,7 @@ mod tests {
             LoadedMail {
                 links: reader_links::details(&message),
                 message,
+                actionable_once: false,
                 fallback_text: OnceCell::new(),
             },
         );

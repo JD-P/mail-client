@@ -41,6 +41,13 @@ The desktop client includes all seven workflow queues (Action, FYI, Cold,
 Spam, Waiting, Snoozed, and Done), Gmail-like search, exact-sender People
 views, mail tasks, persistent reader tabs, and custom local snooze times.
 
+The Blue inbox starts with sender review. **Trust Once** moves the current
+conversation to Action without adding a contact. **Add Contact** opens a
+review form with the From address and defaults future mail to FYI. Reply and
+Forward are below the message, and Blue mail has no to-do prompt. Hover over
+signature badges and warnings to see the security explanations shared with the
+terminal client.
+
 The reader supports previous/next navigation, inert raw-message inspection,
 lossless `.eml` export, bounded attachment export, local and remote moves,
 durable Trash mutations, spam reporting and rescue, portable IMAP-backed

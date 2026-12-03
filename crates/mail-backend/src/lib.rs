@@ -38,6 +38,7 @@ mod query;
 mod schema;
 mod search_index;
 mod security;
+pub mod security_explanations;
 mod sending;
 mod similarity;
 mod smtp;
