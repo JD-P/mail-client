@@ -3,7 +3,7 @@ use iced::{
     alignment, border, event, font, keyboard, time,
     widget::{
         button, column, container, horizontal_rule, image as image_widget, keyed_column, row,
-        scrollable, stack, text, text_editor, text_input, Space,
+        scrollable, stack, text, text_editor, text_input, tooltip, Space,
     },
     Background, Border, Color, Element, Font, Length, Padding, Shadow, Size, Subscription, Task,
     Theme,
@@ -7574,51 +7574,69 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
         scrollable(
             container(
                 column![
-                    text("Trusted display name").size(11).color(MUTED),
+                    help_tooltip(
+                        text("Trusted display name").size(11).color(MUTED),
+                        "Choose the name Lizard Mail should show for these addresses.",
+                    ),
                     text_input("Abigail Marie", &editor.display_name)
                         .on_input(UiMessage::ContactNameChanged)
                         .padding(10)
                         .style(search_style),
-                    text("Email addresses").size(11).color(MUTED),
+                    help_tooltip(
+                        text("Email addresses").size(11).color(MUTED),
+                        "Enter the exact From addresses you recognize for this contact. Separate multiple addresses with commas.",
+                    ),
                     text_input("abigail@example.com, other@example.net", &editor.addresses)
                         .on_input(UiMessage::ContactAddressesChanged)
                         .padding(10)
                         .style(search_style),
                     row![
-                        button(text(format!("Kind · {:?}", editor.relationship.kind)).size(11))
+                        help_tooltip(
+                            button(text(format!("Kind · {:?}", editor.relationship.kind)).size(11))
+                                .padding([8, 10])
+                                .style(nav_button(false, MUTED))
+                                .on_press(UiMessage::ContactCycleKind),
+                            "Choose a category for this contact, such as Person, Merchant, or Newsletter. Default queue controls where their mail goes.",
+                        ),
+                        help_tooltip(
+                            button(
+                                text(format!("Default queue · {:?}", editor.relationship.warm_route))
+                                    .size(11)
+                            )
                             .padding([8, 10])
-                            .style(nav_button(false, MUTED))
-                            .on_press(UiMessage::ContactCycleKind),
-                        button(
-                            text(format!("Default queue · {:?}", editor.relationship.warm_route))
+                            .style(nav_button(
+                                editor.relationship.warm_route == WarmRoute::Action,
+                                ACTION
+                            ))
+                            .on_press(UiMessage::ContactToggleRoute),
+                            "Action puts future mail in your work queue, where it can create obligations. FYI keeps future mail available for reference.",
+                        ),
+                        help_tooltip(
+                            button(
+                                text(format!(
+                                    "Notifications · {}",
+                                    if editor.relationship.notify { "on" } else { "off" }
+                                ))
                                 .size(11)
-                        )
-                        .padding([8, 10])
-                        .style(nav_button(
-                            editor.relationship.warm_route == WarmRoute::Action,
-                            ACTION
-                        ))
-                        .on_press(UiMessage::ContactToggleRoute),
-                        button(
-                            text(format!(
-                                "Notifications · {}",
-                                if editor.relationship.notify { "on" } else { "off" }
-                            ))
-                            .size(11)
-                        )
-                        .padding([8, 10])
-                        .style(nav_button(editor.relationship.notify, FYI))
-                        .on_press(UiMessage::ContactToggleNotifications),
-                        button(
-                            text(format!(
-                                "Remote content · {:?}",
-                                editor.relationship.remote_content
-                            ))
-                            .size(11)
-                        )
-                        .padding([8, 10])
-                        .style(nav_button(false, COLD))
-                        .on_press(UiMessage::ContactCycleRemoteContent),
+                            )
+                            .padding([8, 10])
+                            .style(nav_button(editor.relationship.notify, FYI))
+                            .on_press(UiMessage::ContactToggleNotifications),
+                            "Saves whether you want desktop alerts for new mail from this contact. Desktop alerts are currently unavailable in Lizard Mail.",
+                        ),
+                        help_tooltip(
+                            button(
+                                text(format!(
+                                    "Remote content · {:?}",
+                                    editor.relationship.remote_content
+                                ))
+                                .size(11)
+                            )
+                            .padding([8, 10])
+                            .style(nav_button(false, COLD))
+                            .on_press(UiMessage::ContactCycleRemoteContent),
+                            "Saves how to handle external resources such as images. Ask means prompt first, Allow means load automatically, and Block means keep them blocked. The reader currently blocks remote content for all senders.",
+                        ),
                     ]
                     .spacing(7),
                     text(if editor.relationship.warm_route == WarmRoute::Action {
@@ -15067,6 +15085,20 @@ fn reader_control_button(accent: Color) -> impl Fn(&Theme, button::Status) -> bu
             shadow: Shadow::default(),
         }
     }
+}
+
+fn help_tooltip<'a>(
+    control: impl Into<Element<'a, UiMessage>>,
+    explanation: impl Into<String>,
+) -> Element<'a, UiMessage> {
+    tooltip(
+        control,
+        container(text(explanation.into()).size(12).color(INK)).max_width(420),
+        tooltip::Position::FollowCursor,
+    )
+    .padding(10)
+    .style(panel(PAPER, LINE))
+    .into()
 }
 
 fn panel(background: Color, line: Color) -> impl Fn(&Theme) -> container::Style {

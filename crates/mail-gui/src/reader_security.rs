@@ -1,22 +1,12 @@
-use super::{panel, shorten, UiMessage, INK, LINE, PAPER};
-use iced::{
-    widget::{container, text, tooltip},
-    Element,
-};
+use super::{help_tooltip, shorten, UiMessage};
+use iced::Element;
 use lizard_mail_backend::{security_explanations, FindingSeverity, HeuristicFinding, Message};
 
 pub(super) fn hover<'a>(
     current: impl Into<Element<'a, UiMessage>>,
     explanation: String,
 ) -> Element<'a, UiMessage> {
-    tooltip(
-        current,
-        container(text(shorten(&explanation, 1_200)).size(12).color(INK)).max_width(420),
-        tooltip::Position::FollowCursor,
-    )
-    .padding(10)
-    .style(panel(PAPER, LINE))
-    .into()
+    help_tooltip(current, shorten(&explanation, 1_200))
 }
 
 pub(super) fn signature_explanation(message: &Message) -> String {
