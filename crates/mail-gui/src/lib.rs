@@ -39,7 +39,7 @@ use std::{
     env, fmt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::io::AsyncWriteExt;
@@ -62,6 +62,17 @@ const RENDER_HEIGHT: u32 = 3_200;
 const RAW_VIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
 const EXPORT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const OPENPGP_IMPORT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+fn reader_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env::var_os("LIZARD_MAIL_READER_TRACE").is_some_and(|v| v == "1"))
+}
+
+fn trace_reader(event: fmt::Arguments<'_>) {
+    if reader_trace_enabled() {
+        eprintln!("[lizard-reader] {event}");
+    }
+}
 
 const CANVAS: Color = Color::from_rgb(0.047, 0.059, 0.078);
 const SIDEBAR: Color = Color::from_rgb(0.067, 0.082, 0.110);
@@ -449,7 +460,6 @@ struct RenderedMail {
 
 #[derive(Clone)]
 struct RenderedPixels {
-    id: MessageId,
     rgba: Vec<u8>,
     width: u32,
     height: u32,
@@ -1197,6 +1207,18 @@ impl App {
         self.active_tab.and_then(|id| self.loaded.get(&id))
     }
 
+    fn trace_reader_state(&self, event: &str) {
+        trace_reader(format_args!(
+            "{event} queue={:?} rows={} keyboard_row={:?} active_tab={:?} message_loaded={} loading={}",
+            self.queue,
+            self.messages.len(),
+            self.messages.get(self.list_selected).map(|row| row.id),
+            self.active_tab,
+            self.active_message().is_some(),
+            self.loading_reader,
+        ));
+    }
+
     fn queue_count(&self, queue: Queue) -> usize {
         self.queue_cache.get(&queue).map_or(0, Vec::len)
     }
@@ -1282,7 +1304,8 @@ enum UiMessage {
     SelectTab(MessageId),
     CloseTab(MessageId),
     MessageLoaded(MessageId, Result<Box<Message>, String>),
-    MessageRendered(Result<RenderedPixels, String>),
+    MessageRendered(MessageId, Result<RenderedPixels, String>),
+    TraceReaderWindow(iced::window::Id),
     WindowReaderWidthChanged(u32),
     ReadRestricted(MessageId),
     NavigateMessage(i8),
@@ -1656,6 +1679,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.live_events = Some(data.live_events);
                     app.backend = Some(data.backend);
                     app.reset_to_queue();
+                    app.trace_reader_state("startup");
                     app.status = if app.accounts.is_empty() {
                         app.account_editor = Some(AccountEditor::new());
                         app.screen = Screen::AccountEdit;
@@ -1966,6 +1990,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.queue = queue;
             app.mode = ViewMode::Inbox;
             app.reset_to_queue();
+            app.trace_reader_state("queue-selected");
             app.status = queue.subtitle().into();
             Task::none()
         }
@@ -2221,6 +2246,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 });
             }
             app.active_tab = Some(id);
+            app.trace_reader_state("message-open");
             if app.loaded.contains_key(&id) {
                 return maybe_render_active(app, id);
             }
@@ -2235,6 +2261,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         }
         UiMessage::SelectTab(id) => {
             app.active_tab = Some(id);
+            app.trace_reader_state("tab-selected");
             if app.loaded.contains_key(&id) {
                 return maybe_render_active(app, id);
             }
@@ -2261,10 +2288,16 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     })
                     .map(|tab| tab.id);
             }
+            app.trace_reader_state("tab-closed");
             Task::none()
         }
         UiMessage::MessageLoaded(id, result) => {
             app.loading_reader = false;
+            trace_reader(format_args!(
+                "message-load message={id} success={} active={}",
+                result.is_ok(),
+                app.active_tab == Some(id),
+            ));
             match result {
                 Ok(message) => {
                     app.status = "Opened verified local copy".into();
@@ -2277,14 +2310,23 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 }
             }
         }
-        UiMessage::MessageRendered(result) => {
+        UiMessage::MessageRendered(id, result) => {
             app.loading_reader = false;
             match result {
                 Ok(frame) => {
+                    trace_reader(format_args!(
+                        "render-complete message={id} size={}x{} reader_width={} text_bytes={} fragments={} selection_complete={}",
+                        frame.width,
+                        frame.height,
+                        app.reader_render_width,
+                        frame.selection_text.len(),
+                        frame.selection_fragments.len(),
+                        frame.selection_complete,
+                    ));
                     if frame.width != app.reader_render_width {
                         app.status =
                             "Reader resized; refreshing the HTML at native resolution…".into();
-                        return maybe_render_active(app, frame.id);
+                        return maybe_render_active(app, id);
                     }
                     let handle = iced::widget::image::Handle::from_rgba(
                         frame.width,
@@ -2293,7 +2335,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     );
                     let selection_complete = frame.selection_complete;
                     app.rendered.insert(
-                        frame.id,
+                        id,
                         RenderedMail {
                             handle,
                             width: frame.width,
@@ -2308,10 +2350,29 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         "Rendered · text selection is partial because this message exceeded its metadata budget".into()
                     };
                 }
-                Err(error) => app.status = format!("HTML render failed; showing text: {error}"),
+                Err(error) => {
+                    trace_reader(format_args!(
+                        "render-failed message={id} active={}",
+                        app.active_tab == Some(id),
+                    ));
+                    app.status = format!("HTML render failed; showing text: {error}");
+                }
             }
             Task::none()
         }
+        UiMessage::TraceReaderWindow(id) => iced::window::run_with_handle(id, |handle| {
+            use iced::window::raw_window_handle::RawWindowHandle;
+
+            let backend = match handle.as_raw() {
+                RawWindowHandle::Wayland(_) => "wayland",
+                RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_) => "x11",
+                RawWindowHandle::AppKit(_) => "appkit",
+                RawWindowHandle::Win32(_) => "win32",
+                _ => "other",
+            };
+            trace_reader(format_args!("window-opened backend={backend}"));
+        })
+        .discard(),
         UiMessage::WindowReaderWidthChanged(width) => {
             let width = width.clamp(320, 4096);
             if app.reader_render_width.abs_diff(width) <= 1 {
@@ -2356,6 +2417,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             update(app, UiMessage::OpenMessage(summary))
         }
         UiMessage::OpenLink(destination) => {
+            trace_reader(format_args!("link-click active_tab={:?}", app.active_tab));
             let Some(message) = app.active_message() else {
                 return Task::none();
             };
@@ -10617,12 +10679,19 @@ fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
         return Task::none();
     };
     if message_is_blocked(message) && !app.restricted_overrides.contains(&id) {
+        trace_reader(format_args!("render-blocked message={id}"));
         return Task::none();
     }
     let html = email_document(message);
     let width = app.reader_render_width;
     app.loading_reader = true;
-    Task::perform(render_mail(id, html, width), UiMessage::MessageRendered)
+    trace_reader(format_args!(
+        "render-start message={id} width={width} has_html={}",
+        message.body_html.is_some(),
+    ));
+    Task::perform(render_mail(html, width), move |result| {
+        UiMessage::MessageRendered(id, result)
+    })
 }
 
 fn finish_mutation(app: &mut App, result: Result<String, String>) -> Task<UiMessage> {
@@ -10638,16 +10707,36 @@ fn finish_mutation(app: &mut App, result: Result<String, String>) -> Task<UiMess
 }
 
 fn subscription(_: &App) -> Subscription<UiMessage> {
-    Subscription::batch(vec![
+    Subscription::batch([
         time::every(Duration::from_secs(1)).map(|_| UiMessage::Tick),
+        if reader_trace_enabled() {
+            iced::window::open_events().map(UiMessage::TraceReaderWindow)
+        } else {
+            Subscription::none()
+        },
         event::listen_with(|event, status, _| match event {
             iced::Event::Window(
                 iced::window::Event::Opened { size, .. } | iced::window::Event::Resized(size),
             ) => Some(UiMessage::WindowReaderWidthChanged(
                 reader_width_for_window(size.width),
             )),
-            iced::Event::Keyboard(event) if status == event::Status::Ignored => {
-                Some(UiMessage::Keyboard(event))
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
+                trace_reader(format_args!("window-press status={status:?}"));
+                None
+            }
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                trace_reader(format_args!("window-release status={status:?}"));
+                None
+            }
+            iced::Event::Keyboard(key_event) => {
+                if let keyboard::Event::KeyPressed { key, modifiers, .. } = &key_event {
+                    if (modifiers.control() || modifiers.logo())
+                        && matches!(key.as_ref(), keyboard::Key::Character(c) if c.eq_ignore_ascii_case("c"))
+                    {
+                        trace_reader(format_args!("window-copy status={status:?}"));
+                    }
+                }
+                (status == event::Status::Ignored).then_some(UiMessage::Keyboard(key_event))
             }
             _ => None,
         }),
@@ -12759,13 +12848,12 @@ fn security_evidence_text(message: &Message) -> String {
     sections.join("\n\n")
 }
 
-async fn render_mail(id: MessageId, html: String, width: u32) -> Result<RenderedPixels, String> {
+async fn render_mail(html: String, width: u32) -> Result<RenderedPixels, String> {
     tokio::task::spawn_blocking(move || {
         let mut job = RenderJob::new(html, width, RENDER_HEIGHT);
         job.selection_geometry = true;
         let frame = render_isolated(&job).map_err(|error| error.to_string())?;
         Ok(RenderedPixels {
-            id,
             rgba: frame.rgba,
             width: frame.width,
             height: frame.height,

@@ -1,4 +1,4 @@
-use super::UiMessage;
+use super::{trace_reader, UiMessage};
 use iced::advanced::{
     clipboard, layout, mouse, renderer,
     widget::{tree, Tree},
@@ -207,6 +207,16 @@ impl SelectableOverlay {
                     return Some((event::Status::Ignored, false));
                 };
                 self.begin_selection(state, bounds, point);
+                trace_reader(format_args!(
+                    "body-press message={} point={:?} source_point={:?} size={}x{} fragments={} anchor={:?}",
+                    self.message_key,
+                    point - bounds.position(),
+                    self.source_point(bounds, point),
+                    bounds.width,
+                    bounds.height,
+                    self.fragments.len(),
+                    state.anchor,
+                ));
                 Some((event::Status::Captured, true))
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
@@ -214,7 +224,15 @@ impl SelectableOverlay {
                 // the position embedded in the raw event remains in window
                 // coordinates and is wrong after the reader has scrolled.
                 let redraw = cursor.position_over(bounds).is_some_and(|point| {
+                    let previous_extent = state.extent;
                     self.extend_selection(state, bounds, point);
+                    if state.extent != previous_extent {
+                        trace_reader(format_args!(
+                            "body-highlight message={} range={:?}",
+                            self.message_key,
+                            Self::selected_range(state),
+                        ));
+                    }
                     true
                 });
                 Some((event::Status::Captured, redraw))
@@ -223,9 +241,16 @@ impl SelectableOverlay {
                 // Use the release position too. Under load, window systems may
                 // coalesce intermediate motion events; relying on CursorMoved
                 // alone made a real drag occasionally collapse to zero bytes.
-                if let Some(selected) =
-                    self.finish_selection(state, bounds, cursor.position_over(bounds))
-                {
+                let point = cursor.position_over(bounds);
+                let selected = self.finish_selection(state, bounds, point);
+                trace_reader(format_args!(
+                    "body-release message={} inside={} range={:?} clipboard_write_bytes={}",
+                    self.message_key,
+                    point.is_some(),
+                    Self::selected_range(state),
+                    selected.as_ref().map_or(0, String::len),
+                ));
+                if let Some(selected) = selected {
                     write_drag_selection(clipboard, &selected);
                 }
                 Some((event::Status::Captured, true))
@@ -374,21 +399,35 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
 
         match event {
             Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                if state.focused && (modifiers.control() || modifiers.logo()) =>
+                if modifiers.control() || modifiers.logo() =>
             {
                 use keyboard::Key;
                 match key.as_ref() {
                     Key::Character(character) if character.eq_ignore_ascii_case("c") => {
-                        if let Some(selected) = self.selected_text(state) {
+                        let selected = state.focused.then(|| self.selected_text(state)).flatten();
+                        trace_reader(format_args!(
+                            "body-copy message={} focused={} clipboard_write_bytes={}",
+                            self.message_key,
+                            state.focused,
+                            selected.as_ref().map_or(0, String::len),
+                        ));
+                        if let Some(selected) = selected {
                             clipboard.write(clipboard::Kind::Standard, selected);
                             event::Status::Captured
                         } else {
                             event::Status::Ignored
                         }
                     }
-                    Key::Character(character) if character.eq_ignore_ascii_case("a") => {
+                    Key::Character(character)
+                        if state.focused && character.eq_ignore_ascii_case("a") =>
+                    {
                         state.anchor = Some(0);
                         state.extent = Some(self.selection_text.len());
+                        trace_reader(format_args!(
+                            "body-highlight message={} range={:?} via=select-all",
+                            self.message_key,
+                            Self::selected_range(state),
+                        ));
                         shell.request_redraw(window::RedrawRequest::NextFrame);
                         event::Status::Captured
                     }

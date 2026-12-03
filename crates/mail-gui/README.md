@@ -17,6 +17,23 @@ For development against an isolated profile:
 cargo run -p lizard-mail-gui -- --profile /path/to/profile
 ```
 
+To diagnose reader clicks or copy failures, enable the reader trace and capture
+standard error:
+
+```sh
+LIZARD_MAIL_READER_TRACE=1 cargo run -p lizard-mail-gui 2>reader-trace.log
+```
+
+Open the message, click or drag over the body text, then press Ctrl+C (Cmd+C on
+macOS). Filter the log with `grep -F '[lizard-reader]' reader-trace.log`. The
+`startup` line distinguishes the highlighted keyboard row from the open tab.
+On Linux, `window-opened` reports whether the app is using X11 or Wayland.
+The window and body events show whether the reader received the click, mapped
+it to a text range, and requested a clipboard write. A `render-failed` line
+indicates that the reader may be showing its plain text fallback, which has no
+selection widget. The trace omits message text, link destinations, and clipboard
+contents.
+
 The desktop client includes all seven workflow queues (Action, FYI, Cold,
 Spam, Waiting, Snoozed, and Done), Gmail-like search, exact-sender People
 views, mail tasks, persistent reader tabs, and custom local snooze times.

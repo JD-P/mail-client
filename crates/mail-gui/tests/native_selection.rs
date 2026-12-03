@@ -231,7 +231,13 @@ async fn native_window_drag_copies_rendered_prose_to_the_os_clipboard() {
         .env("WGPU_BACKEND", "gl")
         .env("LIBGL_ALWAYS_SOFTWARE", "1")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(
+            if std::env::var_os("LIZARD_MAIL_READER_TRACE").is_some_and(|value| value == "1") {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            },
+        )
         .spawn()
         .expect("start the real GUI executable");
     let mut child = ChildGuard(child);
@@ -286,4 +292,18 @@ async fn native_window_drag_copies_rendered_prose_to_the_os_clipboard() {
     let copied = last_clipboard.expect("native drag populated the OS clipboard");
     assert!(copied.contains(CLIPBOARD_PROOF));
     assert!(copied.contains("ordinary rendered email prose"));
+
+    clear_clipboard();
+    require_success("xdotool", &["key", "--clearmodifiers", "ctrl+c"]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if clipboard_text().as_deref() == Some(copied.as_str()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Ctrl+C did not copy the selected prose"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
 }
