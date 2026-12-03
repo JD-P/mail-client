@@ -15,25 +15,26 @@ use lizard_mail_backend::{
     Attachment, AutomationEvaluationStatus, Backend, BackendConfig, BackendEvent,
     BodyRetentionPolicy, CalDavEngineConfig, CalendarAccount, CalendarAccountId, CalendarAttendee,
     CalendarCollection, CalendarEvent, CalendarEventDraft, CalendarEventFilter, CalendarEventId,
-    CalendarId, CalendarMoment, Contact, ContactAddress, ContactAddressHistoryEntry, ContactId,
-    ContactMessageGroup, ContactMessageGroupFilter, ContactRelationship, DkimAuthenticationStatus,
-    DkimSignatureStatus, Draft, DraftAttachmentDisposition, DraftContent, DraftId, DraftStatus,
-    FilterAction, FilterCondition, FilterRule, FilterRuleApplication, FilterRuleId,
-    FilterRulePreview, FilterRuleReplay, FindingPresentation, FindingSeverity, FindingTargetKind,
-    Folder, FolderId, FolderKind, Heuristic, HeuristicId, HeuristicPreview, HeuristicSourceKind,
-    ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState, ImapAccountSyncStatus,
-    ImapCredential, ImapMailboxSyncState, ImapSecurity, ImapSettings, InboxClass,
-    IntegrityAuditOptions, IntegrityAuditReport, MailExportFormat, MailSelection, MailTask,
-    MailTaskId, MailTaskStatus, MailTransferLimits, MailingListSuggestion, Message, MessageFilter,
-    MessageId, MessageSummary, MetaContact, MetaContactId, MetaContactKind, NewAccount,
-    NewCalendarAccount, NewContact, NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic,
-    NewMailTask, NewMetaContact, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
-    OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource, OpenPgpDraftMode,
-    OpenPgpDraftSecurity, OpenPgpSearchStatus, OpenPgpSecretKeyProvider, ProfileRestoreReport,
-    QueryExpr, RelationshipKind, RemoteContentPolicy, ReplyAudience, SavedSearch, SavedSearchId,
-    SearchRequest, SendingLimits, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
-    SmtpSettings, StorageUsage, Submission, SubmissionId, SubmissionStatus, TagId, ThreadId,
-    ThreadWorkStatus, UserClassification, UserTag, WarmRoute, WorkflowView,
+    CalendarId, CalendarMoment, ColdAddressGroup, Contact, ContactAddress,
+    ContactAddressHistoryEntry, ContactId, ContactMessageGroup, ContactMessageGroupFilter,
+    ContactRelationship, DkimAuthenticationStatus, DkimSignatureStatus, Draft,
+    DraftAttachmentDisposition, DraftContent, DraftId, DraftStatus, FilterAction, FilterCondition,
+    FilterRule, FilterRuleApplication, FilterRuleId, FilterRulePreview, FilterRuleReplay,
+    FindingPresentation, FindingSeverity, FindingTargetKind, Folder, FolderId, FolderKind,
+    Heuristic, HeuristicId, HeuristicPreview, HeuristicSourceKind, ImapAccountEngineConfig,
+    ImapAccountSyncReport, ImapAccountSyncState, ImapAccountSyncStatus, ImapCredential,
+    ImapMailboxSyncState, ImapSecurity, ImapSettings, InboxClass, IntegrityAuditOptions,
+    IntegrityAuditReport, MailExportFormat, MailSelection, MailTask, MailTaskId, MailTaskStatus,
+    MailTransferLimits, MailingListSuggestion, Message, MessageFilter, MessageId, MessageSummary,
+    MetaContact, MetaContactId, MetaContactKind, NewAccount, NewCalendarAccount, NewContact,
+    NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic, NewMailTask, NewMetaContact,
+    NewSavedSearch, NewUserTag, OfflineDownloadPolicy, OpenPgpBindingState, OpenPgpCertificate,
+    OpenPgpCertificateSource, OpenPgpDraftMode, OpenPgpDraftSecurity, OpenPgpSearchStatus,
+    OpenPgpSecretKeyProvider, ProfileRestoreReport, QueryExpr, RelationshipKind,
+    RemoteContentPolicy, ReplyAudience, SavedSearch, SavedSearchId, SearchRequest, SendingLimits,
+    SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity, SmtpSettings, StorageUsage,
+    Submission, SubmissionId, SubmissionStatus, TagId, ThreadId, ThreadWorkStatus,
+    UserClassification, UserTag, WarmRoute, WorkflowView,
 };
 use std::{
     cell::OnceCell,
@@ -49,6 +50,7 @@ use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+mod contact_tooltip;
 mod reader_copy_menu;
 mod reader_fonts;
 mod reader_links;
@@ -189,6 +191,7 @@ impl Queue {
 enum ViewMode {
     Inbox,
     People,
+    Addresses,
     Tasks,
 }
 
@@ -197,7 +200,17 @@ impl ViewMode {
         match self {
             Self::Inbox => "Inbox",
             Self::People => "People",
+            Self::Addresses => "Addresses",
             Self::Tasks => "To-do",
+        }
+    }
+
+    const fn available_in(self, queue: Queue) -> bool {
+        match self {
+            Self::Inbox => true,
+            Self::People => matches!(queue, Queue::Action | Queue::Fyi),
+            Self::Addresses => matches!(queue, Queue::Cold),
+            Self::Tasks => !matches!(queue, Queue::Cold),
         }
     }
 }
@@ -442,11 +455,12 @@ impl Drop for BackgroundWorker {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum ListScope {
     Queue,
     Folder(FolderId, String),
     Person(String, Vec<String>),
+    Address(String),
     Search(String),
 }
 
@@ -1032,6 +1046,9 @@ struct App {
     selected_messages: HashSet<MessageId>,
     list_selected: usize,
     people: Vec<ContactMessageGroup>,
+    blue_addresses: Vec<ColdAddressGroup>,
+    blue_list_request: u64,
+    loading_blue_list: bool,
     tabs: Vec<ReaderTab>,
     active_tab: Option<MessageId>,
     loaded: HashMap<MessageId, LoadedMail>,
@@ -1149,6 +1166,9 @@ impl App {
             selected_messages: HashSet::new(),
             list_selected: 0,
             people: Vec::new(),
+            blue_addresses: Vec::new(),
+            blue_list_request: 0,
+            loading_blue_list: false,
             tabs: Vec::new(),
             active_tab: None,
             loaded: HashMap::new(),
@@ -1291,6 +1311,7 @@ impl App {
             .cloned()
             .unwrap_or_default();
         self.next_cursor = self.queue_cursors.get(&self.queue).cloned().flatten();
+        self.loading_more = false;
         self.search_index_complete = true;
         self.search_content_complete = true;
         self.selected_messages.clear();
@@ -1328,7 +1349,10 @@ enum UiMessage {
     SelectMode(ViewMode),
     QueueLoaded(Queue, Result<PagedMessages, String>),
     PeopleLoaded(Queue, Result<Vec<ContactMessageGroup>, String>),
+    BlueAddressesLoaded(u64, Result<Vec<ColdAddressGroup>, String>),
     OpenPerson(ContactId),
+    OpenBlueAddress(String),
+    BlueAddressMessagesLoaded(u64, String, Result<PagedMessages, String>),
     PersonMessagesLoaded(
         ContactId,
         String,
@@ -1341,7 +1365,7 @@ enum UiMessage {
     SearchSubmit,
     SearchLoaded(String, Result<PagedMessages, String>),
     LoadMore,
-    MoreLoaded(Result<PagedMessages, String>),
+    MoreLoaded(Queue, ListScope, String, Result<PagedMessages, String>),
     ToggleBulk(MessageId),
     BulkSelectVisible,
     BulkClear,
@@ -2058,6 +2082,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::SelectMode(mode) => {
+            if !mode.available_in(app.queue) {
+                return Task::none();
+            }
             app.mode = mode;
             app.list_selected = 0;
             match mode {
@@ -2066,11 +2093,6 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     Task::none()
                 }
                 ViewMode::People => {
-                    if !matches!(app.queue, Queue::Action | Queue::Fyi) {
-                        app.mode = ViewMode::Inbox;
-                        app.status = "People view is for known-sender mail".into();
-                        return Task::none();
-                    }
                     let Some(backend) = app.backend.clone() else {
                         return Task::none();
                     };
@@ -2079,6 +2101,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     Task::perform(load_people(backend, queue), move |result| {
                         UiMessage::PeopleLoaded(queue, result)
                     })
+                }
+                ViewMode::Addresses => {
+                    app.reset_to_queue();
+                    app.loading_blue_list = true;
+                    refresh_blue_list(app)
                 }
                 ViewMode::Tasks => Task::none(),
             }
@@ -2092,8 +2119,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     if app.queue == queue && matches!(app.scope, ListScope::Queue) {
                         app.messages = page.items;
                         app.next_cursor = page.next_cursor;
+                        app.loading_more = false;
                     }
                     app.status = "Mail list refreshed".into();
+                    if queue == Queue::Cold && app.queue == queue {
+                        return refresh_blue_list(app);
+                    }
                 }
                 Err(error) => app.status = format!("Could not refresh mail: {error}"),
             }
@@ -2113,6 +2144,73 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::none()
         }
+        UiMessage::BlueAddressesLoaded(request, result) => {
+            if app.queue != Queue::Cold
+                || app.mode != ViewMode::Addresses
+                || app.blue_list_request != request
+            {
+                return Task::none();
+            }
+            app.loading_blue_list = false;
+            match result {
+                Ok(groups) => {
+                    let selected = app
+                        .blue_addresses
+                        .get(app.list_selected)
+                        .map(|group| &group.from_address);
+                    app.list_selected = selected
+                        .and_then(|address| {
+                            groups
+                                .iter()
+                                .position(|group| &group.from_address == address)
+                        })
+                        .unwrap_or(0);
+                    app.blue_addresses = groups;
+                    app.status = format!("{} sender addresses", app.blue_addresses.len());
+                }
+                Err(error) => app.status = format!("Could not load sender addresses: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::OpenBlueAddress(address) => {
+            if app.queue != Queue::Cold || app.mode != ViewMode::Addresses {
+                return Task::none();
+            }
+            app.reset_to_queue();
+            app.mode = ViewMode::Inbox;
+            app.scope = ListScope::Address(address);
+            app.active_tab = None;
+            app.messages.clear();
+            app.next_cursor = None;
+            app.loading_blue_list = true;
+            refresh_blue_list(app)
+        }
+        UiMessage::BlueAddressMessagesLoaded(request, address, result) => {
+            if app.queue != Queue::Cold
+                || app.blue_list_request != request
+                || !matches!(&app.scope, ListScope::Address(active) if active == &address)
+            {
+                return Task::none();
+            }
+            app.loading_blue_list = false;
+            match result {
+                Ok(page) => {
+                    app.messages = page.items;
+                    app.next_cursor = page.next_cursor;
+                    app.loading_more = false;
+                    app.list_selected = app.list_selected.min(app.messages.len().saturating_sub(1));
+                    let visible = app
+                        .messages
+                        .iter()
+                        .map(|message| message.id)
+                        .collect::<HashSet<_>>();
+                    app.selected_messages.retain(|id| visible.contains(id));
+                    app.status = format!("Mail from {address}");
+                }
+                Err(error) => app.status = format!("Could not load mail from {address}: {error}"),
+            }
+            Task::none()
+        }
         UiMessage::OpenPerson(id) => {
             let Some(contact) = app.contact(id).cloned() else {
                 return Task::none();
@@ -2128,7 +2226,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             let name = contact.display_name;
             app.loading_list = true;
             Task::perform(
-                load_person_messages(backend, app.queue, addresses.clone()),
+                load_sender_messages(backend, app.queue, addresses.clone(), None),
                 move |result| {
                     UiMessage::PersonMessagesLoaded(id, name.clone(), addresses.clone(), result)
                 },
@@ -2142,6 +2240,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.scope = ListScope::Person(name.clone(), addresses);
                     app.messages = page.items;
                     app.next_cursor = page.next_cursor;
+                    app.loading_more = false;
                     app.selected_messages.clear();
                     app.list_selected = 0;
                     app.status = format!("Mail from {name}");
@@ -2171,6 +2270,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.scope = ListScope::Folder(id, name.clone());
                     app.messages = page.items;
                     app.next_cursor = page.next_cursor;
+                    app.loading_more = false;
                     app.selected_messages.clear();
                     app.list_selected = 0;
                     app.status = format!("Folder · {name}");
@@ -2207,6 +2307,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.scope = ListScope::Search(query.clone());
                     app.messages = page.items;
                     app.next_cursor = page.next_cursor;
+                    app.loading_more = false;
                     app.search_index_complete = page.index_complete;
                     app.search_content_complete = page.content_complete;
                     app.selected_messages.clear();
@@ -2218,17 +2319,29 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::LoadMore => {
+            if app.loading_more || app.mode == ViewMode::Addresses {
+                return Task::none();
+            }
             let (Some(backend), Some(cursor)) = (app.backend.clone(), app.next_cursor.clone())
             else {
                 return Task::none();
             };
             app.loading_more = true;
+            let queue = app.queue;
+            let scope = app.scope.clone();
             Task::perform(
-                load_more(backend, app.queue, app.scope.clone(), cursor),
-                UiMessage::MoreLoaded,
+                load_more(backend, queue, scope.clone(), cursor.clone()),
+                move |result| UiMessage::MoreLoaded(queue, scope.clone(), cursor.clone(), result),
             )
         }
-        UiMessage::MoreLoaded(result) => {
+        UiMessage::MoreLoaded(queue, scope, cursor, result) => {
+            if app.queue != queue
+                || app.scope != scope
+                || app.next_cursor.as_ref() != Some(&cursor)
+                || !app.loading_more
+            {
+                return Task::none();
+            }
             app.loading_more = false;
             match result {
                 Ok(page) => {
@@ -4438,6 +4551,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.scope = ListScope::Search(saved.query);
                     app.messages = page.items;
                     app.next_cursor = page.next_cursor;
+                    app.loading_more = false;
                     app.search_index_complete = page.index_complete;
                     app.search_content_complete = page.content_complete;
                     app.status = format!("Saved search · {}", saved.name);
@@ -7577,7 +7691,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
         scrollable(
             container(
                 column![
-                    help_tooltip(
+                    contact_tooltip::help(
                         text("Trusted display name").size(11).color(MUTED),
                         "Choose the name Lizard Mail should show for these addresses.",
                     ),
@@ -7585,7 +7699,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                         .on_input(UiMessage::ContactNameChanged)
                         .padding(10)
                         .style(search_style),
-                    help_tooltip(
+                    contact_tooltip::help(
                         text("Email addresses").size(11).color(MUTED),
                         "Enter the exact From addresses you recognize for this contact. Separate multiple addresses with commas.",
                     ),
@@ -7594,14 +7708,14 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                         .padding(10)
                         .style(search_style),
                     row![
-                        help_tooltip(
+                        contact_tooltip::help(
                             button(text(format!("Kind · {:?}", editor.relationship.kind)).size(11))
                                 .padding([8, 10])
                                 .style(nav_button(false, MUTED))
                                 .on_press(UiMessage::ContactCycleKind),
                             "Choose a category for this contact, such as Person, Merchant, or Newsletter. Default queue controls where their mail goes.",
                         ),
-                        help_tooltip(
+                        contact_tooltip::help(
                             button(
                                 text(format!("Default queue · {:?}", editor.relationship.warm_route))
                                     .size(11)
@@ -7614,7 +7728,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                             .on_press(UiMessage::ContactToggleRoute),
                             "Action puts future mail in your work queue, where it can create obligations. FYI keeps future mail available for reference.",
                         ),
-                        help_tooltip(
+                        contact_tooltip::help(
                             button(
                                 text(format!(
                                     "Notifications · {}",
@@ -7627,7 +7741,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                             .on_press(UiMessage::ContactToggleNotifications),
                             "Saves whether you want desktop alerts for new mail from this contact. Desktop alerts are currently unavailable in Lizard Mail.",
                         ),
-                        help_tooltip(
+                        contact_tooltip::help(
                             button(
                                 text(format!(
                                     "Remote content · {:?}",
@@ -9716,6 +9830,7 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
             "{name} · {}",
             addresses.first().map(String::as_str).unwrap_or("")
         ),
+        ListScope::Address(address) => address.clone(),
         ListScope::Search(query) => format!("Search · {query}"),
     };
     let queue_tab = |queue: Queue| {
@@ -9737,20 +9852,21 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
         queue_tab(Queue::Done),
     ]
     .spacing(4);
-    let mode_tabs = [ViewMode::Inbox, ViewMode::People, ViewMode::Tasks]
-        .into_iter()
-        .fold(row![].spacing(4), |tabs, mode| {
-            let enabled =
-                mode != ViewMode::People || matches!(app.queue, Queue::Action | Queue::Fyi);
-            let control = button(text(mode.label()).size(12))
-                .padding([5, 9])
-                .style(nav_button(app.mode == mode, app.queue.accent()));
-            tabs.push(if enabled {
-                control.on_press(UiMessage::SelectMode(mode))
-            } else {
-                control
-            })
-        });
+    let modes: &[_] = if app.queue == Queue::Cold {
+        &[ViewMode::Inbox, ViewMode::Addresses]
+    } else {
+        &[ViewMode::Inbox, ViewMode::People, ViewMode::Tasks]
+    };
+    let mode_tabs = modes.iter().copied().fold(row![].spacing(4), |tabs, mode| {
+        let control = button(text(mode.label()).size(12))
+            .padding([5, 9])
+            .style(nav_button(app.mode == mode, app.queue.accent()));
+        tabs.push(if mode.available_in(app.queue) {
+            control.on_press(UiMessage::SelectMode(mode))
+        } else {
+            control
+        })
+    });
     let search = text_input(
         "Search mail — from:, subject:, has:attachment…",
         &app.search_input,
@@ -9761,7 +9877,7 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
     .padding(9)
     .size(12)
     .style(search_style);
-    let header = column![
+    let mut header = column![
         queue_tabs,
         work_tabs,
         row![
@@ -9791,10 +9907,16 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
             }
         ]
         .spacing(6),
-        bulk_toolbar(app),
     ]
     .spacing(11);
-    let body: Element<'_, UiMessage> = if app.loading_list || app.loading_people {
+    if app.mode != ViewMode::Addresses {
+        header = header.push(bulk_toolbar(app));
+    }
+    let blue_view = app.mode == ViewMode::Addresses || matches!(app.scope, ListScope::Address(_));
+    let body: Element<'_, UiMessage> = if app.loading_list
+        || (app.mode == ViewMode::People && app.loading_people)
+        || (blue_view && app.loading_blue_list)
+    {
         container(text("Loading…").size(14).color(MUTED))
             .center_x(Length::Fill)
             .center_y(Length::Fill)
@@ -9803,6 +9925,7 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
         match app.mode {
             ViewMode::Inbox => inbox_rows(app),
             ViewMode::People => people_rows(app),
+            ViewMode::Addresses => address_rows(app),
             ViewMode::Tasks => task_rows(app),
         }
     };
@@ -9881,7 +10004,8 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
         .align_y(alignment::Vertical::Center)
         .into();
     }
-    let blue = app.queue == Queue::Cold && matches!(app.scope, ListScope::Queue);
+    let blue =
+        app.queue == Queue::Cold && matches!(app.scope, ListScope::Queue | ListScope::Address(_));
     row![
         text(format!("{count} selected"))
             .size(11)
@@ -10055,6 +10179,47 @@ fn people_rows(app: &App) -> Element<'_, UiMessage> {
                 app.queue.accent(),
             ))
             .on_press(UiMessage::OpenPerson(person.contact_id)),
+        );
+    }
+    scrollable(rows).spacing(4).height(Length::Fill).into()
+}
+
+fn address_rows(app: &App) -> Element<'_, UiMessage> {
+    if app.blue_addresses.is_empty() {
+        return empty_state(
+            "No sender addresses in Blue",
+            "Messages without a usable From address are available in Inbox.",
+        );
+    }
+    let mut rows = column![].spacing(6);
+    for (index, group) in app.blue_addresses.iter().enumerate() {
+        let unread = group.unread_count > 0;
+        rows = rows.push(
+            button(
+                column![
+                    row![
+                        text(&group.from_address)
+                            .size(14)
+                            .color(if unread { Color::WHITE } else { MUTED })
+                            .width(Length::Fill),
+                        text(format_time(group.latest_received_at))
+                            .size(10)
+                            .color(MUTED),
+                    ]
+                    .spacing(6),
+                    text(format!(
+                        "{} unread · {} total",
+                        group.unread_count, group.message_count
+                    ))
+                    .size(11)
+                    .color(if unread { COLD } else { MUTED }),
+                ]
+                .spacing(4),
+            )
+            .padding(9)
+            .width(Length::Fill)
+            .style(message_button(index == app.list_selected, COLD))
+            .on_press(UiMessage::OpenBlueAddress(group.from_address.clone())),
         );
     }
     scrollable(rows).spacing(4).height(Length::Fill).into()
@@ -11230,6 +11395,8 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
             app.screen = Screen::Mail;
         } else if let Some(id) = app.active_tab {
             return Task::done(UiMessage::CloseTab(id));
+        } else if matches!(app.scope, ListScope::Address(_)) {
+            return Task::done(UiMessage::SelectMode(ViewMode::Addresses));
         } else if !matches!(app.scope, ListScope::Queue) {
             app.reset_to_queue();
         }
@@ -11259,12 +11426,13 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
             Task::done(UiMessage::Forward(app.active_tab.expect("guarded above")))
         }
         Key::Named(Named::ArrowDown) | Key::Character("j") => {
-            if app.active_tab.is_some() {
+            if app.active_tab.is_some() && app.mode != ViewMode::Addresses {
                 Task::done(UiMessage::NavigateMessage(1))
             } else {
                 let row_count = match app.mode {
                     ViewMode::Inbox => app.messages.len(),
                     ViewMode::People => app.people.len(),
+                    ViewMode::Addresses => app.blue_addresses.len(),
                     ViewMode::Tasks => app.tasks.len(),
                 };
                 app.list_selected = app
@@ -11275,31 +11443,38 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
             }
         }
         Key::Named(Named::ArrowUp) | Key::Character("k") => {
-            if app.active_tab.is_some() {
+            if app.active_tab.is_some() && app.mode != ViewMode::Addresses {
                 Task::done(UiMessage::NavigateMessage(-1))
             } else {
                 app.list_selected = app.list_selected.saturating_sub(1);
                 Task::none()
             }
         }
-        Key::Named(Named::Enter) if app.active_tab.is_none() => match app.mode {
-            ViewMode::Inbox => app
-                .messages
-                .get(app.list_selected)
-                .cloned()
-                .map(UiMessage::OpenMessage)
-                .map_or_else(Task::none, Task::done),
-            ViewMode::People => app
-                .people
-                .get(app.list_selected)
-                .map(|person| UiMessage::OpenPerson(person.contact_id))
-                .map_or_else(Task::none, Task::done),
-            ViewMode::Tasks => app
-                .tasks
-                .get(app.list_selected)
-                .map(|task| UiMessage::OpenMessage(task.message.clone()))
-                .map_or_else(Task::none, Task::done),
-        },
+        Key::Named(Named::Enter) if app.active_tab.is_none() || app.mode == ViewMode::Addresses => {
+            match app.mode {
+                ViewMode::Inbox => app
+                    .messages
+                    .get(app.list_selected)
+                    .cloned()
+                    .map(UiMessage::OpenMessage)
+                    .map_or_else(Task::none, Task::done),
+                ViewMode::People => app
+                    .people
+                    .get(app.list_selected)
+                    .map(|person| UiMessage::OpenPerson(person.contact_id))
+                    .map_or_else(Task::none, Task::done),
+                ViewMode::Addresses => app
+                    .blue_addresses
+                    .get(app.list_selected)
+                    .map(|group| UiMessage::OpenBlueAddress(group.from_address.clone()))
+                    .map_or_else(Task::none, Task::done),
+                ViewMode::Tasks => app
+                    .tasks
+                    .get(app.list_selected)
+                    .map(|task| UiMessage::OpenMessage(task.message.clone()))
+                    .map_or_else(Task::none, Task::done),
+            }
+        }
         Key::Character(" ") if app.active_tab.is_none() && app.mode == ViewMode::Inbox => app
             .messages
             .get(app.list_selected)
@@ -11994,10 +12169,40 @@ async fn load_people(backend: Backend, queue: Queue) -> Result<Vec<ContactMessag
         .map_err(|error| error.to_string())
 }
 
-async fn load_person_messages(
+fn refresh_blue_list(app: &mut App) -> Task<UiMessage> {
+    let Some(backend) = app.backend.clone() else {
+        app.loading_blue_list = false;
+        return Task::none();
+    };
+    app.blue_list_request += 1;
+    let request = app.blue_list_request;
+    if app.mode == ViewMode::Addresses {
+        return Task::perform(
+            async move {
+                backend
+                    .messages()
+                    .cold_address_groups()
+                    .await
+                    .map_err(|error| error.to_string())
+            },
+            move |result| UiMessage::BlueAddressesLoaded(request, result),
+        );
+    }
+    if let ListScope::Address(address) = &app.scope {
+        let address = address.clone();
+        return Task::perform(
+            load_sender_messages(backend, Queue::Cold, vec![address.clone()], None),
+            move |result| UiMessage::BlueAddressMessagesLoaded(request, address.clone(), result),
+        );
+    }
+    Task::none()
+}
+
+async fn load_sender_messages(
     backend: Backend,
     queue: Queue,
     addresses: Vec<String>,
+    cursor: Option<String>,
 ) -> Result<PagedMessages, String> {
     backend
         .messages()
@@ -12005,6 +12210,7 @@ async fn load_person_messages(
             workflow: Some(queue.workflow()),
             from_addresses: addresses,
             page_size: MESSAGE_PAGE_SIZE,
+            cursor,
             ..MessageFilter::default()
         })
         .await
@@ -12100,23 +12306,12 @@ async fn load_more(
                 content_complete: true,
             })
             .map_err(|error| error.to_string()),
-        ListScope::Person(_, addresses) => backend
-            .messages()
-            .list(MessageFilter {
-                workflow: Some(queue.workflow()),
-                from_addresses: addresses,
-                page_size: MESSAGE_PAGE_SIZE,
-                cursor: Some(cursor),
-                ..MessageFilter::default()
-            })
-            .await
-            .map(|page| PagedMessages {
-                items: page.items,
-                next_cursor: page.next_cursor,
-                index_complete: true,
-                content_complete: true,
-            })
-            .map_err(|error| error.to_string()),
+        ListScope::Person(_, addresses) => {
+            load_sender_messages(backend, queue, addresses, Some(cursor)).await
+        }
+        ListScope::Address(address) => {
+            load_sender_messages(backend, Queue::Cold, vec![address], Some(cursor)).await
+        }
         ListScope::Search(query) => backend
             .search()
             .search(SearchRequest {
@@ -15099,14 +15294,21 @@ fn help_tooltip<'a>(
     control: impl Into<Element<'a, UiMessage>>,
     explanation: impl Into<String>,
 ) -> Element<'a, UiMessage> {
+    styled_help_tooltip(control, explanation, tooltip::Position::FollowCursor).into()
+}
+
+fn styled_help_tooltip<'a>(
+    control: impl Into<Element<'a, UiMessage>>,
+    explanation: impl Into<String>,
+    position: tooltip::Position,
+) -> tooltip::Tooltip<'a, UiMessage> {
     tooltip(
         control,
         container(text(explanation.into()).size(12).color(INK)).max_width(420),
-        tooltip::Position::FollowCursor,
+        position,
     )
     .padding(10)
     .style(panel(PAPER, LINE))
-    .into()
 }
 
 fn panel(background: Color, line: Color) -> impl Fn(&Theme) -> container::Style {

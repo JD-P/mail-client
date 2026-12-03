@@ -8,15 +8,15 @@ use crate::schema;
 use crate::search_index::{QueuedSearchDocument, SearchDocument, SearchIndex};
 use crate::{
     Account, AccountId, AccountKind, Attachment, BackendConfig, BackendError, BackendEvent,
-    Contact, ContactAddress, ContactId, ContactMessageGroup, ContactMessageGroupFilter,
-    ContentState, Folder, FolderId, FolderKind, FolderShortcut, ImapFetchedHeaders,
-    ImapFetchedMessage, ImapSettings, InboxClass, IngestMessage, LocalSpamAssessment, Message,
-    MessageContentAvailability, MessageContentStatus, MessageDirection, MessageFilter, MessageId,
-    MessageInstance, MessageLink, MessageLinkSource, MessageSort, MessageSummary,
-    MetaContactMessageGroup, MetaContactMessageGroupFilter, NewAccount, NewContact, NewFolder,
-    Page, ProviderSpamAssessment, ProviderSpamEvidence, ProviderSpamEvidenceSource,
-    ProviderSpamVerdict, RemoteMessageIdentity, Result, SearchPage, SearchRequest,
-    SpamEvidenceVerdict, SyncBatchResult, ThreadMembership, UserClassification,
+    ColdAddressGroup, Contact, ContactAddress, ContactId, ContactMessageGroup,
+    ContactMessageGroupFilter, ContentState, Folder, FolderId, FolderKind, FolderShortcut,
+    ImapFetchedHeaders, ImapFetchedMessage, ImapSettings, InboxClass, IngestMessage,
+    LocalSpamAssessment, Message, MessageContentAvailability, MessageContentStatus,
+    MessageDirection, MessageFilter, MessageId, MessageInstance, MessageLink, MessageLinkSource,
+    MessageSort, MessageSummary, MetaContactMessageGroup, MetaContactMessageGroupFilter,
+    NewAccount, NewContact, NewFolder, Page, ProviderSpamAssessment, ProviderSpamEvidence,
+    ProviderSpamEvidenceSource, ProviderSpamVerdict, RemoteMessageIdentity, Result, SearchPage,
+    SearchRequest, SpamEvidenceVerdict, SyncBatchResult, ThreadMembership, UserClassification,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
@@ -4105,6 +4105,39 @@ impl Messages {
                 unread_count: u64::try_from(row.get::<i64>(4)?).map_err(|_| {
                     BackendError::InvalidInput(
                         "database contains invalid contact unread count".into(),
+                    )
+                })?,
+            });
+        }
+        Ok(groups)
+    }
+
+    /// Group Blue mail by From address across the entire queue.
+    pub async fn cold_address_groups(&self) -> Result<Vec<ColdAddressGroup>> {
+        let workflow = crate::thread::workflow_predicate(crate::WorkflowView::ColdReview);
+        let sql = format!(
+            "SELECT lower(m.from_address), max(m.received_at), count(*),
+                sum(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END)
+            FROM messages m
+            WHERE {workflow} AND m.from_address IS NOT NULL AND trim(m.from_address) != ''
+            GROUP BY lower(m.from_address)
+            ORDER BY max(m.received_at) DESC, lower(m.from_address)"
+        );
+        let connection = self.0.inner.connection.lock().await;
+        let mut rows = connection.query(sql, ()).await?;
+        let mut groups = Vec::new();
+        while let Some(row) = rows.next().await? {
+            groups.push(ColdAddressGroup {
+                from_address: row.get(0)?,
+                latest_received_at: row.get(1)?,
+                message_count: u64::try_from(row.get::<i64>(2)?).map_err(|_| {
+                    BackendError::InvalidInput(
+                        "database contains invalid address message count".into(),
+                    )
+                })?,
+                unread_count: u64::try_from(row.get::<i64>(3)?).map_err(|_| {
+                    BackendError::InvalidInput(
+                        "database contains invalid address unread count".into(),
                     )
                 })?,
             });

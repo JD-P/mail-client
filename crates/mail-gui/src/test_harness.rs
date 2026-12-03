@@ -398,3 +398,95 @@ fn screen_name(screen: Screen) -> &'static str {
         Screen::Help => "help",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lizard_mail_backend::{CredentialStoragePolicy, IngestMessage};
+
+    #[tokio::test]
+    async fn blue_addresses_group_the_full_queue_and_page_by_exact_from_address() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut config = BackendConfig::new(profile.path());
+        config.credential_storage = CredentialStoragePolicy::ProfileOnly;
+        let backend = Backend::open(config).await.unwrap();
+        let input = (0..104)
+            .map(|index| {
+                let address = match index {
+                    0 => "older@example.test",
+                    1 => "sender+alias@example.test",
+                    2 => "SENDER@example.test",
+                    _ => "sender@example.test",
+                };
+                IngestMessage {
+                    raw: format!(
+                        "From: Claimed Name <{address}>\r\nTo: reader@example.test\r\n\
+                         Subject: Address fixture {index}\r\nMessage-ID: <address-{index}@example.test>\r\n\r\nHello.\r\n"
+                    )
+                    .into_bytes(),
+                    remote: None,
+                    received_at: Some(1_790_000_000 + index),
+                    user_classification: Some(UserClassification::NotSpam),
+                }
+            })
+            .collect();
+        let ids = backend.messages().ingest_batch(input).await.unwrap();
+        let done = backend.messages().get(ids[103]).await.unwrap();
+        backend
+            .threads()
+            .set_work_state(done.summary.thread_id, ThreadWorkStatus::Done, None)
+            .await
+            .unwrap();
+        drop(backend);
+
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        gui.press(TestKey::Escape).await.unwrap();
+        gui.press(TestKey::Character('3')).await.unwrap();
+        assert_eq!(gui.app.messages.len(), MESSAGE_PAGE_SIZE);
+
+        gui.dispatch(UiMessage::SelectMode(ViewMode::Tasks))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.mode, ViewMode::Inbox);
+        gui.dispatch(UiMessage::SelectMode(ViewMode::Addresses))
+            .await
+            .unwrap();
+        let groups = gui
+            .app
+            .blue_addresses
+            .iter()
+            .map(|group| (group.from_address.as_str(), group.message_count))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            groups,
+            [
+                ("sender@example.test", 101),
+                ("sender+alias@example.test", 1),
+                ("older@example.test", 1),
+            ]
+        );
+
+        gui.press(TestKey::Enter).await.unwrap();
+        assert_eq!(
+            gui.app.scope,
+            ListScope::Address("sender@example.test".into())
+        );
+        assert_eq!(gui.app.messages.len(), MESSAGE_PAGE_SIZE);
+        gui.press(TestKey::PageDown).await.unwrap();
+        assert_eq!(gui.app.messages.len(), 101);
+        assert!(gui.app.messages.iter().all(|message| {
+            message
+                .from_address
+                .as_deref()
+                .is_some_and(|address| address.eq_ignore_ascii_case("sender@example.test"))
+                && message.id != ids[103]
+        }));
+
+        gui.press(TestKey::Escape).await.unwrap();
+        assert_eq!(gui.app.mode, ViewMode::Addresses);
+        gui.press(TestKey::ArrowDown).await.unwrap();
+        gui.press(TestKey::Enter).await.unwrap();
+        assert_eq!(gui.app.messages.len(), 1);
+        assert_eq!(gui.app.messages[0].id, ids[1]);
+    }
+}

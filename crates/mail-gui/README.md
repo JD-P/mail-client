@@ -46,8 +46,9 @@ conversation to Action without adding a contact. **Add Contact** opens a
 review form with the From address and defaults future mail to FYI. If you see
 a security warning, choose **Read restricted copy** before opening the contact
 form. **Move to Done** files the conversation in Done, where you can choose
-**Restore to Blue**. Reply and Forward are below the message, and Blue mail
-has no to-do prompt. Hover over signature badges and warnings to see the
+**Restore to Blue**. The **Addresses** tab groups the full Blue queue by
+exact From address. Select an address to see its messages. Reply and Forward
+are below the message. Hover over signature badges and warnings to see the
 security explanations shared with the terminal client.
 
 The reader supports previous/next navigation, inert raw-message inspection,

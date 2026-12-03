@@ -1890,6 +1890,15 @@ pub struct ContactMessageGroup {
     pub unread_count: u64,
 }
 
+/// Messages in Blue with the same From address, independent of contact identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ColdAddressGroup {
+    pub from_address: String,
+    pub latest_received_at: i64,
+    pub message_count: u64,
+    pub unread_count: u64,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ContactMessageGroupFilter {
     pub account_id: Option<AccountId>,
