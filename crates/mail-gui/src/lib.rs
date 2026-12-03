@@ -2431,7 +2431,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 app,
                 result.map(|()| match decision {
                     BlueDecision::TrustOnce => "Moved this conversation to Action once".into(),
-                    BlueDecision::Dismiss => "Dismissed this conversation from Blue".into(),
+                    BlueDecision::Dismiss => {
+                        "Moved this conversation to Done. Open it there and choose Restore to Blue."
+                            .into()
+                    }
                     BlueDecision::Restore => "Restored this conversation to Blue".into(),
                 }),
             )
@@ -9891,7 +9894,7 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
             .padding([4, 6])
             .style(nav_button(false, COLD))
             .on_press(UiMessage::BulkApply(BulkAction::MarkUnread)),
-        button(text(if blue { "Dismiss" } else { "Done" }).size(10))
+        button(text(if blue { "Move to Done" } else { "Done" }).size(10))
             .padding([4, 6])
             .style(nav_button(false, SUCCESS))
             .on_press(UiMessage::BulkApply(if blue {
@@ -10453,12 +10456,9 @@ fn reader_task_input(app: &App, id: MessageId) -> Element<'_, UiMessage> {
 
 fn blue_sender_actions(app: &App, message: &Message, blocked: bool) -> Element<'static, UiMessage> {
     let id = message.summary.id;
-    let can_add = !blocked
-        && message
-            .summary
-            .from_address
-            .as_deref()
-            .is_some_and(|address| app.contact_for_address(address).is_none());
+    let from_address = message.summary.from_address.as_deref();
+    let new_address =
+        from_address.is_some_and(|address| app.contact_for_address(address).is_none());
     let review_button = |label, color, action, enabled| {
         button(text(label).size(12).font(reader_control_font()))
             .padding([8, 10])
@@ -10466,16 +10466,16 @@ fn blue_sender_actions(app: &App, message: &Message, blocked: bool) -> Element<'
             .on_press_maybe(if enabled { Some(action) } else { None })
     };
     let trust_help = if blocked {
-        "Review the security warning before admitting this conversation to Action."
+        "Review the warning, then choose Read restricted copy below to enable Trust Once."
     } else {
         "Move this conversation to Action once. The sender stays out of Contacts, and link restrictions still apply."
     };
-    let contact_help = if blocked {
-        "Review the security warning before saving this sender."
-    } else if message.summary.from_address.is_none() {
+    let contact_help = if from_address.is_none() {
         "This message has no unambiguous From address to save."
-    } else if !can_add {
+    } else if !new_address {
         "This address is already in Contacts."
+    } else if blocked {
+        "Review the warning, then choose Read restricted copy below to enable Add Contact."
     } else {
         "Review the From address and choose how to handle future mail. New contacts from Blue start in FYI."
     };
@@ -10494,26 +10494,26 @@ fn blue_sender_actions(app: &App, message: &Message, blocked: bool) -> Element<'
                 "Add Contact",
                 SUCCESS,
                 UiMessage::AddSenderContact(id),
-                can_add
+                !blocked && new_address
             ),
             contact_help.into(),
         ),
-        reader_action(
-            if app.queue == Queue::Done {
-                "Restore to Blue"
-            } else {
-                "Dismiss"
-            },
-            MUTED,
-            UiMessage::ReviewBlueMessage(
-                id,
-                if app.queue == Queue::Done {
-                    BlueDecision::Restore
-                } else {
-                    BlueDecision::Dismiss
-                }
-            ),
-        ),
+        if app.queue == Queue::Done {
+            reader_action(
+                "Restore to Blue",
+                MUTED,
+                UiMessage::ReviewBlueMessage(id, BlueDecision::Restore),
+            )
+        } else {
+            help_tooltip(
+                reader_action(
+                    "Move to Done",
+                    MUTED,
+                    UiMessage::ReviewBlueMessage(id, BlueDecision::Dismiss),
+                ),
+                "Move this whole conversation out of Blue. You can find it in Done and choose Restore to Blue.",
+            )
+        },
     ]
     .spacing(6)
     .align_y(alignment::Vertical::Center)
@@ -10579,14 +10579,14 @@ fn restricted_view(message: &Message) -> Element<'_, UiMessage> {
         });
     let warnings = scrollable(
         column![
-            reader_security::hover(text("This message needs a deliberate choice").size(23).color(DANGER), reader_security::severity_explanation(FindingSeverity::Danger).into()),
+            reader_security::hover(text("Review the security warning").size(23).color(DANGER), reader_security::severity_explanation(FindingSeverity::Danger).into()),
             text(format!(
                 "The message claims to be from {domain}, but its security evidence is unsafe or contradictory."
             ))
             .size(14)
             .color(INK),
             explanations,
-            text("The safest option is to close this message. If you continue, links remain ordinary untrusted message content.")
+            text("Close this message if you’re unsure about the sender. To continue reviewing it with links disabled, choose Read restricted copy below.")
                 .size(12)
                 .color(Color::from_rgb(0.25, 0.26, 0.28)),
         ]
@@ -12493,6 +12493,14 @@ async fn apply_bulk_action(
                 trash_message(backend.clone(), id).await?;
             }
         }
+    }
+    if matches!(action, BulkAction::Dismiss) {
+        let conversations = changed_threads.len();
+        return Ok(if conversations == 1 {
+            "Moved one conversation to Done".into()
+        } else {
+            format!("Moved {conversations} conversations to Done")
+        });
     }
     Ok(format!("Applied {action:?} to {count} message(s)"))
 }
