@@ -40,7 +40,7 @@ jobs:
       - name: Drive GUI keyboard, SMTP, OAuth, and CalDAV workflows
         run: >-
           cargo test --locked -p lizard-mail-gui --features test-harness
-          --test gui_workflows -- --nocapture --test-threads=1
+          --lib --test gui_workflows -- --nocapture --test-threads=1
 
       - name: Drag rendered prose through a native window and OS clipboard
         run: >-

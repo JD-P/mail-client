@@ -56,6 +56,7 @@ struct State {
     focused: bool,
     copy_menu: CopyMenu,
     hover: Option<(usize, Point)>,
+    hover_card_tree: Option<Tree>,
     link_press: Option<(usize, Point)>,
 }
 
@@ -69,6 +70,7 @@ impl SelectableOverlay {
             state.focused = false;
             state.copy_menu.close();
             state.hover = None;
+            state.hover_card_tree = None;
             state.link_press = None;
         }
     }
@@ -564,7 +566,10 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
         let (index, point) = state.hover?;
         let link = self.links.get(index)?;
         let content = reader_links::hover_card(&link.details);
-        let tree = Tree::new(content.as_widget());
+        // Iced rebuilds the overlay between layout and draw. Keep the shaped
+        // text in widget state so the draw pass can use the layout's paragraphs.
+        let tree = state.hover_card_tree.get_or_insert_with(Tree::empty);
+        tree.diff(content.as_widget());
         Some(overlay::Element::new(Box::new(LinkTooltip {
             content,
             tree,
@@ -646,19 +651,19 @@ fn within_click_distance(start: Point, end: Point) -> bool {
     (end.x - start.x).powi(2) + (end.y - start.y).powi(2) <= 16.0
 }
 
-struct LinkTooltip {
+struct LinkTooltip<'a> {
     content: Element<'static, UiMessage>,
-    tree: Tree,
+    tree: &'a mut Tree,
     position: Point,
 }
 
-impl overlay::Overlay<UiMessage, Theme, iced::Renderer> for LinkTooltip {
+impl overlay::Overlay<UiMessage, Theme, iced::Renderer> for LinkTooltip<'_> {
     fn layout(&mut self, renderer: &iced::Renderer, bounds: Size) -> layout::Node {
         let limits = layout::Limits::new(Size::ZERO, bounds);
         let node = self
             .content
             .as_widget()
-            .layout(&mut self.tree, renderer, &limits);
+            .layout(self.tree, renderer, &limits);
         let size = node.size();
         let below = self.position.y + 14.0;
         let y = if below + size.height <= bounds.height {
@@ -681,7 +686,7 @@ impl overlay::Overlay<UiMessage, Theme, iced::Renderer> for LinkTooltip {
         cursor: mouse::Cursor,
     ) {
         self.content.as_widget().draw(
-            &self.tree,
+            self.tree,
             renderer,
             theme,
             style,
@@ -700,6 +705,101 @@ impl overlay::Overlay<UiMessage, Theme, iced::Renderer> for LinkTooltip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "test-harness")]
+    #[test]
+    fn hovered_link_draws_the_destination_and_the_finding() {
+        use iced::advanced::graphics::Viewport;
+        use iced_runtime::user_interface::{Cache, UserInterface};
+
+        let viewport = Viewport::with_physical_size(Size::new(500, 180), 1.0);
+        let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+        ));
+        let root = overlay(
+            MessageId::new(),
+            500,
+            180,
+            Arc::default(),
+            Arc::default(),
+            Arc::new(vec![HitTarget {
+                details: Arc::new(reader_links::Details {
+                    destination: "https://example.test/destination".into(),
+                    findings: vec![(
+                        lizard_mail_backend::FindingSeverity::Warning,
+                        "Misleading link label".into(),
+                    )],
+                    disabled: None,
+                }),
+                rectangles: vec![lizard::core::Rect::new(0, 0, 3_000, 2_400)],
+            }]),
+        );
+        let mut ui = UserInterface::build(
+            root,
+            viewport.logical_size(),
+            Cache::default(),
+            &mut renderer,
+        );
+        let position = Point::new(32.0, 24.0);
+        let cursor = mouse::Cursor::Available(position);
+        ui.update(
+            &[Event::Mouse(mouse::Event::CursorMoved { position })],
+            cursor,
+            &mut renderer,
+            &mut MemoryClipboard::default(),
+            &mut Vec::new(),
+        );
+        ui.draw(
+            &mut renderer,
+            &Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            cursor,
+        );
+
+        let iced::Renderer::Secondary(mut renderer) = renderer else {
+            unreachable!()
+        };
+        let mut pixmap = tiny_skia::Pixmap::new(500, 180).unwrap();
+        let mut mask = tiny_skia::Mask::new(500, 180).unwrap();
+        renderer.draw::<&str>(
+            &mut pixmap.as_mut(),
+            &mut mask,
+            &viewport,
+            &[Rectangle::with_size(viewport.logical_size())],
+            Color::WHITE,
+            &[],
+        );
+        let paper = pixmap.pixel(46, 42).unwrap();
+        assert!(
+            (235..=250).contains(&paper.green()) && paper.red().abs_diff(paper.blue()) > 5,
+            "hover card background should be visible, sampled {paper:?}"
+        );
+        let destination_has_ink = (66..87).any(|y| {
+            (52..325).any(|x| {
+                let pixel = pixmap.pixel(x, y).unwrap();
+                pixel.red() < 100 && pixel.green() < 100 && pixel.blue() < 100
+            })
+        });
+        let finding_has_ink = (87..112).any(|y| {
+            (52..325).any(|x| {
+                let pixel = pixmap.pixel(x, y).unwrap();
+                let warm = pixel.red().max(pixel.blue());
+                let cool = pixel.red().min(pixel.blue());
+                warm > 180 && pixel.green() < 180 && cool < 125
+            })
+        });
+        assert!(
+            destination_has_ink,
+            "hover card should draw the destination text"
+        );
+        assert!(
+            finding_has_ink,
+            "hover card should draw the security finding"
+        );
+    }
 
     fn fragment(
         logical_start: u32,
