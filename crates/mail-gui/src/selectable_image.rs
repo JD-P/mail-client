@@ -1,4 +1,8 @@
-use super::{reader_copy_menu::CopyMenu, trace_reader, UiMessage};
+use super::{
+    reader_copy_menu::CopyMenu,
+    reader_links::{self, HitTarget},
+    trace_reader, UiMessage,
+};
 use iced::advanced::{
     clipboard, layout, mouse, overlay, renderer,
     widget::{tree, Tree},
@@ -9,32 +13,38 @@ use iced::{
     Shadow, Size, Theme, Vector,
 };
 use lizard::runtime::SelectionFragment;
+use lizard_mail_backend::MessageId;
 use std::sync::Arc;
 
 const APP_UNITS_PER_PIXEL: f32 = 60.0;
 
 pub(super) fn overlay(
-    message_key: String,
+    message_id: MessageId,
     source_width: u32,
     source_height: u32,
     selection_text: Arc<String>,
     fragments: Arc<Vec<SelectionFragment>>,
+    links: Arc<Vec<HitTarget>>,
 ) -> Element<'static, UiMessage> {
     Element::new(SelectableOverlay {
-        message_key,
+        message_key: message_id.to_string(),
+        message_id: Some(message_id),
         source_width: source_width.max(1),
         source_height: source_height.max(1),
         selection_text,
         fragments,
+        links,
     })
 }
 
 struct SelectableOverlay {
     message_key: String,
+    message_id: Option<MessageId>,
     source_width: u32,
     source_height: u32,
     selection_text: Arc<String>,
     fragments: Arc<Vec<SelectionFragment>>,
+    links: Arc<Vec<HitTarget>>,
 }
 
 #[derive(Default)]
@@ -45,6 +55,8 @@ struct State {
     dragging: bool,
     focused: bool,
     copy_menu: CopyMenu,
+    hover: Option<(usize, Point)>,
+    link_press: Option<(usize, Point)>,
 }
 
 impl SelectableOverlay {
@@ -56,7 +68,29 @@ impl SelectableOverlay {
             state.dragging = false;
             state.focused = false;
             state.copy_menu.close();
+            state.hover = None;
+            state.link_press = None;
         }
+    }
+
+    fn link_at(&self, bounds: Rectangle, point: Point) -> Option<usize> {
+        let point = self.source_point(bounds, point);
+        let (x, y) = (point.x * APP_UNITS_PER_PIXEL, point.y * APP_UNITS_PER_PIXEL);
+        let mut hit: Option<usize> = None;
+        for (index, link) in self.links.iter().enumerate() {
+            if link.rectangles.iter().any(|r| {
+                x >= r.x as f32 && x < r.right() as f32 && y >= r.y as f32 && y < r.bottom() as f32
+            }) {
+                if let Some(previous) = hit {
+                    if self.links[previous].details.destination != link.details.destination {
+                        return None;
+                    }
+                } else {
+                    hit = Some(index);
+                }
+            }
+        }
+        hit
     }
 
     fn selected_range(state: &State) -> Option<std::ops::Range<usize>> {
@@ -301,6 +335,8 @@ pub(super) fn drag_selection_for_test(
 ) -> Option<(String, Option<String>, Option<String>)> {
     let selectable = SelectableOverlay {
         message_key: "integration-test".into(),
+        message_id: None,
+        links: Arc::default(),
         source_width: source_width.max(1),
         source_height: source_height.max(1),
         selection_text: Arc::new(selection_text),
@@ -389,15 +425,74 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
         let state = tree.state.downcast_mut::<State>();
         self.reset_if_needed(state);
         let bounds = layout.bounds();
+        let hit = bounds
+            .intersection(viewport)
+            .and_then(|visible| cursor.position_over(visible))
+            .and_then(|point| self.link_at(bounds, point).map(|index| (index, point)));
+        let context_link = hit.map(|(index, _)| self.links[index].details.destination.as_str());
         let range = Self::selected_range(state);
-        if state
-            .copy_menu
-            .on_event(&event, cursor, bounds, viewport, shell, || {
-                self.selection_text.get(range?).map(str::to_owned)
-            })
-            == event::Status::Captured
+        if state.copy_menu.on_event(
+            &event,
+            cursor,
+            bounds,
+            viewport,
+            shell,
+            context_link,
+            || self.selection_text.get(range?).map(str::to_owned),
+        ) == event::Status::Captured
         {
+            state.hover = None;
+            shell.invalidate_layout();
             return event::Status::Captured;
+        }
+
+        let previous_hover = state.hover;
+        match &event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                state.link_press =
+                    hit.filter(|(index, _)| self.links[*index].details.disabled.is_none());
+                state.hover = None;
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                if let Some((_, start)) = state.link_press {
+                    if cursor
+                        .position()
+                        .is_none_or(|point| !within_click_distance(start, point))
+                    {
+                        state.link_press = None;
+                    }
+                }
+                state.hover = if state.dragging || state.copy_menu.is_open() {
+                    None
+                } else {
+                    hit
+                };
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if let (Some(id), Some((start_index, start)), Some((end_index, end))) =
+                    (self.message_id, state.link_press.take(), hit)
+                {
+                    let link = &self.links[start_index].details;
+                    if link.disabled.is_none()
+                        && link.destination == self.links[end_index].details.destination
+                        && within_click_distance(start, end)
+                    {
+                        state.dragging = false;
+                        shell.publish(UiMessage::OpenLink(id, link.destination.clone()));
+                        return event::Status::Captured;
+                    }
+                }
+                state.hover = hit;
+            }
+            Event::Mouse(mouse::Event::CursorLeft | mouse::Event::WheelScrolled { .. })
+            | Event::Window(window::Event::Unfocused | window::Event::Resized(_)) => {
+                state.hover = None;
+                state.link_press = None;
+            }
+            _ => {}
+        }
+        if previous_hover != state.hover {
+            shell.invalidate_layout();
         }
 
         if let Some((status, redraw)) =
@@ -463,7 +558,18 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
     ) -> Option<overlay::Element<'a, UiMessage, Theme, iced::Renderer>> {
         let state = tree.state.downcast_mut::<State>();
         self.reset_if_needed(state);
-        state.copy_menu.overlay(translation)
+        if state.copy_menu.is_open() {
+            return state.copy_menu.overlay(translation);
+        }
+        let (index, point) = state.hover?;
+        let link = self.links.get(index)?;
+        let content = reader_links::hover_card(&link.details);
+        let tree = Tree::new(content.as_widget());
+        Some(overlay::Element::new(Box::new(LinkTooltip {
+            content,
+            tree,
+            position: point + translation,
+        })))
     }
 
     fn mouse_interaction(
@@ -474,7 +580,14 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
         _viewport: &Rectangle,
         _renderer: &iced::Renderer,
     ) -> mouse::Interaction {
-        if cursor.is_over(layout.bounds()) && !self.fragments.is_empty() {
+        let bounds = layout.bounds();
+        if cursor
+            .position_over(bounds)
+            .and_then(|point| self.link_at(bounds, point))
+            .is_some_and(|index| self.links[index].details.disabled.is_none())
+        {
+            mouse::Interaction::Pointer
+        } else if cursor.is_over(bounds) && !self.fragments.is_empty() {
             mouse::Interaction::Text
         } else {
             mouse::Interaction::None
@@ -529,6 +642,61 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
     }
 }
 
+fn within_click_distance(start: Point, end: Point) -> bool {
+    (end.x - start.x).powi(2) + (end.y - start.y).powi(2) <= 16.0
+}
+
+struct LinkTooltip {
+    content: Element<'static, UiMessage>,
+    tree: Tree,
+    position: Point,
+}
+
+impl overlay::Overlay<UiMessage, Theme, iced::Renderer> for LinkTooltip {
+    fn layout(&mut self, renderer: &iced::Renderer, bounds: Size) -> layout::Node {
+        let limits = layout::Limits::new(Size::ZERO, bounds);
+        let node = self
+            .content
+            .as_widget()
+            .layout(&mut self.tree, renderer, &limits);
+        let size = node.size();
+        let below = self.position.y + 14.0;
+        let y = if below + size.height <= bounds.height {
+            below
+        } else {
+            self.position.y - size.height - 8.0
+        };
+        node.move_to(Point::new(
+            (self.position.x + 10.0).clamp(0.0, (bounds.width - size.width).max(0.0)),
+            y.max(0.0),
+        ))
+    }
+
+    fn draw(
+        &self,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+    ) {
+        self.content.as_widget().draw(
+            &self.tree,
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            &layout.bounds(),
+        );
+    }
+
+    fn is_over(&self, _: Layout<'_>, _: &iced::Renderer, _: Point) -> bool {
+        // The preview does not intercept a click or selection in the email.
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,6 +722,8 @@ mod tests {
     fn selectable(text: &str, fragments: Vec<SelectionFragment>) -> SelectableOverlay {
         SelectableOverlay {
             message_key: "message".into(),
+            message_id: None,
+            links: Arc::default(),
             source_width: 100,
             source_height: 100,
             selection_text: Arc::new(text.into()),

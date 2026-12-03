@@ -5118,6 +5118,7 @@ impl<'a> Painter<'a> {
                 intrinsic_auto_height,
                 object_fit_fill,
                 rtl: _,
+                ..
             } = &primitive.draw
             {
                 let source = &uploads[*resource];
@@ -5353,6 +5354,7 @@ impl<'a> Painter<'a> {
                     intrinsic_auto_height,
                     object_fit_fill,
                     rtl,
+                    ..
                 } => Some((
                     *resource,
                     rect.w,
@@ -5470,6 +5472,7 @@ impl<'a> Painter<'a> {
                 intrinsic_auto_height,
                 object_fit_fill,
                 rtl,
+                ..
             } = &primitive.draw
             else {
                 continue;
@@ -6080,6 +6083,7 @@ impl<'a> Painter<'a> {
                 intrinsic_auto_height,
                 object_fit_fill,
                 rtl,
+                ..
             } = &image_primitive.draw
             else {
                 continue;
@@ -7318,6 +7322,7 @@ impl<'a> Painter<'a> {
                     intrinsic_auto_height,
                     object_fit_fill,
                     rtl,
+                    ..
                 } => {
                     let source = &uploads[*resource];
                     let decoded_rasterized = snapped_image_size(*r)

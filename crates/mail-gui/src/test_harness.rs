@@ -368,6 +368,7 @@ fn screen_name(screen: Screen) -> &'static str {
         Screen::MessageMove => "move",
         Screen::MessageTags => "tags",
         Screen::SecurityEvidence => "security_evidence",
+        Screen::LinkReview => "link_review",
         Screen::Snooze => "snooze",
         Screen::Folders => "folders",
         Screen::FolderEdit => "folder_edit",

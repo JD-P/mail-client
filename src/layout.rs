@@ -176,6 +176,8 @@ pub enum Draw {
         color: u32,
     },
     Image {
+        #[serde(skip)]
+        node: NodeId,
         rect: Rect,
         resource: usize,
         intrinsic_auto_width: bool,
@@ -4019,6 +4021,7 @@ impl<'a> Engine<'a> {
                 let (dx, dy) = self.position_pair(&s.object_position, w - dw, h - dh, &s);
                 let p = self.emit(
                     Draw::Image {
+                        node: id,
                         rect: Rect::new(content.x + dx, content.y + dy, dw, dh),
                         resource,
                         intrinsic_auto_width,

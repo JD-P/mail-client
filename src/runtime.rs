@@ -24,6 +24,9 @@ const MAX_JOB_BYTES: u64 = 20_000_000;
 const MAX_TRACE_BYTES: usize = 16_777_216;
 const MAX_SELECTION_FRAGMENTS: usize = 100_000;
 const MAX_SELECTION_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_READER_LINKS: usize = 512;
+const MAX_READER_LINK_RECTS: usize = 8_192;
+const MAX_READER_DESTINATION_BYTES: usize = 8_192;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RenderJob {
@@ -75,6 +78,15 @@ pub struct RenderFrame {
     /// False when an unusually large document exceeded the independent text
     /// selection metadata budget. Raster rendering remains available.
     pub selection_complete: bool,
+    pub reader_links: Vec<ReaderLink>,
+    /// Layout extent before the canvas was extended to fill the viewport.
+    pub reader_content_height: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ReaderLink {
+    pub destination: String,
+    pub rectangles: Vec<Rect>,
 }
 
 /// One logical selectable cluster in the rendered surface. Geometry is in
@@ -100,6 +112,10 @@ struct SelectionMetadata {
     selection_fragments: Vec<SelectionFragment>,
     #[serde(default)]
     selection_complete: bool,
+    #[serde(default)]
+    reader_links: Vec<ReaderLink>,
+    #[serde(default)]
+    reader_content_height: Option<u32>,
 }
 
 const fn default_width() -> u32 {
@@ -188,7 +204,7 @@ pub fn render_job(
         job.height,
         px(job.scroll),
     )?;
-    let metadata = if job.diagnostic_trace {
+    let mut metadata = if job.diagnostic_trace {
         serde_json::json!({
             "document": document,
             "styles": styles,
@@ -213,6 +229,22 @@ pub fn render_job(
             "verified": false,
         })
     };
+    if job.selection_geometry && job.scroll == 0 {
+        let viewport = Rect::new(0, 0, px(job.width.into()), px(job.height.into()));
+        let content_height = scene
+            .boxes
+            .iter()
+            .flatten()
+            .map(|b| b.border.bottom())
+            .max()
+            .unwrap_or(0);
+        metadata["reader_content_height"] =
+            serde_json::json!(
+                (content_height.max(0).saturating_add(59) / 60).clamp(1, i64::from(job.height))
+            );
+        metadata["reader_links"] =
+            serde_json::json!(reader_link_surface(&document, &styles, &scene, viewport));
+    }
     Ok((rgba, metadata))
 }
 
@@ -230,6 +262,13 @@ pub fn render_isolated(job: &RenderJob) -> Result<RenderFrame> {
         job.width,
         job.height,
     )?;
+    validate_reader_links(&selection.reader_links, job.width, job.height)?;
+    if selection
+        .reader_content_height
+        .is_some_and(|height| height == 0 || height > job.height)
+    {
+        return Err(Error::Invalid("reader content height"));
+    }
     Ok(RenderFrame {
         width: job.width,
         height: job.height,
@@ -238,7 +277,128 @@ pub fn render_isolated(job: &RenderJob) -> Result<RenderFrame> {
         selection_text: selection.selection_text,
         selection_fragments: selection.selection_fragments,
         selection_complete: selection.selection_complete,
+        reader_links: selection.reader_links,
+        reader_content_height: selection.reader_content_height,
     })
+}
+
+fn reader_link_surface(
+    document: &Document,
+    styles: &[Style],
+    scene: &Scene,
+    viewport: Rect,
+) -> Vec<ReaderLink> {
+    let mut owners = vec![None; document.nodes.len()];
+    let mut transparent = vec![false; document.nodes.len()];
+    let mut links = Vec::new();
+    for link in scene
+        .links
+        .iter()
+        .filter(|link| {
+            let target = link.target.trim();
+            !target.is_empty() && target.len() <= MAX_READER_DESTINATION_BYTES
+        })
+        .take(MAX_READER_LINKS)
+    {
+        owners[link.node] = Some(links.len());
+        links.push(ReaderLink {
+            destination: link.target.trim().to_owned(),
+            rectangles: Vec::new(),
+        });
+    }
+    // The document arena is ordered parents first. A nested anchor never
+    // inherits an outer anchor's target if it has no metadata of its own.
+    for (id, node) in document.nodes.iter().enumerate() {
+        transparent[id] =
+            styles[id].opacity == 0 || node.parent.is_some_and(|parent| transparent[parent]);
+        if node.tag != "a" {
+            owners[id] = node.parent.and_then(|parent| owners[parent]);
+        }
+    }
+    let mut groups = Vec::new();
+    let mut transparent_groups = 0;
+    let mut count = 0;
+    for primitive in &scene.primitives {
+        let (node, rect) = match &primitive.draw {
+            Draw::BeginOpacity { opacity } => {
+                groups.push(*opacity == 0);
+                transparent_groups += usize::from(*opacity == 0);
+                continue;
+            }
+            Draw::EndOpacity => {
+                transparent_groups -= usize::from(groups.pop().unwrap_or(false));
+                continue;
+            }
+            Draw::Text {
+                node,
+                x,
+                baseline,
+                run,
+                color,
+            } if color & 255 != 0 => (
+                *node,
+                Rect::new(
+                    *x,
+                    baseline.saturating_sub(run.ascent),
+                    run.width,
+                    run.ascent.saturating_add(run.descent),
+                ),
+            ),
+            Draw::Image { node, rect, .. } => (*node, *rect),
+            _ => continue,
+        };
+        if transparent_groups != 0
+            || primitive.opacity == 0
+            || transparent[node]
+            || !styles[node].visible
+        {
+            continue;
+        }
+        let Some(link) = owners[node] else {
+            continue;
+        };
+        let visible = rect
+            .intersect(primitive.clip)
+            .intersect(primitive.fixed_clip.unwrap_or(viewport))
+            .intersect(viewport);
+        if visible.w > 0 && visible.h > 0 {
+            links[link].rectangles.push(visible);
+            count += 1;
+            if count == MAX_READER_LINK_RECTS {
+                break;
+            }
+        }
+    }
+    links.retain(|link| !link.rectangles.is_empty());
+    links
+}
+
+fn validate_reader_links(links: &[ReaderLink], width: u32, height: u32) -> Result<()> {
+    if links.len() > MAX_READER_LINKS {
+        return Err(Error::Budget("reader links"));
+    }
+    let mut count = 0usize;
+    for link in links {
+        count = count.saturating_add(link.rectangles.len());
+        if count > MAX_READER_LINK_RECTS {
+            return Err(Error::Budget("reader link rectangles"));
+        }
+        if link.destination.is_empty()
+            || link.destination.len() > MAX_READER_DESTINATION_BYTES
+            || link.rectangles.is_empty()
+            || link.rectangles.iter().any(|r| {
+                r.x < 0
+                    || r.y < 0
+                    || r.w <= 0
+                    || r.h <= 0
+                    || r.right() > px(width.into())
+                    || r.bottom() > px(height.into())
+            })
+        {
+            return Err(Error::Invalid("reader link metadata"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]

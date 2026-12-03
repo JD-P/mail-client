@@ -8,7 +8,7 @@ use iced::{
     Background, Border, Color, Element, Font, Length, Padding, Shadow, Size, Subscription, Task,
     Theme,
 };
-use lizard::runtime::{render_isolated, RenderJob, SelectionFragment};
+use lizard::runtime::{render_isolated, ReaderLink, RenderJob, SelectionFragment};
 use lizard_mail_backend::{
     parse_query, restore_profile_backup, Account, AccountBodyPolicy, AccountId, AccountKind,
     Attachment, AutomationEvaluationStatus, Backend, BackendConfig, BackendEvent,
@@ -50,6 +50,7 @@ use zeroize::Zeroizing;
 
 mod reader_copy_menu;
 mod reader_fonts;
+mod reader_links;
 mod selectable_image;
 
 #[cfg(feature = "test-harness")]
@@ -214,6 +215,7 @@ enum Screen {
     MessageMove,
     MessageTags,
     SecurityEvidence,
+    LinkReview,
     Snooze,
     Folders,
     FolderEdit,
@@ -455,6 +457,7 @@ struct ReaderTab {
 struct LoadedMail {
     message: Message,
     fallback_text: OnceCell<text_editor::Content>,
+    links: Vec<Arc<reader_links::Details>>,
 }
 
 #[derive(Clone)]
@@ -464,6 +467,7 @@ struct RenderedMail {
     height: u32,
     selection_text: Arc<String>,
     selection_fragments: Arc<Vec<SelectionFragment>>,
+    links: Arc<Vec<reader_links::HitTarget>>,
 }
 
 #[derive(Clone)]
@@ -474,6 +478,7 @@ struct RenderedPixels {
     selection_text: String,
     selection_fragments: Vec<SelectionFragment>,
     selection_complete: bool,
+    links: Vec<ReaderLink>,
 }
 
 #[derive(Clone)]
@@ -1020,6 +1025,7 @@ struct App {
     message_tags: HashSet<TagId>,
     tag_name: String,
     security_message_id: Option<MessageId>,
+    pending_link: Option<(MessageId, String)>,
     snooze_editor: Option<SnoozeEditor>,
     folder_states: HashMap<FolderId, ImapMailboxSyncState>,
     folder_shortcuts: HashMap<u8, FolderId>,
@@ -1136,6 +1142,7 @@ impl App {
             message_tags: HashSet::new(),
             tag_name: String::new(),
             security_message_id: None,
+            pending_link: None,
             snooze_editor: None,
             folder_states: HashMap::new(),
             folder_shortcuts: HashMap::new(),
@@ -1333,7 +1340,14 @@ enum UiMessage {
     WindowReaderWidthChanged(u32),
     ReadRestricted(MessageId),
     NavigateMessage(i8),
-    OpenLink(String),
+    OpenLink(MessageId, String),
+    ConfirmOpenLink,
+    ReaderLinkChecked {
+        id: MessageId,
+        destination: String,
+        reviewed: Option<Vec<(FindingSeverity, String)>>,
+        result: Result<Box<Message>, String>,
+    },
     LinkOpened(Result<String, String>),
     OpenAttachments(MessageId),
     OpenRawMessage(MessageId),
@@ -2005,6 +2019,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::ReturnToMail => {
+            app.pending_link = None;
             app.screen = Screen::Mail;
             Task::none()
         }
@@ -2328,6 +2343,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.loaded.insert(
                         id,
                         LoadedMail {
+                            links: reader_links::details(&message),
                             message: *message,
                             fallback_text: OnceCell::new(),
                         },
@@ -2364,6 +2380,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         frame.rgba,
                     );
                     let selection_complete = frame.selection_complete;
+                    let links = app.loaded.get(&id).map_or_else(Vec::new, |mail| {
+                        reader_links::map_geometry(&mail.links, frame.links)
+                    });
                     app.rendered.insert(
                         id,
                         RenderedMail {
@@ -2372,6 +2391,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             height: frame.height,
                             selection_text: Arc::new(frame.selection_text),
                             selection_fragments: Arc::new(frame.selection_fragments),
+                            links: Arc::new(links),
                         },
                     );
                     app.status = if selection_complete {
@@ -2499,28 +2519,27 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             };
             update(app, UiMessage::OpenMessage(summary))
         }
-        UiMessage::OpenLink(destination) => {
-            trace_reader(format_args!("link-click active_tab={:?}", app.active_tab));
-            let Some(message) = app.active_message() else {
-                return Task::none();
-            };
-            if message_is_blocked(message) {
-                app.status = "Links stay disabled in the restricted message view".into();
-                return Task::none();
-            }
-            let allowed = message.links.iter().any(|link| {
-                link.destination == destination
-                    && matches!(link.scheme.as_str(), "http" | "https")
-                    && link.host.is_some()
-            });
-            if !allowed {
-                app.status =
-                    "Only an exact HTTP or HTTPS link from this message can be opened".into();
-                return Task::none();
-            }
-            app.status = format!("Opening {}", shorten(&destination, 100));
-            Task::perform(open_default_browser(destination), UiMessage::LinkOpened)
+        UiMessage::OpenLink(id, destination) if app.screen == Screen::Mail => {
+            follow_reader_link(app, id, destination, false)
         }
+        UiMessage::OpenLink(..) => Task::none(),
+        UiMessage::ConfirmOpenLink => {
+            if app.screen != Screen::LinkReview {
+                return Task::none();
+            }
+            app.screen = Screen::Mail;
+            if let Some((id, destination)) = app.pending_link.take() {
+                follow_reader_link(app, id, destination, true)
+            } else {
+                Task::none()
+            }
+        }
+        UiMessage::ReaderLinkChecked {
+            id,
+            destination,
+            reviewed,
+            result,
+        } => finish_reader_link_check(app, id, destination, reviewed, result),
         UiMessage::LinkOpened(result) => {
             app.status = match result {
                 Ok(destination) => format!(
@@ -5561,6 +5580,7 @@ fn view(app: &App) -> Element<'_, UiMessage> {
         Screen::MessageMove => message_move_view(app),
         Screen::MessageTags => message_tags_view(app),
         Screen::SecurityEvidence => security_evidence_view(app),
+        Screen::LinkReview => link_review_view(app),
         Screen::Snooze => snooze_view(app),
         Screen::Folders => folders_view(app),
         Screen::FolderEdit => folder_editor_view(app),
@@ -10164,15 +10184,24 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                 stack![
                     image_widget(rendered.handle.clone()).width(Length::Fill),
                     selectable_image::overlay(
-                        message.summary.id.to_string(),
+                        message.summary.id,
                         rendered.width,
                         rendered.height,
                         Arc::clone(&rendered.selection_text),
                         Arc::clone(&rendered.selection_fragments),
+                        if message.summary.inbox_class == InboxClass::Cold {
+                            Arc::default()
+                        } else {
+                            Arc::clone(&rendered.links)
+                        },
                     ),
                 ]
                 .width(Length::Fill),
-                link_safety_section(message),
+                if message.summary.inbox_class == InboxClass::Cold {
+                    link_safety_section(mail)
+                } else {
+                    Space::with_height(Length::Shrink).into()
+                },
             ]
             .spacing(0),
         )
@@ -10192,7 +10221,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             column![
                 safety_findings(message),
                 reader_text_fallback(mail),
-                link_safety_section(message),
+                link_safety_section(mail),
             ]
             .spacing(0),
         )
@@ -10378,95 +10407,209 @@ fn safety_findings(message: &Message) -> Element<'_, UiMessage> {
         .into()
 }
 
-fn link_safety_section(message: &Message) -> Element<'_, UiMessage> {
-    if message.links.is_empty() {
-        return Space::with_height(Length::Shrink).into();
+fn follow_reader_link(
+    app: &mut App,
+    id: MessageId,
+    destination: String,
+    confirmed: bool,
+) -> Task<UiMessage> {
+    trace_reader(format_args!(
+        "link-click message={id} confirmed={confirmed}"
+    ));
+    if app.active_tab != Some(id) {
+        return Task::none();
     }
-    let restricted = message_is_blocked(message);
-    let contexts = backend_link_contexts(message);
-    let matched = message
+    let Some(link) = app.loaded.get(&id).and_then(|mail| {
+        mail.links
+            .iter()
+            .find(|link| link.destination == destination)
+    }) else {
+        return Task::none();
+    };
+    if let Some(reason) = link.disabled {
+        app.status = reason.into();
+        return Task::none();
+    }
+    if link.review_required() && !confirmed {
+        app.pending_link = Some((id, destination));
+        app.screen = Screen::LinkReview;
+        return Task::none();
+    }
+    let Some(backend) = app.backend.clone() else {
+        return Task::none();
+    };
+    let reviewed = confirmed.then(|| link.findings.clone());
+    app.status = "Checking link security…".into();
+    Task::perform(
+        async move {
+            backend
+                .messages()
+                .get(id)
+                .await
+                .map(Box::new)
+                .map_err(|error| error.to_string())
+        },
+        move |result| UiMessage::ReaderLinkChecked {
+            id,
+            destination: destination.clone(),
+            reviewed: reviewed.clone(),
+            result,
+        },
+    )
+}
+
+fn finish_reader_link_check(
+    app: &mut App,
+    id: MessageId,
+    destination: String,
+    reviewed: Option<Vec<(FindingSeverity, String)>>,
+    result: Result<Box<Message>, String>,
+) -> Task<UiMessage> {
+    if app.screen != Screen::Mail || app.active_tab != Some(id) {
+        return Task::none();
+    }
+    let Ok(message) = result else {
+        app.status = "Could not verify the current link security details".into();
+        return Task::none();
+    };
+    let Some(mail) = app.loaded.get_mut(&id) else {
+        return Task::none();
+    };
+    mail.links = reader_links::details(&message);
+    mail.message.summary.inbox_class = message.summary.inbox_class;
+    mail.message.dkim = message.dkim;
+    mail.message.findings = message.findings;
+    mail.message.links = message.links;
+    if let Some(rendered) = app.rendered.get_mut(&id) {
+        Arc::make_mut(&mut rendered.links).retain_mut(|target| {
+            if let Some(current) = mail
+                .links
+                .iter()
+                .find(|link| link.destination == target.details.destination)
+            {
+                target.details = Arc::clone(current);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    let Some(link) = mail
         .links
         .iter()
-        .flat_map(|link| target_ids_for_link(message, link))
-        .collect::<BTreeSet<_>>();
-    let mut rows = column![
-        text("Links and safety").size(15).color(INK),
-        if restricted {
-            text(restricted_link_explanation(message))
-                .size(12)
-                .color(INK)
-        } else {
-            text("Each destination is shown before it can be opened in your default browser.")
-                .size(11)
-                .color(Color::from_rgb(0.34, 0.35, 0.37))
-        },
-    ]
-    .spacing(8);
-    for finding in message.findings.iter().filter(|finding| {
-        finding.dismissed_at.is_none()
-            && finding.target_kind == FindingTargetKind::Link
-            && finding.severity >= FindingSeverity::Warning
-            && finding
-                .target_id
-                .as_ref()
-                .is_some_and(|target| !matched.contains(target))
-    }) {
-        rows = rows.push(finding_banner(
-            finding.severity,
-            format!(
-                "The client could not safely identify which displayed link triggered this warning: {}. Treat every link below as suspicious.",
-                finding_summary(finding)
-            ),
-        ));
+        .find(|link| link.destination == destination)
+    else {
+        app.status = "The link is no longer available".into();
+        return Task::none();
+    };
+    if let Some(reason) = link.disabled {
+        app.status = reason.into();
+        return Task::none();
     }
-    for link in &message.links {
-        let target_ids = target_ids_for_link(message, link);
-        let mut link_row = column![].spacing(5);
-        let mut findings = message
-            .findings
+    if link.review_required() && reviewed.as_ref() != Some(&link.findings) {
+        app.pending_link = Some((id, destination));
+        app.screen = Screen::LinkReview;
+        return Task::none();
+    }
+    app.status = "Opening link in the default browser…".into();
+    Task::perform(open_default_browser(destination), UiMessage::LinkOpened)
+}
+
+fn link_details_body(link: &reader_links::Details) -> iced::widget::Column<'_, UiMessage> {
+    let mut body = column![text(reader_links::display_destination(&link.destination))
+        .wrapping(iced::widget::text::Wrapping::Glyph)
+        .size(14)
+        .color(INK),]
+    .spacing(6);
+    for (severity, summary) in &link.findings {
+        body = body.push(finding_banner(*severity, summary.clone()));
+    }
+    body
+}
+
+fn link_review_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(link) = app.pending_link.as_ref().and_then(|(id, destination)| {
+        app.loaded
+            .get(id)?
+            .links
             .iter()
-            .filter(|finding| {
-                finding.dismissed_at.is_none()
-                    && finding.target_kind == FindingTargetKind::Link
-                    && finding.severity >= FindingSeverity::Warning
-                    && finding
-                        .target_id
-                        .as_ref()
-                        .is_some_and(|target| target_ids.contains(target))
-            })
-            .collect::<Vec<_>>();
-        findings.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
-        for finding in findings {
-            link_row = link_row.push(finding_banner(finding.severity, finding_summary(finding)));
-        }
-        if let Some(context) = contexts.get(&link.id) {
-            link_row = link_row.push(text(format!("Context · {context}")).size(11).color(INK));
-        }
-        let destination = if restricted {
-            defang_destination(&link.destination)
-        } else {
-            link.destination.clone()
-        };
-        let openable =
-            !restricted && matches!(link.scheme.as_str(), "http" | "https") && link.host.is_some();
-        let control: Element<'_, UiMessage> = if openable {
-            button(text(shorten(&destination, 150)).size(11).color(COLD))
-                .padding([7, 9])
-                .style(nav_button(false, COLD))
-                .on_press(UiMessage::OpenLink(link.destination.clone()))
-                .into()
-        } else {
-            container(text(shorten(&destination, 180)).size(11).color(DANGER))
-                .padding([7, 9])
+            .find(|link| &link.destination == destination)
+    }) else {
+        return empty_state("Link unavailable", "Press Esc to return to the message.");
+    };
+    column![
+        management_header(
+            "Review link",
+            "Check the destination and any security findings before opening it."
+        ),
+        scrollable(
+            container(link_details_body(link))
                 .width(Length::Fill)
-                .style(panel(Color::from_rgb(0.97, 0.90, 0.72), DANGER))
-                .into()
-        };
+                .padding(16)
+                .style(panel(PAPER, LINE))
+        )
+        .height(Length::Fill),
+        container(
+            row![
+                small_button("Cancel", MUTED, UiMessage::ReturnToMail),
+                small_button(
+                    "Copy address",
+                    COLD,
+                    UiMessage::CopyReaderSelection(link.destination.clone())
+                ),
+                small_button("Open in browser", DANGER, UiMessage::ConfirmOpenLink),
+            ]
+            .spacing(8)
+        )
+        .padding(16),
+    ]
+    .height(Length::Fill)
+    .width(Length::Fill)
+    .into()
+}
+
+fn link_safety_section(mail: &LoadedMail) -> Element<'_, UiMessage> {
+    if mail.links.is_empty() {
+        return Space::with_height(Length::Shrink).into();
+    }
+    let message = &mail.message;
+    let contexts = backend_link_contexts(message);
+    let mut rows = column![text("Links and safety").size(15).color(INK)].spacing(8);
+    if let Some(reason) = reader_links::message_link_block(message) {
+        rows = rows.push(text(reason).size(12).color(INK));
+    }
+    for link in &mail.links {
+        let mut details = link_details_body(link);
+        if let Some(context) = message
+            .links
+            .iter()
+            .find(|record| record.destination == link.destination)
+            .and_then(|record| contexts.get(&record.id))
+        {
+            details = details.push(text(context.clone()).size(11).color(INK));
+        }
+        let mut actions = row![reader_action(
+            "Copy address",
+            COLD,
+            UiMessage::CopyReaderSelection(link.destination.clone())
+        )]
+        .spacing(6);
+        if link.disabled.is_none() {
+            actions = actions.push(reader_action(
+                if link.review_required() {
+                    "Review link…"
+                } else {
+                    "Open link"
+                },
+                COLD,
+                UiMessage::OpenLink(message.summary.id, link.destination.clone()),
+            ));
+        }
         rows = rows.push(
-            container(link_row.push(control))
+            container(details.push(actions))
                 .padding(10)
                 .width(Length::Fill)
-                .style(panel(Color::from_rgb(0.95, 0.95, 0.92), LINE)),
+                .style(panel(PAPER, LINE)),
         );
     }
     container(rows)
@@ -10611,30 +10754,6 @@ fn finding_summary(finding: &lizard_mail_backend::HeuristicFinding) -> String {
     }
 }
 
-fn target_ids_for_link(
-    message: &Message,
-    link: &lizard_mail_backend::MessageLink,
-) -> BTreeSet<String> {
-    let mut targets = BTreeSet::from([link.id.clone()]);
-    for finding in message.findings.iter().filter(|finding| {
-        finding.dismissed_at.is_none()
-            && finding.target_kind == FindingTargetKind::Link
-            && finding.target_id.is_some()
-    }) {
-        if finding
-            .evidence
-            .get("destination")
-            .and_then(|value| value.as_str())
-            .is_some_and(|destination| destination.trim() == link.destination.trim())
-        {
-            if let Some(target) = &finding.target_id {
-                targets.insert(target.clone());
-            }
-        }
-    }
-    targets
-}
-
 fn backend_link_contexts(message: &Message) -> HashMap<String, String> {
     const WORD_RADIUS: usize = 6;
     const MAX_CHARS: usize = 240;
@@ -10693,33 +10812,6 @@ fn backend_link_contexts(message: &Message) -> HashMap<String, String> {
         contexts.insert(link.id.clone(), bounded);
     }
     contexts
-}
-
-fn restricted_link_explanation(message: &Message) -> String {
-    let domain = message
-        .summary
-        .from_address
-        .as_deref()
-        .and_then(|address| address.rsplit_once('@').map(|(_, domain)| domain));
-    let first = domain.map_or_else(
-        || "This email triggered a high-risk security warning.".into(),
-        |domain| format!("This email was not safely authenticated as coming from {domain}."),
-    );
-    format!("{first} Links are disabled even after opening the restricted copy. Spaces have been added to the addresses below so they cannot be activated accidentally.")
-}
-
-fn defang_destination(value: &str) -> String {
-    let mut output = String::with_capacity(value.len().saturating_add(8));
-    for character in value.chars() {
-        output.push(character);
-        if matches!(
-            character,
-            ':' | '/' | '.' | '@' | '?' | '#' | '&' | '=' | '%'
-        ) {
-            output.push(' ');
-        }
-    }
-    output
 }
 
 fn safe_single_line(value: &str) -> String {
@@ -10926,6 +11018,7 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
     }
     if matches!(key.as_ref(), Key::Named(Named::Escape)) {
         if app.screen != Screen::Mail {
+            app.pending_link = None;
             app.screen = Screen::Mail;
         } else if let Some(id) = app.active_tab {
             return Task::done(UiMessage::CloseTab(id));
@@ -13013,18 +13106,60 @@ async fn render_mail(html: String, width: u32) -> Result<RenderedPixels, String>
     tokio::task::spawn_blocking(move || {
         let mut job = RenderJob::new(html, width, RENDER_HEIGHT);
         job.selection_geometry = true;
-        let frame = render_isolated(&job).map_err(|error| error.to_string())?;
+        let mut frame = render_isolated(&job).map_err(|error| error.to_string())?;
+        let height = compact_reader_height(&frame);
+        frame
+            .rgba
+            .truncate(frame.width as usize * height as usize * 4);
         Ok(RenderedPixels {
             rgba: frame.rgba,
             width: frame.width,
-            height: frame.height,
+            height,
             selection_text: frame.selection_text,
             selection_fragments: frame.selection_fragments,
             selection_complete: frame.selection_complete,
+            links: frame.reader_links,
         })
     })
     .await
     .map_err(|_| "renderer task did not complete".to_owned())?
+}
+
+fn compact_reader_height(frame: &lizard::runtime::RenderFrame) -> u32 {
+    let Some(layout_height) = frame.reader_content_height else {
+        return frame.height;
+    };
+    let geometry_bottom = frame
+        .selection_fragments
+        .iter()
+        .map(|f| f.y + f.height)
+        .chain(
+            frame
+                .reader_links
+                .iter()
+                .flat_map(|link| link.rectangles.iter().map(|rect| rect.bottom())),
+        )
+        .max()
+        .unwrap_or(0);
+    let minimum = layout_height.max(((geometry_bottom + 59) / 60) as u32);
+    let row_bytes = frame.width as usize * 4;
+    let Some(last_pixel) = frame.rgba.get(frame.rgba.len().saturating_sub(4)..) else {
+        return frame.height;
+    };
+    // Layout supplies the content extent. Only remove uniform trailing canvas
+    // rows so that painted overflow beyond the boxes is still visible.
+    let mut height = frame.height;
+    while height > minimum {
+        let start = (height - 1) as usize * row_bytes;
+        if !frame.rgba[start..start + row_bytes]
+            .chunks_exact(4)
+            .all(|pixel| pixel == last_pixel)
+        {
+            break;
+        }
+        height -= 1;
+    }
+    height
 }
 
 async fn set_work(
@@ -14328,7 +14463,7 @@ fn email_document(message: &Message) -> String {
     let body = message
         .body_html
         .clone()
-        .unwrap_or_else(|| format!("<pre>{}</pre>", escape_html(&message.body_text)));
+        .unwrap_or_else(|| plain_email_document(message));
     format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{{margin:0;padding:0;background:#f7f4ec;color:#20242b}}
@@ -14338,6 +14473,29 @@ a{{color:#1459a6;text-decoration:underline;overflow-wrap:break-word;word-break:n
 blockquote{{border-left:3px solid #c9c2b4;margin-left:0;padding-left:16px;color:#555}}
 </style></head><body>{body}</body></html>"#
     )
+}
+
+fn plain_email_document(message: &Message) -> String {
+    use linkify::{LinkFinder, LinkKind};
+
+    let known = message
+        .links
+        .iter()
+        .map(|link| link.destination.as_str())
+        .collect::<HashSet<_>>();
+    let mut finder = LinkFinder::new();
+    finder.kinds(&[LinkKind::Url]);
+    let mut output = String::from("<pre>");
+    for span in finder.spans(&message.body_text) {
+        let escaped = escape_html(span.as_str());
+        if span.kind().is_some() && known.contains(span.as_str()) {
+            output.push_str(&format!(r#"<a href="{escaped}">{escaped}</a>"#));
+        } else {
+            output.push_str(&escaped);
+        }
+    }
+    output.push_str("</pre>");
+    output
 }
 
 fn escape_html(value: &str) -> String {
@@ -14786,6 +14944,135 @@ fn rule_style(color: Color) -> impl Fn(&Theme) -> iced::widget::rule::Style {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn reader_link_review_and_opening_require_the_current_message_policy() {
+        use super::*;
+        use lizard_mail_backend::{FindingId, HeuristicFinding, HeuristicId, IngestMessage};
+
+        let profile = tempfile::tempdir().unwrap();
+        let backend = Backend::open(BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let destination = "https://example.test/actual";
+        let id = backend.messages().ingest(IngestMessage::local(format!(
+            "From: Sender <sender@example.test>\r\nTo: Reader <reader@example.test>\r\nSubject: Link\r\nContent-Type: text/html\r\n\r\n<a href='{destination}'>Read more</a>"
+        ).into_bytes())).await.unwrap();
+        let mut message = backend.messages().get(id).await.unwrap();
+        let target = message
+            .links
+            .iter()
+            .find(|link| link.destination == destination)
+            .unwrap()
+            .id
+            .clone();
+        message.summary.inbox_class = InboxClass::Warm;
+        message.dkim.status = DkimAuthenticationStatus::Pass;
+        message.findings = vec![HeuristicFinding {
+            id: FindingId::new(),
+            message_id: id,
+            heuristic_id: HeuristicId::new(),
+            heuristic_version: 1,
+            code: "test_link_finding".into(),
+            presentation: FindingPresentation::MessageAnnotation,
+            severity: FindingSeverity::Information,
+            target_kind: FindingTargetKind::Link,
+            target_id: Some(target),
+            text: Some("The real destination differs from the label".into()),
+            evidence: Default::default(),
+            source_kind: HeuristicSourceKind::User,
+            created_at: 0,
+            dismissed_at: None,
+        }];
+        let (mut app, _) = App::new(profile.path().to_path_buf());
+        app.backend = Some(backend);
+        app.active_tab = Some(id);
+        app.loaded.insert(
+            id,
+            LoadedMail {
+                links: reader_links::details(&message),
+                message,
+                fallback_text: OnceCell::new(),
+            },
+        );
+
+        let _ = update(
+            &mut app,
+            UiMessage::OpenLink(id, "https://unlisted.test".into()),
+        );
+        assert_eq!(app.screen, Screen::Mail);
+        let _ = update(&mut app, UiMessage::OpenLink(id, destination.into()));
+        assert_eq!(app.screen, Screen::LinkReview);
+        assert_eq!(app.pending_link, Some((id, destination.into())));
+        assert!(!app.status.starts_with("Opening link"));
+
+        let reviewed = app.loaded[&id].links[0].findings.clone();
+        // Inspect the launch transition without polling the platform opener.
+        let _ = update(&mut app, UiMessage::ConfirmOpenLink);
+        assert_eq!(app.screen, Screen::Mail);
+        assert!(app.pending_link.is_none());
+        assert_eq!(app.status, "Checking link security…");
+        let fresh = app.loaded[&id].message.clone();
+        let mut changed = fresh.clone();
+        changed.findings[0].text = Some("New link evidence".into());
+        let _ = update(
+            &mut app,
+            UiMessage::ReaderLinkChecked {
+                id,
+                destination: destination.into(),
+                reviewed: Some(reviewed.clone()),
+                result: Ok(Box::new(changed)),
+            },
+        );
+        assert_eq!(app.screen, Screen::LinkReview);
+        assert_eq!(app.status, "Checking link security…");
+        let _ = update(&mut app, UiMessage::ConfirmOpenLink);
+        let reviewed = app.loaded[&id].links[0].findings.clone();
+        let fresh = app.loaded[&id].message.clone();
+        let _ = update(
+            &mut app,
+            UiMessage::ReaderLinkChecked {
+                id,
+                destination: destination.into(),
+                reviewed: Some(reviewed),
+                result: Ok(Box::new(fresh)),
+            },
+        );
+        assert!(app.status.starts_with("Opening link"));
+
+        for (inbox_class, dkim) in [
+            (InboxClass::Cold, DkimAuthenticationStatus::Pass),
+            (InboxClass::Warm, DkimAuthenticationStatus::Unsigned),
+        ] {
+            let mail = app.loaded.get_mut(&id).unwrap();
+            mail.message.summary.inbox_class = inbox_class;
+            mail.message.dkim.status = dkim;
+            mail.links = reader_links::details(&mail.message);
+            let _ = update(&mut app, UiMessage::OpenLink(id, destination.into()));
+            assert_eq!(app.screen, Screen::Mail);
+            assert!(app.pending_link.is_none());
+            assert_ne!(app.status, "Opening link in the default browser…");
+            assert_eq!(app.loaded[&id].links[0].destination, destination);
+        }
+    }
+
+    #[test]
+    fn reader_compacts_empty_canvas_without_cutting_painted_overflow() {
+        let mut frame = lizard::runtime::RenderFrame {
+            width: 4,
+            height: 100,
+            rgba: vec![255; 4 * 100 * 4],
+            metadata: Default::default(),
+            selection_text: String::new(),
+            selection_fragments: Vec::new(),
+            selection_complete: true,
+            reader_links: Vec::new(),
+            reader_content_height: Some(20),
+        };
+        assert_eq!(super::compact_reader_height(&frame), 20);
+        frame.rgba[26 * 4 * 4] = 0;
+        assert_eq!(super::compact_reader_height(&frame), 27);
+    }
+
     use super::*;
 
     #[test]

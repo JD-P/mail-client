@@ -9,11 +9,15 @@ use iced::{
     event, keyboard, window, Element, Event, Length, Point, Rectangle, Size, Theme, Vector,
 };
 
-const MENU_WIDTH: f32 = 100.0;
+const MENU_WIDTH: f32 = 156.0;
+const COPY_TEXT: &str = "Copy";
+const COPY_LINK: &str = "Copy link address";
 
 pub(super) struct CopyMenu {
     position: Option<Point>,
     selected: String,
+    link: String,
+    items: Vec<&'static str>,
     menu: menu::State,
     hovered: Option<usize>,
     style: menu::StyleFn<'static, Theme>,
@@ -24,6 +28,8 @@ impl Default for CopyMenu {
         Self {
             position: None,
             selected: String::new(),
+            link: String::new(),
+            items: Vec::new(),
             menu: menu::State::new(),
             hovered: None,
             style: Box::new(menu::default),
@@ -35,6 +41,12 @@ impl CopyMenu {
     pub(super) fn close(&mut self) {
         self.position = None;
         self.selected.clear();
+        self.link.clear();
+        self.items.clear();
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.position.is_some()
     }
 
     pub(super) fn on_event(
@@ -44,26 +56,34 @@ impl CopyMenu {
         bounds: Rectangle,
         viewport: &Rectangle,
         shell: &mut Shell<'_, UiMessage>,
+        link: Option<&str>,
         selection: impl FnOnce() -> Option<String>,
     ) -> event::Status {
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                 if self.position.is_some() {
-                    self.close();
                     shell.request_redraw(window::RedrawRequest::NextFrame);
                 }
+                self.close();
                 let Some(point) = bounds
                     .intersection(viewport)
                     .and_then(|visible| cursor.position_over(visible))
                 else {
                     return event::Status::Ignored;
                 };
-                let Some(selected) = selection().filter(|text| !text.is_empty()) else {
+                if let Some(selected) = selection().filter(|text| !text.is_empty()) {
+                    self.selected = selected;
+                    self.items.push(COPY_TEXT);
+                }
+                if let Some(link) = link {
+                    self.link = link.to_owned();
+                    self.items.push(COPY_LINK);
+                }
+                if self.items.is_empty() {
                     return event::Status::Ignored;
-                };
+                }
                 let right = (viewport.x + viewport.width - MENU_WIDTH).max(viewport.x);
                 self.position = Some(Point::new(point.x.min(right), point.y));
-                self.selected = selected;
                 self.hovered = Some(0);
                 shell.request_redraw(window::RedrawRequest::NextFrame);
                 event::Status::Captured
@@ -95,14 +115,22 @@ impl CopyMenu {
         let position = self.position?;
         let open = &mut self.position;
         let selected = &mut self.selected;
+        let link = &mut self.link;
         Some(
             menu::Menu::new(
                 &mut self.menu,
-                &["Copy"],
+                &self.items,
                 &mut self.hovered,
-                |_| {
+                |item| {
                     *open = None;
-                    UiMessage::CopyReaderSelection(std::mem::take(selected))
+                    let content = if item == COPY_LINK {
+                        std::mem::take(link)
+                    } else {
+                        std::mem::take(selected)
+                    };
+                    link.clear();
+                    selected.clear();
+                    UiMessage::CopyReaderSelection(content)
                 },
                 None,
                 &self.style,
@@ -155,6 +183,7 @@ impl Widget<UiMessage, Theme, iced::Renderer> for PlainTextMenu<'_> {
             layout.bounds(),
             viewport,
             shell,
+            None,
             || self.0.selection(),
         )
     }

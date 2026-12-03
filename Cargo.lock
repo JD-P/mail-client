@@ -5399,6 +5399,7 @@ dependencies = [
  "chrono",
  "iced",
  "iced_runtime",
+ "linkify",
  "lizard",
  "lizard-mail-backend",
  "rcgen",

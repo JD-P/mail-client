@@ -44,10 +44,13 @@ views, mail tasks, persistent reader tabs, and custom local snooze times.
 The reader supports previous/next navigation, inert raw-message inspection,
 lossless `.eml` export, bounded attachment export, local and remote moves,
 durable Trash mutations, spam reporting and rescue, portable IMAP-backed
-tags, and a detailed evidence view. HTTP(S) links are listed with their exact
-destinations and per-link findings before the operating system's default
-browser can be invoked. A restricted message never receives an active link,
-even after the user deliberately opens its restricted body copy.
+tags, and a detailed evidence view. Hover a rendered link to see its actual
+destination and any findings. Right-click it to copy the address. A link
+with a finding requires a separate review before it opens in the default
+browser. Opening requires a verified DKIM signature and is disabled in the
+Blue inbox and in restricted messages. Blue mail lists its links immediately
+below the body with copy controls. The plain text fallback also lists links
+so their destinations remain accessible when rendering fails.
 
 Folder management covers local folders and server mailboxes: create, rename,
 typed-name deletion, IMAP subscriptions, and the six `5` through `0` shortcut

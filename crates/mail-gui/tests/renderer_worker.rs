@@ -24,20 +24,26 @@ fn gui_binary_serves_one_disposable_renderer_job() {
         .spawn()
         .expect("start GUI renderer worker");
 
-    let packet =
-        br#"{"html":"<p>Hello from the GUI</p>","width":64,"height":64,"selection_geometry":true}"#;
+    let packet = serde_json::to_vec(&serde_json::json!({
+        "html": "<p><a href='https://example.test/path?a=1&amp;b=2'>Hello from the GUI</a></p>\
+                 <a href='https://hidden.example.test' style='opacity:0'>Hidden</a>",
+        "width": 320,
+        "height": 500,
+        "selection_geometry": true,
+    }))
+    .expect("encode renderer job");
     let mut input = child.stdin.take().expect("worker stdin");
     input
         .write_all(&(packet.len() as u64).to_le_bytes())
         .expect("job length");
-    input.write_all(packet).expect("job packet");
+    input.write_all(&packet).expect("job packet");
     drop(input);
 
     let mut output = child.stdout.take().expect("worker stdout");
     let mut length = [0; 8];
     output.read_exact(&mut length).expect("RGBA length");
     let rgba_length = u64::from_le_bytes(length) as usize;
-    assert_eq!(rgba_length, 64 * 64 * 4);
+    assert_eq!(rgba_length, 320 * 500 * 4);
     let mut rgba = vec![0; rgba_length];
     output.read_exact(&mut rgba).expect("RGBA pixels");
     assert!(rgba.iter().any(|channel| *channel != 0));
@@ -51,6 +57,15 @@ fn gui_binary_serves_one_disposable_renderer_job() {
     assert!(metadata.contains("readable_text"));
     assert!(metadata.contains("selection_fragments"));
     assert!(metadata.contains("Hello"));
+    let details: serde_json::Value =
+        serde_json::from_str(&metadata).expect("decode renderer metadata");
+    let links = details["reader_links"]
+        .as_array()
+        .expect("reader link geometry");
+    assert_eq!(links.len(), 1, "the invisible link has no hit target");
+    assert_eq!(links[0]["destination"], "https://example.test/path?a=1&b=2");
+    assert!(!links[0]["rectangles"].as_array().unwrap().is_empty());
+    assert!(details["reader_content_height"].as_u64().unwrap() < 500);
 
     let result = child.wait_with_output().expect("wait for renderer worker");
     assert!(
