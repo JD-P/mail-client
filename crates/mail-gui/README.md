@@ -30,11 +30,12 @@ macOS). Filter the log with `grep -F '[lizard-reader]' reader-trace.log`. The
 On Linux, `window-opened` reports whether the app is using X11 or Wayland.
 The window and body events show whether the reader received the click, mapped
 it to a text range, and requested a clipboard write. A `render-failed` line
-includes the failure stage when available. You can still select text and press
-Ctrl+C (Cmd+C on macOS) in the read-only plain text fallback. If the worker
-cannot load its required fonts on Debian, `sudo apt install fonts-dejavu`
-installs the required DejaVu faces. The trace omits message text, link
-destinations, and clipboard contents.
+includes the failure stage when available. Select text and right-click **Copy**
+or use Ctrl+C (Cmd+C on macOS) in either reader view. If the required DejaVu
+fonts are missing, the startup alert shows the missing files and installation
+instructions for your distribution. Select **Check again** after installing
+the fonts. The trace omits message text, link destinations, and clipboard
+contents.
 
 The desktop client includes all seven workflow queues (Action, FYI, Cold,
 Spam, Waiting, Snoozed, and Done), Gmail-like search, exact-sender People

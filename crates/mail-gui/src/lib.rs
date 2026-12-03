@@ -48,6 +48,8 @@ use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+mod reader_copy_menu;
+mod reader_fonts;
 mod selectable_image;
 
 #[cfg(feature = "test-harness")]
@@ -1073,6 +1075,8 @@ struct App {
     task_input: String,
     loading_list: bool,
     loading_reader: bool,
+    checking_reader_fonts: bool,
+    reader_font_warning: Option<reader_fonts::Warning>,
     reader_render_width: u32,
     loading_people: bool,
     status: String,
@@ -1201,11 +1205,16 @@ impl App {
             task_input: String::new(),
             loading_list: true,
             loading_reader: false,
+            checking_reader_fonts: true,
+            reader_font_warning: None,
             reader_render_width: DEFAULT_RENDER_WIDTH,
             loading_people: false,
             status: format!("Opening {}", profile.display()),
         };
-        let task = Task::perform(bootstrap(profile), UiMessage::Bootstrapped);
+        let task = Task::batch([
+            Task::perform(bootstrap(profile), UiMessage::Bootstrapped),
+            check_reader_fonts(),
+        ]);
         (app, task)
     }
 
@@ -1317,6 +1326,9 @@ enum UiMessage {
     MessageRendered(MessageId, Result<RenderedPixels, String>),
     ReaderTextAction(MessageId, text_editor::Action),
     CopyReaderText(MessageId),
+    CopyReaderSelection(String),
+    CheckReaderFonts,
+    ReaderFontsChecked(Option<reader_fonts::Warning>),
     TraceReaderWindow(iced::window::Id),
     WindowReaderWidthChanged(u32),
     ReadRestricted(MessageId),
@@ -2407,6 +2419,29 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 selected.as_ref().map_or(0, String::len),
             ));
             selected.map_or_else(Task::none, iced::clipboard::write)
+        }
+        UiMessage::CopyReaderSelection(selected) => {
+            trace_reader(format_args!(
+                "reader-menu-copy clipboard_write_bytes={}",
+                selected.len()
+            ));
+            iced::clipboard::write(selected)
+        }
+        UiMessage::CheckReaderFonts => {
+            app.checking_reader_fonts = true;
+            check_reader_fonts()
+        }
+        UiMessage::ReaderFontsChecked(warning) => {
+            app.checking_reader_fonts = false;
+            let fonts_restored = app.reader_font_warning.is_some() && warning.is_none();
+            app.reader_font_warning = warning;
+            if fonts_restored {
+                app.status = "Required reader fonts found".into();
+                if let Some(id) = app.active_tab {
+                    return maybe_render_active(app, id);
+                }
+            }
+            Task::none()
         }
         UiMessage::TraceReaderWindow(id) => iced::window::run_with_handle(id, |handle| {
             use iced::window::raw_window_handle::RawWindowHandle;
@@ -5570,11 +5605,46 @@ fn view(app: &App) -> Element<'_, UiMessage> {
     .height(Length::Fixed(26.0))
     .padding([4, 12])
     .style(panel(READER_CHROME, LINE));
-    container(column![main, status])
+    let mut content = column![];
+    if let Some(warning) = &app.reader_font_warning {
+        content = content.push(reader_font_alert(warning, app.checking_reader_fonts));
+    }
+    container(content.push(main).push(status))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(panel(CANVAS, CANVAS))
         .into()
+}
+
+fn reader_font_alert(warning: &reader_fonts::Warning, checking: bool) -> Element<'_, UiMessage> {
+    let install = warning.install.unwrap_or(
+        "Search the web for your distribution's DejaVu Sans, Sans Mono, and Serif font packages.",
+    );
+    container(
+        column![
+            text("Required fonts are missing. Email will open as plain text.").size(14),
+            text(format!(
+                "Missing font files: {}",
+                warning.missing.join(", ")
+            ))
+            .size(12),
+            text(install).size(13),
+            button(
+                text(if checking {
+                    "Checking…"
+                } else {
+                    "Check again"
+                })
+                .size(12)
+            )
+            .on_press_maybe((!checking).then_some(UiMessage::CheckReaderFonts)),
+        ]
+        .spacing(5),
+    )
+    .padding([9, 14])
+    .width(Length::Fill)
+    .style(panel(READER_CHROME, FYI))
+    .into()
 }
 
 fn sidebar(app: &App) -> Element<'_, UiMessage> {
@@ -10164,9 +10234,12 @@ fn reader_text_fallback(mail: &LoadedMail) -> Element<'_, UiMessage> {
             selection: Color::from_rgb(0.69, 0.82, 0.99),
             ..text_editor::default(theme, status)
         });
-    keyed_column([(id, editor.into())])
-        .width(Length::Fill)
-        .into()
+    keyed_column([(
+        id,
+        stack![editor, reader_copy_menu::plain_text_menu(content)].into(),
+    )])
+    .width(Length::Fill)
+    .into()
 }
 
 fn restricted_view(message: &Message) -> Element<'_, UiMessage> {
@@ -10773,6 +10846,13 @@ fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
     Task::perform(render_mail(html, width), move |result| {
         UiMessage::MessageRendered(id, result)
     })
+}
+
+fn check_reader_fonts() -> Task<UiMessage> {
+    Task::perform(
+        async { reader_fonts::Warning::detect() },
+        UiMessage::ReaderFontsChecked,
+    )
 }
 
 fn finish_mutation(app: &mut App, result: Result<String, String>) -> Task<UiMessage> {

@@ -212,6 +212,57 @@ mod tests {
         assert_eq!(run.contextual_range_width(0, 5), Some(1000));
     }
 }
+// Keep the face order used by the family/style indices in Fonts::id.
+fn required_dejavu_faces() -> impl Iterator<Item = (String, &'static str)> {
+    [
+        ("DejaVuSerif", "dejavu-serif-fonts", "Italic"),
+        ("DejaVuSans", "dejavu-sans-fonts", "Oblique"),
+        ("DejaVuSansMono", "dejavu-sans-mono-fonts", "Oblique"),
+    ]
+    .into_iter()
+    .flat_map(|(family, rpm_directory, slanted)| {
+        [
+            format!("{family}.ttf"),
+            format!("{family}-Bold.ttf"),
+            format!("{family}-{slanted}.ttf"),
+            format!("{family}-Bold{slanted}.ttf"),
+        ]
+        .into_iter()
+        .map(move |face| (face, rpm_directory))
+    })
+}
+
+fn read_dejavu_face(face: &str, rpm_directory: &str) -> Option<FontData> {
+    [
+        "truetype/dejavu",
+        rpm_directory,
+        "dejavu",
+        "TTF",
+        "truetype",
+    ]
+    .into_iter()
+    .find_map(|directory| {
+        let path = format!("/usr/share/fonts/{directory}/{face}");
+        let bytes = std::fs::read(&path).ok()?;
+        Some(FontData {
+            bytes,
+            path,
+            index: 0,
+        })
+    })
+}
+
+/// Names of required DejaVu faces the renderer cannot read from system packages.
+pub fn missing_required_system_fonts() -> Vec<String> {
+    required_dejavu_faces()
+        .filter_map(|(face, rpm_directory)| {
+            read_dejavu_face(&face, rpm_directory)
+                .is_none()
+                .then_some(face)
+        })
+        .collect()
+}
+
 impl Fonts {
     pub fn system() -> Result<Self> {
         Self::system_with_fallbacks(true, true)
@@ -230,21 +281,10 @@ impl Fonts {
 
     fn system_with_fallbacks(needs_arabic: bool, needs_cjk: bool) -> Result<Self> {
         let mut fonts = vec![];
-        for family in ["DejaVuSerif", "DejaVuSans", "DejaVuSansMono"] {
-            for suffix in ["", "-Bold", "-Italic", "-BoldItalic"] {
-                let suffix = if family != "DejaVuSerif" {
-                    suffix.replace("Italic", "Oblique")
-                } else {
-                    suffix.into()
-                };
-                let path = format!("/usr/share/fonts/truetype/dejavu/{family}{suffix}.ttf");
-                let bytes = std::fs::read(&path).map_err(|_| Error::Resource(path.clone()))?;
-                fonts.push(FontData {
-                    bytes,
-                    path,
-                    index: 0,
-                });
-            }
+        for (face, rpm_directory) in required_dejavu_faces() {
+            let font =
+                read_dejavu_face(&face, rpm_directory).ok_or_else(|| Error::Resource(face))?;
+            fonts.push(font);
         }
         for (family_no, family) in ["LiberationSans", "LiberationSerif", "LiberationMono"]
             .iter()

@@ -116,6 +116,39 @@ fn native_drag(window: &str, y: u32) {
     require_success("xdotool", &["mouseup", "1"]);
 }
 
+fn copy_from_context_menu(window: &str, y: u32) {
+    let y = if y == 460 { y + 1 } else { y };
+    require_success(
+        "xdotool",
+        &[
+            "mousemove",
+            "--sync",
+            "--window",
+            window,
+            "790",
+            &y.to_string(),
+            "click",
+            "3",
+        ],
+    );
+    thread::sleep(Duration::from_millis(150));
+    // The menu opens above the pointer in the lower half of the 920px window.
+    let item_y = if y < 460 { y + 12 } else { y - 12 };
+    require_success(
+        "xdotool",
+        &[
+            "mousemove",
+            "--sync",
+            "--window",
+            window,
+            "805",
+            &item_y.to_string(),
+            "click",
+            "1",
+        ],
+    );
+}
+
 fn fixture_message(fallback: bool) -> Vec<u8> {
     let line = format!(
         "<p style=\"margin:0;font-size:25px;line-height:42px\">{CLIPBOARD_PROOF} — ordinary rendered email prose remains selectable.</p>"
@@ -284,8 +317,7 @@ async fn verify_native_copy(fallback: bool) {
     // proof phrase, so success requires a genuine drag and clipboard read.
     let deadline = Instant::now() + Duration::from_secs(30);
     let rows = [340, 382, 424, 466, 508, 550, 592, 634, 676, 718, 760, 802];
-    let mut last_clipboard = None;
-    'outer: loop {
+    let (selected_y, copied) = 'outer: loop {
         if let Some(status) = child.0.try_wait().expect("inspect GUI process") {
             panic!("the GUI exited during native selection: {status}");
         }
@@ -297,39 +329,40 @@ async fn verify_native_copy(fallback: bool) {
                 require_success("xdotool", &["key", "--clearmodifiers", "ctrl+c"]);
                 thread::sleep(Duration::from_millis(150));
             }
-            last_clipboard = clipboard_text();
-            if last_clipboard
-                .as_deref()
-                .is_some_and(|text| text.contains(CLIPBOARD_PROOF))
-            {
-                break 'outer;
+            if let Some(text) = clipboard_text().filter(|text| text.contains(CLIPBOARD_PROOF)) {
+                break 'outer (y, text);
             }
         }
         assert!(
             Instant::now() < deadline,
-            "native drags never selected copyable text (fallback={fallback}); last clipboard value: {last_clipboard:?}"
+            "native drags never selected copyable text (fallback={fallback})"
         );
         thread::sleep(Duration::from_millis(250));
-    }
+    };
 
-    let copied = last_clipboard.expect("selection populated the OS clipboard");
-    assert!(copied.contains(CLIPBOARD_PROOF));
     if fallback {
         assert!(copied.contains("plain text fallback remains selectable"));
-        return;
+    } else {
+        assert!(copied.contains("ordinary rendered email prose"));
+        clear_clipboard();
+        require_success("xdotool", &["key", "--clearmodifiers", "ctrl+c"]);
+        assert_clipboard(&copied, "Ctrl+C");
     }
-    assert!(copied.contains("ordinary rendered email prose"));
 
     clear_clipboard();
-    require_success("xdotool", &["key", "--clearmodifiers", "ctrl+c"]);
+    copy_from_context_menu(&window, selected_y);
+    assert_clipboard(&copied, "right-click Copy");
+}
+
+fn assert_clipboard(expected: &str, action: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        if clipboard_text().as_deref() == Some(copied.as_str()) {
+        if clipboard_text().as_deref() == Some(expected) {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "Ctrl+C did not copy the selected prose"
+            "{action} did not copy the selected prose"
         );
         thread::sleep(Duration::from_millis(100));
     }

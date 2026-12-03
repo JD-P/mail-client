@@ -1,12 +1,12 @@
-use super::{trace_reader, UiMessage};
+use super::{reader_copy_menu::CopyMenu, trace_reader, UiMessage};
 use iced::advanced::{
-    clipboard, layout, mouse, renderer,
+    clipboard, layout, mouse, overlay, renderer,
     widget::{tree, Tree},
     Clipboard, Layout, Renderer as _, Shell, Widget,
 };
 use iced::{
     event, keyboard, window, Background, Border, Color, Element, Event, Length, Point, Rectangle,
-    Shadow, Size, Theme,
+    Shadow, Size, Theme, Vector,
 };
 use lizard::runtime::SelectionFragment;
 use std::sync::Arc;
@@ -44,6 +44,7 @@ struct State {
     extent: Option<usize>,
     dragging: bool,
     focused: bool,
+    copy_menu: CopyMenu,
 }
 
 impl SelectableOverlay {
@@ -54,6 +55,7 @@ impl SelectableOverlay {
             state.extent = None;
             state.dragging = false;
             state.focused = false;
+            state.copy_menu.close();
         }
     }
 
@@ -382,11 +384,21 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
         _renderer: &iced::Renderer,
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, UiMessage>,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
     ) -> event::Status {
         let state = tree.state.downcast_mut::<State>();
         self.reset_if_needed(state);
         let bounds = layout.bounds();
+        let range = Self::selected_range(state);
+        if state
+            .copy_menu
+            .on_event(&event, cursor, bounds, viewport, shell, || {
+                self.selection_text.get(range?).map(str::to_owned)
+            })
+            == event::Status::Captured
+        {
+            return event::Status::Captured;
+        }
 
         if let Some((status, redraw)) =
             self.handle_pointer_event(state, &event, bounds, cursor, clipboard)
@@ -440,6 +452,18 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
             }
             _ => event::Status::Ignored,
         }
+    }
+
+    fn overlay<'a>(
+        &'a mut self,
+        tree: &'a mut Tree,
+        _: Layout<'_>,
+        _: &iced::Renderer,
+        translation: Vector,
+    ) -> Option<overlay::Element<'a, UiMessage, Theme, iced::Renderer>> {
+        let state = tree.state.downcast_mut::<State>();
+        self.reset_if_needed(state);
+        state.copy_menu.overlay(translation)
     }
 
     fn mouse_interaction(

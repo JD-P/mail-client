@@ -14,7 +14,9 @@ reads the result back from the X11 standard clipboard. Its assertion therefore
 covers window scaling, Iced layout and scrolling, Lizard's logical text/geometry
 metadata, pointer hit testing, and the platform clipboard as one system. A
 second fixture exceeds the renderer's DOM depth limit and verifies drag
-selection and Ctrl+C in the read-only plain text fallback.
+selection and Ctrl+C in the read-only plain text fallback. Both cases also
+verify that right-clicking selected text and choosing Copy writes it to the
+system clipboard.
 
 The ordinary test run exercises:
 
