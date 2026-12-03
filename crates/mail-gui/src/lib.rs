@@ -2,8 +2,8 @@ use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use iced::{
     alignment, border, event, font, keyboard, time,
     widget::{
-        button, column, container, horizontal_rule, image as image_widget, row, scrollable, stack,
-        text, text_editor, text_input, Space,
+        button, column, container, horizontal_rule, image as image_widget, keyed_column, row,
+        scrollable, stack, text, text_editor, text_input, Space,
     },
     Background, Border, Color, Element, Font, Length, Padding, Shadow, Size, Subscription, Task,
     Theme,
@@ -35,6 +35,7 @@ use lizard_mail_backend::{
     ThreadWorkStatus, UserClassification, UserTag, WarmRoute, WorkflowView,
 };
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     env, fmt,
     path::{Path, PathBuf},
@@ -447,6 +448,11 @@ enum ListScope {
 struct ReaderTab {
     id: MessageId,
     subject: String,
+}
+
+struct LoadedMail {
+    message: Message,
+    fallback_text: OnceCell<text_editor::Content>,
 }
 
 #[derive(Clone)]
@@ -1000,7 +1006,7 @@ struct App {
     people: Vec<ContactMessageGroup>,
     tabs: Vec<ReaderTab>,
     active_tab: Option<MessageId>,
-    loaded: HashMap<MessageId, Message>,
+    loaded: HashMap<MessageId, LoadedMail>,
     rendered: HashMap<MessageId, RenderedMail>,
     restricted_overrides: HashSet<MessageId>,
     raw_message: Option<RawMessageView>,
@@ -1204,7 +1210,11 @@ impl App {
     }
 
     fn active_message(&self) -> Option<&Message> {
-        self.active_tab.and_then(|id| self.loaded.get(&id))
+        self.active_tab.and_then(|id| self.loaded_message(id))
+    }
+
+    fn loaded_message(&self, id: MessageId) -> Option<&Message> {
+        self.loaded.get(&id).map(|mail| &mail.message)
     }
 
     fn trace_reader_state(&self, event: &str) {
@@ -1305,6 +1315,8 @@ enum UiMessage {
     CloseTab(MessageId),
     MessageLoaded(MessageId, Result<Box<Message>, String>),
     MessageRendered(MessageId, Result<RenderedPixels, String>),
+    ReaderTextAction(MessageId, text_editor::Action),
+    CopyReaderText(MessageId),
     TraceReaderWindow(iced::window::Id),
     WindowReaderWidthChanged(u32),
     ReadRestricted(MessageId),
@@ -2301,7 +2313,13 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             match result {
                 Ok(message) => {
                     app.status = "Opened verified local copy".into();
-                    app.loaded.insert(id, *message);
+                    app.loaded.insert(
+                        id,
+                        LoadedMail {
+                            message: *message,
+                            fallback_text: OnceCell::new(),
+                        },
+                    );
                     maybe_render_active(app, id)
                 }
                 Err(error) => {
@@ -2352,13 +2370,43 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 }
                 Err(error) => {
                     trace_reader(format_args!(
-                        "render-failed message={id} active={}",
+                        "render-failed message={id} active={} reason={error}",
                         app.active_tab == Some(id),
                     ));
                     app.status = format!("HTML render failed; showing text: {error}");
                 }
             }
             Task::none()
+        }
+        UiMessage::ReaderTextAction(id, action) => {
+            if app.active_tab == Some(id) && !action.is_edit() {
+                if let Some(content) = app
+                    .loaded
+                    .get_mut(&id)
+                    .and_then(|mail| mail.fallback_text.get_mut())
+                {
+                    if matches!(action, text_editor::Action::Click(_)) {
+                        trace_reader(format_args!("fallback-press message={id}"));
+                    }
+                    content.perform(action);
+                }
+            }
+            Task::none()
+        }
+        UiMessage::CopyReaderText(id) => {
+            if app.active_tab != Some(id) {
+                return Task::none();
+            }
+            let selected = app
+                .loaded
+                .get(&id)
+                .and_then(|mail| mail.fallback_text.get())
+                .and_then(text_editor::Content::selection);
+            trace_reader(format_args!(
+                "fallback-copy message={id} clipboard_write_bytes={}",
+                selected.as_ref().map_or(0, String::len),
+            ));
+            selected.map_or_else(Task::none, iced::clipboard::write)
         }
         UiMessage::TraceReaderWindow(id) => iced::window::run_with_handle(id, |handle| {
             use iced::window::raw_window_handle::RawWindowHandle;
@@ -2449,7 +2497,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::OpenAttachments(id) => {
-            let Some(message) = app.loaded.get(&id) else {
+            let Some(message) = app.loaded_message(id) else {
                 return Task::none();
             };
             if message.attachments.is_empty() {
@@ -2791,15 +2839,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
-            if app.loaded.get(&id).is_some_and(|message| {
+            if app.loaded_message(id).is_some_and(|message| {
                 message_is_blocked(message) && !app.restricted_overrides.contains(&id)
             }) {
                 app.status = "Read the restricted copy before choosing reply recipients".into();
                 return Task::none();
             }
             let account = app
-                .loaded
-                .get(&id)
+                .loaded_message(id)
                 .and_then(|message| message.instances.first())
                 .map(|instance| instance.account_id);
             let Some(account) = account else {
@@ -2820,15 +2867,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
-            if app.loaded.get(&id).is_some_and(|message| {
+            if app.loaded_message(id).is_some_and(|message| {
                 message_is_blocked(message) && !app.restricted_overrides.contains(&id)
             }) {
                 app.status = "Read the restricted copy before forwarding".into();
                 return Task::none();
             }
             let Some(account) = app
-                .loaded
-                .get(&id)
+                .loaded_message(id)
                 .and_then(|message| message.instances.first())
                 .map(|instance| instance.account_id)
             else {
@@ -6520,7 +6566,7 @@ fn attachments_view(app: &App) -> Element<'_, UiMessage> {
             "Return to the reader and choose Attachments.",
         );
     };
-    let Some(message) = app.loaded.get(&id) else {
+    let Some(message) = app.loaded_message(id) else {
         return empty_state(
             "Message unavailable",
             "The local verified copy is no longer open.",
@@ -6688,7 +6734,7 @@ fn message_move_view(app: &App) -> Element<'_, UiMessage> {
     let Some(id) = app.move_message_id else {
         return empty_state("No message selected", "Return to mail.");
     };
-    let Some(message) = app.loaded.get(&id) else {
+    let Some(message) = app.loaded_message(id) else {
         return empty_state(
             "Message unavailable",
             "The local verified copy is no longer open.",
@@ -6809,7 +6855,10 @@ fn message_tags_view(app: &App) -> Element<'_, UiMessage> {
 }
 
 fn security_evidence_view(app: &App) -> Element<'_, UiMessage> {
-    let Some(message) = app.security_message_id.and_then(|id| app.loaded.get(&id)) else {
+    let Some(message) = app
+        .security_message_id
+        .and_then(|id| app.loaded_message(id))
+    else {
         return empty_state(
             "Security evidence unavailable",
             "Return to the reader and try again.",
@@ -9801,16 +9850,17 @@ fn task_rows(app: &App) -> Element<'_, UiMessage> {
 }
 
 fn reader(app: &App) -> Element<'_, UiMessage> {
-    let content: Element<'_, UiMessage> = if let Some(message) = app.active_message() {
-        reader_message(app, message)
-    } else if app.loading_reader {
-        container(text("Opening local verified copy…").size(15).color(MUTED))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .into()
-    } else {
-        reader_empty(app)
-    };
+    let content: Element<'_, UiMessage> =
+        if let Some(mail) = app.active_tab.and_then(|id| app.loaded.get(&id)) {
+            reader_message(app, mail)
+        } else if app.loading_reader {
+            container(text("Opening local verified copy…").size(15).color(MUTED))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .into()
+        } else {
+            reader_empty(app)
+        };
     container(column![reader_tabs(app), content])
         .width(Length::Fill)
         .height(Length::Fill)
@@ -9875,7 +9925,8 @@ fn reader_empty(app: &App) -> Element<'_, UiMessage> {
     .into()
 }
 
-fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessage> {
+fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessage> {
+    let message = &mail.message;
     let blocked =
         message_is_blocked(message) && !app.restricted_overrides.contains(&message.summary.id);
     let identity = identity_presentation(app, message);
@@ -10070,10 +10121,7 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
         scrollable(
             column![
                 safety_findings(message),
-                container(text(&message.body_text).size(14).color(INK))
-                    .padding(24)
-                    .width(Length::Fill)
-                    .style(panel(PAPER, PAPER)),
+                reader_text_fallback(mail),
                 link_safety_section(message),
             ]
             .spacing(0),
@@ -10085,6 +10133,39 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
         .spacing(0)
         .width(Length::Fill)
         .height(Length::Fill)
+        .into()
+}
+
+fn reader_text_fallback(mail: &LoadedMail) -> Element<'_, UiMessage> {
+    use text_editor::Binding;
+
+    let id = mail.message.summary.id;
+    let content = mail
+        .fallback_text
+        .get_or_init(|| text_editor::Content::with_text(&mail.message.body_text));
+    let editor = text_editor(content)
+        .on_action(move |action| UiMessage::ReaderTextAction(id, action))
+        .key_binding(move |press| {
+            let binding = Binding::from_key_press(press)?;
+            match binding {
+                Binding::Copy => Some(Binding::Custom(UiMessage::CopyReaderText(id))),
+                Binding::Move(_) | Binding::Select(_) | Binding::SelectAll | Binding::Unfocus => {
+                    Some(binding)
+                }
+                _ => None,
+            }
+        })
+        .padding(24)
+        .size(14)
+        .style(|theme, status| text_editor::Style {
+            background: Background::Color(PAPER),
+            border: Border::default(),
+            value: INK,
+            selection: Color::from_rgb(0.69, 0.82, 0.99),
+            ..text_editor::default(theme, status)
+        });
+    keyed_column([(id, editor.into())])
+        .width(Length::Fill)
         .into()
 }
 
@@ -10675,7 +10756,7 @@ fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
         return Task::none();
     }
     app.rendered.remove(&id);
-    let Some(message) = app.loaded.get(&id) else {
+    let Some(message) = app.loaded_message(id) else {
         return Task::none();
     };
     if message_is_blocked(message) && !app.restricted_overrides.contains(&id) {
@@ -10683,11 +10764,11 @@ fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
         return Task::none();
     }
     let html = email_document(message);
+    let has_html = message.body_html.is_some();
     let width = app.reader_render_width;
     app.loading_reader = true;
     trace_reader(format_args!(
-        "render-start message={id} width={width} has_html={}",
-        message.body_html.is_some(),
+        "render-start message={id} width={width} has_html={has_html}",
     ));
     Task::perform(render_mail(html, width), move |result| {
         UiMessage::MessageRendered(id, result)
@@ -12863,7 +12944,7 @@ async fn render_mail(html: String, width: u32) -> Result<RenderedPixels, String>
         })
     })
     .await
-    .map_err(|error| format!("renderer task failed: {error}"))?
+    .map_err(|_| "renderer task did not complete".to_owned())?
 }
 
 async fn set_work(

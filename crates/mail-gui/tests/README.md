@@ -12,7 +12,9 @@ X11 server it launches the actual GUI executable, navigates with synthetic OS
 key events, drags across the rendered message with native pointer events, and
 reads the result back from the X11 standard clipboard. Its assertion therefore
 covers window scaling, Iced layout and scrolling, Lizard's logical text/geometry
-metadata, pointer hit testing, and the platform clipboard as one system.
+metadata, pointer hit testing, and the platform clipboard as one system. A
+second fixture exceeds the renderer's DOM depth limit and verifies drag
+selection and Ctrl+C in the read-only plain text fallback.
 
 The ordinary test run exercises:
 
@@ -55,7 +57,7 @@ cargo test --locked -p lizard-mail-gui --features test-harness \
   --test gui_workflows -- --ignored --nocapture --test-threads=1
 ```
 
-Run the native selection/clipboard case with:
+Run the native selection and clipboard cases with:
 
 ```sh
 xvfb-run -a -s "-screen 0 1920x1080x24" \

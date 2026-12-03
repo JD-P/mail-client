@@ -9,6 +9,49 @@ use std::{
 };
 const MAX_JOB: usize = 20_000_000;
 const MAX_TRACE: usize = 16_777_216;
+
+// Failure headers are outside the valid surface-size range. The host decodes
+// only these fixed labels and never displays sender-controlled worker output.
+#[derive(Clone, Copy)]
+pub(crate) enum FailureStage {
+    Limits = 1,
+    Input,
+    Fonts,
+    Sandbox,
+    Render,
+    Metadata,
+}
+
+impl FailureStage {
+    pub(crate) fn header(self) -> u64 {
+        u64::MAX - self as u64
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Limits => "could not set renderer resource limits",
+            Self::Input => "renderer rejected its input",
+            Self::Fonts => "renderer could not load its required system fonts",
+            Self::Sandbox => "renderer could not enter its sandbox",
+            Self::Render => "sandboxed renderer could not render the message",
+            Self::Metadata => "renderer could not encode its bounded metadata",
+        }
+    }
+
+    fn decode(header: u64) -> Option<Self> {
+        [
+            Self::Limits,
+            Self::Input,
+            Self::Fonts,
+            Self::Sandbox,
+            Self::Render,
+            Self::Metadata,
+        ]
+        .into_iter()
+        .find(|stage| stage.header() == header)
+    }
+}
+
 fn poll(fd: i32, event: i16, deadline: Instant) -> Result<()> {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -133,6 +176,9 @@ pub fn render(job: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, Vec<u8>)>
         write_all(stdin.as_raw_fd(), job, deadline)?;
         drop(stdin);
         let actual = frame_len(stdout.as_raw_fd(), deadline)?;
+        if let Some(stage) = FailureStage::decode(actual) {
+            return Err(Error::Resource(stage.message().into()));
+        }
         if actual != expected as u64 {
             return Err(Error::Invalid("worker surface length"));
         }

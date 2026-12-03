@@ -218,13 +218,12 @@ pub fn render_job(
 
 /// Render through the same disposable worker boundary used by the CLI.
 pub fn render_isolated(job: &RenderJob) -> Result<RenderFrame> {
-    let packet = serde_json::to_vec(job)
-        .map_err(|error| Error::Resource(format!("serialize render job: {error}")))?;
+    let packet = serde_json::to_vec(job).map_err(|_| Error::Invalid("render job serialization"))?;
     let (rgba, metadata) = crate::worker::render(&packet, job.width, job.height)?;
-    let metadata: serde_json::Value = serde_json::from_slice(&metadata)
-        .map_err(|error| Error::Resource(format!("decode worker metadata: {error}")))?;
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&metadata).map_err(|_| Error::Invalid("worker metadata JSON"))?;
     let selection: SelectionMetadata = serde_json::from_value(metadata.clone())
-        .map_err(|error| Error::Resource(format!("decode worker text geometry: {error}")))?;
+        .map_err(|_| Error::Invalid("worker text geometry metadata"))?;
     validate_selection_fragments(
         &selection.selection_text,
         &selection.selection_fragments,
@@ -595,24 +594,43 @@ pub fn validate_selection_fragments(
 /// Handle the `worker-stdio` mode before a frontend initializes its UI runtime.
 #[doc(hidden)]
 pub fn run_worker_stdio() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    crate::sandbox::set_limits()?;
-    let mut length = [0u8; 8];
-    std::io::stdin().read_exact(&mut length)?;
-    let size = u64::from_le_bytes(length);
-    if size > MAX_JOB_BYTES {
-        return Err("job too large".into());
-    }
-    let mut data = vec![0; size as usize];
-    std::io::stdin().read_exact(&mut data)?;
-    let job: RenderJob = serde_json::from_slice(&data)?;
-    let fonts = Fonts::system_for_text(&job.html)?;
-    crate::sandbox::enter()?;
-    let (rgba, metadata) = render_job(job, Some(fonts))?;
-    let metadata = serde_json::to_vec(&metadata)?;
-    if metadata.len() > MAX_TRACE_BYTES {
-        return Err("trace too large".into());
-    }
+    use crate::worker::FailureStage;
+
+    let frame = (|| {
+        crate::sandbox::set_limits().map_err(|_| FailureStage::Limits)?;
+        let mut input = std::io::stdin().lock();
+        let mut length = [0u8; 8];
+        input
+            .read_exact(&mut length)
+            .map_err(|_| FailureStage::Input)?;
+        let size = u64::from_le_bytes(length);
+        if size > MAX_JOB_BYTES {
+            return Err(FailureStage::Input);
+        }
+        let mut data = vec![0; size as usize];
+        input
+            .read_exact(&mut data)
+            .map_err(|_| FailureStage::Input)?;
+        drop(input);
+        let job: RenderJob = serde_json::from_slice(&data).map_err(|_| FailureStage::Input)?;
+        let fonts = Fonts::system_for_text(&job.html).map_err(|_| FailureStage::Fonts)?;
+        crate::sandbox::enter().map_err(|_| FailureStage::Sandbox)?;
+        let (rgba, metadata) = render_job(job, Some(fonts)).map_err(|_| FailureStage::Render)?;
+        let metadata = serde_json::to_vec(&metadata).map_err(|_| FailureStage::Metadata)?;
+        if metadata.len() > MAX_TRACE_BYTES {
+            return Err(FailureStage::Metadata);
+        }
+        Ok((rgba, metadata))
+    })();
     let mut output = std::io::stdout().lock();
+    let (rgba, metadata) = match frame {
+        Ok(frame) => frame,
+        Err(stage) => {
+            output.write_all(&stage.header().to_le_bytes())?;
+            output.flush()?;
+            return Err(stage.message().into());
+        }
+    };
     output.write_all(&(rgba.len() as u64).to_le_bytes())?;
     output.write_all(&rgba)?;
     output.write_all(&(metadata.len() as u64).to_le_bytes())?;

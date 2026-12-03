@@ -116,13 +116,11 @@ fn native_drag(window: &str, y: u32) {
     require_success("xdotool", &["mouseup", "1"]);
 }
 
-fn fixture_message() -> Vec<u8> {
+fn fixture_message(fallback: bool) -> Vec<u8> {
     let line = format!(
         "<p style=\"margin:0;font-size:25px;line-height:42px\">{CLIPBOARD_PROOF} — ordinary rendered email prose remains selectable.</p>"
     );
-    let body = line.repeat(18);
-    format!(
-        concat!(
+    let headers = concat!(
             "From: Selection Fixture <native-selection@outside.example>\r\n",
             "To: Reader <reader@example.test>\r\n",
             "Date: Tue, 1 Dec 2026 12:00:00 +0000\r\n",
@@ -130,18 +128,40 @@ fn fixture_message() -> Vec<u8> {
             "Subject: Native clipboard selection fixture\r\n",
             "Authentication-Results: mx.fixture.example; dmarc=pass header.from=outside.example; spf=pass smtp.mailfrom=outside.example\r\n",
             "MIME-Version: 1.0\r\n",
-            "Content-Type: text/html; charset=utf-8\r\n",
-            "\r\n",
-            "<!doctype html><html><body>{body}</body></html>\r\n"
-        ),
-        body = body
-    )
-    .into_bytes()
+    );
+    if fallback {
+        // Keep the plain alternative short and exceed the renderer's DOM
+        // depth limit with the HTML alternative.
+        let plain =
+            format!("{CLIPBOARD_PROOF} — plain text fallback remains selectable.\r\n").repeat(30);
+        let open = "<div>".repeat(160);
+        let close = "</div>".repeat(160);
+        format!(
+            "{headers}Content-Type: multipart/alternative; boundary=fixture\r\n\r\n\
+            --fixture\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{plain}\
+            --fixture\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+            <html><body>{open}HTML alternative{close}</body></html>\r\n--fixture--\r\n"
+        )
+        .into_bytes()
+    } else {
+        let body = line.repeat(18);
+        format!("{headers}Content-Type: text/html; charset=utf-8\r\n\r\n<!doctype html><html><body>{body}</body></html>\r\n").into_bytes()
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a native X11 display, xdotool, and xclip"]
 async fn native_window_drag_copies_rendered_prose_to_the_os_clipboard() {
+    verify_native_copy(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a native X11 display, xdotool, and xclip"]
+async fn native_window_copies_plain_text_when_html_rendering_fails() {
+    verify_native_copy(true).await;
+}
+
+async fn verify_native_copy(fallback: bool) {
     assert!(
         std::env::var_os("DISPLAY").is_some(),
         "run this test under xvfb-run or a disposable X11 display"
@@ -186,7 +206,7 @@ async fn native_window_drag_copies_rendered_prose_to_the_os_clipboard() {
     let message = backend
         .messages()
         .ingest(IngestMessage {
-            raw: fixture_message(),
+            raw: fixture_message(fallback),
             remote: Some(RemoteMessageIdentity {
                 account_id: account.id,
                 folder_id: folder.id,
@@ -261,8 +281,7 @@ async fn native_window_drag_copies_rendered_prose_to_the_os_clipboard() {
 
     // Header height can change slightly with fonts and DPI. Probe only the
     // reader column at several body rows; every fixture row contains the
-    // proof phrase, so success still requires a genuine drag through the
-    // production raster overlay and a read from the X11 Clipboard selection.
+    // proof phrase, so success requires a genuine drag and clipboard read.
     let deadline = Instant::now() + Duration::from_secs(30);
     let rows = [340, 382, 424, 466, 508, 550, 592, 634, 676, 718, 760, 802];
     let mut last_clipboard = None;
@@ -274,6 +293,10 @@ async fn native_window_drag_copies_rendered_prose_to_the_os_clipboard() {
             clear_clipboard();
             native_drag(&window, y);
             thread::sleep(Duration::from_millis(150));
+            if fallback {
+                require_success("xdotool", &["key", "--clearmodifiers", "ctrl+c"]);
+                thread::sleep(Duration::from_millis(150));
+            }
             last_clipboard = clipboard_text();
             if last_clipboard
                 .as_deref()
@@ -284,13 +307,17 @@ async fn native_window_drag_copies_rendered_prose_to_the_os_clipboard() {
         }
         assert!(
             Instant::now() < deadline,
-            "native drags never copied rendered prose; last clipboard value: {last_clipboard:?}"
+            "native drags never selected copyable text (fallback={fallback}); last clipboard value: {last_clipboard:?}"
         );
         thread::sleep(Duration::from_millis(250));
     }
 
-    let copied = last_clipboard.expect("native drag populated the OS clipboard");
+    let copied = last_clipboard.expect("selection populated the OS clipboard");
     assert!(copied.contains(CLIPBOARD_PROOF));
+    if fallback {
+        assert!(copied.contains("plain text fallback remains selectable"));
+        return;
+    }
     assert!(copied.contains("ordinary rendered email prose"));
 
     clear_clipboard();
