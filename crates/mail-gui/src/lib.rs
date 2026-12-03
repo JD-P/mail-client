@@ -9841,7 +9841,7 @@ fn inbox_rows(app: &App) -> Element<'_, UiMessage> {
             .color(FYI),
         );
     }
-    scrollable(rows).height(Length::Fill).into()
+    scrollable(rows).spacing(4).height(Length::Fill).into()
 }
 
 fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
@@ -9931,10 +9931,13 @@ fn message_row<'a>(
             text(dot).size(10).color(accent),
             column![
                 row![
-                    text(shorten(sender, 29)).size(13).color(weight_color),
-                    Space::with_width(Length::Fill),
+                    text(shorten(sender, 29))
+                        .size(13)
+                        .color(weight_color)
+                        .width(Length::Fill),
                     text(format_time(message.received_at)).size(10).color(MUTED)
-                ],
+                ]
+                .spacing(6),
                 text(shorten(subject, 47)).size(13).color(weight_color),
                 text(format!("{}{}", shorten(&message.preview, 58), attachment))
                     .size(11)
@@ -10004,12 +10007,13 @@ fn people_rows(app: &App) -> Element<'_, UiMessage> {
                                     Color::WHITE
                                 } else {
                                     Color::from_rgb(0.61, 0.64, 0.69)
-                                }),
-                            Space::with_width(Length::Fill),
+                                })
+                                .width(Length::Fill),
                             text(format_time(person.latest_received_at))
                                 .size(10)
                                 .color(MUTED)
-                        ],
+                        ]
+                        .spacing(6),
                         text(format!("{} · {} messages", unread, person.message_count))
                             .size(11)
                             .color(if person.unread_count > 0 {
@@ -10032,7 +10036,7 @@ fn people_rows(app: &App) -> Element<'_, UiMessage> {
             .on_press(UiMessage::OpenPerson(person.contact_id)),
         );
     }
-    scrollable(rows).height(Length::Fill).into()
+    scrollable(rows).spacing(4).height(Length::Fill).into()
 }
 
 fn task_rows(app: &App) -> Element<'_, UiMessage> {
