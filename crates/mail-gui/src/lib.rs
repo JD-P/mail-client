@@ -54,7 +54,10 @@ pub mod test_harness;
 
 const MESSAGE_PAGE_SIZE: usize = 100;
 const MAX_OPEN_TABS: usize = 8;
-const DEFAULT_RENDER_WIDTH: u32 = 920;
+const DEFAULT_WINDOW_WIDTH: u32 = 1_480;
+const MAIL_SIDEBAR_WIDTH: u32 = 220;
+const MESSAGE_LIST_WIDTH: u32 = 400;
+const DEFAULT_RENDER_WIDTH: u32 = DEFAULT_WINDOW_WIDTH - MAIL_SIDEBAR_WIDTH - MESSAGE_LIST_WIDTH;
 const RENDER_HEIGHT: u32 = 3_200;
 const RAW_VIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
 const EXPORT_MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -88,7 +91,7 @@ pub fn run() -> iced::Result {
     iced::application("Lizard Mail", update, view)
         .theme(|app: &App| app.appearance.theme())
         .antialiasing(true)
-        .window_size(Size::new(1_480.0, 920.0))
+        .window_size(Size::new(DEFAULT_WINDOW_WIDTH as f32, 920.0))
         .centered()
         .subscription(subscription)
         .run_with(move || App::new(profile))
@@ -440,6 +443,7 @@ struct RenderedMail {
     handle: iced::widget::image::Handle,
     width: u32,
     height: u32,
+    selection_text: Arc<String>,
     selection_fragments: Arc<Vec<SelectionFragment>>,
 }
 
@@ -449,6 +453,7 @@ struct RenderedPixels {
     rgba: Vec<u8>,
     width: u32,
     height: u32,
+    selection_text: String,
     selection_fragments: Vec<SelectionFragment>,
     selection_complete: bool,
 }
@@ -1278,7 +1283,7 @@ enum UiMessage {
     CloseTab(MessageId),
     MessageLoaded(MessageId, Result<Box<Message>, String>),
     MessageRendered(Result<RenderedPixels, String>),
-    ReaderViewportObserved(u32),
+    WindowReaderWidthChanged(u32),
     ReadRestricted(MessageId),
     NavigateMessage(i8),
     OpenLink(String),
@@ -2293,6 +2298,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             handle,
                             width: frame.width,
                             height: frame.height,
+                            selection_text: Arc::new(frame.selection_text),
                             selection_fragments: Arc::new(frame.selection_fragments),
                         },
                     );
@@ -2306,7 +2312,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::none()
         }
-        UiMessage::ReaderViewportObserved(width) => {
+        UiMessage::WindowReaderWidthChanged(width) => {
             let width = width.clamp(320, 4096);
             if app.reader_render_width.abs_diff(width) <= 1 {
                 return Task::none();
@@ -9978,6 +9984,7 @@ fn reader_message<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessa
                         message.summary.id.to_string(),
                         rendered.width,
                         rendered.height,
+                        Arc::clone(&rendered.selection_text),
                         Arc::clone(&rendered.selection_fragments),
                     ),
                 ]
@@ -10633,16 +10640,24 @@ fn finish_mutation(app: &mut App, result: Result<String, String>) -> Task<UiMess
 fn subscription(_: &App) -> Subscription<UiMessage> {
     Subscription::batch(vec![
         time::every(Duration::from_secs(1)).map(|_| UiMessage::Tick),
-        event::listen_with(|event, status, _| {
-            if status != event::Status::Ignored {
-                return None;
+        event::listen_with(|event, status, _| match event {
+            iced::Event::Window(
+                iced::window::Event::Opened { size, .. } | iced::window::Event::Resized(size),
+            ) => Some(UiMessage::WindowReaderWidthChanged(
+                reader_width_for_window(size.width),
+            )),
+            iced::Event::Keyboard(event) if status == event::Status::Ignored => {
+                Some(UiMessage::Keyboard(event))
             }
-            match event {
-                iced::Event::Keyboard(event) => Some(UiMessage::Keyboard(event)),
-                _ => None,
-            }
+            _ => None,
         }),
     ])
+}
+
+fn reader_width_for_window(window_width: f32) -> u32 {
+    (window_width.round().max(0.0) as u32)
+        .saturating_sub(MAIL_SIDEBAR_WIDTH + MESSAGE_LIST_WIDTH)
+        .clamp(320, 4096)
 }
 
 fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
@@ -12754,6 +12769,7 @@ async fn render_mail(id: MessageId, html: String, width: u32) -> Result<Rendered
             rgba: frame.rgba,
             width: frame.width,
             height: frame.height,
+            selection_text: frame.selection_text,
             selection_fragments: frame.selection_fragments,
             selection_complete: frame.selection_complete,
         })
@@ -14067,9 +14083,9 @@ fn email_document(message: &Message) -> String {
     format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{{margin:0;padding:0;background:#f7f4ec;color:#20242b}}
-body{{padding:28px;font:16px/1.55 system-ui,sans-serif;overflow-wrap:anywhere}}
+body{{padding:28px;font:16px/1.55 system-ui,sans-serif;overflow-wrap:break-word}}
 img{{max-width:100%;height:auto}} table{{max-width:100%;border-collapse:collapse}}
-a{{color:#1459a6;text-decoration:underline}} pre{{white-space:pre-wrap;font:15px/1.55 monospace}}
+a{{color:#1459a6;text-decoration:underline;overflow-wrap:break-word;word-break:normal}} pre{{white-space:pre-wrap;font:15px/1.55 monospace}}
 blockquote{{border-left:3px solid #c9c2b4;margin-left:0;padding-left:16px;color:#555}}
 </style></head><body>{body}</body></html>"#
     )
@@ -14546,6 +14562,17 @@ mod tests {
         assert_eq!(Queue::Waiting.workflow(), WorkflowView::Waiting);
         assert_eq!(Queue::Snoozed.workflow(), WorkflowView::Snoozed);
         assert_eq!(Queue::Done.workflow(), WorkflowView::Done);
+    }
+
+    #[test]
+    fn reader_width_comes_from_window_geometry() {
+        assert_eq!(
+            reader_width_for_window(DEFAULT_WINDOW_WIDTH as f32),
+            DEFAULT_RENDER_WIDTH
+        );
+        assert_eq!(reader_width_for_window(1_000.0), 380);
+        assert_eq!(reader_width_for_window(400.0), 320);
+        assert_eq!(reader_width_for_window(12_000.0), 4_096);
     }
 
     #[test]

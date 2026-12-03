@@ -117,7 +117,11 @@ fn message(id: &str, subject: &str, body: &str, html: bool) -> Vec<u8> {
     .into_bytes()
 }
 
-fn worker_selection_fragments(html: &str, width: u32, height: u32) -> Vec<SelectionFragment> {
+fn worker_selection_surface(
+    html: &str,
+    width: u32,
+    height: u32,
+) -> (String, Vec<SelectionFragment>) {
     let mut job = RenderJob::new(html, width, height);
     job.selection_geometry = true;
     let packet = serde_json::to_vec(&job).expect("encode renderer job");
@@ -159,32 +163,33 @@ fn worker_selection_fragments(html: &str, width: u32, height: u32) -> Vec<Select
     );
     let metadata: serde_json::Value =
         serde_json::from_slice(&metadata).expect("decode renderer metadata");
-    serde_json::from_value(metadata["selection_fragments"].clone())
-        .expect("decode selection fragments")
+    let selection_text = metadata["selection_text"]
+        .as_str()
+        .expect("decode logical selection text")
+        .to_owned();
+    let fragments = serde_json::from_value(metadata["selection_fragments"].clone())
+        .expect("decode selection fragments");
+    (selection_text, fragments)
 }
 
-fn phrase_fragment_range(fragments: &[SelectionFragment], phrase: &str) -> (usize, usize) {
-    let rendered = fragments
-        .iter()
-        .map(|fragment| fragment.text.as_str())
-        .collect::<String>();
-    let phrase_start = rendered.find(phrase).expect("ordinary prose in metadata");
+fn phrase_fragment_range(
+    selection_text: &str,
+    fragments: &[SelectionFragment],
+    phrase: &str,
+) -> (usize, usize) {
+    let phrase_start = selection_text
+        .find(phrase)
+        .expect("ordinary prose in logical selection text");
     let phrase_end = phrase_start + phrase.len();
-    let mut byte = 0_usize;
-    let mut start = None;
-    let mut end = None;
-    for (index, fragment) in fragments.iter().enumerate() {
-        let next = byte + fragment.text.len();
-        if start.is_none() && phrase_start < next {
-            start = Some(index);
-        }
-        if phrase_end <= next {
-            end = Some(index);
-            break;
-        }
-        byte = next;
-    }
-    (start.expect("phrase start"), end.expect("phrase end"))
+    let start = fragments
+        .iter()
+        .position(|fragment| fragment.logical_end as usize > phrase_start)
+        .expect("phrase start fragment");
+    let end = fragments
+        .iter()
+        .position(|fragment| fragment.logical_end as usize >= phrase_end)
+        .expect("phrase end fragment");
+    (start, end)
 }
 
 #[test]
@@ -192,7 +197,7 @@ fn rendered_body_prose_is_drag_selectable_end_to_end() {
     const WIDTH: u32 = 480;
     const HEIGHT: u32 = 240;
     const PHRASE: &str = "Ordinary body prose survives a real drag.";
-    let fragments = worker_selection_fragments(
+    let (selection_text, fragments) = worker_selection_surface(
         concat!(
             "<!doctype html><style>body{font:16px sans-serif}</style>",
             "<p>Ordinary body prose survives a real drag.</p>",
@@ -201,7 +206,7 @@ fn rendered_body_prose_is_drag_selectable_end_to_end() {
         WIDTH,
         HEIGHT,
     );
-    let (start_index, end_index) = phrase_fragment_range(&fragments, PHRASE);
+    let (start_index, end_index) = phrase_fragment_range(&selection_text, &fragments, PHRASE);
     let point = |fragment: &SelectionFragment, fraction: f32| {
         (
             (fragment.x as f32 + fragment.width as f32 * fraction) / 60.0,
@@ -211,6 +216,7 @@ fn rendered_body_prose_is_drag_selectable_end_to_end() {
     let copied = drag_select_rendered_text(
         WIDTH,
         HEIGHT,
+        selection_text,
         fragments.clone(),
         point(&fragments[start_index], 0.25),
         point(&fragments[end_index], 0.75),
@@ -221,6 +227,31 @@ fn rendered_body_prose_is_drag_selectable_end_to_end() {
     assert_eq!(copied.primary_clipboard.as_deref(), Some(PHRASE));
     assert_eq!(copied.standard_clipboard.as_deref(), Some(PHRASE));
     assert!(!copied.selected.contains("links.example.test"));
+}
+
+#[test]
+fn logical_selection_preserves_spaces_around_wrapped_links() {
+    const URL: &str = "https://destination.example.test/a/long/path/that/wraps";
+    let (selection_text, _) = worker_selection_surface(
+        &format!(
+            "<!doctype html><style>body{{font:16px sans-serif;overflow-wrap:break-word}}</style><p>Open <a href=\"{URL}\">{URL}</a> before continuing.</p>"
+        ),
+        340,
+        240,
+    );
+    assert!(selection_text.contains(&format!("Open {URL} before continuing.")));
+    assert!(!selection_text.contains("Openhttps://"));
+    assert!(!selection_text.contains("wrapsbefore"));
+}
+
+#[test]
+fn logical_selection_preserves_hard_line_breaks() {
+    let (selection_text, _) = worker_selection_surface(
+        "<!doctype html><style>body{font:16px sans-serif}</style><p>First line<br>Second line</p>",
+        340,
+        240,
+    );
+    assert!(selection_text.contains("First line\nSecond line"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

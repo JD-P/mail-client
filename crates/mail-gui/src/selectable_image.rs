@@ -17,12 +17,14 @@ pub(super) fn overlay(
     message_key: String,
     source_width: u32,
     source_height: u32,
+    selection_text: Arc<String>,
     fragments: Arc<Vec<SelectionFragment>>,
 ) -> Element<'static, UiMessage> {
     Element::new(SelectableOverlay {
         message_key,
         source_width: source_width.max(1),
         source_height: source_height.max(1),
+        selection_text,
         fragments,
     })
 }
@@ -31,6 +33,7 @@ struct SelectableOverlay {
     message_key: String,
     source_width: u32,
     source_height: u32,
+    selection_text: Arc<String>,
     fragments: Arc<Vec<SelectionFragment>>,
 }
 
@@ -41,7 +44,6 @@ struct State {
     extent: Option<usize>,
     dragging: bool,
     focused: bool,
-    reported_width: u32,
 }
 
 impl SelectableOverlay {
@@ -52,7 +54,6 @@ impl SelectableOverlay {
             state.extent = None;
             state.dragging = false;
             state.focused = false;
-            state.reported_width = 0;
         }
     }
 
@@ -66,11 +67,10 @@ impl SelectableOverlay {
 
     fn selected_text(&self, state: &State) -> Option<String> {
         let range = Self::selected_range(state)?;
-        let mut selected = String::new();
-        for fragment in self.fragments.get(range)? {
-            selected.push_str(&fragment.text);
-        }
-        (!selected.is_empty()).then_some(selected)
+        self.selection_text
+            .get(range)
+            .filter(|selected| !selected.is_empty())
+            .map(str::to_owned)
     }
 
     fn source_point(&self, bounds: Rectangle, point: Point) -> Point {
@@ -91,7 +91,12 @@ impl SelectableOverlay {
         }
     }
 
-    fn selection_boundary(&self, bounds: Rectangle, point: Point) -> Option<usize> {
+    fn selection_boundary(
+        &self,
+        bounds: Rectangle,
+        point: Point,
+        require_near_text: bool,
+    ) -> Option<usize> {
         if self.fragments.is_empty() || !bounds.contains(point) {
             return None;
         }
@@ -128,11 +133,16 @@ impl SelectableOverlay {
                 } else {
                     point.x < left + width / 2.0
                 };
-                return Some(if before { index } else { index + 1 });
+                return usize::try_from(if before {
+                    fragment.logical_start
+                } else {
+                    fragment.logical_end
+                })
+                .ok();
             }
         }
         let (index, distance) = nearest?;
-        if distance > 24.0 * 24.0 {
+        if require_near_text && distance > 24.0 * 24.0 {
             return None;
         }
         let fragment = &self.fragments[index];
@@ -142,19 +152,28 @@ impl SelectableOverlay {
         } else {
             point.x < center
         };
-        Some(if before { index } else { index + 1 })
+        usize::try_from(if before {
+            fragment.logical_start
+        } else {
+            fragment.logical_end
+        })
+        .ok()
     }
 
     fn begin_selection(&self, state: &mut State, bounds: Rectangle, point: Point) -> bool {
         state.focused = true;
-        state.anchor = self.selection_boundary(bounds, point);
+        state.anchor = self.selection_boundary(bounds, point, true);
         state.extent = state.anchor;
         state.dragging = state.anchor.is_some();
         state.dragging
     }
 
     fn extend_selection(&self, state: &mut State, bounds: Rectangle, point: Point) {
-        if let Some(boundary) = self.selection_boundary(bounds, point) {
+        // Once a drag has started on text, blank line margins still map to the
+        // nearest logical boundary. Window systems may coalesce all motion
+        // events into a release in that margin; rejecting it would collapse
+        // an ordinary left-to-right selection back to zero bytes.
+        if let Some(boundary) = self.selection_boundary(bounds, point, false) {
             state.extent = Some(boundary);
         }
     }
@@ -248,6 +267,7 @@ impl Clipboard for MemoryClipboard {
 pub(super) fn drag_selection_for_test(
     source_width: u32,
     source_height: u32,
+    selection_text: String,
     fragments: Vec<SelectionFragment>,
     start: (f32, f32),
     end: (f32, f32),
@@ -256,6 +276,7 @@ pub(super) fn drag_selection_for_test(
         message_key: "integration-test".into(),
         source_width: source_width.max(1),
         source_height: source_height.max(1),
+        selection_text: Arc::new(selection_text),
         fragments: Arc::new(fragments),
     };
     let bounds = Rectangle::new(
@@ -341,11 +362,6 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
         let state = tree.state.downcast_mut::<State>();
         self.reset_if_needed(state);
         let bounds = layout.bounds();
-        let observed_width = bounds.width.round().clamp(1.0, 4096.0) as u32;
-        if state.reported_width != observed_width {
-            state.reported_width = observed_width;
-            shell.publish(UiMessage::ReaderViewportObserved(observed_width));
-        }
 
         if let Some((status, redraw)) =
             self.handle_pointer_event(state, &event, bounds, cursor, clipboard)
@@ -372,7 +388,7 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
                     }
                     Key::Character(character) if character.eq_ignore_ascii_case("a") => {
                         state.anchor = Some(0);
-                        state.extent = Some(self.fragments.len());
+                        state.extent = Some(self.selection_text.len());
                         shell.request_redraw(window::RedrawRequest::NextFrame);
                         event::Status::Captured
                     }
@@ -424,7 +440,15 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
             return;
         };
         renderer.with_layer(clip, |renderer| {
-            for fragment in self.fragments.get(range).unwrap_or_default() {
+            for fragment in self.fragments.iter().filter(|fragment| {
+                let Ok(start) = usize::try_from(fragment.logical_start) else {
+                    return false;
+                };
+                let Ok(end) = usize::try_from(fragment.logical_end) else {
+                    return false;
+                };
+                start < range.end && end > range.start
+            }) {
                 let selected = self.fragment_rect(bounds, fragment);
                 if selected.width <= 0.0 || selected.height <= 0.0 {
                     continue;
@@ -446,9 +470,16 @@ impl Widget<UiMessage, Theme, iced::Renderer> for SelectableOverlay {
 mod tests {
     use super::*;
 
-    fn fragment(text: &str, x: i64, width: i64, rtl: bool) -> SelectionFragment {
+    fn fragment(
+        logical_start: u32,
+        logical_end: u32,
+        x: i64,
+        width: i64,
+        rtl: bool,
+    ) -> SelectionFragment {
         SelectionFragment {
-            text: text.into(),
+            logical_start,
+            logical_end,
             x: x * APP_UNITS_PER_PIXEL as i64,
             y: 10 * APP_UNITS_PER_PIXEL as i64,
             width: width * APP_UNITS_PER_PIXEL as i64,
@@ -457,23 +488,27 @@ mod tests {
         }
     }
 
-    fn selectable(fragments: Vec<SelectionFragment>) -> SelectableOverlay {
+    fn selectable(text: &str, fragments: Vec<SelectionFragment>) -> SelectableOverlay {
         SelectableOverlay {
             message_key: "message".into(),
             source_width: 100,
             source_height: 100,
+            selection_text: Arc::new(text.into()),
             fragments: Arc::new(fragments),
         }
     }
 
     #[test]
     fn copied_text_follows_the_dragged_fragment_range() {
-        let selectable = selectable(vec![
-            fragment("Hello", 10, 20, false),
-            fragment(" world", 30, 30, false),
-        ]);
+        let selectable = selectable(
+            "Hello world",
+            vec![
+                fragment(0, 5, 10, 20, false),
+                fragment(5, 11, 30, 30, false),
+            ],
+        );
         let state = State {
-            anchor: Some(2),
+            anchor: Some(11),
             extent: Some(0),
             ..State::default()
         };
@@ -485,10 +520,13 @@ mod tests {
 
     #[test]
     fn release_position_completes_drag_and_populates_both_clipboards() {
-        let selectable = selectable(vec![
-            fragment("Ordinary", 10, 32, false),
-            fragment(" prose", 42, 30, false),
-        ]);
+        let selectable = selectable(
+            "Ordinary prose",
+            vec![
+                fragment(0, 8, 10, 32, false),
+                fragment(8, 14, 42, 30, false),
+            ],
+        );
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
         let mut state = State::default();
         selectable.reset_if_needed(&mut state);
@@ -516,24 +554,45 @@ mod tests {
     #[test]
     fn hit_testing_respects_ltr_and_rtl_boundaries() {
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
-        let ltr = selectable(vec![fragment("a", 10, 20, false)]);
+        let ltr = selectable("a", vec![fragment(0, 1, 10, 20, false)]);
         assert_eq!(
-            ltr.selection_boundary(bounds, Point::new(11.0, 20.0)),
+            ltr.selection_boundary(bounds, Point::new(11.0, 20.0), true),
             Some(0)
         );
         assert_eq!(
-            ltr.selection_boundary(bounds, Point::new(29.0, 20.0)),
+            ltr.selection_boundary(bounds, Point::new(29.0, 20.0), true),
             Some(1)
         );
 
-        let rtl = selectable(vec![fragment("א", 10, 20, true)]);
+        let rtl = selectable("א", vec![fragment(0, 2, 10, 20, true)]);
         assert_eq!(
-            rtl.selection_boundary(bounds, Point::new(11.0, 20.0)),
-            Some(1)
+            rtl.selection_boundary(bounds, Point::new(11.0, 20.0), true),
+            Some(2)
         );
         assert_eq!(
-            rtl.selection_boundary(bounds, Point::new(29.0, 20.0)),
+            rtl.selection_boundary(bounds, Point::new(29.0, 20.0), true),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn an_active_drag_snaps_a_blank_line_margin_to_the_nearest_text_boundary() {
+        let selectable = selectable(
+            "Ordinary prose",
+            vec![
+                fragment(0, 8, 10, 32, false),
+                fragment(8, 14, 42, 30, false),
+            ],
+        );
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let mut state = State::default();
+        selectable.reset_if_needed(&mut state);
+        assert!(selectable.begin_selection(&mut state, bounds, Point::new(11.0, 20.0)));
+        assert_eq!(
+            selectable
+                .finish_selection(&mut state, bounds, Some(Point::new(99.0, 20.0)))
+                .as_deref(),
+            Some("Ordinary prose")
         );
     }
 }

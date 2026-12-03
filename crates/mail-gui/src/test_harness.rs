@@ -31,6 +31,7 @@ pub struct DragSelectionCopy {
 pub fn drag_select_rendered_text(
     source_width: u32,
     source_height: u32,
+    selection_text: String,
     fragments: Vec<SelectionFragment>,
     start: (f32, f32),
     end: (f32, f32),
@@ -39,6 +40,7 @@ pub fn drag_select_rendered_text(
         selectable_image::drag_selection_for_test(
             source_width,
             source_height,
+            selection_text,
             fragments,
             start,
             end,

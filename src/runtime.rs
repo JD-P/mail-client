@@ -7,8 +7,9 @@
 
 use crate::{
     core::{image_len, px, Au, Budget, Error, Limits, Rect, Result},
-    dom::Document,
+    dom::{Document, Kind, NodeId},
     layout::{Draw, Engine, ImageResource, Scene},
+    style::{Display, Style, WhiteSpace},
     text::Fonts,
 };
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,9 @@ pub struct RenderFrame {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub metadata: serde_json::Value,
+    /// Bounded logical text addressed by every selection fragment. Clipboard
+    /// output slices this string instead of concatenating paint primitives.
+    pub selection_text: String,
     /// Bounded, worker-produced hit geometry for visible rendered text. The
     /// long-lived frontend must still call [`validate_selection_fragments`]
     /// before using geometry received from any other producer.
@@ -78,7 +82,9 @@ pub struct RenderFrame {
 /// the raster without requiring the frontend to parse hostile HTML.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SelectionFragment {
-    pub text: String,
+    /// UTF-8 byte range in the frame's validated logical selection text.
+    pub logical_start: u32,
+    pub logical_end: u32,
     pub x: Au,
     pub y: Au,
     pub width: Au,
@@ -88,6 +94,8 @@ pub struct SelectionFragment {
 
 #[derive(Deserialize)]
 struct SelectionMetadata {
+    #[serde(default)]
+    selection_text: String,
     #[serde(default)]
     selection_fragments: Vec<SelectionFragment>,
     #[serde(default)]
@@ -162,13 +170,15 @@ pub fn render_job(
         px(job.height as i64),
     )
     .run()?;
-    let (selection_fragments, selection_complete) = if job.selection_geometry {
-        selection_fragments(
+    let (selection_text, selection_fragments, selection_complete) = if job.selection_geometry {
+        selection_surface(
+            &document,
+            &styles,
             &scene,
             Rect::new(0, 0, px(job.width as i64), px(job.height as i64)),
         )
     } else {
-        (Vec::new(), true)
+        (String::new(), Vec::new(), true)
     };
     let rgba = crate::paint::render(
         &scene,
@@ -184,6 +194,7 @@ pub fn render_job(
             "styles": styles,
             "scene": scene,
             "limits": limits,
+            "selection_text": selection_text,
             "selection_fragments": selection_fragments,
             "selection_complete": selection_complete,
             "verified": false,
@@ -195,6 +206,7 @@ pub fn render_job(
             "links": scene.links,
             "accessible": scene.accessible,
             "readable_text": scene.readable_text,
+            "selection_text": selection_text,
             "selection_fragments": selection_fragments,
             "selection_complete": selection_complete,
             "work_remaining": scene.work_remaining,
@@ -213,24 +225,45 @@ pub fn render_isolated(job: &RenderJob) -> Result<RenderFrame> {
         .map_err(|error| Error::Resource(format!("decode worker metadata: {error}")))?;
     let selection: SelectionMetadata = serde_json::from_value(metadata.clone())
         .map_err(|error| Error::Resource(format!("decode worker text geometry: {error}")))?;
-    validate_selection_fragments(&selection.selection_fragments, job.width, job.height)?;
+    validate_selection_fragments(
+        &selection.selection_text,
+        &selection.selection_fragments,
+        job.width,
+        job.height,
+    )?;
     Ok(RenderFrame {
         width: job.width,
         height: job.height,
         rgba,
         metadata,
+        selection_text: selection.selection_text,
         selection_fragments: selection.selection_fragments,
         selection_complete: selection.selection_complete,
     })
 }
 
-fn selection_fragments(scene: &Scene, viewport: Rect) -> (Vec<SelectionFragment>, bool) {
-    let mut fragments = Vec::new();
+#[derive(Clone, Debug)]
+struct SelectionCandidate {
+    node: NodeId,
+    paint_order: usize,
+    text: String,
+    rect: Rect,
+    rtl: bool,
+}
+
+fn selection_surface(
+    document: &Document,
+    styles: &[Style],
+    scene: &Scene,
+    viewport: Rect,
+) -> (String, Vec<SelectionFragment>, bool) {
+    let mut candidates = Vec::new();
     let mut text_bytes = 0usize;
     let mut complete = true;
 
-    'primitives: for primitive in &scene.primitives {
+    'primitives: for (primitive_order, primitive) in scene.primitives.iter().enumerate() {
         let Draw::Text {
+            node,
             x,
             baseline,
             run,
@@ -309,54 +342,252 @@ fn selection_fragments(scene: &Scene, viewport: Rect) -> (Vec<SelectionFragment>
             }
 
             let next_bytes = text_bytes.saturating_add(text.len());
-            if fragments.len() >= MAX_SELECTION_FRAGMENTS || next_bytes > MAX_SELECTION_TEXT_BYTES {
+            if candidates.len() >= MAX_SELECTION_FRAGMENTS || next_bytes > MAX_SELECTION_TEXT_BYTES
+            {
                 complete = false;
                 break 'primitives;
             }
             text_bytes = next_bytes;
-            fragments.push(SelectionFragment {
+            candidates.push(SelectionCandidate {
+                node: *node,
+                paint_order: primitive_order,
                 text: text.to_owned(),
-                x: rect.x,
-                y: rect.y,
-                width: rect.w,
-                height: rect.h,
+                rect,
                 rtl,
             });
         }
     }
-    (fragments, complete)
+
+    // Paint order is deliberately not clipboard order. Positioned descendants,
+    // inline backgrounds and stacking contexts may move paint primitives while
+    // the logical DOM order remains unchanged. Node IDs are pre-order arena
+    // indices; paint order remains the stable order for pieces of one text node.
+    candidates.sort_by_key(|candidate| (candidate.node, candidate.paint_order));
+
+    let mut selection_text = String::new();
+    let mut fragments = Vec::with_capacity(candidates.len());
+    let mut previous: Option<SelectionCandidate> = None;
+    let mut pending_tail = String::new();
+    let mut index = 0usize;
+
+    'groups: while index < candidates.len() {
+        let node = candidates[index].node;
+        let mut end = index + 1;
+        while end < candidates.len() && candidates[end].node == node {
+            end += 1;
+        }
+        let style = styles.get(node).cloned().unwrap_or_default();
+        let source = document
+            .nodes
+            .get(node)
+            .filter(|node| matches!(node.kind, Kind::Text))
+            .map(|node| crate::text::transform_text(&node.text, &style))
+            .unwrap_or_else(|| {
+                candidates[index..end]
+                    .iter()
+                    .map(|candidate| candidate.text.as_str())
+                    .collect()
+            });
+        let mut source_cursor = 0usize;
+
+        for candidate in &candidates[index..end] {
+            let matched = source
+                .get(source_cursor..)
+                .and_then(|remaining| remaining.find(&candidate.text))
+                .map(|relative| source_cursor + relative);
+            let gap = matched
+                .and_then(|start| source.get(source_cursor..start))
+                .unwrap_or("");
+            let separator = logical_separator(
+                document,
+                styles,
+                previous.as_ref(),
+                candidate,
+                &pending_tail,
+                gap,
+                style.whitespace,
+            );
+            pending_tail.clear();
+
+            let projected = selection_text
+                .len()
+                .saturating_add(separator.len())
+                .saturating_add(candidate.text.len());
+            if projected > MAX_SELECTION_TEXT_BYTES {
+                complete = false;
+                break 'groups;
+            }
+            selection_text.push_str(&separator);
+            let logical_start = selection_text.len();
+            selection_text.push_str(&candidate.text);
+            let logical_end = selection_text.len();
+            let (Ok(logical_start), Ok(logical_end)) =
+                (u32::try_from(logical_start), u32::try_from(logical_end))
+            else {
+                complete = false;
+                break 'groups;
+            };
+            fragments.push(SelectionFragment {
+                logical_start,
+                logical_end,
+                x: candidate.rect.x,
+                y: candidate.rect.y,
+                width: candidate.rect.w,
+                height: candidate.rect.h,
+                rtl: candidate.rtl,
+            });
+            source_cursor = matched
+                .map(|start| start.saturating_add(candidate.text.len()))
+                .unwrap_or(source_cursor);
+            previous = Some(candidate.clone());
+        }
+        pending_tail = source
+            .get(source_cursor..)
+            .filter(|tail| tail.chars().all(char::is_whitespace))
+            .unwrap_or("")
+            .to_owned();
+        index = end;
+    }
+
+    (selection_text, fragments, complete)
+}
+
+fn logical_separator(
+    document: &Document,
+    styles: &[Style],
+    previous: Option<&SelectionCandidate>,
+    current: &SelectionCandidate,
+    pending_tail: &str,
+    source_gap: &str,
+    whitespace: WhiteSpace,
+) -> String {
+    let Some(previous) = previous else {
+        return String::new();
+    };
+    let hard_break = intervening_hard_break(document, styles, previous.node, current.node);
+    let different_blocks =
+        block_owner(document, styles, previous.node) != block_owner(document, styles, current.node);
+    if hard_break || different_blocks {
+        return "\n".into();
+    }
+    if previous.text.ends_with(char::is_whitespace) || current.text.starts_with(char::is_whitespace)
+    {
+        return String::new();
+    }
+
+    let gap_is_whitespace = (!pending_tail.is_empty()
+        && pending_tail.chars().all(char::is_whitespace))
+        || (!source_gap.is_empty() && source_gap.chars().all(char::is_whitespace))
+        || intervening_whitespace(document, previous.node, current.node);
+    if !gap_is_whitespace {
+        return String::new();
+    }
+    match whitespace {
+        WhiteSpace::Pre | WhiteSpace::PreWrap => {
+            let exact = format!("{pending_tail}{source_gap}").replace("\r\n", "\n");
+            exact.replace('\r', "\n")
+        }
+        WhiteSpace::PreLine
+            if pending_tail.contains('\r')
+                || pending_tail.contains('\n')
+                || source_gap.contains('\r')
+                || source_gap.contains('\n') =>
+        {
+            "\n".into()
+        }
+        WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine => " ".into(),
+    }
+}
+
+fn intervening_whitespace(document: &Document, left: NodeId, right: NodeId) -> bool {
+    if left >= right {
+        return false;
+    }
+    document.nodes[left.saturating_add(1)..right]
+        .iter()
+        .any(|node| {
+            !node.disabled
+                && matches!(node.kind, Kind::Text)
+                && !node.text.is_empty()
+                && node.text.chars().all(char::is_whitespace)
+        })
+}
+
+fn intervening_hard_break(
+    document: &Document,
+    styles: &[Style],
+    left: NodeId,
+    right: NodeId,
+) -> bool {
+    if left >= right {
+        return false;
+    }
+    document.nodes[left.saturating_add(1)..right]
+        .iter()
+        .enumerate()
+        .any(|(offset, node)| {
+            if node.disabled || !matches!(node.kind, Kind::Element) {
+                return false;
+            }
+            let id = left.saturating_add(1).saturating_add(offset);
+            node.tag == "br"
+                || styles
+                    .get(id)
+                    .is_some_and(|style| !matches!(style.display, Display::Inline))
+        })
+}
+
+fn block_owner(document: &Document, styles: &[Style], node: NodeId) -> Option<NodeId> {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if styles
+            .get(id)
+            .is_some_and(|style| !matches!(style.display, Display::Inline))
+        {
+            return Some(id);
+        }
+        current = document.nodes.get(id).and_then(|node| node.parent);
+    }
+    None
 }
 
 /// Validate all worker-produced selection geometry before it reaches a GUI
 /// hit-test or clipboard path.
 pub fn validate_selection_fragments(
+    selection_text: &str,
     fragments: &[SelectionFragment],
     width: u32,
     height: u32,
 ) -> Result<()> {
+    if selection_text.len() > MAX_SELECTION_TEXT_BYTES {
+        return Err(Error::Budget("selection text"));
+    }
     if fragments.len() > MAX_SELECTION_FRAGMENTS {
         return Err(Error::Budget("selection fragments"));
     }
     let max_x = px(i64::from(width));
     let max_y = px(i64::from(height));
-    let mut text_bytes = 0usize;
+    let mut previous_end = 0usize;
     for fragment in fragments {
-        text_bytes = text_bytes
-            .checked_add(fragment.text.len())
-            .ok_or(Error::Budget("selection text"))?;
-        if text_bytes > MAX_SELECTION_TEXT_BYTES {
-            return Err(Error::Budget("selection text"));
-        }
-        if fragment.text.is_empty()
+        let start = usize::try_from(fragment.logical_start)
+            .map_err(|_| Error::Invalid("selection range"))?;
+        let end =
+            usize::try_from(fragment.logical_end).map_err(|_| Error::Invalid("selection range"))?;
+        if start < previous_end
+            || start >= end
+            || end > selection_text.len()
+            || !selection_text.is_char_boundary(start)
+            || !selection_text.is_char_boundary(end)
             || fragment.x < 0
             || fragment.y < 0
-            || fragment.width < 0
-            || fragment.height < 0
+            || fragment.width <= 0
+            || fragment.height <= 0
             || fragment.x.saturating_add(fragment.width) > max_x
             || fragment.y.saturating_add(fragment.height) > max_y
         {
             return Err(Error::Invalid("selection geometry"));
         }
+        previous_end = end;
     }
     Ok(())
 }
@@ -408,9 +639,17 @@ pub fn write_png(
 mod tests {
     use super::*;
 
-    fn fragment(text: &str, x: Au, y: Au, width: Au, height: Au) -> SelectionFragment {
+    fn fragment(
+        logical_start: u32,
+        logical_end: u32,
+        x: Au,
+        y: Au,
+        width: Au,
+        height: Au,
+    ) -> SelectionFragment {
         SelectionFragment {
-            text: text.into(),
+            logical_start,
+            logical_end,
             x,
             y,
             width,
@@ -432,29 +671,66 @@ mod tests {
 
     #[test]
     fn selection_geometry_accepts_the_viewport_boundary() {
-        let fragments = [fragment("edge", px(639), px(479), px(1), px(1))];
-        validate_selection_fragments(&fragments, 640, 480).expect("boundary is valid");
+        let fragments = [fragment(0, 4, px(639), px(479), px(1), px(1))];
+        validate_selection_fragments("edge", &fragments, 640, 480).expect("boundary is valid");
     }
 
     #[test]
     fn selection_geometry_rejects_invalid_worker_output() {
         assert!(validate_selection_fragments(
-            &[fragment("outside", px(639), px(479), px(2), px(1))],
+            "outside",
+            &[fragment(0, 7, px(639), px(479), px(2), px(1))],
             640,
             480,
         )
         .is_err());
         assert!(validate_selection_fragments(
-            &[fragment("", px(1), px(1), px(1), px(1))],
+            "empty",
+            &[fragment(0, 0, px(1), px(1), px(1), px(1))],
             640,
             480,
         )
         .is_err());
         assert!(validate_selection_fragments(
-            &[fragment("negative", -1, px(1), px(1), px(1))],
+            "negative",
+            &[fragment(0, 8, -1, px(1), px(1), px(1))],
             640,
             480,
         )
         .is_err());
+        assert!(validate_selection_fragments(
+            "short",
+            &[fragment(0, 6, px(1), px(1), px(1), px(1))],
+            640,
+            480,
+        )
+        .is_err());
+        assert!(validate_selection_fragments(
+            "é",
+            &[fragment(0, 1, px(1), px(1), px(1), px(1))],
+            640,
+            480,
+        )
+        .is_err());
+        assert!(validate_selection_fragments(
+            "overlap",
+            &[
+                fragment(0, 4, px(1), px(1), px(1), px(1)),
+                fragment(3, 7, px(2), px(1), px(1), px(1)),
+            ],
+            640,
+            480,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn selection_geometry_allows_unpainted_logical_separators() {
+        let fragments = [
+            fragment(0, 4, px(1), px(1), px(1), px(1)),
+            fragment(5, 10, px(2), px(1), px(1), px(1)),
+        ];
+        validate_selection_fragments("left right", &fragments, 640, 480)
+            .expect("a logical space does not need its own painted fragment");
     }
 }

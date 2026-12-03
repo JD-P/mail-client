@@ -28,7 +28,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install renderer build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfreetype-dev pkg-config
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          libfreetype-dev pkg-config xvfb xauth xclip xdotool
 
       - name: Build the fail-closed network workers
         run: >-
@@ -39,6 +41,12 @@ jobs:
         run: >-
           cargo test --locked -p lizard-mail-gui --features test-harness
           --test gui_workflows -- --nocapture --test-threads=1
+
+      - name: Drag rendered prose through a native window and OS clipboard
+        run: >-
+          xvfb-run -a -s "-screen 0 1920x1080x24"
+          cargo test --locked -p lizard-mail-gui --features test-harness
+          --test native_selection -- --ignored --nocapture --test-threads=1
 
       - name: Prove cached mail survives Dovecot loss
         run: >-

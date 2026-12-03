@@ -34,3 +34,8 @@ name = "gui_workflows"
 path = "tests/gui_workflows.rs"
 required-features = ["test-harness"]
 
+[[test]]
+name = "native_selection"
+path = "tests/native_selection.rs"
+required-features = ["test-harness"]
+

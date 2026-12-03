@@ -7,6 +7,13 @@ Iced keyboard events. It ignores only native window, clipboard, font, and
 widget-focus effects. It is therefore a state/event-loop end-to-end harness,
 not a screenshot or accessibility-tree test.
 
+`native_selection.rs` closes that deliberate gap on Linux. Under a disposable
+X11 server it launches the actual GUI executable, navigates with synthetic OS
+key events, drags across the rendered message with native pointer events, and
+reads the result back from the X11 standard clipboard. Its assertion therefore
+covers window scaling, Iced layout and scrolling, Lizard's logical text/geometry
+metadata, pointer hit testing, and the platform clipboard as one system.
+
 The ordinary test run exercises:
 
 - queue switching and row navigation through literal keyboard events;
@@ -46,6 +53,14 @@ Run the Docker/Dovecot recovery case with:
 cargo build --locked -p lizard-mail-backend --bin lizard-mail-sync-worker
 cargo test --locked -p lizard-mail-gui --features test-harness \
   --test gui_workflows -- --ignored --nocapture --test-threads=1
+```
+
+Run the native selection/clipboard case with:
+
+```sh
+xvfb-run -a -s "-screen 0 1920x1080x24" \
+  cargo test --locked -p lizard-mail-gui --features test-harness \
+  --test native_selection -- --ignored --nocapture --test-threads=1
 ```
 
 The harness is not compiled into release packages unless the explicit
