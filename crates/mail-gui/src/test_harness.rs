@@ -403,6 +403,7 @@ fn screen_name(screen: Screen) -> &'static str {
 mod tests {
     use super::*;
     use lizard_mail_backend::{CredentialStoragePolicy, IngestMessage};
+    use sender_table::Column;
 
     #[tokio::test]
     async fn blue_addresses_group_the_full_queue_and_page_by_exact_from_address() {
@@ -443,6 +444,8 @@ mod tests {
         gui.press(TestKey::Escape).await.unwrap();
         gui.press(TestKey::Character('3')).await.unwrap();
         assert_eq!(gui.app.messages.len(), MESSAGE_PAGE_SIZE);
+        assert_eq!(gui.app.queue_count(Queue::Cold), 103);
+        assert_eq!(gui.app.queue_count(Queue::Done), 1);
 
         gui.dispatch(UiMessage::SelectMode(ViewMode::Tasks))
             .await
@@ -454,8 +457,9 @@ mod tests {
         let groups = gui
             .app
             .blue_addresses
+            .rows
             .iter()
-            .map(|group| (group.from_address.as_str(), group.message_count))
+            .map(|group| (group.name.as_str(), group.unread))
             .collect::<Vec<_>>();
         assert_eq!(
             groups,
@@ -474,6 +478,7 @@ mod tests {
         assert_eq!(gui.app.messages.len(), MESSAGE_PAGE_SIZE);
         gui.press(TestKey::PageDown).await.unwrap();
         assert_eq!(gui.app.messages.len(), 101);
+        assert_eq!(gui.app.queue_count(Queue::Cold), 103);
         assert!(gui.app.messages.iter().all(|message| {
             message
                 .from_address
@@ -509,12 +514,89 @@ mod tests {
         assert_eq!(
             gui.app
                 .blue_addresses
+                .rows
                 .iter()
-                .map(|group| group.from_address.as_str())
+                .map(|group| group.name.as_str())
                 .collect::<Vec<_>>(),
             ["sender@example.test", "older@example.test"]
         );
+        assert_eq!(gui.app.queue_count(Queue::Cold), 102);
+        assert_eq!(gui.app.queue_count(Queue::Fyi), 1);
+
+        for (column, first) in [
+            (Column::Sender, "older@example.test"),
+            (Column::Sender, "sender@example.test"),
+            (Column::Unread, "sender@example.test"),
+            (Column::Unread, "older@example.test"),
+            (Column::LastMessage, "sender@example.test"),
+            (Column::LastMessage, "older@example.test"),
+        ] {
+            gui.dispatch(UiMessage::SortSenders(column)).await.unwrap();
+            let rows = &gui.app.blue_addresses.rows;
+            assert_eq!(rows[0].name, first);
+            assert_eq!(rows[gui.app.list_selected].name, "sender@example.test");
+        }
+        gui.press(TestKey::Enter).await.unwrap();
+        assert_eq!(
+            gui.app.scope,
+            ListScope::Address("sender@example.test".into())
+        );
     }
+
+    #[tokio::test]
+    async fn people_sorts_by_contact_name_and_workflow_badges_exclude_completed_mail() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut config = BackendConfig::new(profile.path());
+        config.credential_storage = CredentialStoragePolicy::ProfileOnly;
+        let backend = Backend::open(config).await.unwrap();
+        for (address, name, received_at) in [
+            ("a@example.test", "Zebra", 1_790_000_001),
+            ("z@example.test", "alice", 1_790_000_000),
+        ] {
+            backend
+                .contacts()
+                .add(NewContact {
+                    display_name: name.into(),
+                    addresses: vec![ContactAddress {
+                        address: address.into(),
+                        accepted_name: None,
+                    }],
+                })
+                .await
+                .unwrap();
+            backend.messages().ingest(IngestMessage {
+                raw: format!("From: {address}\r\nTo: reader@example.test\r\nSubject: From {name}\r\n\r\nHello.")
+                    .into_bytes(),
+                remote: None,
+                received_at: Some(received_at),
+                user_classification: Some(UserClassification::NotSpam),
+            }).await.unwrap();
+        }
+        drop(backend);
+
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        gui.press(TestKey::Escape).await.unwrap();
+        assert_eq!(gui.app.queue_count(Queue::Action), 2);
+        gui.dispatch(UiMessage::SelectMode(ViewMode::People))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.people.rows[0].name, "Zebra");
+        gui.dispatch(UiMessage::SortSenders(Column::Sender))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.people.rows[0].name, "alice");
+        gui.press(TestKey::ArrowUp).await.unwrap();
+        gui.press(TestKey::Enter).await.unwrap();
+        assert_eq!(gui.app.messages[0].subject.as_deref(), Some("From alice"));
+
+        gui.select_all_visible().await.unwrap();
+        gui.apply_bulk(TestBulkAction::Done).await.unwrap();
+        assert_eq!(gui.app.queue_count(Queue::Action), 1);
+        assert_eq!(gui.app.queue_count(Queue::Done), 1);
+        gui.press(TestKey::Character('1')).await.unwrap();
+        assert_eq!(gui.app.messages.len(), 2);
+    }
+
     #[tokio::test]
     async fn blue_mail_stays_plain_and_requires_promotion_before_image_consent() {
         let profile = tempfile::tempdir().unwrap();

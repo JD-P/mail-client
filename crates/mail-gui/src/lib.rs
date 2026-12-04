@@ -33,7 +33,7 @@ use lizard_mail_backend::{
     NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic, NewMailTask, NewMetaContact,
     NewSavedSearch, NewUserTag, OfflineDownloadPolicy, OpenPgpBindingState, OpenPgpCertificate,
     OpenPgpCertificateSource, OpenPgpDraftMode, OpenPgpDraftSecurity, OpenPgpSearchStatus,
-    OpenPgpSecretKeyProvider, ProfileRestoreReport, QueryExpr, RelationshipKind,
+    OpenPgpSecretKeyProvider, Page, ProfileRestoreReport, QueryExpr, RelationshipKind,
     RemoteContentPolicy, ReplyAudience, SavedSearch, SavedSearchId, SearchRequest, SendingLimits,
     SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity, SmtpSettings, StorageUsage,
     Submission, SubmissionId, SubmissionStatus, TagId, ThreadId, ThreadWorkStatus,
@@ -60,6 +60,9 @@ mod reader_links;
 mod reader_remote;
 mod reader_security;
 mod selectable_image;
+mod sender_table;
+
+use sender_table::{Sender, SenderRow, SenderTable};
 
 #[cfg(feature = "test-harness")]
 pub mod test_harness;
@@ -216,6 +219,10 @@ impl ViewMode {
             Self::Addresses => matches!(queue, Queue::Cold),
             Self::Tasks => !matches!(queue, Queue::Cold),
         }
+    }
+
+    const fn is_sender_table(self) -> bool {
+        matches!(self, Self::People | Self::Addresses)
     }
 }
 
@@ -726,6 +733,12 @@ struct PagedMessages {
     content_complete: bool,
 }
 
+#[derive(Clone)]
+struct WorkflowPage {
+    page: Page<MessageSummary>,
+    count: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BulkAction {
     MarkRead,
@@ -1007,7 +1020,7 @@ struct Bootstrap {
     tasks: Vec<MailTask>,
     drafts: Vec<Draft>,
     submissions: Vec<Submission>,
-    queues: HashMap<Queue, PagedMessages>,
+    queues: HashMap<Queue, WorkflowPage>,
     appearance: AppearanceMode,
     compact_rows: bool,
     external_editor: String,
@@ -1044,8 +1057,7 @@ struct App {
     composer: Option<Composer>,
     compose_account_candidates: Vec<AccountId>,
     compose_return_screen: Screen,
-    queue_cache: HashMap<Queue, Vec<MessageSummary>>,
-    queue_cursors: HashMap<Queue, Option<String>>,
+    queue_cache: HashMap<Queue, WorkflowPage>,
     messages: Vec<MessageSummary>,
     next_cursor: Option<String>,
     loading_more: bool,
@@ -1053,8 +1065,9 @@ struct App {
     search_content_complete: bool,
     selected_messages: HashSet<MessageId>,
     list_selected: usize,
-    people: Vec<ContactMessageGroup>,
-    blue_addresses: Vec<ColdAddressGroup>,
+    people: SenderTable,
+    blue_addresses: SenderTable,
+    people_list_request: u64,
     blue_list_request: u64,
     loading_blue_list: bool,
     tabs: Vec<ReaderTab>,
@@ -1166,7 +1179,6 @@ impl App {
             compose_account_candidates: Vec::new(),
             compose_return_screen: Screen::Mail,
             queue_cache: HashMap::new(),
-            queue_cursors: HashMap::new(),
             messages: Vec::new(),
             next_cursor: None,
             loading_more: false,
@@ -1174,8 +1186,9 @@ impl App {
             search_content_complete: true,
             selected_messages: HashSet::new(),
             list_selected: 0,
-            people: Vec::new(),
-            blue_addresses: Vec::new(),
+            people: SenderTable::default(),
+            blue_addresses: SenderTable::default(),
+            people_list_request: 0,
             blue_list_request: 0,
             loading_blue_list: false,
             tabs: Vec::new(),
@@ -1296,8 +1309,10 @@ impl App {
         ));
     }
 
-    fn queue_count(&self, queue: Queue) -> usize {
-        self.queue_cache.get(&queue).map_or(0, Vec::len)
+    fn queue_count(&self, queue: Queue) -> u64 {
+        self.queue_cache
+            .get(&queue)
+            .map_or(0, |loaded| loaded.count)
     }
 
     fn contact(&self, id: ContactId) -> Option<&Contact> {
@@ -1315,12 +1330,13 @@ impl App {
 
     fn reset_to_queue(&mut self) {
         self.scope = ListScope::Queue;
-        self.messages = self
-            .queue_cache
-            .get(&self.queue)
-            .cloned()
-            .unwrap_or_default();
-        self.next_cursor = self.queue_cursors.get(&self.queue).cloned().flatten();
+        if let Some(loaded) = self.queue_cache.get(&self.queue) {
+            self.messages.clone_from(&loaded.page.items);
+            self.next_cursor.clone_from(&loaded.page.next_cursor);
+        } else {
+            self.messages.clear();
+            self.next_cursor = None;
+        }
         self.loading_more = false;
         self.search_index_complete = true;
         self.search_content_complete = true;
@@ -1357,9 +1373,10 @@ enum UiMessage {
     Keyboard(keyboard::Event),
     SelectQueue(Queue),
     SelectMode(ViewMode),
-    QueueLoaded(Queue, Result<PagedMessages, String>),
-    PeopleLoaded(Queue, Result<Vec<ContactMessageGroup>, String>),
+    QueueLoaded(Queue, Result<WorkflowPage, String>),
+    PeopleLoaded(u64, Queue, Result<Vec<ContactMessageGroup>, String>),
     BlueAddressesLoaded(u64, Result<Vec<ColdAddressGroup>, String>),
+    SortSenders(sender_table::Column),
     OpenPerson(ContactId),
     OpenBlueAddress(String),
     BlueAddressMessagesLoaded(u64, String, Result<PagedMessages, String>),
@@ -1769,16 +1786,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.tasks = data.tasks;
                     app.drafts = data.drafts;
                     app.submissions = data.submissions;
-                    app.queue_cache = data
-                        .queues
-                        .iter()
-                        .map(|(queue, page)| (*queue, page.items.clone()))
-                        .collect();
-                    app.queue_cursors = data
-                        .queues
-                        .iter()
-                        .map(|(queue, page)| (*queue, page.next_cursor.clone()))
-                        .collect();
+                    app.queue_cache = data.queues;
                     app.appearance = data.appearance;
                     app.compact_rows = data.compact_rows;
                     app.external_editor = data.external_editor;
@@ -2119,14 +2127,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     Task::none()
                 }
                 ViewMode::People => {
-                    let Some(backend) = app.backend.clone() else {
-                        return Task::none();
-                    };
+                    app.reset_to_queue();
                     app.loading_people = true;
-                    let queue = app.queue;
-                    Task::perform(load_people(backend, queue), move |result| {
-                        UiMessage::PeopleLoaded(queue, result)
-                    })
+                    refresh_people(app)
                 }
                 ViewMode::Addresses => {
                     app.reset_to_queue();
@@ -2139,32 +2142,56 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::QueueLoaded(queue, result) => {
             app.loading_list = false;
             match result {
-                Ok(page) => {
-                    app.queue_cache.insert(queue, page.items.clone());
-                    app.queue_cursors.insert(queue, page.next_cursor.clone());
+                Ok(loaded) => {
                     if app.queue == queue && matches!(app.scope, ListScope::Queue) {
-                        app.messages = page.items;
-                        app.next_cursor = page.next_cursor;
+                        app.messages.clone_from(&loaded.page.items);
+                        app.next_cursor.clone_from(&loaded.page.next_cursor);
                         app.loading_more = false;
                     }
+                    app.queue_cache.insert(queue, loaded);
                     app.status = "Mail list refreshed".into();
-                    if queue == Queue::Cold && app.queue == queue {
-                        return refresh_blue_list(app);
+                    if app.queue == queue {
+                        if queue == Queue::Cold {
+                            return refresh_blue_list(app);
+                        }
+                        if app.mode == ViewMode::People {
+                            return refresh_people(app);
+                        }
                     }
                 }
                 Err(error) => app.status = format!("Could not refresh mail: {error}"),
             }
             Task::none()
         }
-        UiMessage::PeopleLoaded(queue, result) => {
-            app.loading_people = false;
-            if app.queue != queue || app.mode != ViewMode::People {
+        UiMessage::PeopleLoaded(request, queue, result) => {
+            if app.queue != queue
+                || app.mode != ViewMode::People
+                || app.people_list_request != request
+            {
                 return Task::none();
             }
+            app.loading_people = false;
             match result {
                 Ok(people) => {
-                    app.people = people;
-                    app.status = format!("{} known senders", app.people.len());
+                    let names: HashMap<_, _> = app
+                        .contacts
+                        .iter()
+                        .map(|contact| (contact.id, contact.display_name.as_str()))
+                        .collect();
+                    let rows = people
+                        .into_iter()
+                        .map(|person| SenderRow {
+                            sender: Sender::Contact(person.contact_id),
+                            name: names
+                                .get(&person.contact_id)
+                                .map_or(person.latest_from_address.as_str(), |name| name)
+                                .to_owned(),
+                            unread: person.unread_count,
+                            last_message: person.latest_received_at,
+                        })
+                        .collect();
+                    app.list_selected = app.people.replace(rows, app.list_selected);
+                    app.status = format!("{} known senders", app.people.rows.len());
                 }
                 Err(error) => app.status = format!("Could not load people: {error}"),
             }
@@ -2180,22 +2207,29 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.loading_blue_list = false;
             match result {
                 Ok(groups) => {
-                    let selected = app
-                        .blue_addresses
-                        .get(app.list_selected)
-                        .map(|group| &group.from_address);
-                    app.list_selected = selected
-                        .and_then(|address| {
-                            groups
-                                .iter()
-                                .position(|group| &group.from_address == address)
+                    let rows = groups
+                        .into_iter()
+                        .map(|group| SenderRow {
+                            name: group.from_address.clone(),
+                            sender: Sender::Address(group.from_address),
+                            unread: group.unread_count,
+                            last_message: group.latest_received_at,
                         })
-                        .unwrap_or(0);
-                    app.blue_addresses = groups;
-                    app.status = format!("{} sender addresses", app.blue_addresses.len());
+                        .collect();
+                    app.list_selected = app.blue_addresses.replace(rows, app.list_selected);
+                    app.status = format!("{} sender addresses", app.blue_addresses.rows.len());
                 }
                 Err(error) => app.status = format!("Could not load sender addresses: {error}"),
             }
+            Task::none()
+        }
+        UiMessage::SortSenders(column) => {
+            let table = match app.mode {
+                ViewMode::People => &mut app.people,
+                ViewMode::Addresses => &mut app.blue_addresses,
+                _ => return Task::none(),
+            };
+            app.list_selected = table.select_column(column, app.list_selected);
             Task::none()
         }
         UiMessage::OpenBlueAddress(address) => {
@@ -2348,7 +2382,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::LoadMore => {
-            if app.loading_more || app.mode == ViewMode::Addresses {
+            if app.loading_more || app.mode.is_sender_table() {
                 return Task::none();
             }
             let (Some(backend), Some(cursor)) = (app.backend.clone(), app.next_cursor.clone())
@@ -2388,8 +2422,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.search_index_complete &= page.index_complete;
                     app.search_content_complete &= page.content_complete;
                     if matches!(app.scope, ListScope::Queue) {
-                        app.queue_cache.insert(app.queue, app.messages.clone());
-                        app.queue_cursors.insert(app.queue, app.next_cursor.clone());
+                        if let Some(loaded) = app.queue_cache.get_mut(&app.queue) {
+                            loaded.page.items.clone_from(&app.messages);
+                            loaded.page.next_cursor.clone_from(&app.next_cursor);
+                        }
                     }
                     app.status = format!("Loaded {} messages", app.messages.len());
                 }
@@ -5835,6 +5871,17 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 kind.starts_with("message_")
                     || kind.starts_with("thread_")
                     || kind.starts_with("filter_rule_")
+                    || matches!(
+                        *kind,
+                        "contact_added"
+                            | "contact_updated"
+                            | "contact_removed"
+                            | "contact_relationship_changed"
+                            | "contacts_merged"
+                            | "meta_contact_added"
+                            | "meta_contact_updated"
+                            | "meta_contact_removed"
+                    )
             }) {
                 for queue in Queue::ALL {
                     tasks.push(Task::perform(
@@ -10028,7 +10075,7 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
         .spacing(6),
     ]
     .spacing(11);
-    if app.mode != ViewMode::Addresses {
+    if !app.mode.is_sender_table() {
         header = header.push(bulk_toolbar(app));
     }
     let blue_view = app.mode == ViewMode::Addresses || matches!(app.scope, ListScope::Address(_));
@@ -10237,111 +10284,24 @@ fn message_row<'a>(
 }
 
 fn people_rows(app: &App) -> Element<'_, UiMessage> {
-    if app.people.is_empty() {
+    if app.people.rows.is_empty() {
         return empty_state(
             "No known senders in this view",
             "Mail is grouped only by its exact From address.",
         );
     }
-    let mut rows = column![].spacing(6);
-    for (index, person) in app.people.iter().enumerate() {
-        let name = app
-            .contact(person.contact_id)
-            .map(|contact| contact.display_name.as_str())
-            .unwrap_or(person.latest_from_address.as_str());
-        let unread = if person.unread_count == 0 {
-            "all handled".into()
-        } else {
-            format!("{} unread", person.unread_count)
-        };
-        rows = rows.push(
-            button(
-                row![
-                    container(text(initials(name)).size(13).color(Color::WHITE))
-                        .width(Length::Fixed(36.0))
-                        .height(Length::Fixed(36.0))
-                        .center_x(Length::Fixed(36.0))
-                        .center_y(Length::Fixed(36.0))
-                        .style(panel(app.queue.accent(), app.queue.accent())),
-                    column![
-                        row![
-                            text(shorten(name, 29))
-                                .size(14)
-                                .color(if person.unread_count > 0 {
-                                    Color::WHITE
-                                } else {
-                                    Color::from_rgb(0.61, 0.64, 0.69)
-                                })
-                                .width(Length::Fill),
-                            text(format_time(person.latest_received_at))
-                                .size(10)
-                                .color(MUTED)
-                        ]
-                        .spacing(6),
-                        text(format!("{} · {} messages", unread, person.message_count))
-                            .size(11)
-                            .color(if person.unread_count > 0 {
-                                app.queue.accent()
-                            } else {
-                                MUTED
-                            }),
-                    ]
-                    .spacing(4),
-                ]
-                .spacing(10)
-                .align_y(alignment::Vertical::Center),
-            )
-            .padding(9)
-            .width(Length::Fill)
-            .style(message_button(
-                index == app.list_selected,
-                app.queue.accent(),
-            ))
-            .on_press(UiMessage::OpenPerson(person.contact_id)),
-        );
-    }
-    scrollable(rows).spacing(4).height(Length::Fill).into()
+    app.people
+        .view("Name", app.queue.accent(), app.list_selected)
 }
 
 fn address_rows(app: &App) -> Element<'_, UiMessage> {
-    if app.blue_addresses.is_empty() {
+    if app.blue_addresses.rows.is_empty() {
         return empty_state(
             "No sender addresses in Blue",
             "Messages without a usable From address are available in Inbox.",
         );
     }
-    let mut rows = column![].spacing(6);
-    for (index, group) in app.blue_addresses.iter().enumerate() {
-        let unread = group.unread_count > 0;
-        rows = rows.push(
-            button(
-                column![
-                    row![
-                        text(&group.from_address)
-                            .size(14)
-                            .color(if unread { Color::WHITE } else { MUTED })
-                            .width(Length::Fill),
-                        text(format_time(group.latest_received_at))
-                            .size(10)
-                            .color(MUTED),
-                    ]
-                    .spacing(6),
-                    text(format!(
-                        "{} unread · {} total",
-                        group.unread_count, group.message_count
-                    ))
-                    .size(11)
-                    .color(if unread { COLD } else { MUTED }),
-                ]
-                .spacing(4),
-            )
-            .padding(9)
-            .width(Length::Fill)
-            .style(message_button(index == app.list_selected, COLD))
-            .on_press(UiMessage::OpenBlueAddress(group.from_address.clone())),
-        );
-    }
-    scrollable(rows).spacing(4).height(Length::Fill).into()
+    app.blue_addresses.view("Address", COLD, app.list_selected)
 }
 
 fn task_rows(app: &App) -> Element<'_, UiMessage> {
@@ -11566,13 +11526,13 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
             Task::done(UiMessage::Forward(app.active_tab.expect("guarded above")))
         }
         Key::Named(Named::ArrowDown) | Key::Character("j") => {
-            if app.active_tab.is_some() && app.mode != ViewMode::Addresses {
+            if app.active_tab.is_some() && !app.mode.is_sender_table() {
                 Task::done(UiMessage::NavigateMessage(1))
             } else {
                 let row_count = match app.mode {
                     ViewMode::Inbox => app.messages.len(),
-                    ViewMode::People => app.people.len(),
-                    ViewMode::Addresses => app.blue_addresses.len(),
+                    ViewMode::People => app.people.rows.len(),
+                    ViewMode::Addresses => app.blue_addresses.rows.len(),
                     ViewMode::Tasks => app.tasks.len(),
                 };
                 app.list_selected = app
@@ -11583,14 +11543,14 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
             }
         }
         Key::Named(Named::ArrowUp) | Key::Character("k") => {
-            if app.active_tab.is_some() && app.mode != ViewMode::Addresses {
+            if app.active_tab.is_some() && !app.mode.is_sender_table() {
                 Task::done(UiMessage::NavigateMessage(-1))
             } else {
                 app.list_selected = app.list_selected.saturating_sub(1);
                 Task::none()
             }
         }
-        Key::Named(Named::Enter) if app.active_tab.is_none() || app.mode == ViewMode::Addresses => {
+        Key::Named(Named::Enter) if app.active_tab.is_none() || app.mode.is_sender_table() => {
             match app.mode {
                 ViewMode::Inbox => app
                     .messages
@@ -11600,13 +11560,15 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
                     .map_or_else(Task::none, Task::done),
                 ViewMode::People => app
                     .people
+                    .rows
                     .get(app.list_selected)
-                    .map(|person| UiMessage::OpenPerson(person.contact_id))
+                    .map(SenderRow::open)
                     .map_or_else(Task::none, Task::done),
                 ViewMode::Addresses => app
                     .blue_addresses
+                    .rows
                     .get(app.list_selected)
-                    .map(|group| UiMessage::OpenBlueAddress(group.from_address.clone()))
+                    .map(SenderRow::open)
                     .map_or_else(Task::none, Task::done),
                 ViewMode::Tasks => app
                     .tasks
@@ -12280,21 +12242,12 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
     })
 }
 
-async fn load_queue(backend: Backend, queue: Queue) -> Result<PagedMessages, String> {
+async fn load_queue(backend: Backend, queue: Queue) -> Result<WorkflowPage, String> {
     backend
         .messages()
-        .list(MessageFilter {
-            workflow: Some(queue.workflow()),
-            page_size: MESSAGE_PAGE_SIZE,
-            ..MessageFilter::default()
-        })
+        .workflow_page(queue.workflow(), MESSAGE_PAGE_SIZE)
         .await
-        .map(|page| PagedMessages {
-            items: page.items,
-            next_cursor: page.next_cursor,
-            index_complete: true,
-            content_complete: true,
-        })
+        .map(|(page, count)| WorkflowPage { page, count })
         .map_err(|error| error.to_string())
 }
 
@@ -12307,6 +12260,18 @@ async fn load_people(backend: Backend, queue: Queue) -> Result<Vec<ContactMessag
         })
         .await
         .map_err(|error| error.to_string())
+}
+
+fn refresh_people(app: &mut App) -> Task<UiMessage> {
+    let Some(backend) = app.backend.clone() else {
+        app.loading_people = false;
+        return Task::none();
+    };
+    app.people_list_request += 1;
+    let (request, queue) = (app.people_list_request, app.queue);
+    Task::perform(load_people(backend, queue), move |result| {
+        UiMessage::PeopleLoaded(request, queue, result)
+    })
 }
 
 fn refresh_blue_list(app: &mut App) -> Task<UiMessage> {
@@ -12849,8 +12814,8 @@ async fn apply_bulk_action(
 
 fn remove_message_from_view(app: &mut App, id: MessageId) {
     app.messages.retain(|message| message.id != id);
-    for messages in app.queue_cache.values_mut() {
-        messages.retain(|message| message.id != id);
+    for loaded in app.queue_cache.values_mut() {
+        loaded.page.items.retain(|message| message.id != id);
     }
     app.tabs.retain(|tab| tab.id != id);
     app.loaded.remove(&id);
@@ -15337,17 +15302,6 @@ fn shorten(value: &str, maximum: usize) -> String {
         .collect()
 }
 
-fn initials(name: &str) -> String {
-    let mut words = name
-        .split_whitespace()
-        .filter_map(|word| word.chars().next());
-    match (words.next(), words.next()) {
-        (Some(first), Some(second)) => format!("{}{}", first.to_uppercase(), second.to_uppercase()),
-        (Some(first), None) => first.to_uppercase().to_string(),
-        _ => "?".into(),
-    }
-}
-
 fn compact_path(path: &std::path::Path) -> String {
     shorten(&path.display().to_string(), 48)
 }
@@ -15374,19 +15328,11 @@ fn empty_state<'a>(title: &'a str, copy: &'a str) -> Element<'a, UiMessage> {
     .into()
 }
 
-fn count_badge(count: usize, accent: Color) -> Element<'static, UiMessage> {
-    container(
-        text(if count >= MESSAGE_PAGE_SIZE {
-            format!("{count}+")
-        } else {
-            count.to_string()
-        })
-        .size(10)
-        .color(Color::WHITE),
-    )
-    .padding([3, 7])
-    .style(panel(accent, accent))
-    .into()
+fn count_badge(count: u64, accent: Color) -> Element<'static, UiMessage> {
+    container(text(count.to_string()).size(10).color(Color::WHITE))
+        .padding([3, 7])
+        .style(panel(accent, accent))
+        .into()
 }
 
 fn reader_action(
@@ -15894,10 +15840,14 @@ mod tests {
         assert!(data.tasks.is_empty());
         assert!(data.drafts.is_empty());
         assert!(data.submissions.is_empty());
-        assert!(Queue::ALL.into_iter().all(|queue| data
-            .queues
-            .get(&queue)
-            .is_some_and(|page| page.items.is_empty() && page.next_cursor.is_none())));
+        assert!(Queue::ALL
+            .into_iter()
+            .all(|queue| data.queues.get(&queue).is_some_and(|loaded| loaded
+                .page
+                .items
+                .is_empty()
+                && loaded.page.next_cursor.is_none()
+                && loaded.count == 0)));
     }
 
     #[test]

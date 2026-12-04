@@ -17,6 +17,7 @@ use crate::{
     NewAccount, NewContact, NewFolder, Page, ProviderSpamAssessment, ProviderSpamEvidence,
     ProviderSpamEvidenceSource, ProviderSpamVerdict, RemoteMessageIdentity, Result, SearchPage,
     SearchRequest, SpamEvidenceVerdict, SyncBatchResult, ThreadMembership, UserClassification,
+    WorkflowView,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
@@ -4012,8 +4013,49 @@ impl Messages {
             filter.cursor.as_deref(),
             filter.sort,
         )?;
-        self.query_page(clauses, parameters, filter.page_size, filter.sort)
-            .await
+        let connection = self.0.inner.connection.lock().await;
+        query_page_on(
+            &connection,
+            clauses,
+            parameters,
+            filter.page_size,
+            filter.sort,
+        )
+        .await
+    }
+
+    /// Load the first workflow page and count matching messages across all pages.
+    /// Warm lists retain completed mail for reference, but their counts exclude it.
+    pub async fn workflow_page(
+        &self,
+        workflow: WorkflowView,
+        page_size: usize,
+    ) -> Result<(Page<MessageSummary>, u64)> {
+        let predicate = crate::thread::workflow_predicate(workflow);
+        let mut count_sql = format!("SELECT count(*) FROM messages m WHERE {predicate}");
+        if matches!(workflow, WorkflowView::WarmAction | WorkflowView::WarmFyi) {
+            count_sql.push_str(" AND NOT EXISTS (SELECT 1 FROM thread_work_state tws WHERE tws.thread_id = m.thread_id AND tws.status = 'done')");
+        }
+
+        let mut connection = self.0.inner.connection.lock().await;
+        let transaction = connection.transaction().await?;
+        let count = {
+            let mut rows = transaction.query(count_sql, ()).await?;
+            let row = rows.next().await?.ok_or_else(|| {
+                BackendError::InvalidInput("workflow count query returned no row".into())
+            })?;
+            row.get::<i64>(0)? as u64
+        };
+        let page = query_page_on(
+            &transaction,
+            vec![predicate],
+            Vec::new(),
+            page_size,
+            MessageSort::ReceivedNewest,
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok((page, count))
     }
 
     /// Group incoming messages by the address-book contact that owns their
@@ -4485,16 +4527,6 @@ impl Messages {
         self.0.flush_search_projection().await?;
         let _ = self.0.inner.events.send(event);
         Ok(())
-    }
-
-    async fn query_page(
-        &self,
-        clauses: Vec<String>,
-        parameters: Vec<Value>,
-        requested_size: usize,
-        sort: MessageSort,
-    ) -> Result<Page<MessageSummary>> {
-        query_page_on(&self.0, clauses, parameters, requested_size, sort).await
     }
 }
 
@@ -6057,16 +6089,15 @@ async fn query_meta_groups(
 }
 
 async fn query_page_on(
-    backend: &Backend,
+    connection: &Connection,
     clauses: Vec<String>,
     parameters: Vec<Value>,
     requested_size: usize,
     sort: MessageSort,
 ) -> Result<Page<MessageSummary>> {
     let page_size = bounded_page_size(requested_size);
-    let connection = backend.inner.connection.lock().await;
     let mut items =
-        query_summaries_on(&connection, clauses, parameters, page_size + 1, sort).await?;
+        query_summaries_on(connection, clauses, parameters, page_size + 1, sort).await?;
     let next_cursor = if items.len() > page_size {
         items.truncate(page_size);
         items
