@@ -1,6 +1,6 @@
 use super::{
-    help_tooltip, panel, reader_action, App, LoadedMail, Screen, UiMessage, COLD, DANGER, FYI, INK,
-    LINE, PAPER, SUCCESS,
+    panel, reader_action, App, LoadedMail, Screen, UiMessage, COLD, DANGER, FYI, INK, LINE, PAPER,
+    SUCCESS,
 };
 use iced::{
     widget::{column, container, row, text},
@@ -261,12 +261,7 @@ pub(super) fn footer(mail: &LoadedMail) -> Option<Element<'static, UiMessage>> {
         return None;
     }
     let id = mail.message.summary.id;
-    let help = || {
-        help_tooltip(
-            reader_action(LOAD_IMAGES, COLD, UiMessage::LoadRemoteImages(id)),
-            HELP,
-        )
-    };
+    let load_images = || reader_action(LOAD_IMAGES, HELP, COLD, UiMessage::LoadRemoteImages(id));
     let mut contents = column![].spacing(6);
     match &mail.remote.phase {
         ImagePhase::Waiting => {
@@ -275,7 +270,7 @@ pub(super) fn footer(mail: &LoadedMail) -> Option<Element<'static, UiMessage>> {
                     text("This message contains remote images.")
                         .size(12)
                         .color(INK),
-                    help()
+                    load_images()
                 ]
                 .spacing(8)
                 .align_y(iced::alignment::Vertical::Center)
@@ -291,7 +286,7 @@ pub(super) fn footer(mail: &LoadedMail) -> Option<Element<'static, UiMessage>> {
                     text("Remote images could not be loaded.")
                         .size(12)
                         .color(DANGER),
-                    help()
+                    load_images()
                 ]
                 .spacing(8)
                 .align_y(iced::alignment::Vertical::Center)
@@ -316,9 +311,24 @@ pub(super) fn footer(mail: &LoadedMail) -> Option<Element<'static, UiMessage>> {
             "You enabled remote images in {} of the last {} messages from {}. Always load images from this contact?",
             prompt.enabled, prompt.recent, super::safe_single_line(&prompt.sender),
         )).size(12).color(INK)).push(row![
-            reader_action("Always load", SUCCESS, UiMessage::AnswerRemoteImagePrompt(id, Some(RemoteImagePromptAnswer::Always))),
-            reader_action("No", FYI, UiMessage::AnswerRemoteImagePrompt(id, None)),
-            reader_action("No, and don’t ask again", FYI, UiMessage::AnswerRemoteImagePrompt(id, Some(RemoteImagePromptAnswer::NeverAskAgain))),
+            reader_action(
+                "Always load",
+                "Load images automatically in future mail from this contact.",
+                SUCCESS,
+                UiMessage::AnswerRemoteImagePrompt(id, Some(RemoteImagePromptAnswer::Always)),
+            ),
+            reader_action(
+                "No",
+                "Keep the current setting and allow this suggestion to appear again.",
+                FYI,
+                UiMessage::AnswerRemoteImagePrompt(id, None),
+            ),
+            reader_action(
+                "No, and don’t ask again",
+                "Keep the current setting and stop showing this suggestion for this contact.",
+                FYI,
+                UiMessage::AnswerRemoteImagePrompt(id, Some(RemoteImagePromptAnswer::NeverAskAgain)),
+            ),
         ].spacing(6).wrap());
     } else if matches!(&mail.remote.phase, ImagePhase::Ready { shown, .. } if *shown == mail.remote.sources.len())
     {

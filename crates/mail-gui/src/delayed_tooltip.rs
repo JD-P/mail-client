@@ -14,12 +14,12 @@ pub(super) fn help<'a>(
     control: impl Into<Element<'a, UiMessage>>,
     explanation: &'static str,
 ) -> Element<'a, UiMessage> {
-    Element::new(ContactTooltip(
+    Element::new(DelayedTooltip(
         styled_help_tooltip(control, explanation, Position::Top).gap(6),
     ))
 }
 
-struct ContactTooltip<'a>(Tooltip<'a, UiMessage>);
+struct DelayedTooltip<'a>(Tooltip<'a, UiMessage>);
 
 #[derive(Default)]
 struct Hover {
@@ -27,7 +27,7 @@ struct Hover {
     visible: bool,
 }
 
-impl Widget<UiMessage, Theme, Renderer> for ContactTooltip<'_> {
+impl Widget<UiMessage, Theme, Renderer> for DelayedTooltip<'_> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<Hover>()
     }
@@ -162,7 +162,7 @@ impl Widget<UiMessage, Theme, Renderer> for ContactTooltip<'_> {
         renderer: &Renderer,
         translation: Vector,
     ) -> Option<overlay::Element<'a, UiMessage, Theme, Renderer>> {
-        // The wrapped form controls are labels and buttons. Their only overlay is the help text.
+        // The wrapped controls are labels and buttons. Their only overlay is the help text.
         if tree.state.downcast_ref::<Hover>().visible {
             self.0
                 .overlay(&mut tree.children[0], layout, renderer, translation)

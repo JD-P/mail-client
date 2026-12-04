@@ -53,7 +53,7 @@ use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-mod contact_tooltip;
+mod delayed_tooltip;
 mod reader_copy_menu;
 mod reader_fonts;
 mod reader_links;
@@ -7914,7 +7914,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
         scrollable(
             container(
                 column![
-                    contact_tooltip::help(
+                    delayed_tooltip::help(
                         text("Trusted display name").size(11).color(MUTED),
                         "Choose the name Lizard Mail should show for these addresses.",
                     ),
@@ -7922,7 +7922,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                         .on_input(UiMessage::ContactNameChanged)
                         .padding(10)
                         .style(search_style),
-                    contact_tooltip::help(
+                    delayed_tooltip::help(
                         text("Email addresses").size(11).color(MUTED),
                         "Enter the exact From addresses you recognize for this contact. Separate multiple addresses with commas.",
                     ),
@@ -7931,14 +7931,14 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                         .padding(10)
                         .style(search_style),
                     row![
-                        contact_tooltip::help(
+                        delayed_tooltip::help(
                             button(text(format!("Kind · {:?}", editor.relationship.kind)).size(11))
                                 .padding([8, 10])
                                 .style(nav_button(false, MUTED))
                                 .on_press(UiMessage::ContactCycleKind),
                             "Choose a category for this contact, such as Person, Merchant, or Newsletter. Default queue controls where their mail goes.",
                         ),
-                        contact_tooltip::help(
+                        delayed_tooltip::help(
                             button(
                                 text(format!("Default queue · {:?}", editor.relationship.warm_route))
                                     .size(11)
@@ -7951,7 +7951,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                             .on_press(UiMessage::ContactToggleRoute),
                             "Action puts future mail in your work queue, where it can create obligations. FYI keeps future mail available for reference.",
                         ),
-                        contact_tooltip::help(
+                        delayed_tooltip::help(
                             button(
                                 text(format!(
                                     "Notifications · {}",
@@ -7964,7 +7964,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                             .on_press(UiMessage::ContactToggleNotifications),
                             "Saves whether you want desktop alerts for new mail from this contact. Desktop alerts are currently unavailable in Lizard Mail.",
                         ),
-                        contact_tooltip::help(
+                        delayed_tooltip::help(
                             button(
                                 text(format!(
                                     "Remote images · {}",
@@ -10518,10 +10518,16 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         DkimAuthenticationStatus::NotEvaluated => MUTED,
     };
     let spam_action = if message.summary.inbox_class == InboxClass::Spam {
-        reader_action("Rescue", SUCCESS, UiMessage::RescueSpam(message.summary.id))
+        reader_action(
+            "Rescue",
+            "Take this message out of Spam and teach the spam filter that it belongs.",
+            SUCCESS,
+            UiMessage::RescueSpam(message.summary.id),
+        )
     } else {
         reader_action(
             "Report spam",
+            "Move this message to Spam and use it to train your local spam filter.",
             SPAM,
             UiMessage::ReportSpam(message.summary.id),
         )
@@ -10574,21 +10580,47 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                 } else {
                     reader_action(
                         "Attachments",
+                        "View the files included with this email and save copies.",
                         COLD,
                         UiMessage::OpenAttachments(message.summary.id),
                     )
                 },
-                reader_action("Raw", MUTED, UiMessage::OpenRawMessage(message.summary.id),),
-                reader_action("Move", COLD, UiMessage::OpenMessageMove(message.summary.id),),
-                reader_action("Tags", FYI, UiMessage::OpenMessageTags(message.summary.id),),
+                reader_action(
+                    "Raw",
+                    "View the original email source and headers, or save an .eml copy.",
+                    MUTED,
+                    UiMessage::OpenRawMessage(message.summary.id),
+                ),
+                reader_action(
+                    "Move",
+                    "Choose a folder for this message.",
+                    COLD,
+                    UiMessage::OpenMessageMove(message.summary.id),
+                ),
+                reader_action(
+                    "Tags",
+                    "Add or remove labels to organize this message.",
+                    FYI,
+                    UiMessage::OpenMessageTags(message.summary.id),
+                ),
                 reader_action(
                     "Security",
+                    "See signature checks and the evidence behind this email’s security findings.",
                     dkim_color,
                     UiMessage::OpenSecurityEvidence(message.summary.id),
                 ),
                 Space::with_width(Length::Fill),
                 spam_action,
-                reader_action("Trash", DANGER, UiMessage::TrashMessage(message.summary.id),),
+                reader_action(
+                    "Trash",
+                    if message.instances.is_empty() {
+                        "Permanently delete this local-only message."
+                    } else {
+                        "Move this message’s server copies to Trash."
+                    },
+                    DANGER,
+                    UiMessage::TrashMessage(message.summary.id),
+                ),
             ]
             .spacing(6)
             .align_y(alignment::Vertical::Center),
@@ -10691,24 +10723,35 @@ fn reader_contact_button(id: MessageId, accent: Color) -> Element<'static, UiMes
     ]
     .spacing(1)
     .align_x(alignment::Horizontal::Center);
-    help_tooltip(
+    delayed_tooltip::help(
         button(icon)
             .padding([4, 6])
             .style(reader_control_button(accent))
             .on_press(UiMessage::EditReaderContact(id)),
-        "Edit contact",
+        "Edit contact details and mail preferences for this sender.",
     )
 }
 
 fn reader_reply_actions(id: MessageId) -> Element<'static, UiMessage> {
     row![
-        reader_action("Reply", ACTION, UiMessage::Reply(id, ReplyAudience::Sender)),
+        reader_action(
+            "Reply",
+            "Start a reply and review its recipient. Reply-To can differ from the sender’s address.",
+            ACTION,
+            UiMessage::Reply(id, ReplyAudience::Sender),
+        ),
         reader_action(
             "Reply all",
+            "Draft a reply that also includes the other To and Cc recipients.",
             ACTION,
-            UiMessage::Reply(id, ReplyAudience::All)
+            UiMessage::Reply(id, ReplyAudience::All),
         ),
-        reader_action("Forward", FYI, UiMessage::Forward(id)),
+        reader_action(
+            "Forward",
+            "Start a draft with the original email attached. You choose who receives it.",
+            FYI,
+            UiMessage::Forward(id),
+        ),
     ]
     .spacing(6)
     .align_y(alignment::Vertical::Center)
@@ -10719,11 +10762,13 @@ fn reader_work_actions<'a>(app: &'a App, message: &'a Message) -> Element<'a, Ui
     let route_action: Element<'_, UiMessage> = match app.queue {
         Queue::Action => reader_action(
             "Move to FYI",
+            "Move this conversation to FYI for reference.",
             FYI,
             UiMessage::RouteThread(message.summary.thread_id, WarmRoute::Fyi),
         ),
         Queue::Fyi => reader_action(
             "Move to Action",
+            "Move this conversation to Action for follow-up.",
             ACTION,
             UiMessage::RouteThread(message.summary.thread_id, WarmRoute::Action),
         ),
@@ -10733,6 +10778,7 @@ fn reader_work_actions<'a>(app: &'a App, message: &'a Message) -> Element<'a, Ui
         if matches!(app.queue, Queue::Waiting | Queue::Snoozed | Queue::Done) {
             reader_action(
                 "Return active",
+                "Reopen this conversation in its active queue.",
                 ACTION,
                 UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Active),
             )
@@ -10742,23 +10788,27 @@ fn reader_work_actions<'a>(app: &'a App, message: &'a Message) -> Element<'a, Ui
     row![
         reader_action(
             "Done",
+            "Mark the whole conversation complete and move it to Done.",
             SUCCESS,
-            UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Done)
+            UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Done),
         ),
         reader_action(
             "Waiting",
+            "Move this conversation to Waiting while you’re expecting a response or update.",
             FYI,
-            UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Waiting)
+            UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Waiting),
         ),
         reader_action(
             "Later",
+            "Snooze the conversation until a time you choose. It returns automatically.",
             COLD,
-            UiMessage::OpenSnooze(message.summary.thread_id)
+            UiMessage::OpenSnooze(message.summary.thread_id),
         ),
         reader_action(
             "Calendar",
+            "Draft a calendar event from this email. Requires a writable calendar.",
             COLD,
-            UiMessage::CalendarEventFromMessage(message.summary.id)
+            UiMessage::CalendarEventFromMessage(message.summary.id),
         ),
         active_action,
         route_action,
@@ -10777,10 +10827,12 @@ fn reader_task_input(app: &App, id: MessageId) -> Element<'_, UiMessage> {
             .padding(8)
             .size(12)
             .style(search_style),
-        button(text("Add to-do").size(12).font(reader_control_font()))
-            .padding([8, 10])
-            .style(reader_control_button(ACTION))
-            .on_press(UiMessage::SaveTask(id)),
+        reader_action(
+            "Add to-do",
+            "Save the action you typed to your to-do list and link it to this email.",
+            ACTION,
+            UiMessage::SaveTask(id),
+        ),
     ]
     .spacing(7)
     .into()
@@ -10791,12 +10843,6 @@ fn blue_sender_actions(app: &App, message: &Message, blocked: bool) -> Element<'
     let from_address = message.summary.from_address.as_deref();
     let new_address =
         from_address.is_some_and(|address| app.contact_for_address(address).is_none());
-    let review_button = |label, color, action, enabled| {
-        button(text(label).size(12).font(reader_control_font()))
-            .padding([8, 10])
-            .style(reader_control_button(color))
-            .on_press_maybe(if enabled { Some(action) } else { None })
-    };
     let trust_help = if blocked {
         "Review the warning, then choose Read restricted copy below to enable Trust Once."
     } else {
@@ -10812,38 +10858,31 @@ fn blue_sender_actions(app: &App, message: &Message, blocked: bool) -> Element<'
         "Review the From address and choose how to handle future mail. New contacts from Blue start in FYI."
     };
     row![
-        reader_security::hover(
-            review_button(
-                "Trust Once",
-                COLD,
-                UiMessage::ReviewBlueMessage(id, BlueDecision::TrustOnce),
-                !blocked
-            ),
-            trust_help.into(),
+        reader_action(
+            "Trust Once",
+            trust_help,
+            COLD,
+            (!blocked).then_some(UiMessage::ReviewBlueMessage(id, BlueDecision::TrustOnce)),
         ),
-        reader_security::hover(
-            review_button(
-                "Add Contact",
-                SUCCESS,
-                UiMessage::AddSenderContact(id),
-                !blocked && new_address
-            ),
-            contact_help.into(),
+        reader_action(
+            "Add Contact",
+            contact_help,
+            SUCCESS,
+            (!blocked && new_address).then_some(UiMessage::AddSenderContact(id)),
         ),
         if app.queue == Queue::Done {
             reader_action(
                 "Restore to Blue",
+                "Return this conversation to Blue so you can review it again.",
                 MUTED,
                 UiMessage::ReviewBlueMessage(id, BlueDecision::Restore),
             )
         } else {
-            help_tooltip(
-                reader_action(
-                    "Move to Done",
-                    MUTED,
-                    UiMessage::ReviewBlueMessage(id, BlueDecision::Dismiss),
-                ),
+            reader_action(
+                "Move to Done",
                 "Move this whole conversation out of Blue. You can find it in Done and choose Restore to Blue.",
+                MUTED,
+                UiMessage::ReviewBlueMessage(id, BlueDecision::Dismiss),
             )
         },
     ]
@@ -10925,7 +10964,7 @@ fn restricted_view(message: &Message) -> Element<'_, UiMessage> {
         .spacing(16),
     )
     .height(Length::Fill);
-    let action = container(
+    let action = container(delayed_tooltip::help(
         button(
             text("Read restricted copy")
                 .size(13)
@@ -10934,7 +10973,8 @@ fn restricted_view(message: &Message) -> Element<'_, UiMessage> {
         .padding([10, 14])
         .style(reader_control_button(DANGER))
         .on_press(UiMessage::ReadRestricted(message.summary.id)),
-    )
+        "Show the message with links disabled. The security findings stay visible.",
+    ))
     .padding(Padding::new(12.0).top(14.0))
     .width(Length::Fill);
     container(
@@ -11221,17 +11261,26 @@ fn link_safety_section(mail: &LoadedMail) -> Element<'_, UiMessage> {
         }
         let mut actions = row![reader_action(
             "Copy address",
+            "Copy the full link destination to the clipboard.",
             COLD,
             UiMessage::CopyReaderSelection(link.destination.clone())
         )]
         .spacing(6);
         if link.disabled.is_none() {
+            let (label, explanation) = if link.review_required() {
+                (
+                    "Review link…",
+                    "Review the destination and security findings before opening the link.",
+                )
+            } else {
+                (
+                    "Open link",
+                    "Open this destination in your default browser.",
+                )
+            };
             actions = actions.push(reader_action(
-                if link.review_required() {
-                    "Review link…"
-                } else {
-                    "Open link"
-                },
+                label,
+                explanation,
                 COLD,
                 UiMessage::OpenLink(message.summary.id, link.destination.clone()),
             ));
@@ -15416,19 +15465,22 @@ fn count_badge(count: u64, accent: Color) -> Element<'static, UiMessage> {
 
 fn reader_action(
     label: &'static str,
+    explanation: &'static str,
     accent: Color,
-    message: UiMessage,
+    message: impl Into<Option<UiMessage>>,
 ) -> Element<'static, UiMessage> {
-    button(
-        text(label)
-            .size(12)
-            .font(reader_control_font())
-            .wrapping(text::Wrapping::None),
+    delayed_tooltip::help(
+        button(
+            text(label)
+                .size(12)
+                .font(reader_control_font())
+                .wrapping(text::Wrapping::None),
+        )
+        .padding([8, 10])
+        .style(reader_control_button(accent))
+        .on_press_maybe(message.into()),
+        explanation,
     )
-    .padding([8, 10])
-    .style(reader_control_button(accent))
-    .on_press(message)
-    .into()
 }
 
 const fn reader_control_font() -> Font {
