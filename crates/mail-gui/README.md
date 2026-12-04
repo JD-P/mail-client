@@ -65,6 +65,11 @@ Blue inbox and in restricted messages. Blue mail lists its links immediately
 below the body with copy controls. The plain text fallback also lists links
 so their destinations remain accessible when rendering fails.
 
+Attachments appear below the message body, largest first. **Export** opens
+the desktop save dialog. On Linux this uses the desktop portal or Zenity.
+For a Blue sender, use **Trust Once** or **Add Contact** before exporting
+an attachment.
+
 For eligible messages, **Load images and send read receipt** appears below the
 reader when the message refers to remote images. The image request can tell
 the sender you opened the message. Lizard loads raster images and image

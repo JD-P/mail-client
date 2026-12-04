@@ -232,7 +232,6 @@ enum Screen {
     Outgoing(OutgoingView),
     MessageAttachments,
     RawMessage,
-    Export,
     MessageMove,
     MessageTags,
     SecurityEvidence,
@@ -549,13 +548,6 @@ enum ExportTarget {
         attachment_id: String,
     },
     PublicCertificate(String),
-}
-
-#[derive(Clone)]
-struct ExportEditor {
-    target: ExportTarget,
-    destination: String,
-    return_screen: Screen,
 }
 
 #[derive(Clone)]
@@ -1085,7 +1077,7 @@ struct App {
     remote_request: u64,
     restricted_overrides: HashSet<MessageId>,
     raw_message: Option<RawMessageView>,
-    export_editor: Option<ExportEditor>,
+    export_in_progress: bool,
     attachment_message_id: Option<MessageId>,
     move_message_id: Option<MessageId>,
     tag_message_id: Option<MessageId>,
@@ -1207,7 +1199,7 @@ impl App {
             remote_request: 0,
             restricted_overrides: HashSet::new(),
             raw_message: None,
-            export_editor: None,
+            export_in_progress: false,
             attachment_message_id: None,
             move_message_id: None,
             tag_message_id: None,
@@ -1455,12 +1447,9 @@ enum UiMessage {
     OpenAttachments(MessageId),
     OpenRawMessage(MessageId),
     RawMessageLoaded(Result<RawMessageView, String>),
-    BeginAttachmentExport(MessageId, String, String),
+    BeginAttachmentExport(MessageId, String),
     BeginRawExport(MessageId),
-    ExportPathChanged(String),
-    ExportConfirm,
-    ExportCancel,
-    Exported(Result<String, String>),
+    Exported(Result<Option<String>, String>),
     OpenMessageMove(MessageId),
     MoveMessageTo(FolderId),
     TrashMessage(MessageId),
@@ -2958,63 +2947,42 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::none()
         }
-        UiMessage::BeginAttachmentExport(message_id, attachment_id, name) => {
-            app.export_editor = Some(ExportEditor {
-                target: ExportTarget::Attachment {
-                    message_id,
-                    attachment_id,
-                },
-                destination: default_export_destination(&name)
-                    .to_string_lossy()
-                    .into_owned(),
-                return_screen: Screen::MessageAttachments,
-            });
-            app.screen = Screen::Export;
-            Task::none()
-        }
-        UiMessage::BeginRawExport(id) => {
-            app.export_editor = Some(ExportEditor {
-                target: ExportTarget::RawMessage(id),
-                destination: default_export_destination(&format!("{id}.eml"))
-                    .to_string_lossy()
-                    .into_owned(),
-                return_screen: Screen::RawMessage,
-            });
-            app.screen = Screen::Export;
-            Task::none()
-        }
-        UiMessage::ExportPathChanged(value) => {
-            if let Some(editor) = app.export_editor.as_mut() {
-                editor.destination = value;
-            }
-            Task::none()
-        }
-        UiMessage::ExportConfirm => {
-            let (Some(backend), Some(editor)) = (app.backend.clone(), app.export_editor.clone())
+        UiMessage::BeginAttachmentExport(message_id, attachment_id) => {
+            let Some(mail) = app.loaded.get(&message_id) else {
+                return Task::none();
+            };
+            let Some(attachment) = mail
+                .message
+                .attachments
+                .iter()
+                .find(|item| item.id == attachment_id)
             else {
                 return Task::none();
             };
-            app.status = "Writing a new file without overwriting existing data…".into();
-            Task::perform(export_target(backend, editor), UiMessage::Exported)
-        }
-        UiMessage::ExportCancel => {
-            if let Some(editor) = app.export_editor.take() {
-                app.screen = editor.return_screen;
-            } else {
-                app.screen = Screen::Mail;
+            if let Some(reason) = attachment_export_denial(mail.needs_sender_review(), attachment) {
+                app.status = reason.into();
+                return Task::none();
             }
-            Task::none()
+            let name = safe_attachment_name(attachment);
+            begin_file_export(
+                app,
+                ExportTarget::Attachment {
+                    message_id,
+                    attachment_id,
+                },
+                &name,
+            )
+        }
+        UiMessage::BeginRawExport(id) => {
+            begin_file_export(app, ExportTarget::RawMessage(id), &format!("{id}.eml"))
         }
         UiMessage::Exported(result) => {
-            match result {
-                Ok(status) => {
-                    app.status = status;
-                    if let Some(editor) = app.export_editor.take() {
-                        app.screen = editor.return_screen;
-                    }
-                }
-                Err(error) => app.status = format!("Export failed: {error}"),
-            }
+            app.export_in_progress = false;
+            app.status = match result {
+                Ok(Some(status)) => status,
+                Ok(None) => "No export destination selected".into(),
+                Err(error) => format!("Export failed: {error}"),
+            };
             Task::none()
         }
         UiMessage::OpenMessageMove(id) => {
@@ -4230,15 +4198,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::perform(load_contact_keys(backend, id), UiMessage::ContactKeysLoaded)
         }
         UiMessage::ContactKeyExport(fingerprint) => {
-            app.export_editor = Some(ExportEditor {
-                destination: default_export_destination(&format!("{fingerprint}.asc"))
-                    .to_string_lossy()
-                    .into_owned(),
-                target: ExportTarget::PublicCertificate(fingerprint),
-                return_screen: Screen::ContactKeys,
-            });
-            app.screen = Screen::Export;
-            Task::none()
+            let name = format!("{fingerprint}.asc");
+            begin_file_export(app, ExportTarget::PublicCertificate(fingerprint), &name)
         }
         UiMessage::ContactMerge(id) => {
             app.contact_merge_source = Some(id);
@@ -6074,7 +6035,6 @@ fn view(app: &App) -> Element<'_, UiMessage> {
         Screen::Outgoing(view) => outgoing_view(app, view),
         Screen::MessageAttachments => attachments_view(app),
         Screen::RawMessage => raw_message_view(app),
-        Screen::Export => export_view(app),
         Screen::MessageMove => message_move_view(app),
         Screen::MessageTags => message_tags_view(app),
         Screen::SecurityEvidence => security_evidence_view(app),
@@ -7148,75 +7108,12 @@ fn outgoing_view(app: &App, view: OutgoingView) -> Element<'_, UiMessage> {
 }
 
 fn attachments_view(app: &App) -> Element<'_, UiMessage> {
-    let Some(id) = app.attachment_message_id else {
-        return empty_state(
-            "No message selected",
-            "Return to the reader and choose Attachments.",
-        );
-    };
-    let Some(message) = app.loaded_message(id) else {
+    let Some(mail) = app.attachment_message_id.and_then(|id| app.loaded.get(&id)) else {
         return empty_state(
             "Message unavailable",
             "The local verified copy is no longer open.",
         );
     };
-    let mut rows = column![].spacing(8);
-    for attachment in &message.attachments {
-        let name = safe_attachment_name(attachment);
-        let media = attachment
-            .detected_media_type
-            .as_deref()
-            .or(attachment.declared_media_type.as_deref())
-            .unwrap_or("unknown type");
-        let blocked = attachment_export_blocked(attachment);
-        let mut export = button(
-            text(if blocked {
-                "Executable blocked"
-            } else {
-                "Export…"
-            })
-            .size(11),
-        )
-        .padding([7, 10])
-        .style(nav_button(false, if blocked { DANGER } else { COLD }));
-        if !blocked {
-            export = export.on_press(UiMessage::BeginAttachmentExport(
-                id,
-                attachment.id.clone(),
-                name.clone(),
-            ));
-        }
-        let warning = message.findings.iter().find(|finding| {
-            finding.dismissed_at.is_none()
-                && finding.target_kind == FindingTargetKind::Attachment
-                && finding.target_id.as_deref() == Some(attachment.id.as_str())
-        });
-        let mut detail = column![
-            text(name).size(15).color(Color::WHITE),
-            text(format!(
-                "{media} · {} · decoded {:?}{}",
-                human_bytes(attachment.decoded_size),
-                attachment.decode_state,
-                if attachment.inline { " · inline" } else { "" }
-            ))
-            .size(11)
-            .color(MUTED),
-        ]
-        .spacing(3);
-        if let Some(finding) = warning {
-            detail = detail.push(finding_banner(
-                finding.severity,
-                finding_summary(finding),
-                reader_security::finding_explanation(finding),
-            ));
-        }
-        rows = rows.push(
-            container(row![detail, Space::with_width(Length::Fill), export].spacing(10))
-                .padding(14)
-                .width(Length::Fill)
-                .style(panel(LIST_BG, if blocked { DANGER } else { LINE })),
-        );
-    }
     column![
         management_header(
             "Attachments",
@@ -7229,11 +7126,103 @@ fn attachments_view(app: &App) -> Element<'_, UiMessage> {
                 .on_press(UiMessage::ReturnToMail)
         )
         .padding([10, 24]),
-        scrollable(container(rows).padding([0, 24])).height(Length::Fill),
+        scrollable(container(attachment_list(app, mail)).padding([0, 24])).height(Length::Fill),
     ]
     .width(Length::Fill)
     .height(Length::Fill)
     .into()
+}
+
+fn reader_attachments(app: &App, mail: &LoadedMail) -> Element<'static, UiMessage> {
+    if mail.message.attachments.is_empty() {
+        return Space::with_height(Length::Shrink).into();
+    }
+    container(
+        column![
+            text("Attachments").size(15).color(INK),
+            attachment_list(app, mail),
+        ]
+        .spacing(8),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(panel(PAPER, LINE))
+    .into()
+}
+
+fn attachments_by_size(message: &Message) -> Vec<&Attachment> {
+    let mut attachments = message.attachments.iter().collect::<Vec<_>>();
+    attachments.sort_by_key(|attachment| std::cmp::Reverse(attachment.decoded_size));
+    attachments
+}
+
+fn attachment_list(app: &App, mail: &LoadedMail) -> iced::widget::Column<'static, UiMessage> {
+    let message = &mail.message;
+    let needs_review = mail.needs_sender_review();
+    let mut rows = column![].spacing(8);
+    if needs_review {
+        rows = rows.push(
+            container(text(BLUE_ATTACHMENT_EXPORT_HELP).size(12).color(INK))
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(panel(PAPER, LINE)),
+        );
+    }
+    for attachment in attachments_by_size(message) {
+        let name = safe_attachment_name(attachment);
+        let media = attachment
+            .detected_media_type
+            .as_deref()
+            .or(attachment.declared_media_type.as_deref())
+            .unwrap_or("unknown type");
+        let denial = attachment_export_denial(needs_review, attachment);
+        let export = reader_action(
+            "Export…",
+            denial.unwrap_or("Choose where to save a copy of this attachment."),
+            if denial.is_some() { DANGER } else { COLD },
+            (denial.is_none() && !app.export_in_progress).then(|| {
+                UiMessage::BeginAttachmentExport(message.summary.id, attachment.id.clone())
+            }),
+        );
+        let warning = message.findings.iter().find(|finding| {
+            finding.dismissed_at.is_none()
+                && finding.target_kind == FindingTargetKind::Attachment
+                && finding.target_id.as_deref() == Some(attachment.id.as_str())
+        });
+        let mut detail = column![
+            text(reader_links::display_destination(&name))
+                .size(14)
+                .wrapping(text::Wrapping::Glyph)
+                .color(INK),
+            text(format!(
+                "{media} · {} · decoded {:?}{}",
+                human_bytes(attachment.decoded_size),
+                attachment.decode_state,
+                if attachment.inline { " · inline" } else { "" }
+            ))
+            .size(11)
+            .color(Color::from_rgb(0.38, 0.40, 0.43)),
+        ]
+        .spacing(3);
+        if let Some(finding) = warning {
+            detail = detail.push(finding_banner(
+                finding.severity,
+                finding_summary(finding),
+                reader_security::finding_explanation(finding),
+            ));
+        }
+        rows = rows.push(
+            container(
+                row![detail.width(Length::Fill), export]
+                    .spacing(10)
+                    .align_y(alignment::Vertical::Center),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(panel(PAPER, LINE)),
+        );
+    }
+    rows
 }
 
 fn raw_message_view(app: &App) -> Element<'_, UiMessage> {
@@ -7261,7 +7250,9 @@ fn raw_message_view(app: &App) -> Element<'_, UiMessage> {
             button(text("Export .eml…").size(12))
                 .padding([8, 12])
                 .style(nav_button(true, COLD))
-                .on_press(UiMessage::BeginRawExport(raw.message_id)),
+                .on_press_maybe(
+                    (!app.export_in_progress).then_some(UiMessage::BeginRawExport(raw.message_id))
+                ),
         ])
         .padding([10, 24])
         .width(Length::Fill),
@@ -7276,46 +7267,6 @@ fn raw_message_view(app: &App) -> Element<'_, UiMessage> {
             .style(panel(READER_CHROME, LINE))
         )
         .height(Length::Fill),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
-}
-
-fn export_view(app: &App) -> Element<'_, UiMessage> {
-    let Some(editor) = app.export_editor.as_ref() else {
-        return empty_state("No export active", "Return to mail.");
-    };
-    column![
-        management_header(
-            "Export",
-            "Choose an explicit destination. Existing files are never overwritten."
-        ),
-        container(
-            column![
-                text("Destination path").size(11).color(MUTED),
-                text_input("/path/to/new-file", &editor.destination)
-                    .on_input(UiMessage::ExportPathChanged)
-                    .on_submit(UiMessage::ExportConfirm)
-                    .padding(10)
-                    .style(search_style),
-                row![
-                    button(text("Cancel").size(12))
-                        .padding([9, 13])
-                        .style(nav_button(false, MUTED))
-                        .on_press(UiMessage::ExportCancel),
-                    Space::with_width(Length::Fill),
-                    button(text("Export new file").size(12))
-                        .padding([9, 13])
-                        .style(nav_button(true, SUCCESS))
-                        .on_press(UiMessage::ExportConfirm),
-                ]
-            ]
-            .spacing(12)
-        )
-        .padding(24)
-        .max_width(900)
-        .width(Length::Fill),
     ]
     .width(Length::Fill)
     .height(Length::Fill)
@@ -10571,7 +10522,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                 } else {
                     reader_action(
                         "Attachments",
-                        "View the files included with this email and save copies.",
+                        "Jump to a list of the files included with this email.",
                         COLD,
                         UiMessage::OpenAttachments(message.summary.id),
                     )
@@ -10658,6 +10609,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                     ),
                 ]
                 .width(Length::Fill),
+                reader_attachments(app, mail),
                 if message.summary.inbox_class == InboxClass::Cold {
                     link_safety_section(mail)
                 } else {
@@ -10683,6 +10635,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             column![
                 safety_findings(message),
                 reader_text_fallback(mail),
+                reader_attachments(app, mail),
                 link_safety_section(mail),
                 reply_footer(),
             ]
@@ -12696,6 +12649,35 @@ fn default_export_destination(file_name: &str) -> PathBuf {
     directory.join(file_name)
 }
 
+fn begin_file_export(app: &mut App, target: ExportTarget, name: &str) -> Task<UiMessage> {
+    let Some(backend) = app.backend.clone().filter(|_| !app.export_in_progress) else {
+        return Task::none();
+    };
+    let suggested = default_export_destination(name);
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Export file")
+        .set_file_name(
+            suggested
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("lizard-export"),
+        );
+    if let Some(directory) = suggested.parent().filter(|path| path.is_absolute()) {
+        dialog = dialog.set_directory(directory);
+    }
+    app.export_in_progress = true;
+    app.status = "Choose where to save the file…".into();
+    Task::perform(
+        async move {
+            let Some(file) = dialog.save_file().await else {
+                return Ok(None);
+            };
+            export_target(backend, target, file.path()).await.map(Some)
+        },
+        UiMessage::Exported,
+    )
+}
+
 fn expanded_user_path(value: &str) -> Result<PathBuf, String> {
     let value = value.trim();
     if value.is_empty() {
@@ -12735,9 +12717,12 @@ async fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-async fn export_target(backend: Backend, editor: ExportEditor) -> Result<String, String> {
-    let path = expanded_user_path(&editor.destination)?;
-    match editor.target {
+async fn export_target(
+    backend: Backend,
+    target: ExportTarget,
+    path: &Path,
+) -> Result<String, String> {
+    match target {
         ExportTarget::RawMessage(id) => {
             let raw = backend
                 .messages()
@@ -12750,15 +12735,35 @@ async fn export_target(backend: Backend, editor: ExportEditor) -> Result<String,
                     human_bytes(EXPORT_MAX_BYTES)
                 ));
             }
-            write_new_file(&path, &raw).await?;
+            write_new_file(path, &raw).await?;
         }
         ExportTarget::Attachment {
             message_id,
             attachment_id,
         } => {
+            let message = backend
+                .messages()
+                .get(message_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let needs_review = message.summary.inbox_class == InboxClass::Cold
+                && !backend
+                    .threads()
+                    .work_state(message.summary.thread_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .actionable_once;
+            let attachment = message
+                .attachments
+                .iter()
+                .find(|item| item.id == attachment_id)
+                .ok_or_else(|| "This attachment is unavailable".to_owned())?;
+            if let Some(reason) = attachment_export_denial(needs_review, attachment) {
+                return Err(reason.into());
+            }
             backend
                 .mime()
-                .export_attachment(message_id, &attachment_id, &path, EXPORT_MAX_BYTES)
+                .export_attachment(message_id, &attachment_id, path, EXPORT_MAX_BYTES)
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -12768,7 +12773,7 @@ async fn export_target(backend: Backend, editor: ExportEditor) -> Result<String,
                 .export_public_certificate(&fingerprint)
                 .await
                 .map_err(|error| error.to_string())?;
-            write_new_file(&path, &bytes).await?;
+            write_new_file(path, &bytes).await?;
         }
     }
     Ok(format!("Exported a new file to {}", path.display()))
@@ -13621,6 +13626,19 @@ fn attachment_export_blocked(attachment: &Attachment) -> bool {
                     | "application/vnd.microsoft.portable-executable"
             )
         })
+}
+
+const BLUE_ATTACHMENT_EXPORT_HELP: &str =
+    "Use Trust Once or add this sender to Contacts to export attachments.";
+
+fn attachment_export_denial(needs_review: bool, attachment: &Attachment) -> Option<&'static str> {
+    if attachment_export_blocked(attachment) {
+        Some("Executable attachments are blocked from export.")
+    } else if needs_review {
+        Some(BLUE_ATTACHMENT_EXPORT_HELP)
+    } else {
+        None
+    }
 }
 
 fn security_evidence_text(message: &Message) -> String {
@@ -16127,11 +16145,8 @@ mod tests {
                 .expect("ingest message");
             export_target(
                 backend.clone(),
-                ExportEditor {
-                    target: ExportTarget::RawMessage(message_id),
-                    destination: destination.display().to_string(),
-                    return_screen: Screen::Mail,
-                },
+                ExportTarget::RawMessage(message_id),
+                &destination,
             )
             .await
             .expect("export raw message");
@@ -16139,17 +16154,72 @@ mod tests {
 
             let error = export_target(
                 backend,
-                ExportEditor {
-                    target: ExportTarget::RawMessage(message_id),
-                    destination: destination.display().to_string(),
-                    return_screen: Screen::Mail,
-                },
+                ExportTarget::RawMessage(message_id),
+                &destination,
             )
             .await
             .expect_err("existing export must not be overwritten");
             assert!(error.contains("could not create"));
             assert_eq!(tokio::fs::read(&destination).await.expect("read export"), raw);
         });
+    }
+
+    #[tokio::test]
+    async fn blue_attachments_are_listed_by_size_and_export_requires_trust() {
+        let profile = tempfile::tempdir().unwrap();
+        let backend = Backend::open(BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let raw =
+            b"From: sender@example.test\r\nTo: reader@example.test\r\nSubject: Attachments\r\n\
+              MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=files\r\n\r\n\
+              --files\r\nContent-Type: text/plain\r\n\r\nBody\r\n\
+              --files\r\nContent-Type: application/octet-stream\r\n\
+              Content-Disposition: attachment; filename=small.txt\r\n\
+              Content-Transfer-Encoding: base64\r\n\r\neA==\r\n\
+              --files\r\nContent-Type: application/octet-stream\r\n\
+              Content-Disposition: attachment; filename=large.txt\r\n\
+              Content-Transfer-Encoding: base64\r\n\r\nbGFyZ2U=\r\n--files--\r\n";
+        let message_id = backend
+            .messages()
+            .ingest(lizard_mail_backend::IngestMessage::local(raw.to_vec()))
+            .await
+            .unwrap();
+        let message = backend.messages().get(message_id).await.unwrap();
+        assert_eq!(message.summary.inbox_class, InboxClass::Cold);
+        let attachments = attachments_by_size(&message);
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|item| item.decoded_size)
+                .collect::<Vec<_>>(),
+            [5, 1]
+        );
+        let target = ExportTarget::Attachment {
+            message_id,
+            attachment_id: attachments[0].id.clone(),
+        };
+        let destination = profile.path().join("large.txt");
+        assert_eq!(
+            export_target(backend.clone(), target.clone(), &destination)
+                .await
+                .unwrap_err(),
+            BLUE_ATTACHMENT_EXPORT_HELP
+        );
+        assert!(!destination.exists());
+
+        apply_blue_decision(
+            backend.clone(),
+            message.summary.thread_id,
+            BlueDecision::TrustOnce,
+        )
+        .await
+        .unwrap();
+        export_target(backend.clone(), target.clone(), &destination)
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"large");
+        assert!(export_target(backend, target, &destination).await.is_err());
     }
 
     #[test]

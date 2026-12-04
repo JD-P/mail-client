@@ -364,7 +364,6 @@ fn screen_name(screen: Screen) -> &'static str {
         Screen::Outgoing(OutgoingView::Sent) => "sent",
         Screen::MessageAttachments => "attachments",
         Screen::RawMessage => "raw_message",
-        Screen::Export => "export",
         Screen::MessageMove => "move",
         Screen::MessageTags => "tags",
         Screen::SecurityEvidence => "security_evidence",
