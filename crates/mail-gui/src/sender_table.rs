@@ -1,10 +1,9 @@
 use super::{
-    message_button, nav_button, reader_control_font, Color, ContactId, Element, Length, Padding,
-    UiMessage, MUTED,
+    message_button, nav_button, Color, ContactId, Element, Length, Padding, UiMessage, MUTED,
 };
 use chrono::{Local, TimeZone};
 use iced::{
-    alignment,
+    alignment, font,
     widget::{button, column, container, row, scrollable, text, Row},
     Font,
 };
@@ -15,6 +14,8 @@ const DATE_WIDTH: f32 = 92.0;
 const MIN_COUNT_WIDTH: f32 = 98.0;
 const SCROLLBAR_WIDTH: f32 = 6.0;
 const SCROLLBAR_SPACING: f32 = 4.0;
+// Both faces are provided by the app's required system font package.
+const COUNT_FONT: Font = Font::with_name("DejaVu Sans");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Column {
@@ -106,7 +107,7 @@ impl SenderTable {
         selected: usize,
     ) -> Element<'_, UiMessage> {
         let max_total = self.rows.iter().map(|row| row.total).max().unwrap_or(0);
-        let digits_width = max_total.to_string().len() as f32 * 8.0;
+        let digits_width = max_total.to_string().len() as f32 * 8.5;
         let count_width = MIN_COUNT_WIDTH.max(2.0 * digits_width + 24.0);
         let headers = columns(
             self.header(
@@ -221,17 +222,21 @@ fn count_pair(unread: u64, total: u64) -> Element<'static, UiMessage> {
         text(unread)
             .size(12)
             .font(if has_unread {
-                reader_control_font()
+                Font {
+                    weight: font::Weight::Bold,
+                    ..COUNT_FONT
+                }
             } else {
-                Font::DEFAULT
+                COUNT_FONT
             })
             .width(Length::Fill)
             .align_x(alignment::Horizontal::Right)
             .wrapping(text::Wrapping::None)
             .color(if has_unread { Color::WHITE } else { MUTED }),
-        text("/").size(12).color(MUTED),
+        text("/").size(12).font(COUNT_FONT).color(MUTED),
         text(total)
             .size(12)
+            .font(COUNT_FONT)
             .width(Length::Fill)
             .wrapping(text::Wrapping::None)
             .color(MUTED),
