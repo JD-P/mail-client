@@ -625,13 +625,29 @@ struct ContactManagementData {
 struct ContactSaveOutput {
     contact: Contact,
     relationship: ContactRelationship,
-    source_message: Option<MessageId>,
+    origin: ContactEditorOrigin,
+}
+
+#[derive(Clone, Copy)]
+enum ContactEditorOrigin {
+    Contacts,
+    Reader,
+    BlueSender(MessageId),
+}
+
+impl ContactEditorOrigin {
+    fn return_screen(self) -> Screen {
+        match self {
+            Self::Contacts => Screen::Contacts,
+            Self::Reader | Self::BlueSender(_) => Screen::Mail,
+        }
+    }
 }
 
 #[derive(Clone)]
 struct ContactEditor {
     id: Option<ContactId>,
-    source_message: Option<MessageId>,
+    origin: ContactEditorOrigin,
     display_name: String,
     addresses: String,
     relationship: ContactRelationship,
@@ -641,7 +657,7 @@ impl ContactEditor {
     fn new() -> Self {
         Self {
             id: None,
-            source_message: None,
+            origin: ContactEditorOrigin::Contacts,
             display_name: String::new(),
             addresses: String::new(),
             relationship: ContactRelationship::personal(ContactId::new()),
@@ -651,7 +667,7 @@ impl ContactEditor {
     fn from_contact(contact: &Contact, relationship: ContactRelationship) -> Self {
         Self {
             id: Some(contact.id),
-            source_message: None,
+            origin: ContactEditorOrigin::Contacts,
             display_name: contact.display_name.clone(),
             addresses: contact
                 .addresses
@@ -1328,6 +1344,13 @@ impl App {
         })
     }
 
+    fn warm_sender_contact(&self, message: &Message) -> Option<&Contact> {
+        if message.summary.inbox_class != InboxClass::Warm {
+            return None;
+        }
+        self.contact_for_address(message.summary.from_address.as_deref()?)
+    }
+
     fn reset_to_queue(&mut self) {
         self.scope = ListScope::Queue;
         if let Some(loaded) = self.queue_cache.get(&self.queue) {
@@ -1520,6 +1543,8 @@ enum UiMessage {
     ContactManagementRefreshed(Screen, Result<ContactManagementData, String>),
     ContactNew,
     AddSenderContact(MessageId),
+    EditReaderContact(MessageId),
+    ReaderContactLoaded(MessageId, Result<(Contact, ContactRelationship), String>),
     ContactEdit(ContactId),
     ContactNameChanged(String),
     ContactAddressesChanged(String),
@@ -3876,12 +3901,50 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             }
             let mut editor = ContactEditor::new();
-            editor.source_message = Some(id);
+            editor.origin = ContactEditorOrigin::BlueSender(id);
             editor.addresses = address.clone();
             editor.relationship =
                 ContactRelationship::fyi(editor.relationship.contact_id, RelationshipKind::Person);
             app.contact_editor = Some(editor);
             app.screen = Screen::ContactEdit;
+            Task::none()
+        }
+        UiMessage::EditReaderContact(id) => {
+            if app.screen != Screen::Mail || app.active_tab != Some(id) {
+                return Task::none();
+            }
+            let Some(contact_id) = app
+                .loaded_message(id)
+                .and_then(|message| app.warm_sender_contact(message))
+                .map(|contact| contact.id)
+            else {
+                return Task::none();
+            };
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(
+                async move {
+                    let contacts = backend.contacts();
+                    tokio::try_join!(contacts.get(contact_id), contacts.relationship(contact_id))
+                        .map_err(|error| error.to_string())
+                },
+                move |result| UiMessage::ReaderContactLoaded(id, result),
+            )
+        }
+        UiMessage::ReaderContactLoaded(id, result) => {
+            if app.screen != Screen::Mail || app.active_tab != Some(id) {
+                return Task::none();
+            }
+            match result {
+                Ok((contact, relationship)) => {
+                    let mut editor = ContactEditor::from_contact(&contact, relationship);
+                    editor.origin = ContactEditorOrigin::Reader;
+                    app.contact_editor = Some(editor);
+                    app.screen = Screen::ContactEdit;
+                }
+                Err(error) => app.status = format!("Could not load contact: {error}"),
+            }
             Task::none()
         }
         UiMessage::ContactEdit(id) => {
@@ -3944,15 +4007,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::ContactEditCancel => {
-            app.screen = if app
+            app.screen = app
                 .contact_editor
                 .take()
-                .is_some_and(|editor| editor.source_message.is_some())
-            {
-                Screen::Mail
-            } else {
-                Screen::Contacts
-            };
+                .map_or(Screen::Contacts, |editor| editor.origin.return_screen());
             Task::none()
         }
         UiMessage::ContactSave => {
@@ -3985,13 +4043,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         }
                     }
                     app.contact_editor = None;
-                    app.screen = if output.source_message.is_some() {
-                        Screen::Mail
-                    } else {
-                        Screen::Contacts
-                    };
+                    app.screen = output.origin.return_screen();
                     app.status = "Contact and future-mail workflow saved".into();
-                    if let Some(id) = output.source_message {
+                    if let ContactEditorOrigin::BlueSender(id) = output.origin {
                         let saved_sender = app
                             .loaded_message(id)
                             .and_then(|message| message.summary.from_address.as_deref())
@@ -7840,9 +7894,10 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
     let Some(editor) = app.contact_editor.as_ref() else {
         return empty_state("No contact selected", "Return to contacts.");
     };
+    let adding_sender = matches!(editor.origin, ContactEditorOrigin::BlueSender(_));
     let title = if editor.id.is_some() {
         "Edit contact"
-    } else if editor.source_message.is_some() {
+    } else if adding_sender {
         "Add sender to Contacts"
     } else {
         "New contact"
@@ -7850,7 +7905,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
     column![
         management_header(
             title,
-            if editor.source_message.is_some() {
+            if adding_sender {
                 "Check the From address and enter a name you recognize. Future mail starts in FYI unless you choose Action."
             } else {
                 "A contact's display name is application-owned identity. Addresses may be comma-separated."
@@ -10446,8 +10501,15 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     let blue = mail.needs_sender_review();
     let blocked =
         message_is_blocked(message) && !app.restricted_overrides.contains(&message.summary.id);
-    let identity = identity_presentation(app, message);
+    let contact = app.warm_sender_contact(message);
+    let identity = identity_presentation(message, contact);
     let accent = inbox_accent(message.summary.inbox_class);
+    let mut sender = row![text(identity.primary).size(14).color(INK)]
+        .spacing(6)
+        .align_y(alignment::Vertical::Center);
+    if contact.is_some() {
+        sender = sender.push(reader_contact_button(message.summary.id, accent));
+    }
     let dkim = dkim_summary(message);
     let dkim_color = match message.dkim.status {
         DkimAuthenticationStatus::Pass => SUCCESS,
@@ -10471,7 +10533,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                     text(message.summary.subject.as_deref().unwrap_or("(no subject)"))
                         .size(22)
                         .color(INK),
-                    text(identity.primary).size(14).color(INK),
+                    sender,
                     text(identity.secondary)
                         .size(11)
                         .color(Color::from_rgb(0.38, 0.40, 0.43))
@@ -10619,6 +10681,23 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+fn reader_contact_button(id: MessageId, accent: Color) -> Element<'static, UiMessage> {
+    let silhouette = |_: &Theme| container::background(INK).border(border::rounded(4));
+    let icon = column![
+        container(Space::new(7, 7)).style(silhouette),
+        container(Space::new(14, 6)).style(silhouette),
+    ]
+    .spacing(1)
+    .align_x(alignment::Horizontal::Center);
+    help_tooltip(
+        button(icon)
+            .padding([4, 6])
+            .style(reader_control_button(accent))
+            .on_press(UiMessage::EditReaderContact(id)),
+        "Edit contact",
+    )
 }
 
 fn reader_reply_actions(id: MessageId) -> Element<'static, UiMessage> {
@@ -11296,19 +11375,17 @@ struct IdentityPresentation {
     secondary: String,
 }
 
-fn identity_presentation(app: &App, message: &Message) -> IdentityPresentation {
+fn identity_presentation(message: &Message, contact: Option<&Contact>) -> IdentityPresentation {
     let address = message
         .summary
         .from_address
         .as_deref()
         .unwrap_or("missing From address");
-    if message.summary.inbox_class == InboxClass::Warm {
-        if let Some(contact) = app.contact_for_address(address) {
-            return IdentityPresentation {
-                primary: contact.display_name.clone(),
-                secondary: address.to_owned(),
-            };
-        }
+    if let Some(contact) = contact {
+        return IdentityPresentation {
+            primary: contact.display_name.clone(),
+            secondary: address.to_owned(),
+        };
     }
     let claim = message
         .summary
@@ -13230,7 +13307,7 @@ async fn save_contact(
     Ok(ContactSaveOutput {
         contact,
         relationship,
-        source_message: editor.source_message,
+        origin: editor.origin,
     })
 }
 

@@ -498,6 +498,10 @@ mod tests {
         gui.dispatch(UiMessage::ReadRestricted(ids[1]))
             .await
             .unwrap();
+        gui.dispatch(UiMessage::EditReaderContact(ids[1]))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.screen, Screen::Mail);
         gui.dispatch(UiMessage::AddSenderContact(ids[1]))
             .await
             .unwrap();
@@ -540,6 +544,86 @@ mod tests {
         assert_eq!(
             gui.app.scope,
             ListScope::Address("sender@example.test".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn editing_a_warm_sender_preserves_settings_and_the_open_email() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut config = BackendConfig::new(profile.path());
+        config.credential_storage = CredentialStoragePolicy::ProfileOnly;
+        let backend = Backend::open(config).await.unwrap();
+        let address = "known@example.test";
+        let contact = backend
+            .contacts()
+            .add_with_relationship(
+                NewContact {
+                    display_name: "Saved Name".into(),
+                    addresses: vec![ContactAddress {
+                        address: address.into(),
+                        accepted_name: None,
+                    }],
+                },
+                lizard_mail_backend::NewContactRelationship {
+                    remote_content: RemoteContentPolicy::Block,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let id = backend
+            .messages()
+            .ingest(IngestMessage {
+                raw: format!(
+                    "From: {address}\r\nTo: reader@example.test\r\nSubject: Hello\r\n\r\nHello."
+                )
+                .into_bytes(),
+                remote: None,
+                received_at: None,
+                user_classification: Some(UserClassification::NotSpam),
+            })
+            .await
+            .unwrap();
+        drop(backend);
+
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        gui.press(TestKey::Escape).await.unwrap();
+        gui.press(TestKey::Enter).await.unwrap();
+        assert_eq!(gui.app.active_tab, Some(id));
+        gui.dispatch(UiMessage::EditReaderContact(id))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.screen, Screen::ContactEdit);
+        let editor = gui.app.contact_editor.as_ref().unwrap();
+        assert_eq!(editor.id, Some(contact.id));
+        assert_eq!(editor.display_name, "Saved Name");
+        assert_eq!(editor.addresses, address);
+        assert_eq!(
+            editor.relationship.remote_content,
+            RemoteContentPolicy::Block
+        );
+
+        gui.dispatch(UiMessage::ContactEditCancel).await.unwrap();
+        assert_eq!(gui.app.screen, Screen::Mail);
+        assert_eq!(gui.app.active_tab, Some(id));
+        gui.dispatch(UiMessage::EditReaderContact(id))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::ContactNameChanged("Edited Name".into()))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::ContactSave).await.unwrap();
+        assert_eq!(gui.app.screen, Screen::Mail);
+        assert_eq!(gui.app.active_tab, Some(id));
+        let message = gui.app.active_message().unwrap();
+        let contact = gui.app.warm_sender_contact(message);
+        assert_eq!(
+            identity_presentation(message, contact).primary,
+            "Edited Name"
+        );
+        assert_eq!(
+            gui.app.loaded[&id].remote.preference.policy,
+            RemoteContentPolicy::Block
         );
     }
 
