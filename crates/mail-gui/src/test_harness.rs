@@ -459,14 +459,14 @@ mod tests {
             .blue_addresses
             .rows
             .iter()
-            .map(|group| (group.name.as_str(), group.unread))
+            .map(|group| (group.name.as_str(), group.unread, group.total))
             .collect::<Vec<_>>();
         assert_eq!(
             groups,
             [
-                ("sender@example.test", 101),
-                ("sender+alias@example.test", 1),
-                ("older@example.test", 1),
+                ("sender@example.test", 101, 101),
+                ("sender+alias@example.test", 1, 1),
+                ("older@example.test", 1, 1),
             ]
         );
 
@@ -581,6 +581,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(gui.app.people.rows[0].name, "Zebra");
+        assert_eq!(gui.app.people.rows[0].total, 1);
         gui.dispatch(UiMessage::SortSenders(Column::Sender))
             .await
             .unwrap();

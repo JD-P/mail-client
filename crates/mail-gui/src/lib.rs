@@ -2187,6 +2187,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                                 .map_or(person.latest_from_address.as_str(), |name| name)
                                 .to_owned(),
                             unread: person.unread_count,
+                            total: person.message_count,
                             last_message: person.latest_received_at,
                         })
                         .collect();
@@ -2213,6 +2214,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             name: group.from_address.clone(),
                             sender: Sender::Address(group.from_address),
                             unread: group.unread_count,
+                            total: group.message_count,
                             last_message: group.latest_received_at,
                         })
                         .collect();

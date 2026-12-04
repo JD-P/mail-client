@@ -1,17 +1,18 @@
 use super::{
-    message_button, nav_button, reader_control_font, Background, Color, ContactId, Element, Length,
-    Padding, UiMessage, MUTED,
+    message_button, nav_button, reader_control_font, Color, ContactId, Element, Length, Padding,
+    UiMessage, MUTED,
 };
 use chrono::{Local, TimeZone};
 use iced::{
-    alignment, border,
+    alignment,
     widget::{button, column, container, row, scrollable, text, Row},
+    Font,
 };
 
-const ROW_PADDING: u16 = 8;
-const CELL_PADDING: u16 = 6;
-const COUNT_PADDING: u16 = 8;
-const MIN_UNREAD_WIDTH: f32 = 58.0;
+const ROW_PADDING: u16 = 6;
+const CELL_PADDING: u16 = 4;
+const DATE_WIDTH: f32 = 92.0;
+const MIN_COUNT_WIDTH: f32 = 98.0;
 const SCROLLBAR_WIDTH: f32 = 6.0;
 const SCROLLBAR_SPACING: f32 = 4.0;
 
@@ -32,6 +33,7 @@ pub(super) struct SenderRow {
     pub sender: Sender,
     pub name: String,
     pub unread: u64,
+    pub total: u64,
     pub last_message: i64,
 }
 
@@ -103,17 +105,10 @@ impl SenderTable {
         accent: Color,
         selected: usize,
     ) -> Element<'_, UiMessage> {
-        let max_unread = self.rows.iter().map(|row| row.unread).max().unwrap_or(0);
-        let count_width = max_unread.to_string().len() as f32 * 8.0;
-        let unread_width =
-            MIN_UNREAD_WIDTH.max(count_width + f32::from(2 * (COUNT_PADDING + CELL_PADDING)));
+        let max_total = self.rows.iter().map(|row| row.total).max().unwrap_or(0);
+        let digits_width = max_total.to_string().len() as f32 * 8.0;
+        let count_width = MIN_COUNT_WIDTH.max(2.0 * digits_width + 24.0);
         let headers = columns(
-            self.header(
-                Column::Unread,
-                "Unread",
-                accent,
-                alignment::Horizontal::Center,
-            ),
             self.header(
                 Column::Sender,
                 sender_label,
@@ -126,7 +121,13 @@ impl SenderTable {
                 accent,
                 alignment::Horizontal::Left,
             ),
-            unread_width,
+            self.header(
+                Column::Unread,
+                "Unread",
+                accent,
+                alignment::Horizontal::Center,
+            ),
+            count_width,
             0,
         );
         let headers = container(headers).padding(Padding {
@@ -145,11 +146,10 @@ impl SenderTable {
                     |value| value.format("%b %-d, %Y").to_string(),
                 );
             let cells = columns(
-                unread_badge(sender.unread),
                 text(&sender.name)
-                    .size(13)
+                    .size(12)
                     .shaping(text::Shaping::Advanced)
-                    .wrapping(text::Wrapping::Glyph)
+                    .wrapping(text::Wrapping::WordOrGlyph)
                     .color(if sender.unread == 0 {
                         MUTED
                     } else {
@@ -157,7 +157,8 @@ impl SenderTable {
                     })
                     .into(),
                 text(date).size(12).color(MUTED).into(),
-                unread_width,
+                count_pair(sender.unread, sender.total),
+                count_width,
                 CELL_PADDING,
             );
             rows = rows.push(
@@ -188,65 +189,73 @@ impl SenderTable {
         alignment: alignment::Horizontal,
     ) -> Element<'static, UiMessage> {
         let active = self.column == column;
-        let compact = column == Column::Unread;
-        let title = if active {
+        let counts = column == Column::Unread;
+        let mut title = label.to_owned();
+        if active {
             let arrow = if self.ascending { '↑' } else { '↓' };
-            let space = if compact { '\u{2009}' } else { ' ' };
-            format!("{label}{space}{arrow}")
-        } else {
-            label.to_owned()
-        };
+            title.push(' ');
+            title.push(arrow);
+        }
+        if counts {
+            title.push_str(" / total");
+        }
         button(
             text(title)
-                .size(if compact { 11 } else { 12 })
+                .size(if column == Column::Sender { 12 } else { 11 })
                 .shaping(text::Shaping::Advanced)
                 .wrapping(text::Wrapping::None)
                 .width(Length::Fill)
                 .align_x(alignment),
         )
         .width(Length::Fill)
-        .padding([5, if compact { 4 } else { CELL_PADDING }])
+        .padding([5, CELL_PADDING])
         .style(nav_button(active, accent))
         .on_press(UiMessage::SortSenders(column))
         .into()
     }
 }
 
-fn unread_badge(count: u64) -> Element<'static, UiMessage> {
-    let has_unread = count > 0;
-    let badge = container(
-        text(count)
+fn count_pair(unread: u64, total: u64) -> Element<'static, UiMessage> {
+    let has_unread = unread > 0;
+    row![
+        text(unread)
             .size(12)
-            .font(reader_control_font())
+            .font(if has_unread {
+                reader_control_font()
+            } else {
+                Font::DEFAULT
+            })
+            .width(Length::Fill)
+            .align_x(alignment::Horizontal::Right)
             .wrapping(text::Wrapping::None)
             .color(if has_unread { Color::WHITE } else { MUTED }),
-    )
-    .padding([2, COUNT_PADDING])
-    .style(move |_| container::Style {
-        background: has_unread.then_some(Background::Color(Color::from_rgba(
-            MUTED.r, MUTED.g, MUTED.b, 0.10,
-        ))),
-        border: border::rounded(5),
-        ..container::Style::default()
-    });
-    container(badge).center_x(Length::Fill).into()
+        text("/").size(12).color(MUTED),
+        text(total)
+            .size(12)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::None)
+            .color(MUTED),
+    ]
+    .spacing(4)
+    .align_y(alignment::Vertical::Center)
+    .into()
 }
 
 fn columns<'a>(
-    unread: Element<'a, UiMessage>,
     sender: Element<'a, UiMessage>,
     latest: Element<'a, UiMessage>,
-    unread_width: f32,
+    counts: Element<'a, UiMessage>,
+    count_width: f32,
     horizontal_padding: u16,
 ) -> Row<'a, UiMessage> {
     let padding = [0, horizontal_padding];
     row![
-        container(unread)
-            .width(Length::Fixed(unread_width))
-            .padding(padding),
         container(sender).width(Length::Fill).padding(padding),
         container(latest)
-            .width(Length::Fixed(104.0))
+            .width(Length::Fixed(DATE_WIDTH))
+            .padding(padding),
+        container(counts)
+            .width(Length::Fixed(count_width))
             .padding(padding),
     ]
     .spacing(2)
