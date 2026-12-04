@@ -48,8 +48,9 @@ a security warning, choose **Read restricted copy** before opening the contact
 form. **Move to Done** files the conversation in Done, where you can choose
 **Restore to Blue**. The **Addresses** tab groups the full Blue queue by
 exact From address. Select an address to see its messages. Reply and Forward
-are below the message. Hover over signature badges and warnings to see the
-security explanations shared with the terminal client.
+are below the message. Blue mail displays selectable plain text. Trust Once
+enables the HTML reader for that conversation. Hover over signature badges and
+warnings to see the security explanations shared with the terminal client.
 
 The reader supports previous/next navigation, inert raw-message inspection,
 lossless `.eml` export, bounded attachment export, local and remote moves,
@@ -61,6 +62,16 @@ browser. Opening requires a verified DKIM signature and is disabled in the
 Blue inbox and in restricted messages. Blue mail lists its links immediately
 below the body with copy controls. The plain text fallback also lists links
 so their destinations remain accessible when rendering fails.
+
+For eligible messages, **Load images and send read receipt** appears below the
+reader when the message refers to remote images. The image request can tell
+the sender you opened the message. Lizard loads raster images and image
+backgrounds. External stylesheets stay blocked. A manual approval is saved for
+that message. After approvals on five of the latest 30 messages from an exact
+From address, Lizard can offer to always load images when the address belongs
+to a contact whose preference is Ask. The prompt can be dismissed permanently
+for that contact. Contact preferences also include Always and Block. Blue
+review, spam, and security-restricted messages keep remote images blocked.
 
 Folder management covers local folders and server mailboxes: create, rename,
 typed-name deletion, IMAP subscriptions, and the six `5` through `0` shortcut

@@ -14,8 +14,7 @@ fn version_does_not_open_a_window() {
     );
 }
 
-#[test]
-fn gui_binary_serves_one_disposable_renderer_job() {
+fn run_worker(job: serde_json::Value) -> (Vec<u8>, serde_json::Value) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_lizard-mail-gui"))
         .arg("worker-stdio")
         .stdin(Stdio::piped())
@@ -24,14 +23,9 @@ fn gui_binary_serves_one_disposable_renderer_job() {
         .spawn()
         .expect("start GUI renderer worker");
 
-    let packet = serde_json::to_vec(&serde_json::json!({
-        "html": "<p><a href='https://example.test/path?a=1&amp;b=2'>Hello from the GUI</a></p>\
-                 <a href='https://hidden.example.test' style='opacity:0'>Hidden</a>",
-        "width": 320,
-        "height": 500,
-        "selection_geometry": true,
-    }))
-    .expect("encode renderer job");
+    let width = job["width"].as_u64().unwrap() as usize;
+    let height = job["height"].as_u64().unwrap() as usize;
+    let packet = serde_json::to_vec(&job).expect("encode renderer job");
     let mut input = child.stdin.take().expect("worker stdin");
     input
         .write_all(&(packet.len() as u64).to_le_bytes())
@@ -43,7 +37,7 @@ fn gui_binary_serves_one_disposable_renderer_job() {
     let mut length = [0; 8];
     output.read_exact(&mut length).expect("RGBA length");
     let rgba_length = u64::from_le_bytes(length) as usize;
-    assert_eq!(rgba_length, 320 * 500 * 4);
+    assert_eq!(rgba_length, width * height * 4);
     let mut rgba = vec![0; rgba_length];
     output.read_exact(&mut rgba).expect("RGBA pixels");
     assert!(rgba.iter().any(|channel| *channel != 0));
@@ -54,11 +48,29 @@ fn gui_binary_serves_one_disposable_renderer_job() {
     let mut metadata = vec![0; metadata_length];
     output.read_exact(&mut metadata).expect("metadata");
     let metadata = String::from_utf8_lossy(&metadata);
-    assert!(metadata.contains("readable_text"));
-    assert!(metadata.contains("selection_fragments"));
-    assert!(metadata.contains("Hello"));
-    let details: serde_json::Value =
-        serde_json::from_str(&metadata).expect("decode renderer metadata");
+    let details = serde_json::from_str(&metadata).expect("decode renderer metadata");
+    let result = child.wait_with_output().expect("wait for renderer worker");
+    assert!(
+        result.status.success(),
+        "renderer worker failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    (rgba, details)
+}
+
+#[test]
+fn gui_binary_serves_one_disposable_renderer_job() {
+    let job = serde_json::json!({
+        "html": "<p><a href='https://example.test/path?a=1&amp;b=2'>Hello from the GUI</a></p>\
+                 <a href='https://hidden.example.test' style='opacity:0'>Hidden</a>",
+        "width": 320,
+        "height": 500,
+        "selection_geometry": true,
+    });
+    let (_, details) = run_worker(job);
+    assert!(details.to_string().contains("readable_text"));
+    assert!(details.to_string().contains("selection_fragments"));
+    assert!(details.to_string().contains("Hello"));
     let links = details["reader_links"]
         .as_array()
         .expect("reader link geometry");
@@ -66,11 +78,58 @@ fn gui_binary_serves_one_disposable_renderer_job() {
     assert_eq!(links[0]["destination"], "https://example.test/path?a=1&b=2");
     assert!(!links[0]["rectangles"].as_array().unwrap().is_empty());
     assert!(details["reader_content_height"].as_u64().unwrap() < 500);
+}
 
-    let result = child.wait_with_output().expect("wait for renderer worker");
-    assert!(
-        result.status.success(),
-        "renderer worker failed: {}",
-        String::from_utf8_lossy(&result.stderr)
+#[test]
+fn remote_manifest_covers_literal_image_sources_across_media_branches() {
+    use base64::Engine as _;
+    use lizard::runtime::{EncodedRemoteImage, RenderJob};
+
+    let mut job = RenderJob::new(
+        r#"<style>
+            @import url("https://example.test/external.css");
+            @media (min-width: 1000px) {
+                div { background-image: url("https://example.test/large.png") }
+            }
+            .never-matches { background-image: url("https://example.test/literal.png") }
+          </style>
+          <img src="https://example.test/image.png" style="width:48px;height:48px">
+          <img src="https://example.test/image.png">
+          <div style="background-image:url(https://example.test/inline.png)"></div>
+          <link rel="stylesheet" href="https://example.test/another.css">
+          <script src="https://example.test/script.png"></script>"#,
+        320,
+        240,
     );
+    job.selection_geometry = true;
+    let (before, blocked) = run_worker(serde_json::to_value(&job).unwrap());
+    assert_eq!(
+        blocked["remote_image_sources"],
+        serde_json::json!([
+            "https://example.test/image.png",
+            "https://example.test/large.png",
+            "https://example.test/literal.png",
+            "https://example.test/inline.png",
+        ])
+    );
+    assert_eq!(blocked["remote_images_decoded"], 0);
+
+    let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAYAAABWKLW/AAAAFUlEQVR4nGPcKP78PwMUMDEgARQOAGGOArR5w6ffAAAAAElFTkSuQmCC").unwrap();
+    job.remote_images.push(EncodedRemoteImage::new(
+        "https://example.test/image.png".into(),
+        &png,
+    ));
+    job.remote_images.push(EncodedRemoteImage::new(
+        "https://example.test/external.css".into(),
+        &png,
+    ));
+    job.remote_images.push(EncodedRemoteImage::new(
+        "https://example.test/inline.png".into(),
+        b"<svg/>",
+    ));
+    let (after, loaded) = run_worker(serde_json::to_value(&job).unwrap());
+    assert_eq!(loaded["remote_images_decoded"], 1);
+    let color = [177, 23, 231, 255];
+    assert!(!before.chunks_exact(4).any(|pixel| pixel == color));
+    assert!(after.chunks_exact(4).any(|pixel| pixel == color));
 }

@@ -155,3 +155,48 @@ pub fn collect_data(
     }
     Ok(())
 }
+
+pub(crate) const MAX_REMOTE_IMAGES: usize = 256;
+const MAX_SOURCE_BYTES: usize = 8_192;
+
+pub(crate) fn is_remote_image_source(source: &str) -> bool {
+    source.len() <= MAX_SOURCE_BYTES
+        && !source.bytes().any(|byte| byte.is_ascii_control())
+        && source
+            .trim()
+            .split_once("://")
+            .is_some_and(|(scheme, path)| {
+                !path.is_empty()
+                    && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+            })
+}
+
+/// Candidates depend only on literal document and stylesheet declarations,
+/// independent of layout, viewport, CSS matches, and pointer state.
+pub(crate) fn remote_image_sources(doc: &Document, limits: &Limits) -> Vec<String> {
+    let mut sources = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |source: &str| {
+        if sources.len() < MAX_REMOTE_IMAGES
+            && is_remote_image_source(source)
+            && seen.insert(source.to_owned())
+        {
+            sources.push(source.to_owned());
+        }
+    };
+    for node in &doc.nodes {
+        if !node.disabled && node.tag == "img" {
+            if let Some(source) = node.attr("src") {
+                add(source);
+            }
+        }
+    }
+    // A stylesheet over budget must not hide valid literal img sources.
+    let _ = crate::style::visit_literal_background_images(
+        doc,
+        limits,
+        &mut Budget::new(limits.steps),
+        add,
+    );
+    sources
+}

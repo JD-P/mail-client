@@ -35,6 +35,7 @@ mod organization;
 mod portable_state;
 mod preferences;
 mod query;
+pub mod remote_images;
 mod schema;
 mod search_index;
 mod security;

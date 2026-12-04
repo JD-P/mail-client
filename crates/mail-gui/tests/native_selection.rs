@@ -263,6 +263,11 @@ async fn verify_native_copy(fallback: bool) {
         .get(message)
         .await
         .expect("load native selection fixture");
+    backend
+        .threads()
+        .set_actionable_once(stored.summary.thread_id, true)
+        .await
+        .expect("promote the fixture so HTML rendering is enabled");
     assert!(
         stored
             .findings
@@ -300,11 +305,11 @@ async fn verify_native_copy(fallback: bool) {
     require_success("xdotool", &["windowfocus", "--sync", &window]);
 
     // Wait for bootstrap and the initial queue load, then use the same public
-    // keyboard path as a person: 3 opens Cold and Enter opens its first row.
+    // keyboard path as a person: 1 opens Action and Enter opens its first row.
     thread::sleep(Duration::from_secs(2));
     require_success(
         "xdotool",
-        &["key", "--window", &window, "--clearmodifiers", "3"],
+        &["key", "--window", &window, "--clearmodifiers", "1"],
     );
     thread::sleep(Duration::from_secs(2));
     require_success(

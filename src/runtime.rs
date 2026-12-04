@@ -12,6 +12,7 @@ use crate::{
     style::{Display, Style, WhiteSpace},
     text::Fonts,
 };
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -29,6 +30,21 @@ const MAX_READER_LINK_RECTS: usize = 8_192;
 const MAX_READER_DESTINATION_BYTES: usize = 8_192;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct EncodedRemoteImage {
+    pub source: String,
+    data: String,
+}
+
+impl EncodedRemoteImage {
+    pub fn new(source: String, bytes: &[u8]) -> Self {
+        Self {
+            source,
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RenderJob {
     pub html: String,
     #[serde(default = "default_width")]
@@ -39,6 +55,8 @@ pub struct RenderJob {
     pub scroll: i64,
     #[serde(default)]
     pub resources: Vec<ImageResource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_images: Vec<EncodedRemoteImage>,
     #[serde(default)]
     pub diagnostic_trace: bool,
     /// Emit bounded per-grapheme hit geometry for a native selection overlay.
@@ -56,6 +74,7 @@ impl RenderJob {
             height,
             scroll: 0,
             resources: Vec::new(),
+            remote_images: Vec::new(),
             diagnostic_trace: false,
             selection_geometry: false,
         }
@@ -81,6 +100,8 @@ pub struct RenderFrame {
     pub reader_links: Vec<ReaderLink>,
     /// Layout extent before the canvas was extended to fill the viewport.
     pub reader_content_height: Option<u32>,
+    pub remote_image_sources: Vec<String>,
+    pub remote_images_decoded: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -116,6 +137,10 @@ struct SelectionMetadata {
     reader_links: Vec<ReaderLink>,
     #[serde(default)]
     reader_content_height: Option<u32>,
+    #[serde(default)]
+    remote_image_sources: Vec<String>,
+    #[serde(default)]
+    remote_images_decoded: usize,
 }
 
 const fn default_width() -> u32 {
@@ -171,6 +196,17 @@ pub fn render_job(
         &[],
     )?;
     crate::resources::collect_data(&document, &styles, &mut job.resources, &limits, &mut budget)?;
+    let remote_image_sources = if job.selection_geometry || !job.remote_images.is_empty() {
+        crate::resources::remote_image_sources(&document, &limits)
+    } else {
+        Vec::new()
+    };
+    let remote_images_decoded = collect_remote_images(
+        &mut job.resources,
+        job.remote_images,
+        &remote_image_sources,
+        &limits,
+    );
     let fonts = match preloaded {
         Some(fonts) => fonts,
         None => Fonts::system_for_text(&job.html)?,
@@ -242,10 +278,53 @@ pub fn render_job(
             serde_json::json!(
                 (content_height.max(0).saturating_add(59) / 60).clamp(1, i64::from(job.height))
             );
+        metadata["remote_image_sources"] = serde_json::json!(remote_image_sources);
+        metadata["remote_images_decoded"] = serde_json::json!(remote_images_decoded);
         metadata["reader_links"] =
             serde_json::json!(reader_link_surface(&document, &styles, &scene, viewport));
     }
     Ok((rgba, metadata))
+}
+
+fn collect_remote_images(
+    images: &mut Vec<ImageResource>,
+    encoded: Vec<EncodedRemoteImage>,
+    sources: &[String],
+    limits: &Limits,
+) -> usize {
+    let mut total_decoded: usize = images.iter().map(|image| image.rgba.len()).sum();
+    let mut total_encoded = 0;
+    let mut budget = Budget::new(limits.steps);
+    let mut added = 0;
+    for image in encoded
+        .into_iter()
+        .take(crate::resources::MAX_REMOTE_IMAGES)
+    {
+        if images.len() >= crate::resources::MAX_REMOTE_IMAGES
+            || !sources.contains(&image.source)
+            || images.iter().any(|resource| resource.key == image.source)
+            || image.data.len() > limits.image_bytes.div_ceil(3) * 4
+        {
+            continue;
+        }
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(image.data) else {
+            continue;
+        };
+        if bytes.len() > limits.image_bytes - total_encoded {
+            continue;
+        }
+        total_encoded += bytes.len();
+        // Invalid or oversized downloads leave a placeholder and preserve the
+        // rest of the message. No compressed media is decoded in the parent.
+        if let Ok(resource) = crate::resources::decode(image.source, &bytes, limits, &mut budget) {
+            if resource.rgba.len() <= limits.decoded_bytes - total_decoded {
+                total_decoded += resource.rgba.len();
+                added += 1;
+                images.push(resource);
+            }
+        }
+    }
+    added
 }
 
 /// Render through the same disposable worker boundary used by the CLI.
@@ -263,6 +342,15 @@ pub fn render_isolated(job: &RenderJob) -> Result<RenderFrame> {
         job.height,
     )?;
     validate_reader_links(&selection.reader_links, job.width, job.height)?;
+    if selection.remote_image_sources.len() > crate::resources::MAX_REMOTE_IMAGES
+        || selection
+            .remote_image_sources
+            .iter()
+            .any(|source| !crate::resources::is_remote_image_source(source))
+        || selection.remote_images_decoded > job.remote_images.len()
+    {
+        return Err(Error::Invalid("remote image metadata"));
+    }
     if selection
         .reader_content_height
         .is_some_and(|height| height == 0 || height > job.height)
@@ -279,6 +367,8 @@ pub fn render_isolated(job: &RenderJob) -> Result<RenderFrame> {
         selection_complete: selection.selection_complete,
         reader_links: selection.reader_links,
         reader_content_height: selection.reader_content_height,
+        remote_image_sources: selection.remote_image_sources,
+        remote_images_decoded: selection.remote_images_decoded,
     })
 }
 

@@ -1307,6 +1307,49 @@ fn hints(n: &Node) -> Vec<(String, String)> {
     v
 }
 
+pub(crate) fn visit_literal_background_images(
+    doc: &Document,
+    limits: &Limits,
+    budget: &mut Budget,
+    mut visit: impl FnMut(&str),
+) -> Result<()> {
+    let mut order = 0;
+    let mut declaration = |d: css::Declaration| {
+        if !matches!(d.name.as_str(), "background" | "background-image") {
+            return;
+        }
+        for (name, value) in expand(&d.name, &d.value) {
+            if name == "background-image" && accepted(&name, &value) {
+                for layer in css::split_top(&value, ',') {
+                    if let Some(url) = background_url(layer.trim()) {
+                        visit(url);
+                    }
+                }
+            }
+        }
+    };
+    for sheet in &doc.stylesheets {
+        let sheet = css::stylesheet_all_media(sheet, limits, budget, &mut order)?;
+        for rule in sheet.rules {
+            rule.declarations.into_iter().for_each(&mut declaration);
+        }
+    }
+    for node in doc.nodes.iter().filter(|node| !node.disabled) {
+        if let Some(inline) = node.attr("style") {
+            css::declarations(inline, &mut order, limits, budget)?
+                .into_iter()
+                .for_each(&mut declaration);
+        }
+    }
+    Ok(())
+}
+
+fn background_url(value: &str) -> Option<&str> {
+    value
+        .strip_prefix("url(")
+        .map(|url| url.trim_end_matches(')').trim().trim_matches(['\'', '"']))
+}
+
 pub fn compute(
     doc: &Document,
     width: Au,
@@ -1788,14 +1831,8 @@ fn apply(s: &mut Style, name: &str, value: &str, parent: &Style, root: Au, vw: A
             s.backgrounds.clear();
             for layer in css::split_top(value, ',') {
                 let l = layer.trim();
-                if l.starts_with("url(") {
-                    s.backgrounds.push(Background::Image(
-                        l[4..]
-                            .trim_end_matches(')')
-                            .trim()
-                            .trim_matches(['\'', '"'])
-                            .into(),
-                    ));
+                if let Some(url) = background_url(l) {
+                    s.backgrounds.push(Background::Image(url.into()));
                 } else if l.starts_with("linear-gradient(") {
                     if let Some(gradient) = linear_gradient(l) {
                         s.backgrounds.push(Background::Linear(gradient));

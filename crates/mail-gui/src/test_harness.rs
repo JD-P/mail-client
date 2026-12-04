@@ -489,4 +489,97 @@ mod tests {
         assert_eq!(gui.app.messages.len(), 1);
         assert_eq!(gui.app.messages[0].id, ids[1]);
     }
+    #[tokio::test]
+    async fn blue_mail_stays_plain_and_requires_promotion_before_image_consent() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut config = BackendConfig::new(profile.path());
+        config.credential_storage = CredentialStoragePolicy::ProfileOnly;
+        let backend = Backend::open(config).await.unwrap();
+        use lizard_mail_backend::{NewFolder, RemoteMessageIdentity};
+        let account = backend
+            .accounts()
+            .add(NewAccount {
+                name: "Image fixture".into(),
+                kind: AccountKind::Imap,
+                credential_ref: None,
+                imap: Some(ImapSettings {
+                    host: "127.0.0.1".into(),
+                    port: 9,
+                    username: "reader@example.test".into(),
+                    security: ImapSecurity::ImplicitTls,
+                }),
+            })
+            .await
+            .unwrap();
+        backend
+            .accounts()
+            .set_trusted_authserv_ids(account.id, vec!["mx.fixture.test".into()])
+            .await
+            .unwrap();
+        let folder = backend
+            .folders()
+            .add(NewFolder {
+                account_id: Some(account.id),
+                name: "INBOX".into(),
+                kind: FolderKind::Remote,
+                remote_name: Some("INBOX".into()),
+            })
+            .await
+            .unwrap();
+        const IMAGE: &str = "http://127.0.0.1/photo.png";
+        let id = backend.messages().ingest(IngestMessage {
+            raw: format!(
+                "From: sender@outside.example\r\nTo: reader@example.test\r\nSubject: Show image\r\nAuthentication-Results: mx.fixture.test; dmarc=pass header.from=outside.example; spf=pass smtp.mailfrom=outside.example\r\nContent-Type: text/html\r\n\r\n<p>Readable prose</p><img src='{IMAGE}'>"
+            ).into_bytes(),
+            remote: Some(RemoteMessageIdentity {account_id: account.id, folder_id: folder.id, uid_validity: 1, uid: 1, mod_sequence: None, flags: Vec::new()}),
+            received_at: None,
+            user_classification: None,
+        }).await.unwrap();
+        backend
+            .messages()
+            .classify(id, Some(UserClassification::NotSpam))
+            .await
+            .unwrap();
+        drop(backend);
+
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        gui.press(TestKey::Character('3')).await.unwrap();
+        gui.press(TestKey::Enter).await.unwrap();
+        assert!(!gui.snapshot().security_interstitial_visible);
+        assert!(!gui.app.loading_reader);
+        assert!(!gui.app.rendered.contains_key(&id));
+        assert!(gui.app.loaded[&id].remote.sources.is_empty());
+        assert!(reader_remote::footer(&gui.app.loaded[&id]).is_none());
+        gui.dispatch(UiMessage::LoadRemoteImages(id)).await.unwrap();
+        let backend = gui.backend().unwrap();
+        assert!(
+            !backend
+                .remote_image_preference(id)
+                .await
+                .unwrap()
+                .manual_override
+        );
+
+        // Drive the same promotion and image-action handlers. A separate
+        // worker integration test covers the manifest and pixels.
+        gui.dispatch(UiMessage::ReviewBlueMessage(id, BlueDecision::TrustOnce))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.queue, Queue::Action);
+        assert!(reader_remote::eligible(&gui.app.loaded[&id]));
+        gui.app.loaded.get_mut(&id).unwrap().remote.sources = vec![IMAGE.into()];
+        assert!(reader_remote::footer(&gui.app.loaded[&id]).is_some());
+        gui.dispatch(UiMessage::LoadRemoteImages(id)).await.unwrap();
+        assert!(
+            backend
+                .remote_image_preference(id)
+                .await
+                .unwrap()
+                .manual_override
+        );
+        assert!(matches!(
+            gui.app.loaded[&id].remote.phase,
+            reader_remote::ImagePhase::Failed
+        ));
+    }
 }

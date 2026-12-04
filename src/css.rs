@@ -532,13 +532,31 @@ pub fn stylesheet(
     order: &mut u32,
 ) -> Result<Sheet> {
     let mut sheet = Sheet::default();
-    parse_rules(s, width, height, limits, budget, order, 0, &mut sheet)?;
+    parse_rules(
+        s,
+        Some((width, height)),
+        limits,
+        budget,
+        order,
+        0,
+        &mut sheet,
+    )?;
+    Ok(sheet)
+}
+/// Parse literal rules in all media branches for the network-independent image manifest.
+pub(crate) fn stylesheet_all_media(
+    s: &str,
+    limits: &Limits,
+    budget: &mut Budget,
+    order: &mut u32,
+) -> Result<Sheet> {
+    let mut sheet = Sheet::default();
+    parse_rules(s, None, limits, budget, order, 0, &mut sheet)?;
     Ok(sheet)
 }
 fn parse_rules(
     s: &str,
-    width: Au,
-    height: Au,
+    viewport: Option<(Au, Au)>,
     limits: &Limits,
     budget: &mut Budget,
     order: &mut u32,
@@ -638,9 +656,10 @@ fn parse_rules(
         i = (i + 1).min(b.len());
         if prelude.starts_with('@') {
             if prelude.to_ascii_lowercase().starts_with("@media ")
-                && media_matches(prelude[7..].trim(), width, height)
+                && viewport
+                    .is_none_or(|(width, height)| media_matches(prelude[7..].trim(), width, height))
             {
-                parse_rules(body, width, height, limits, budget, order, depth + 1, sheet)?;
+                parse_rules(body, viewport, limits, budget, order, depth + 1, sheet)?;
             } else {
                 sheet.rejected.push(prelude.to_string());
             }

@@ -8,7 +8,10 @@ use iced::{
     Background, Border, Color, Element, Font, Length, Padding, Shadow, Size, Subscription, Task,
     Theme,
 };
-use lizard::runtime::{render_isolated, ReaderLink, RenderJob, SelectionFragment};
+use lizard::runtime::{
+    render_isolated, EncodedRemoteImage, ReaderLink, RenderJob, SelectionFragment,
+};
+use lizard_mail_backend::remote_images::{RemoteImagePreference, RemoteImagePromptAnswer};
 use lizard_mail_backend::security_explanations::finding_summary;
 use lizard_mail_backend::{
     parse_query, restore_profile_backup, Account, AccountBodyPolicy, AccountId, AccountKind,
@@ -54,6 +57,7 @@ mod contact_tooltip;
 mod reader_copy_menu;
 mod reader_fonts;
 mod reader_links;
+mod reader_remote;
 mod reader_security;
 mod selectable_image;
 
@@ -474,6 +478,7 @@ struct LoadedMail {
     message: Message,
     actionable_once: bool,
     fallback_text: OnceCell<text_editor::Content>,
+    remote: reader_remote::RemoteImages,
     links: Vec<Arc<reader_links::Details>>,
 }
 
@@ -498,6 +503,7 @@ struct RenderedMail {
     selection_text: Arc<String>,
     selection_fragments: Arc<Vec<SelectionFragment>>,
     links: Arc<Vec<reader_links::HitTarget>>,
+    with_remote_images: bool,
 }
 
 #[derive(Clone)]
@@ -509,6 +515,8 @@ struct RenderedPixels {
     selection_fragments: Vec<SelectionFragment>,
     selection_complete: bool,
     links: Vec<ReaderLink>,
+    remote_image_sources: Vec<String>,
+    remote_images_decoded: usize,
 }
 
 #[derive(Clone)]
@@ -1053,6 +1061,7 @@ struct App {
     active_tab: Option<MessageId>,
     loaded: HashMap<MessageId, LoadedMail>,
     rendered: HashMap<MessageId, RenderedMail>,
+    remote_request: u64,
     restricted_overrides: HashSet<MessageId>,
     raw_message: Option<RawMessageView>,
     export_editor: Option<ExportEditor>,
@@ -1173,6 +1182,7 @@ impl App {
             active_tab: None,
             loaded: HashMap::new(),
             rendered: HashMap::new(),
+            remote_request: 0,
             restricted_overrides: HashSet::new(),
             raw_message: None,
             export_editor: None,
@@ -1374,10 +1384,22 @@ enum UiMessage {
     OpenMessage(MessageSummary),
     SelectTab(MessageId),
     CloseTab(MessageId),
-    MessageLoaded(MessageId, Result<(Box<Message>, bool), String>),
+    MessageLoaded(
+        MessageId,
+        Result<(Box<Message>, bool, RemoteImagePreference), String>,
+    ),
     ReviewBlueMessage(MessageId, BlueDecision),
     BlueMessageReviewed(MessageId, ThreadId, BlueDecision, Result<(), String>),
-    MessageRendered(MessageId, Result<RenderedPixels, String>),
+    MessageRendered(MessageId, bool, Result<RenderedPixels, String>),
+    LoadRemoteImages(MessageId),
+    RemoteImagesAuthorized(
+        MessageId,
+        u64,
+        Result<reader_remote::AuthorizedImages, String>,
+    ),
+    RemoteImagesFetched(MessageId, u64, Arc<Vec<EncodedRemoteImage>>),
+    AnswerRemoteImagePrompt(MessageId, Option<RemoteImagePromptAnswer>),
+    RemoteImagePromptSaved(String, Result<ContactRelationship, String>),
     ReaderTextAction(MessageId, text_editor::Action),
     CopyReaderText(MessageId),
     CopyReaderSelection(String),
@@ -2069,7 +2091,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::ReturnToMail => {
             app.pending_link = None;
             app.screen = Screen::Mail;
-            Task::none()
+            if let Some(id) = app.active_tab {
+                maybe_render_active(app, id)
+            } else {
+                Task::none()
+            }
         }
         UiMessage::Keyboard(event) => handle_keyboard(app, event),
         UiMessage::SelectQueue(queue) => {
@@ -2451,11 +2477,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         }
         UiMessage::CloseTab(id) => {
             let position = app.tabs.iter().position(|tab| tab.id == id);
+            let was_active = app.active_tab == Some(id);
             app.tabs.retain(|tab| tab.id != id);
             app.loaded.remove(&id);
             app.rendered.remove(&id);
             app.restricted_overrides.remove(&id);
-            if app.active_tab == Some(id) {
+            if was_active {
                 app.active_tab = position
                     .and_then(|index| {
                         app.tabs
@@ -2465,6 +2492,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     .map(|tab| tab.id);
             }
             app.trace_reader_state("tab-closed");
+            if was_active {
+                if let Some(id) = app.active_tab {
+                    return maybe_render_active(app, id);
+                }
+                app.loading_reader = false;
+            }
             Task::none()
         }
         UiMessage::MessageLoaded(id, result) => {
@@ -2475,7 +2508,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 app.active_tab == Some(id),
             ));
             match result {
-                Ok((message, actionable_once)) => {
+                Ok((message, actionable_once, preference)) => {
                     app.status = "Opened verified local copy".into();
                     app.loaded.insert(
                         id,
@@ -2484,9 +2517,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             message: *message,
                             actionable_once,
                             fallback_text: OnceCell::new(),
+                            remote: reader_remote::RemoteImages::new(preference),
                         },
                     );
-                    maybe_render_active(app, id)
+                    if app.active_tab == Some(id) {
+                        maybe_render_active(app, id)
+                    } else {
+                        Task::none()
+                    }
                 }
                 Err(error) => {
                     app.status = format!("Could not open message: {error}");
@@ -2514,6 +2552,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             )
         }
         UiMessage::BlueMessageReviewed(id, thread, decision, result) => {
+            let mut render = Task::none();
             if result.is_ok() {
                 match decision {
                     BlueDecision::TrustOnce => {
@@ -2528,6 +2567,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             app.queue = Queue::Action;
                             app.mode = ViewMode::Inbox;
                             app.reset_to_queue();
+                            render = maybe_render_active(app, id);
                         }
                     }
                     BlueDecision::Dismiss => remove_message_from_view(app, id),
@@ -2540,7 +2580,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     }
                 }
             }
-            finish_mutation(
+            let refresh = finish_mutation(
                 app,
                 result.map(|()| match decision {
                     BlueDecision::TrustOnce => "Moved this conversation to Action once".into(),
@@ -2550,10 +2590,20 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     }
                     BlueDecision::Restore => "Restored this conversation to Blue".into(),
                 }),
-            )
+            );
+            Task::batch([refresh, render])
         }
-        UiMessage::MessageRendered(id, result) => {
-            app.loading_reader = false;
+        UiMessage::MessageRendered(id, with_remote_images, result) => {
+            let Some(mail) = app.loaded.get_mut(&id) else {
+                return Task::none();
+            };
+            let expects_images = !mail.remote.render_images().is_empty();
+            if mail.needs_sender_review() || expects_images != with_remote_images {
+                return Task::none();
+            }
+            if app.active_tab == Some(id) {
+                app.loading_reader = false;
+            }
             match result {
                 Ok(frame) => {
                     trace_reader(format_args!(
@@ -2568,7 +2618,24 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     if frame.width != app.reader_render_width {
                         app.status =
                             "Reader resized; refreshing the HTML at native resolution…".into();
-                        return maybe_render_active(app, id);
+                        return if app.active_tab == Some(id) {
+                            maybe_render_active(app, id)
+                        } else {
+                            Task::none()
+                        };
+                    }
+                    if mail.remote.sources.is_empty() {
+                        mail.remote.sources = frame.remote_image_sources;
+                    }
+                    if with_remote_images {
+                        if let reader_remote::ImagePhase::Ready { shown, .. } =
+                            &mut mail.remote.phase
+                        {
+                            *shown = frame.remote_images_decoded;
+                        }
+                        if frame.remote_images_decoded == 0 {
+                            mail.remote.phase = reader_remote::ImagePhase::Failed;
+                        }
                     }
                     let handle = iced::widget::image::Handle::from_rgba(
                         frame.width,
@@ -2588,6 +2655,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             selection_text: Arc::new(frame.selection_text),
                             selection_fragments: Arc::new(frame.selection_fragments),
                             links: Arc::new(links),
+                            with_remote_images,
                         },
                     );
                     app.status = if selection_complete {
@@ -2595,6 +2663,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     } else {
                         "Rendered · text selection is partial because this message exceeded its metadata budget".into()
                     };
+                    return reader_remote::start(app, id, false);
                 }
                 Err(error) => {
                     trace_reader(format_args!(
@@ -2602,6 +2671,41 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         app.active_tab == Some(id),
                     ));
                     app.status = format!("HTML render failed; showing text: {error}");
+                }
+            }
+            Task::none()
+        }
+        UiMessage::LoadRemoteImages(id) => reader_remote::start(app, id, true),
+        UiMessage::RemoteImagesAuthorized(id, request, result) => {
+            reader_remote::authorized(app, id, request, result)
+        }
+        UiMessage::RemoteImagesFetched(id, request, images) => {
+            reader_remote::received(app, id, request, images)
+        }
+        UiMessage::AnswerRemoteImagePrompt(id, answer) => reader_remote::answer(app, id, answer),
+        UiMessage::RemoteImagePromptSaved(sender, result) => {
+            match result {
+                Ok(relationship) => {
+                    for mail in app.loaded.values_mut().filter(|mail| {
+                        mail.message
+                            .summary
+                            .from_address
+                            .as_deref()
+                            .is_some_and(|address| address.eq_ignore_ascii_case(&sender))
+                    }) {
+                        mail.remote.preference.policy = relationship.remote_content;
+                        mail.remote.prompt = None;
+                    }
+                    app.status = if relationship.remote_content == RemoteContentPolicy::Allow {
+                        "Remote images will load automatically for this contact".into()
+                    } else {
+                        "Remote image prompt preference saved".into()
+                    };
+                    app.contact_relationships
+                        .insert(relationship.contact_id, relationship);
+                }
+                Err(error) => {
+                    app.status = format!("Could not update remote image preference: {error}")
                 }
             }
             Task::none()
@@ -3827,6 +3931,18 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         .sort_by(|left, right| left.display_name.cmp(&right.display_name));
                     app.contact_relationships
                         .insert(output.contact.id, output.relationship);
+                    let policy = app.contact_relationships[&output.contact.id].remote_content;
+                    for mail in app.loaded.values_mut() {
+                        let from = mail.message.summary.from_address.as_deref();
+                        if output.contact.addresses.iter().any(|address| {
+                            from.is_some_and(|from| from.eq_ignore_ascii_case(&address.address))
+                        }) {
+                            mail.remote.preference.policy = policy;
+                            if policy != RemoteContentPolicy::Ask {
+                                mail.remote.prompt = None;
+                            }
+                        }
+                    }
                     app.contact_editor = None;
                     app.screen = if output.source_message.is_some() {
                         Screen::Mail
@@ -7562,10 +7678,10 @@ fn contacts_view(app: &App) -> Element<'_, UiMessage> {
                 .size(10)
                 .color(MUTED),
                 text(format!(
-                    "{:?} · {route} · notifications {} · remote content {:?} · provenance {:?}",
+                    "{:?} · {route} · notifications {} · remote images {} · provenance {:?}",
                     relationship.kind,
                     if relationship.notify { "on" } else { "off" },
-                    relationship.remote_content,
+                    reader_remote::policy_label(relationship.remote_content),
                     contact.provenance.kind,
                 ))
                 .size(10)
@@ -7744,15 +7860,15 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                         contact_tooltip::help(
                             button(
                                 text(format!(
-                                    "Remote content · {:?}",
-                                    editor.relationship.remote_content
+                                    "Remote images · {}",
+                                    reader_remote::policy_label(editor.relationship.remote_content)
                                 ))
                                 .size(11)
                             )
                             .padding([8, 10])
                             .style(nav_button(false, COLD))
                             .on_press(UiMessage::ContactCycleRemoteContent),
-                            "Saves how to handle external resources such as images. Ask means prompt first, Allow means load automatically, and Block means keep them blocked. The reader currently blocks remote content for all senders.",
+                            "Ask shows a button to load images. Always loads images automatically from this contact. Block keeps them blocked. Loading images contacts servers chosen by the sender and can tell them you opened the message.",
                         ),
                     ]
                     .spacing(7),
@@ -10468,7 +10584,11 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     };
     let body: Element<'_, UiMessage> = if blocked {
         restricted_view(message)
-    } else if let Some(rendered) = app.rendered.get(&message.summary.id) {
+    } else if let Some(rendered) = app.rendered.get(&message.summary.id).filter(|rendered| {
+        !blue
+            && (!rendered.with_remote_images
+                || mail.remote.preference.policy != RemoteContentPolicy::Block)
+    }) {
         scrollable(
             column![
                 safety_findings(message),
@@ -10499,7 +10619,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         )
         .height(Length::Fill)
         .into()
-    } else if app.loading_reader {
+    } else if !blue && app.loading_reader {
         container(
             text("Rendering in an isolated process…")
                 .size(14)
@@ -10525,8 +10645,11 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     if !blue {
         reader = reader.push(reader_task_input(app, message.summary.id));
     }
+    reader = reader.push(body);
+    if let Some(footer) = reader_remote::footer(mail) {
+        reader = reader.push(footer);
+    }
     reader
-        .push(body)
         .spacing(0)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -11286,21 +11409,35 @@ fn dkim_summary(message: &Message) -> String {
 }
 
 fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
-    if app
-        .rendered
-        .get(&id)
-        .is_some_and(|rendered| rendered.width == app.reader_render_width)
-    {
-        return Task::none();
-    }
-    app.rendered.remove(&id);
-    let Some(message) = app.loaded_message(id) else {
+    let Some(mail) = app.loaded.get(&id) else {
         return Task::none();
     };
+    let message = &mail.message;
     if message_is_blocked(message) && !app.restricted_overrides.contains(&id) {
         trace_reader(format_args!("render-blocked message={id}"));
+        app.loading_reader = false;
         return Task::none();
     }
+    if mail.needs_sender_review() {
+        app.loading_reader = false;
+        trace_reader(format_args!("reader-plain-blue message={id}"));
+        return Task::none();
+    }
+    let images = if reader_remote::eligible(mail)
+        && mail.remote.preference.policy != RemoteContentPolicy::Block
+    {
+        mail.remote.render_images()
+    } else {
+        Arc::default()
+    };
+    let with_remote_images = !images.is_empty();
+    if app.rendered.get(&id).is_some_and(|rendered| {
+        rendered.width == app.reader_render_width
+            && rendered.with_remote_images == with_remote_images
+    }) {
+        return reader_remote::start(app, id, false);
+    }
+    app.rendered.remove(&id);
     let html = email_document(message);
     let has_html = message.body_html.is_some();
     let width = app.reader_render_width;
@@ -11308,8 +11445,8 @@ fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
     trace_reader(format_args!(
         "render-start message={id} width={width} has_html={has_html}",
     ));
-    Task::perform(render_mail(html, width), move |result| {
-        UiMessage::MessageRendered(id, result)
+    Task::perform(render_mail(html, width, images), move |result| {
+        UiMessage::MessageRendered(id, with_remote_images, result)
     })
 }
 
@@ -12330,7 +12467,10 @@ async fn load_more(
     }
 }
 
-async fn load_message(backend: Backend, id: MessageId) -> Result<(Box<Message>, bool), String> {
+async fn load_message(
+    backend: Backend,
+    id: MessageId,
+) -> Result<(Box<Message>, bool, RemoteImagePreference), String> {
     let message = backend
         .messages()
         .get(id)
@@ -12346,7 +12486,11 @@ async fn load_message(backend: Backend, id: MessageId) -> Result<(Box<Message>, 
     } else {
         false
     };
-    Ok((Box::new(message), actionable_once))
+    let preference = backend
+        .remote_image_preference(id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((Box::new(message), actionable_once, preference))
 }
 
 async fn apply_blue_decision(
@@ -13565,10 +13709,15 @@ fn security_evidence_text(message: &Message) -> String {
     sections.join("\n\n")
 }
 
-async fn render_mail(html: String, width: u32) -> Result<RenderedPixels, String> {
+async fn render_mail(
+    html: String,
+    width: u32,
+    remote_images: Arc<Vec<EncodedRemoteImage>>,
+) -> Result<RenderedPixels, String> {
     tokio::task::spawn_blocking(move || {
         let mut job = RenderJob::new(html, width, RENDER_HEIGHT);
         job.selection_geometry = true;
+        job.remote_images = Arc::unwrap_or_clone(remote_images);
         let mut frame = render_isolated(&job).map_err(|error| error.to_string())?;
         let height = compact_reader_height(&frame);
         frame
@@ -13582,6 +13731,8 @@ async fn render_mail(html: String, width: u32) -> Result<RenderedPixels, String>
             selection_fragments: frame.selection_fragments,
             selection_complete: frame.selection_complete,
             links: frame.reader_links,
+            remote_image_sources: frame.remote_image_sources,
+            remote_images_decoded: frame.remote_images_decoded,
         })
     })
     .await
@@ -15455,7 +15606,8 @@ mod tests {
                 .ingest(IngestMessage::local(msg.into_bytes()))
                 .await
                 .unwrap();
-            let (message, actionable_once) = load_message(backend.clone(), id).await.unwrap();
+            let (message, actionable_once, preference) =
+                load_message(backend.clone(), id).await.unwrap();
             assert_eq!(message.summary.inbox_class, InboxClass::Cold);
             assert!(!actionable_once);
             let thread = message.summary.thread_id;
@@ -15466,6 +15618,7 @@ mod tests {
                     message: *message,
                     actionable_once,
                     fallback_text: OnceCell::new(),
+                    remote: reader_remote::RemoteImages::new(preference),
                 },
             );
             app.active_tab = Some(id);
@@ -15570,6 +15723,10 @@ mod tests {
                 message,
                 actionable_once: false,
                 fallback_text: OnceCell::new(),
+                remote: reader_remote::RemoteImages::new(RemoteImagePreference {
+                    policy: RemoteContentPolicy::Ask,
+                    manual_override: false,
+                }),
             },
         );
 
@@ -15645,6 +15802,8 @@ mod tests {
             selection_complete: true,
             reader_links: Vec::new(),
             reader_content_height: Some(20),
+            remote_image_sources: Vec::new(),
+            remote_images_decoded: 0,
         };
         assert_eq!(super::compact_reader_height(&frame), 20);
         frame.rgba[26 * 4 * 4] = 0;

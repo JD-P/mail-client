@@ -54,6 +54,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         height: h,
         scroll: args.get(7).and_then(|s| s.parse().ok()).unwrap_or(0),
         resources: vec![],
+        remote_images: vec![],
         diagnostic_trace: args.get(6).is_some(),
         selection_geometry: false,
     };
