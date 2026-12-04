@@ -8,6 +8,7 @@ use iced::{
 };
 
 const ROW_PADDING: u16 = 8;
+const CELL_PADDING: u16 = 6;
 const SCROLLBAR_WIDTH: f32 = 6.0;
 const SCROLLBAR_SPACING: f32 = 4.0;
 
@@ -104,7 +105,7 @@ impl SenderTable {
                 Column::Unread,
                 "Unread",
                 accent,
-                alignment::Horizontal::Center,
+                alignment::Horizontal::Right,
             ),
             self.header(
                 Column::Sender,
@@ -118,6 +119,7 @@ impl SenderTable {
                 accent,
                 alignment::Horizontal::Left,
             ),
+            0,
         );
         let headers = container(headers).padding(Padding {
             left: f32::from(ROW_PADDING),
@@ -138,7 +140,7 @@ impl SenderTable {
                 text(sender.unread)
                     .size(13)
                     .width(Length::Fill)
-                    .align_x(alignment::Horizontal::Center)
+                    .align_x(alignment::Horizontal::Right)
                     .color(if sender.unread == 0 {
                         MUTED
                     } else {
@@ -156,6 +158,7 @@ impl SenderTable {
                     })
                     .into(),
                 text(date).size(12).color(MUTED).into(),
+                CELL_PADDING,
             );
             rows = rows.push(
                 button(cells)
@@ -195,11 +198,12 @@ impl SenderTable {
             text(title)
                 .size(12)
                 .shaping(text::Shaping::Advanced)
+                .wrapping(text::Wrapping::None)
                 .width(Length::Fill)
                 .align_x(alignment),
         )
         .width(Length::Fill)
-        .padding([5, 0])
+        .padding([5, CELL_PADDING])
         .style(nav_button(active, accent))
         .on_press(UiMessage::SortSenders(column))
         .into()
@@ -210,13 +214,19 @@ fn columns<'a>(
     unread: Element<'a, UiMessage>,
     sender: Element<'a, UiMessage>,
     latest: Element<'a, UiMessage>,
+    horizontal_padding: u16,
 ) -> Row<'a, UiMessage> {
+    let padding = [0, horizontal_padding];
     row![
-        container(unread).width(Length::Fixed(57.0)),
-        container(sender).width(Length::Fill),
-        container(latest).width(Length::Fixed(100.0)),
+        container(unread)
+            .width(Length::Fixed(68.0))
+            .padding(padding),
+        container(sender).width(Length::Fill).padding(padding),
+        container(latest)
+            .width(Length::Fixed(104.0))
+            .padding(padding),
     ]
-    .spacing(8)
+    .spacing(2)
     .align_y(alignment::Vertical::Center)
     .width(Length::Fill)
 }
