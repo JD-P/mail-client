@@ -506,10 +506,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(gui.app.screen, Screen::ContactEdit);
-        gui.dispatch(UiMessage::ContactNameChanged("Known Sender".into()))
-            .await
-            .unwrap();
+        assert_eq!(
+            gui.app.contact_editor.as_ref().unwrap().display_name,
+            "Claimed Name"
+        );
         gui.dispatch(UiMessage::ContactSave).await.unwrap();
+        let contact = gui
+            .app
+            .contact_for_address("sender+alias@example.test")
+            .unwrap();
+        assert_eq!(contact.display_name, "Claimed Name");
 
         assert_eq!(gui.app.screen, Screen::Mail);
         assert_eq!(gui.app.queue, Queue::Cold);

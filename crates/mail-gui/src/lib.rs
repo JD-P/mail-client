@@ -637,6 +637,7 @@ impl ContactEditorOrigin {
 struct ContactEditor {
     id: Option<ContactId>,
     origin: ContactEditorOrigin,
+    sender_address: Option<String>,
     display_name: String,
     addresses: String,
     relationship: ContactRelationship,
@@ -647,6 +648,7 @@ impl ContactEditor {
         Self {
             id: None,
             origin: ContactEditorOrigin::Contacts,
+            sender_address: None,
             display_name: String::new(),
             addresses: String::new(),
             relationship: ContactRelationship::personal(ContactId::new()),
@@ -657,6 +659,7 @@ impl ContactEditor {
         Self {
             id: Some(contact.id),
             origin: ContactEditorOrigin::Contacts,
+            sender_address: None,
             display_name: contact.display_name.clone(),
             addresses: contact
                 .addresses
@@ -3915,7 +3918,15 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             let mut editor = ContactEditor::new();
             editor.origin = ContactEditorOrigin::BlueSender(id);
+            editor.sender_address = Some(address.clone());
             editor.addresses = address.clone();
+            editor.display_name = mail
+                .message
+                .summary
+                .from_name
+                .as_deref()
+                .map(safe_single_line)
+                .unwrap_or_default();
             editor.relationship =
                 ContactRelationship::fyi(editor.relationship.contact_id, RelationshipKind::Person);
             app.contact_editor = Some(editor);
@@ -7847,31 +7858,57 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
     let Some(editor) = app.contact_editor.as_ref() else {
         return empty_state("No contact selected", "Return to contacts.");
     };
-    let adding_sender = matches!(editor.origin, ContactEditorOrigin::BlueSender(_));
-    let title = if editor.id.is_some() {
-        "Edit contact"
-    } else if adding_sender {
-        "Add sender to Contacts"
+    let adding_sender = editor.sender_address.is_some();
+    let header: Element<'_, UiMessage> = if let Some(address) = editor.sender_address.as_deref() {
+        container(
+            column![
+                text("Add sender to Contacts").size(20).color(Color::WHITE),
+                column![
+                    text("From address").size(12).color(MUTED),
+                    text(reader_links::display_destination(address))
+                        .size(26)
+                        .font(reader_control_font())
+                        .wrapping(text::Wrapping::Glyph)
+                        .color(Color::WHITE),
+                ]
+                .spacing(4),
+                column![
+                    text("1. Make sure you trust this address before adding it to Contacts.")
+                        .size(14)
+                        .color(Color::WHITE),
+                    text("2. Review the sender’s claimed name and correct it if needed.")
+                        .size(14)
+                        .color(Color::WHITE),
+                ]
+                .spacing(5),
+            ]
+            .spacing(12),
+        )
+        .padding([20, 24])
+        .width(Length::Fill)
+        .style(panel(READER_CHROME, LINE))
+        .into()
     } else {
-        "New contact"
+        management_header(
+            if editor.id.is_some() { "Edit contact" } else { "New contact" },
+            "A contact's display name is application-owned identity. Addresses may be comma-separated.",
+        )
     };
     column![
-        management_header(
-            title,
-            if adding_sender {
-                "Check the From address and enter a name you recognize. Future mail starts in FYI unless you choose Action."
-            } else {
-                "A contact's display name is application-owned identity. Addresses may be comma-separated."
-            }
-        ),
+        header,
         scrollable(
             container(
                 column![
                     delayed_tooltip::help(
-                        text("Trusted display name").size(11).color(MUTED),
+                        text(if adding_sender { "Display name to save" } else { "Trusted display name" })
+                            .size(11)
+                            .color(MUTED),
                         "Choose the name Lizard Mail should show for these addresses.",
                     ),
-                    text_input("Abigail Marie", &editor.display_name)
+                    text_input(
+                        if adding_sender { "Enter a display name" } else { "Abigail Marie" },
+                        &editor.display_name,
+                    )
                         .on_input(UiMessage::ContactNameChanged)
                         .padding(10)
                         .style(search_style),
@@ -15688,10 +15725,12 @@ mod tests {
                 let _ = update(&mut app, UiMessage::AddSenderContact(id));
                 let mut editor = app.contact_editor.take().unwrap();
                 assert_eq!(editor.addresses, sender);
-                assert!(editor.display_name.is_empty());
+                assert_eq!(editor.sender_address.as_deref(), Some(sender));
+                assert_eq!(editor.display_name, "Claimed Name");
                 assert_eq!(editor.relationship.warm_route, WarmRoute::Fyi);
                 editor.display_name = "Verified Name".into();
                 let saved = save_contact(backend.clone(), editor).await.unwrap();
+                assert_eq!(saved.contact.display_name, "Verified Name");
                 let persisted = backend
                     .contacts()
                     .relationship(saved.contact.id)
