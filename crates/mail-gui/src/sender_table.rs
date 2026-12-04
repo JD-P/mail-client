@@ -1,14 +1,17 @@
 use super::{
-    message_button, nav_button, Color, ContactId, Element, Length, Padding, UiMessage, MUTED,
+    message_button, nav_button, reader_control_font, Background, Color, ContactId, Element, Length,
+    Padding, UiMessage, MUTED,
 };
 use chrono::{Local, TimeZone};
 use iced::{
-    alignment,
+    alignment, border,
     widget::{button, column, container, row, scrollable, text, Row},
 };
 
 const ROW_PADDING: u16 = 8;
 const CELL_PADDING: u16 = 6;
+const COUNT_PADDING: u16 = 8;
+const MIN_UNREAD_WIDTH: f32 = 58.0;
 const SCROLLBAR_WIDTH: f32 = 6.0;
 const SCROLLBAR_SPACING: f32 = 4.0;
 
@@ -100,12 +103,16 @@ impl SenderTable {
         accent: Color,
         selected: usize,
     ) -> Element<'_, UiMessage> {
+        let max_unread = self.rows.iter().map(|row| row.unread).max().unwrap_or(0);
+        let count_width = max_unread.to_string().len() as f32 * 8.0;
+        let unread_width =
+            MIN_UNREAD_WIDTH.max(count_width + f32::from(2 * (COUNT_PADDING + CELL_PADDING)));
         let headers = columns(
             self.header(
                 Column::Unread,
                 "Unread",
                 accent,
-                alignment::Horizontal::Right,
+                alignment::Horizontal::Center,
             ),
             self.header(
                 Column::Sender,
@@ -119,6 +126,7 @@ impl SenderTable {
                 accent,
                 alignment::Horizontal::Left,
             ),
+            unread_width,
             0,
         );
         let headers = container(headers).padding(Padding {
@@ -137,16 +145,7 @@ impl SenderTable {
                     |value| value.format("%b %-d, %Y").to_string(),
                 );
             let cells = columns(
-                text(sender.unread)
-                    .size(13)
-                    .width(Length::Fill)
-                    .align_x(alignment::Horizontal::Right)
-                    .color(if sender.unread == 0 {
-                        MUTED
-                    } else {
-                        Color::WHITE
-                    })
-                    .into(),
+                unread_badge(sender.unread),
                 text(&sender.name)
                     .size(13)
                     .shaping(text::Shaping::Advanced)
@@ -158,6 +157,7 @@ impl SenderTable {
                     })
                     .into(),
                 text(date).size(12).color(MUTED).into(),
+                unread_width,
                 CELL_PADDING,
             );
             rows = rows.push(
@@ -188,38 +188,61 @@ impl SenderTable {
         alignment: alignment::Horizontal,
     ) -> Element<'static, UiMessage> {
         let active = self.column == column;
+        let compact = column == Column::Unread;
         let title = if active {
             let arrow = if self.ascending { '↑' } else { '↓' };
-            format!("{label} {arrow}")
+            let space = if compact { '\u{2009}' } else { ' ' };
+            format!("{label}{space}{arrow}")
         } else {
             label.to_owned()
         };
         button(
             text(title)
-                .size(12)
+                .size(if compact { 11 } else { 12 })
                 .shaping(text::Shaping::Advanced)
                 .wrapping(text::Wrapping::None)
                 .width(Length::Fill)
                 .align_x(alignment),
         )
         .width(Length::Fill)
-        .padding([5, CELL_PADDING])
+        .padding([5, if compact { 4 } else { CELL_PADDING }])
         .style(nav_button(active, accent))
         .on_press(UiMessage::SortSenders(column))
         .into()
     }
 }
 
+fn unread_badge(count: u64) -> Element<'static, UiMessage> {
+    let has_unread = count > 0;
+    let badge = container(
+        text(count)
+            .size(12)
+            .font(reader_control_font())
+            .wrapping(text::Wrapping::None)
+            .color(if has_unread { Color::WHITE } else { MUTED }),
+    )
+    .padding([2, COUNT_PADDING])
+    .style(move |_| container::Style {
+        background: has_unread.then_some(Background::Color(Color::from_rgba(
+            MUTED.r, MUTED.g, MUTED.b, 0.10,
+        ))),
+        border: border::rounded(5),
+        ..container::Style::default()
+    });
+    container(badge).center_x(Length::Fill).into()
+}
+
 fn columns<'a>(
     unread: Element<'a, UiMessage>,
     sender: Element<'a, UiMessage>,
     latest: Element<'a, UiMessage>,
+    unread_width: f32,
     horizontal_padding: u16,
 ) -> Row<'a, UiMessage> {
     let padding = [0, horizontal_padding];
     row![
         container(unread)
-            .width(Length::Fixed(68.0))
+            .width(Length::Fixed(unread_width))
             .padding(padding),
         container(sender).width(Length::Fill).padding(padding),
         container(latest)
