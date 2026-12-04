@@ -2221,6 +2221,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.loading_blue_list = false;
             match result {
                 Ok(page) => {
+                    if page.items.is_empty() && app.contact_for_address(&address).is_some() {
+                        return Task::done(UiMessage::SelectMode(ViewMode::Addresses));
+                    }
                     app.messages = page.items;
                     app.next_cursor = page.next_cursor;
                     app.loading_more = false;

@@ -488,6 +488,32 @@ mod tests {
         gui.press(TestKey::Enter).await.unwrap();
         assert_eq!(gui.app.messages.len(), 1);
         assert_eq!(gui.app.messages[0].id, ids[1]);
+
+        gui.press(TestKey::Enter).await.unwrap();
+        gui.dispatch(UiMessage::ReadRestricted(ids[1]))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::AddSenderContact(ids[1]))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.screen, Screen::ContactEdit);
+        gui.dispatch(UiMessage::ContactNameChanged("Known Sender".into()))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::ContactSave).await.unwrap();
+
+        assert_eq!(gui.app.screen, Screen::Mail);
+        assert_eq!(gui.app.queue, Queue::Cold);
+        assert_eq!(gui.app.mode, ViewMode::Addresses);
+        assert_eq!(gui.app.scope, ListScope::Queue);
+        assert_eq!(
+            gui.app
+                .blue_addresses
+                .iter()
+                .map(|group| group.from_address.as_str())
+                .collect::<Vec<_>>(),
+            ["sender@example.test", "older@example.test"]
+        );
     }
     #[tokio::test]
     async fn blue_mail_stays_plain_and_requires_promotion_before_image_consent() {
