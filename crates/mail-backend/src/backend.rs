@@ -4051,7 +4051,7 @@ impl Messages {
             vec![predicate],
             Vec::new(),
             page_size,
-            MessageSort::ReceivedNewest,
+            workflow.message_sort(),
         )
         .await?;
         transaction.commit().await?;
@@ -5940,8 +5940,10 @@ fn optional_database_u32(value: Option<i64>, field: &str) -> Result<Option<u32>>
 pub(crate) const WARM_PREDICATE: &str = "NOT (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) AND m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE)";
 pub(crate) const COLD_PREDICATE: &str = "NOT (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) AND (m.from_address IS NULL OR NOT EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE))";
 pub(crate) const SPAM_PREDICATE: &str = "(COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam'))))";
-pub(crate) const SUMMARY_COLUMNS: &str = "m.id, m.subject, m.from_address, m.from_name, m.preview, m.sent_at, m.received_at, m.size_bytes, m.has_attachment, m.is_read, m.is_starred, m.snoozed_until, m.muted, m.priority, CASE WHEN (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) THEN 'spam' WHEN m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE) THEN 'warm' ELSE 'cold' END, m.content_state, m.thread_id, m.content_availability";
-const SUMMARY_COLUMN_COUNT: usize = 18;
+pub(crate) const SUMMARY_COLUMNS: &str = "m.id, m.subject, m.from_address, m.from_name, m.preview, m.sent_at, m.received_at, m.size_bytes, m.has_attachment, m.is_read, m.is_starred, m.snoozed_until, m.muted, m.priority, CASE WHEN (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) THEN 'spam' WHEN m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE) THEN 'warm' ELSE 'cold' END, m.content_state, m.thread_id, m.content_availability, (SELECT p.pinned_at FROM thread_inbox_pins p WHERE p.message_id = m.id) AS inbox_pinned_at";
+const SUMMARY_COLUMN_COUNT: usize = 19;
+const INBOX_PIN: &str =
+    "COALESCE((SELECT p.pinned_at FROM thread_inbox_pins p WHERE p.message_id = m.id), 0)";
 
 #[allow(clippy::too_many_arguments)]
 fn push_message_scope(
@@ -6125,6 +6127,9 @@ async fn query_summaries_on(
     sql.push_str(match sort {
         MessageSort::ReceivedNewest => " ORDER BY m.received_at DESC, m.id DESC LIMIT ?",
         MessageSort::ReceivedOldest => " ORDER BY m.received_at ASC, m.id ASC LIMIT ?",
+        MessageSort::Inbox => {
+            " ORDER BY inbox_pinned_at DESC, m.received_at DESC, m.id DESC LIMIT ?"
+        }
     });
     parameters.push(Value::Integer(limit as i64));
     let mut rows = connection.query(sql, params_from_iter(parameters)).await?;
@@ -6446,6 +6451,7 @@ pub(crate) fn summary_from_row_at(row: &turso::Row, offset: usize) -> Result<Mes
         inbox_class: parse_inbox_class(&row.get::<String>(offset + 14)?)?,
         content_state: parse_content_state(&row.get::<String>(offset + 15)?)?,
         content_availability: parse_content_availability(&row.get::<String>(offset + 17)?)?,
+        inbox_pinned_at: row.get(offset + 18)?,
     })
 }
 
@@ -7247,6 +7253,8 @@ struct PageCursor {
     received_at: i64,
     id: String,
     sort: MessageSort,
+    #[serde(default)]
+    pinned_at: i64,
 }
 
 fn encode_cursor(message: &MessageSummary, sort: MessageSort) -> Result<String> {
@@ -7254,6 +7262,7 @@ fn encode_cursor(message: &MessageSummary, sort: MessageSort) -> Result<String> 
         received_at: message.received_at,
         id: message.id.to_string(),
         sort,
+        pinned_at: message.inbox_pinned_at.unwrap_or(0),
     })?))
 }
 
@@ -7280,17 +7289,28 @@ fn apply_cursor(
         }
         MessageId::from_str(&cursor.id)
             .map_err(|_| BackendError::InvalidInput("invalid page cursor".into()))?;
-        clauses.push(
-            match sort {
-                MessageSort::ReceivedNewest => {
-                    "(m.received_at < ? OR (m.received_at = ? AND m.id < ?))"
+        if sort == MessageSort::Inbox {
+            clauses.push(format!(
+                "({INBOX_PIN} < ? OR ({INBOX_PIN} = ? AND (m.received_at < ? OR (m.received_at = ? AND m.id < ?))))"
+            ));
+            parameters.extend([
+                Value::Integer(cursor.pinned_at),
+                Value::Integer(cursor.pinned_at),
+            ]);
+        } else {
+            clauses.push(
+                match sort {
+                    MessageSort::ReceivedNewest => {
+                        "(m.received_at < ? OR (m.received_at = ? AND m.id < ?))"
+                    }
+                    MessageSort::ReceivedOldest => {
+                        "(m.received_at > ? OR (m.received_at = ? AND m.id > ?))"
+                    }
+                    MessageSort::Inbox => unreachable!(),
                 }
-                MessageSort::ReceivedOldest => {
-                    "(m.received_at > ? OR (m.received_at = ? AND m.id > ?))"
-                }
-            }
-            .into(),
-        );
+                .into(),
+            );
+        }
         parameters.push(Value::Integer(cursor.received_at));
         parameters.push(Value::Integer(cursor.received_at));
         parameters.push(Value::Text(cursor.id));

@@ -477,7 +477,27 @@ pub enum WorkflowView {
     SpamQuarantine,
     Waiting,
     Snoozed,
+    /// The combined waiting list, including existing timed snoozes.
+    Deferred,
     Done,
+}
+
+impl WorkflowView {
+    pub const fn message_sort(self) -> MessageSort {
+        match self {
+            Self::WarmAction | Self::WarmFyi => MessageSort::Inbox,
+            _ => MessageSort::ReceivedNewest,
+        }
+    }
+}
+
+/// A one-shot rule that returns a conversation on the first satisfied trigger.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ThreadWaitRule {
+    pub on_reply: bool,
+    pub until_at: Option<i64>,
+    pub pin_on_return: bool,
+    pub keep_visible: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -854,6 +874,8 @@ pub struct MessageSummary {
     /// hydrate them before presenting a body, MIME tree, DKIM result, or raw
     /// export.
     pub content_availability: MessageContentAvailability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_pinned_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -1980,6 +2002,7 @@ pub enum MessageSort {
     #[default]
     ReceivedNewest,
     ReceivedOldest,
+    Inbox,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

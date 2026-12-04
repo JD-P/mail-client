@@ -61,6 +61,7 @@ mod reader_remote;
 mod reader_security;
 mod selectable_image;
 mod sender_table;
+mod waiting;
 
 use sender_table::{Sender, SenderRow, SenderTable};
 
@@ -130,18 +131,16 @@ enum Queue {
     Cold,
     Spam,
     Waiting,
-    Snoozed,
     Done,
 }
 
 impl Queue {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 6] = [
         Self::Action,
         Self::Fyi,
         Self::Cold,
         Self::Spam,
         Self::Waiting,
-        Self::Snoozed,
         Self::Done,
     ];
 
@@ -152,7 +151,6 @@ impl Queue {
             Self::Cold => "Cold",
             Self::Spam => "Spam",
             Self::Waiting => "Waiting",
-            Self::Snoozed => "Snoozed",
             Self::Done => "Done",
         }
     }
@@ -163,8 +161,7 @@ impl Queue {
             Self::Fyi => WorkflowView::WarmFyi,
             Self::Cold => WorkflowView::ColdReview,
             Self::Spam => WorkflowView::SpamQuarantine,
-            Self::Waiting => WorkflowView::Waiting,
-            Self::Snoozed => WorkflowView::Snoozed,
+            Self::Waiting => WorkflowView::Deferred,
             Self::Done => WorkflowView::Done,
         }
     }
@@ -176,7 +173,6 @@ impl Queue {
             Self::Cold => COLD,
             Self::Spam => SPAM,
             Self::Waiting => FYI,
-            Self::Snoozed => COLD,
             Self::Done => SUCCESS,
         }
     }
@@ -187,8 +183,7 @@ impl Queue {
             Self::Fyi => "Known senders, without an implied obligation",
             Self::Cold => "Unknown senders — verify the address before acting",
             Self::Spam => "Likely junk — rescue only what belongs",
-            Self::Waiting => "Conversations waiting on somebody else",
-            Self::Snoozed => "Conversations hidden until their chosen return time",
+            Self::Waiting => "Conversations set to return on a reply or at a chosen time",
             Self::Done => "Completed conversations, newest first",
         }
     }
@@ -242,7 +237,7 @@ enum Screen {
     MessageTags,
     SecurityEvidence,
     LinkReview,
-    Snooze,
+    Waiting,
     Folders,
     FolderEdit,
     Contacts,
@@ -561,12 +556,6 @@ struct ExportEditor {
     target: ExportTarget,
     destination: String,
     return_screen: Screen,
-}
-
-#[derive(Clone)]
-struct SnoozeEditor {
-    thread_id: ThreadId,
-    value: String,
 }
 
 #[derive(Clone)]
@@ -1102,7 +1091,8 @@ struct App {
     tag_name: String,
     security_message_id: Option<MessageId>,
     pending_link: Option<(MessageId, String)>,
-    snooze_editor: Option<SnoozeEditor>,
+    waiting_editor: Option<waiting::Editor>,
+    checking_waits: bool,
     folder_states: HashMap<FolderId, ImapMailboxSyncState>,
     folder_shortcuts: HashMap<u8, FolderId>,
     folder_editor: Option<FolderEditor>,
@@ -1223,7 +1213,8 @@ impl App {
             tag_name: String::new(),
             security_message_id: None,
             pending_link: None,
-            snooze_editor: None,
+            waiting_editor: None,
+            checking_waits: false,
             folder_states: HashMap::new(),
             folder_shortcuts: HashMap::new(),
             folder_editor: None,
@@ -1481,13 +1472,13 @@ enum UiMessage {
     CreateMessageTag,
     MessageTagCreated(Result<UserTag, String>),
     OpenSecurityEvidence(MessageId),
-    OpenSnooze(ThreadId),
-    SnoozeValueChanged(String),
-    SnoozePreset(i64),
-    SnoozeSave,
-    SnoozeCancel,
+    Waiting(waiting::Event),
+    WaitsChecked(Result<usize, String>),
+    PersonScopeRefreshed(Queue, ListScope, Result<PagedMessages, String>),
+    UnpinThread(ThreadId),
+    ThreadUnpinned(ThreadId, Result<(), String>),
     SetWork(ThreadId, ThreadWorkStatus),
-    WorkSet(Result<String, String>),
+    WorkSet(ThreadId, ThreadWorkStatus, Result<String, String>),
     RouteThread(ThreadId, WarmRoute),
     RouteSet(Result<String, String>),
     StartCompose,
@@ -1754,6 +1745,19 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
     match message {
         UiMessage::Tick => {
             let mut tasks = Vec::new();
+            if let Some(backend) = app.backend.clone().filter(|_| !app.checking_waits) {
+                app.checking_waits = true;
+                tasks.push(Task::perform(
+                    async move {
+                        backend
+                            .threads()
+                            .finish_due_waits()
+                            .await
+                            .map_err(|error| error.to_string())
+                    },
+                    UiMessage::WaitsChecked,
+                ));
+            }
             if let Some(queue) = &app.live_events {
                 let events = queue
                     .lock()
@@ -2168,6 +2172,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.loading_list = false;
             match result {
                 Ok(loaded) => {
+                    for summary in &loaded.page.items {
+                        if let Some(mail) = app.loaded.get_mut(&summary.id) {
+                            mail.message.summary.inbox_pinned_at = summary.inbox_pinned_at;
+                        }
+                    }
                     if app.queue == queue && matches!(app.scope, ListScope::Queue) {
                         app.messages.clone_from(&loaded.page.items);
                         app.next_cursor.clone_from(&loaded.page.next_cursor);
@@ -3154,75 +3163,79 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.screen = Screen::SecurityEvidence;
             Task::none()
         }
-        UiMessage::OpenSnooze(thread_id) => {
-            app.snooze_editor = Some(SnoozeEditor {
-                thread_id,
-                value: Local::now()
-                    .checked_add_signed(chrono::Duration::days(1))
-                    .map(|value| value.format("%Y-%m-%d %H:%M").to_string())
-                    .unwrap_or_default(),
-            });
-            app.screen = Screen::Snooze;
-            Task::none()
+        UiMessage::Waiting(event) => waiting::update(app, event),
+        UiMessage::WaitsChecked(result) => {
+            app.checking_waits = false;
+            match result {
+                Ok(count) if count > 0 => Task::batch(reload_all_queues(app)),
+                Ok(_) => Task::none(),
+                Err(error) => {
+                    app.status = format!("Could not check waiting conversations: {error}");
+                    Task::none()
+                }
+            }
         }
-        UiMessage::SnoozeValueChanged(value) => {
-            if let Some(editor) = app.snooze_editor.as_mut() {
-                editor.value = value;
+        UiMessage::PersonScopeRefreshed(queue, scope, result) => {
+            if app.queue == queue && app.scope == scope {
+                match result {
+                    Ok(page) => {
+                        app.messages = page.items;
+                        app.next_cursor = page.next_cursor;
+                        app.loading_more = false;
+                        app.list_selected =
+                            app.list_selected.min(app.messages.len().saturating_sub(1));
+                    }
+                    Err(error) => app.status = format!("Could not refresh contact mail: {error}"),
+                }
             }
             Task::none()
         }
-        UiMessage::SnoozePreset(seconds) => {
-            let (Some(backend), Some(editor)) = (app.backend.clone(), app.snooze_editor.clone())
-            else {
+        UiMessage::UnpinThread(thread) => {
+            let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
-            let until = Utc::now().timestamp().saturating_add(seconds);
             Task::perform(
-                set_work_until(
-                    backend,
-                    editor.thread_id,
-                    ThreadWorkStatus::Snoozed,
-                    Some(until),
-                ),
-                UiMessage::WorkSet,
+                async move {
+                    backend
+                        .threads()
+                        .unpin(thread)
+                        .await
+                        .map_err(|error| error.to_string())
+                },
+                move |result| UiMessage::ThreadUnpinned(thread, result),
             )
         }
-        UiMessage::SnoozeSave => {
-            let (Some(backend), Some(editor)) = (app.backend.clone(), app.snooze_editor.clone())
-            else {
-                return Task::none();
-            };
-            let until = match parse_snooze_time(&editor.value) {
-                Ok(value) => value,
-                Err(error) => {
-                    app.status = error;
-                    return Task::none();
+        UiMessage::ThreadUnpinned(thread, result) => {
+            if result.is_ok() {
+                for mail in app
+                    .loaded
+                    .values_mut()
+                    .filter(|mail| mail.message.summary.thread_id == thread)
+                {
+                    mail.message.summary.inbox_pinned_at = None;
                 }
-            };
-            Task::perform(
-                set_work_until(
-                    backend,
-                    editor.thread_id,
-                    ThreadWorkStatus::Snoozed,
-                    Some(until),
-                ),
-                UiMessage::WorkSet,
-            )
-        }
-        UiMessage::SnoozeCancel => {
-            app.snooze_editor = None;
-            app.screen = Screen::Mail;
-            Task::none()
+            }
+            finish_mutation(app, result.map(|()| "Unpinned conversation".into()))
         }
         UiMessage::SetWork(thread, status) => {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
             app.status = "Saving conversation state…".into();
-            Task::perform(set_work(backend, thread, status), UiMessage::WorkSet)
+            Task::perform(set_work(backend, thread, status), move |result| {
+                UiMessage::WorkSet(thread, status, result)
+            })
         }
-        UiMessage::WorkSet(result) => {
-            app.snooze_editor = None;
+        UiMessage::WorkSet(thread, status, result) => {
+            if result.is_ok() && status == ThreadWorkStatus::Done {
+                for mail in app
+                    .loaded
+                    .values_mut()
+                    .filter(|mail| mail.message.summary.thread_id == thread)
+                {
+                    mail.message.summary.inbox_pinned_at = None;
+                }
+            }
             app.screen = Screen::Mail;
             finish_mutation(app, result)
         }
@@ -5939,12 +5952,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             | "meta_contact_removed"
                     )
             }) {
-                for queue in Queue::ALL {
-                    tasks.push(Task::perform(
-                        load_queue(backend.clone(), queue),
-                        move |result| UiMessage::QueueLoaded(queue, result),
-                    ));
-                }
+                tasks.extend(reload_all_queues(app));
             }
             if kinds.iter().any(|kind| kind.starts_with("mail_task_")) {
                 tasks.push(Task::perform(
@@ -6060,7 +6068,7 @@ fn view(app: &App) -> Element<'_, UiMessage> {
         Screen::MessageTags => message_tags_view(app),
         Screen::SecurityEvidence => security_evidence_view(app),
         Screen::LinkReview => link_review_view(app),
-        Screen::Snooze => snooze_view(app),
+        Screen::Waiting => waiting::view(app),
         Screen::Folders => folders_view(app),
         Screen::FolderEdit => folder_editor_view(app),
         Screen::Contacts => contacts_view(app),
@@ -7456,61 +7464,6 @@ fn security_evidence_view(app: &App) -> Element<'_, UiMessage> {
                 .style(panel(READER_CHROME, LINE))
         )
         .height(Length::Fill),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
-}
-
-fn snooze_view(app: &App) -> Element<'_, UiMessage> {
-    let Some(editor) = app.snooze_editor.as_ref() else {
-        return empty_state("No conversation selected", "Return to mail.");
-    };
-    column![
-        management_header(
-            "Snooze conversation",
-            "Choose a preset or enter a local date and time. The conversation returns automatically."
-        ),
-        container(
-            column![
-                row![
-                    button(text("Tomorrow").size(12))
-                        .padding([9, 12])
-                        .style(nav_button(false, COLD))
-                        .on_press(UiMessage::SnoozePreset(24 * 60 * 60)),
-                    button(text("In 3 days").size(12))
-                        .padding([9, 12])
-                        .style(nav_button(false, COLD))
-                        .on_press(UiMessage::SnoozePreset(3 * 24 * 60 * 60)),
-                    button(text("Next week").size(12))
-                        .padding([9, 12])
-                        .style(nav_button(false, COLD))
-                        .on_press(UiMessage::SnoozePreset(7 * 24 * 60 * 60)),
-                ]
-                .spacing(8),
-                text("Custom local time · YYYY-MM-DD HH:MM").size(11).color(MUTED),
-                text_input("2030-01-31 09:00", &editor.value)
-                    .on_input(UiMessage::SnoozeValueChanged)
-                    .on_submit(UiMessage::SnoozeSave)
-                    .padding(10)
-                    .style(search_style),
-                row![
-                    button(text("Cancel").size(12))
-                        .padding([9, 12])
-                        .style(nav_button(false, MUTED))
-                        .on_press(UiMessage::SnoozeCancel),
-                    Space::with_width(Length::Fill),
-                    button(text("Snooze until this time").size(12))
-                        .padding([9, 12])
-                        .style(nav_button(true, COLD))
-                        .on_press(UiMessage::SnoozeSave),
-                ],
-            ]
-            .spacing(14)
-        )
-        .padding(24)
-        .max_width(760)
-        .width(Length::Fill),
     ]
     .width(Length::Fill)
     .height(Length::Fill)
@@ -10069,12 +10022,7 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
         queue_tab(Queue::Spam),
     ]
     .spacing(4);
-    let work_tabs = row![
-        queue_tab(Queue::Waiting),
-        queue_tab(Queue::Snoozed),
-        queue_tab(Queue::Done),
-    ]
-    .spacing(4);
+    let work_tabs = row![queue_tab(Queue::Waiting), queue_tab(Queue::Done),].spacing(4);
     let modes: &[_] = if app.queue == Queue::Cold {
         &[ViewMode::Inbox, ViewMode::Addresses]
     } else {
@@ -10294,6 +10242,11 @@ fn message_row<'a>(
         ""
     };
     let subject = message.subject.as_deref().unwrap_or("(no subject)");
+    let pin_badge: Element<'_, UiMessage> = if message.inbox_pinned_at.is_some() {
+        text("Pinned").size(10).color(FYI).into()
+    } else {
+        Space::with_width(Length::Shrink).into()
+    };
     let message_button = button(
         row![
             text(dot).size(10).color(accent),
@@ -10303,6 +10256,7 @@ fn message_row<'a>(
                         .size(13)
                         .color(weight_color)
                         .width(Length::Fill),
+                    pin_badge,
                     text(format_time(message.received_at)).size(10).color(MUTED)
                 ]
                 .spacing(6),
@@ -10774,17 +10728,17 @@ fn reader_work_actions<'a>(app: &'a App, message: &'a Message) -> Element<'a, Ui
         ),
         _ => Space::with_width(Length::Shrink).into(),
     };
-    let active_action: Element<'_, UiMessage> =
-        if matches!(app.queue, Queue::Waiting | Queue::Snoozed | Queue::Done) {
-            reader_action(
-                "Return active",
-                "Reopen this conversation in its active queue.",
-                ACTION,
-                UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Active),
-            )
-        } else {
-            Space::with_width(Length::Shrink).into()
-        };
+    let active_action: Element<'_, UiMessage> = if matches!(app.queue, Queue::Waiting | Queue::Done)
+    {
+        reader_action(
+            "Return active",
+            "Reopen this conversation in its active queue.",
+            ACTION,
+            UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Active),
+        )
+    } else {
+        Space::with_width(Length::Shrink).into()
+    };
     row![
         reader_action(
             "Done",
@@ -10794,15 +10748,9 @@ fn reader_work_actions<'a>(app: &'a App, message: &'a Message) -> Element<'a, Ui
         ),
         reader_action(
             "Waiting",
-            "Move this conversation to Waiting while you’re expecting a response or update.",
+            "Set this conversation to return when a reply arrives, at a chosen time, or whichever happens first.",
             FYI,
-            UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Waiting),
-        ),
-        reader_action(
-            "Later",
-            "Snooze the conversation until a time you choose. It returns automatically.",
-            COLD,
-            UiMessage::OpenSnooze(message.summary.thread_id),
+            UiMessage::Waiting(waiting::Event::Open(message.summary.id)),
         ),
         reader_action(
             "Calendar",
@@ -10812,6 +10760,16 @@ fn reader_work_actions<'a>(app: &'a App, message: &'a Message) -> Element<'a, Ui
         ),
         active_action,
         route_action,
+        if message.summary.inbox_pinned_at.is_some() {
+            reader_action(
+                "Unpin",
+                "Return this conversation to its usual position in the inbox.",
+                FYI,
+                UiMessage::UnpinThread(message.summary.thread_id),
+            )
+        } else {
+            Space::with_width(Length::Shrink).into()
+        },
         Space::with_width(Length::Fill),
     ]
     .spacing(6)
@@ -11618,7 +11576,18 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
         return Task::none();
     }
     if matches!(key.as_ref(), Key::Named(Named::Escape)) {
-        if app.screen != Screen::Mail {
+        if app.screen == Screen::Waiting {
+            let event = if app
+                .waiting_editor
+                .as_ref()
+                .is_some_and(|editor| editor.calendar_open)
+            {
+                waiting::Event::HideCalendar
+            } else {
+                waiting::Event::Cancel
+            };
+            return waiting::update(app, event);
+        } else if app.screen != Screen::Mail {
             app.pending_link = None;
             app.screen = Screen::Mail;
         } else if let Some(id) = app.active_tab {
@@ -12201,6 +12170,13 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
     let backend = Backend::open(BackendConfig::new(profile))
         .await
         .map_err(|error| error.to_string())?;
+    while backend
+        .threads()
+        .finish_due_waits()
+        .await
+        .map_err(|error| error.to_string())?
+        > 0
+    {}
     let accounts = async {
         backend
             .accounts()
@@ -12248,7 +12224,6 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
     let cold = load_queue(backend.clone(), Queue::Cold);
     let spam = load_queue(backend.clone(), Queue::Spam);
     let waiting = load_queue(backend.clone(), Queue::Waiting);
-    let snoozed = load_queue(backend.clone(), Queue::Snoozed);
     let done = load_queue(backend.clone(), Queue::Done);
     let (
         accounts,
@@ -12262,7 +12237,6 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
         cold,
         spam,
         waiting,
-        snoozed,
         done,
     ) = tokio::try_join!(
         accounts,
@@ -12276,7 +12250,6 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
         cold,
         spam,
         waiting,
-        snoozed,
         done
     )
     .map_err(|error| error.to_string())?;
@@ -12358,7 +12331,6 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
             (Queue::Cold, cold),
             (Queue::Spam, spam),
             (Queue::Waiting, waiting),
-            (Queue::Snoozed, snoozed),
             (Queue::Done, done),
         ]),
         appearance,
@@ -12441,6 +12413,7 @@ async fn load_sender_messages(
         .messages()
         .list(MessageFilter {
             workflow: Some(queue.workflow()),
+            sort: queue.workflow().message_sort(),
             from_addresses: addresses,
             page_size: MESSAGE_PAGE_SIZE,
             cursor,
@@ -12511,6 +12484,7 @@ async fn load_more(
             .messages()
             .list(MessageFilter {
                 workflow: Some(queue.workflow()),
+                sort: queue.workflow().message_sort(),
                 page_size: MESSAGE_PAGE_SIZE,
                 cursor: Some(cursor),
                 ..MessageFilter::default()
@@ -12958,14 +12932,23 @@ fn reload_all_queues(app: &mut App) -> Vec<Task<UiMessage>> {
     let Some(backend) = app.backend.clone() else {
         return Vec::new();
     };
-    Queue::ALL
+    let mut tasks = Queue::ALL
         .into_iter()
         .map(|queue| {
             Task::perform(load_queue(backend.clone(), queue), move |result| {
                 UiMessage::QueueLoaded(queue, result)
             })
         })
-        .collect()
+        .collect::<Vec<_>>();
+    if let ListScope::Person(_, addresses) = &app.scope {
+        let queue = app.queue;
+        let scope = app.scope.clone();
+        tasks.push(Task::perform(
+            load_sender_messages(backend, queue, addresses.clone(), None),
+            move |result| UiMessage::PersonScopeRefreshed(queue, scope.clone(), result),
+        ));
+    }
+    tasks
 }
 
 async fn load_message_tags(
@@ -13041,37 +13024,6 @@ async fn create_message_tag(
         .await
         .map_err(|error| error.to_string())?;
     Ok(tag)
-}
-
-fn parse_snooze_time(value: &str) -> Result<i64, String> {
-    let local = NaiveDateTime::parse_from_str(value.trim(), "%Y-%m-%d %H:%M")
-        .map_err(|_| "Use a local date and time like 2030-01-31 09:00".to_owned())?;
-    let until = Local
-        .from_local_datetime(&local)
-        .single()
-        .ok_or_else(|| "That local time is ambiguous or does not exist".to_owned())?
-        .timestamp();
-    if until <= Utc::now().timestamp() {
-        return Err("Choose a time in the future".into());
-    }
-    Ok(until)
-}
-
-async fn set_work_until(
-    backend: Backend,
-    thread: ThreadId,
-    status: ThreadWorkStatus,
-    until: Option<i64>,
-) -> Result<String, String> {
-    backend
-        .threads()
-        .set_work_state(thread, status, until)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(match until {
-        Some(timestamp) => format!("Snoozed until {}", format_full_time(timestamp)),
-        None => format!("Conversation is now {status:?}"),
-    })
 }
 
 fn account_sync_pending(app: &App, account_id: AccountId) -> bool {
@@ -15912,8 +15864,7 @@ mod tests {
         assert_eq!(Queue::Fyi.workflow(), WorkflowView::WarmFyi);
         assert_eq!(Queue::Cold.workflow(), WorkflowView::ColdReview);
         assert_eq!(Queue::Spam.workflow(), WorkflowView::SpamQuarantine);
-        assert_eq!(Queue::Waiting.workflow(), WorkflowView::Waiting);
-        assert_eq!(Queue::Snoozed.workflow(), WorkflowView::Snoozed);
+        assert_eq!(Queue::Waiting.workflow(), WorkflowView::Deferred);
         assert_eq!(Queue::Done.workflow(), WorkflowView::Done);
     }
 
@@ -15950,12 +15901,6 @@ mod tests {
         attachment.detected_media_type = Some("application/pdf".into());
         attachment.declared_media_type = Some("application/x-executable".into());
         assert!(attachment_export_blocked(&attachment));
-    }
-
-    #[test]
-    fn custom_snooze_rejects_invalid_and_past_local_times() {
-        assert!(parse_snooze_time("not a date").is_err());
-        assert!(parse_snooze_time("2000-01-01 09:00").is_err());
     }
 
     #[test]

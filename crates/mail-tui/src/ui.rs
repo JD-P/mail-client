@@ -547,7 +547,7 @@ fn draw_queue(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                 "No unknown senders are waiting for review. Cold mail never becomes an obligation by default."
             }
             WorkflowView::SpamQuarantine => "Spam quarantine is empty.",
-            WorkflowView::Waiting => "You are not waiting on any conversations.",
+            WorkflowView::Waiting | WorkflowView::Deferred => "You are not waiting on any conversations.",
             WorkflowView::Snoozed => "No conversations are snoozed.",
             WorkflowView::Done => "No completed conversations yet.",
         };
@@ -6029,7 +6029,10 @@ fn accent_for_workflow(workflow: WorkflowView) -> Color {
         WorkflowView::WarmAction | WorkflowView::WarmFyi => WARM,
         WorkflowView::ColdReview => COLD,
         WorkflowView::SpamQuarantine => SPAM,
-        WorkflowView::Waiting | WorkflowView::Snoozed | WorkflowView::Done => Color::Gray,
+        WorkflowView::Waiting
+        | WorkflowView::Deferred
+        | WorkflowView::Snoozed
+        | WorkflowView::Done => Color::Gray,
     }
 }
 
@@ -6057,7 +6060,7 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::Queue(WorkflowView::WarmFyi) => "WARM / FYI / MAIL",
         Screen::Queue(WorkflowView::ColdReview) => "COLD / REVIEW",
         Screen::Queue(WorkflowView::SpamQuarantine) => "SPAM / QUARANTINE",
-        Screen::Queue(WorkflowView::Waiting) => "LATER / WAITING",
+        Screen::Queue(WorkflowView::Waiting | WorkflowView::Deferred) => "LATER / WAITING",
         Screen::Queue(WorkflowView::Snoozed) => "LATER / SNOOZED",
         Screen::Queue(WorkflowView::Done) => "DONE / HISTORY",
         Screen::Reader => match app.previous_screen {

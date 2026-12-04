@@ -1,3 +1,5 @@
+mod waiting;
+
 use crate::backend::{insert_event, COLD_PREDICATE, SPAM_PREDICATE, WARM_PREDICATE};
 use crate::{
     Backend, BackendError, CompositionKind, InboxClass, MessageComposition, MessageId,
@@ -128,13 +130,8 @@ impl Threads {
     pub async fn list(&self, filter: ThreadFilter) -> Result<Page<ThreadSummary>> {
         let page_size = filter.page_size.clamp(1, 200);
         let cursor = filter.cursor.as_deref().map(decode_cursor).transpose()?;
+        self.finish_due_waits().await?;
         let connection = self.0.inner.connection.lock().await;
-        connection
-            .execute(
-                "UPDATE thread_work_state SET status = 'active', snoozed_until = NULL, updated_at = unixepoch() WHERE status = 'snoozed' AND snoozed_until <= unixepoch()",
-                (),
-            )
-            .await?;
         let mut clauses = vec!["m.thread_id IS NOT NULL".to_owned()];
         let mut parameters = Vec::new();
         if let Some(account_id) = filter.account_id {
@@ -173,7 +170,7 @@ impl Threads {
         );
         if let Some(cursor) = cursor {
             match filter.sort {
-                MessageSort::ReceivedNewest => {
+                MessageSort::ReceivedNewest | MessageSort::Inbox => {
                     sql.push_str(" HAVING done_tier > ? OR (done_tier = ? AND (latest < ? OR (latest = ? AND m.thread_id < ?)))");
                 }
                 MessageSort::ReceivedOldest => {
@@ -187,7 +184,7 @@ impl Threads {
             parameters.push(Value::Text(cursor.thread_id.to_string()));
         }
         sql.push_str(match filter.sort {
-            MessageSort::ReceivedNewest => {
+            MessageSort::ReceivedNewest | MessageSort::Inbox => {
                 " ORDER BY done_tier ASC, latest DESC, m.thread_id DESC LIMIT ?"
             }
             MessageSort::ReceivedOldest => {
@@ -280,6 +277,20 @@ impl Threads {
                 turso::params![id.to_string(), work_status_text(status), snoozed_until, now,],
             )
             .await?;
+        transaction
+            .execute(
+                "DELETE FROM thread_wait_rules WHERE thread_id = ?1",
+                (id.to_string(),),
+            )
+            .await?;
+        if status == ThreadWorkStatus::Done {
+            transaction
+                .execute(
+                    "DELETE FROM thread_inbox_pins WHERE thread_id = ?1",
+                    (id.to_string(),),
+                )
+                .await?;
+        }
         crate::portable_state::stage_thread_on(&transaction, id, now).await?;
         let event = insert_event(
             &transaction,
@@ -631,6 +642,7 @@ pub(crate) async fn assign_message_on(
         .as_deref()
         .is_some_and(|address| !address.trim().is_empty())
     {
+        waiting::finish_on_reply(connection, thread_id, input, now).await?;
         connection
             .execute(
                 r#"UPDATE thread_work_state
@@ -1013,6 +1025,8 @@ pub(crate) fn workflow_predicate(view: WorkflowView) -> String {
     const HAS_INBOUND: &str = "EXISTS (SELECT 1 FROM messages inbound WHERE inbound.thread_id = m.thread_id AND inbound.from_address IS NOT NULL AND trim(inbound.from_address) != '' AND NOT EXISTS (SELECT 1 FROM account_identities own_identity WHERE own_identity.email_address = inbound.from_address COLLATE NOCASE))";
     const HAS_LIST_META: &str = "EXISTS (SELECT 1 FROM meta_contacts list_meta WHERE list_meta.kind = 'mailing_list' AND list_meta.list_id = m.list_id COLLATE NOCASE)";
     const LIST_ACTION: &str = "EXISTS (SELECT 1 FROM meta_contacts list_meta WHERE list_meta.kind = 'mailing_list' AND list_meta.list_id = m.list_id COLLATE NOCASE AND list_meta.show_in_main = 1 AND list_meta.warm_route = 'action')";
+    const WAITING: &str = "EXISTS (SELECT 1 FROM thread_wait_rules wr WHERE wr.thread_id = m.thread_id) OR (SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) = 'waiting'";
+    const SNOOZED: &str = "(SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) = 'snoozed' AND (SELECT tws.snoozed_until FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) > unixepoch()";
     const LIST_FYI: &str = "EXISTS (SELECT 1 FROM meta_contacts list_meta WHERE list_meta.kind = 'mailing_list' AND list_meta.list_id = m.list_id COLLATE NOCASE AND list_meta.show_in_main = 1 AND list_meta.warm_route = 'fyi')";
     let predicate = match view {
         WorkflowView::WarmAction => format!(
@@ -1027,11 +1041,23 @@ pub(crate) fn workflow_predicate(view: WorkflowView) -> String {
         WorkflowView::SpamQuarantine => {
             format!("{SPAM_PREDICATE} AND {ACTIVE} AND {HAS_INBOUND}")
         }
-        WorkflowView::Waiting => "COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') = 'waiting'".into(),
-        WorkflowView::Snoozed => "COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') = 'snoozed' AND (SELECT tws.snoozed_until FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) > unixepoch()".into(),
+        WorkflowView::Waiting => WAITING.into(),
+        WorkflowView::Snoozed => SNOOZED.into(),
+        WorkflowView::Deferred => format!("({WAITING}) OR ({SNOOZED})"),
         WorkflowView::Done => "COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') = 'done'".into(),
     };
-    format!("({predicate}) AND ({NOT_TRASHED})")
+    let hidden_wait = if matches!(
+        view,
+        WorkflowView::WarmAction
+            | WorkflowView::WarmFyi
+            | WorkflowView::ColdReview
+            | WorkflowView::SpamQuarantine
+    ) {
+        " AND NOT EXISTS (SELECT 1 FROM thread_wait_rules wr WHERE wr.thread_id = m.thread_id AND wr.keep_visible = 0)"
+    } else {
+        ""
+    };
+    format!("({predicate}) AND ({NOT_TRASHED}){hidden_wait}")
 }
 
 fn warm_route_text(value: WarmRoute) -> &'static str {

@@ -369,7 +369,7 @@ fn screen_name(screen: Screen) -> &'static str {
         Screen::MessageTags => "tags",
         Screen::SecurityEvidence => "security_evidence",
         Screen::LinkReview => "link_review",
-        Screen::Snooze => "snooze",
+        Screen::Waiting => "waiting",
         Screen::Folders => "folders",
         Screen::FolderEdit => "folder_edit",
         Screen::Contacts => "contacts",
@@ -625,6 +625,58 @@ mod tests {
             gui.app.loaded[&id].remote.preference.policy,
             RemoteContentPolicy::Block
         );
+    }
+
+    #[tokio::test]
+    async fn waiting_editor_saves_a_reply_rule_and_can_return_the_conversation_early() {
+        use waiting::Event;
+
+        let profile = tempfile::tempdir().unwrap();
+        let mut config = BackendConfig::new(profile.path());
+        config.credential_storage = CredentialStoragePolicy::ProfileOnly;
+        let backend = Backend::open(config).await.unwrap();
+        backend
+            .contacts()
+            .add(NewContact {
+                display_name: "Support".into(),
+                addresses: vec![ContactAddress {
+                    address: "support@example.test".into(),
+                    accepted_name: None,
+                }],
+            })
+            .await
+            .unwrap();
+        let id = backend
+            .messages()
+            .ingest(IngestMessage::local(
+                b"From: support@example.test\r\nSubject: Ticket 123\r\n\r\nWe are looking into it."
+                    .to_vec(),
+            ))
+            .await
+            .unwrap();
+        drop(backend);
+
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        gui.press(TestKey::Escape).await.unwrap();
+        gui.press(TestKey::Enter).await.unwrap();
+        assert_eq!(gui.app.active_tab, Some(id));
+        gui.dispatch(UiMessage::Waiting(Event::Open(id)))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.screen, Screen::Waiting);
+        gui.dispatch(UiMessage::Waiting(Event::Save)).await.unwrap();
+        assert_eq!(gui.app.screen, Screen::Mail);
+        assert_eq!(gui.app.queue_count(Queue::Action), 0);
+        assert_eq!(gui.app.queue_count(Queue::Waiting), 1);
+
+        gui.dispatch(UiMessage::Waiting(Event::Open(id)))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::Waiting(Event::ReturnNow))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.queue_count(Queue::Waiting), 0);
+        assert_eq!(gui.app.queue_count(Queue::Action), 1);
     }
 
     #[tokio::test]

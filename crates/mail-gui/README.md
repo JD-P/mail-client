@@ -37,9 +37,11 @@ instructions for your distribution. Select **Check again** after installing
 the fonts. The trace omits message text, link destinations, and clipboard
 contents.
 
-The desktop client includes all seven workflow queues (Action, FYI, Cold,
-Spam, Waiting, Snoozed, and Done), Gmail-like search, exact-sender People
-views, mail tasks, persistent reader tabs, and custom local snooze times.
+The desktop client includes Action, FYI, Cold, Spam, Waiting, and Done queues,
+Gmail-like search, exact-sender People views, mail tasks, and persistent
+reader tabs. **Waiting** can return a conversation on a reply, at a local date
+and time, or whichever comes first. You can pin it on return and optionally
+keep it visible until then. Existing snoozes appear in the Waiting queue.
 
 The Blue inbox starts with sender review. **Trust Once** moves the current
 conversation to Action without adding a contact. **Add Contact** opens a
