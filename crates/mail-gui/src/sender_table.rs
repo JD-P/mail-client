@@ -3,10 +3,12 @@ use super::{
 };
 use chrono::{Local, TimeZone};
 use iced::{
+    advanced::graphics::text::{font_system, to_attributes},
     alignment, font,
     widget::{button, column, container, row, scrollable, text, Row},
     Font,
 };
+use std::sync::OnceLock;
 
 const ROW_PADDING: u16 = 6;
 const CELL_PADDING: u16 = 4;
@@ -14,8 +16,6 @@ const DATE_WIDTH: f32 = 92.0;
 const MIN_COUNT_WIDTH: f32 = 98.0;
 const SCROLLBAR_WIDTH: f32 = 6.0;
 const SCROLLBAR_SPACING: f32 = 4.0;
-// Both faces are provided by the app's required system font package.
-const COUNT_FONT: Font = Font::with_name("DejaVu Sans");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Column {
@@ -216,27 +216,60 @@ impl SenderTable {
     }
 }
 
+fn count_font() -> Font {
+    static COUNT_FONT: OnceLock<Font> = OnceLock::new();
+    *COUNT_FONT.get_or_init(|| {
+        let family = "Noto Sans";
+        let preferred = Font::with_name(family);
+        let fallback = Font::with_name("DejaVu Sans");
+        let Ok(mut fonts) = font_system().write() else {
+            return fallback;
+        };
+        let database = fonts.raw().db();
+        // Cosmic Text falls back by exact weight. Select a family for both counts.
+        let has_both_faces = [font::Weight::Normal, font::Weight::Bold]
+            .into_iter()
+            .all(|weight| {
+                let attributes = to_attributes(Font {
+                    weight,
+                    ..preferred
+                });
+                database.faces().any(|face| {
+                    attributes.matches(face)
+                        && face.weight == attributes.weight
+                        && face.families.iter().any(|(name, _)| name == family)
+                })
+            });
+        if has_both_faces {
+            preferred
+        } else {
+            fallback
+        }
+    })
+}
+
 fn count_pair(unread: u64, total: u64) -> Element<'static, UiMessage> {
     let has_unread = unread > 0;
+    let regular = count_font();
     row![
         text(unread)
             .size(12)
             .font(if has_unread {
                 Font {
                     weight: font::Weight::Bold,
-                    ..COUNT_FONT
+                    ..regular
                 }
             } else {
-                COUNT_FONT
+                regular
             })
             .width(Length::Fill)
             .align_x(alignment::Horizontal::Right)
             .wrapping(text::Wrapping::None)
             .color(if has_unread { Color::WHITE } else { MUTED }),
-        text("/").size(12).font(COUNT_FONT).color(MUTED),
+        text("/").size(12).font(regular).color(MUTED),
         text(total)
             .size(12)
-            .font(COUNT_FONT)
+            .font(regular)
             .width(Length::Fill)
             .wrapping(text::Wrapping::None)
             .color(MUTED),
