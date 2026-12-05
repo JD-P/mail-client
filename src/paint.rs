@@ -31,7 +31,11 @@ unsafe extern "C" fn allocation_size(p: *const c_void) -> usize {
     {
         libc::malloc_size(p)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        libc::_msize(p as *mut c_void)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         libc::malloc_usable_size(p as *mut c_void)
     }
@@ -7184,12 +7188,12 @@ impl<'a> Painter<'a> {
                                 return Err(Error::Budget("font instances"));
                             }
                             let key = api.generate_font_instance_key();
-                            #[cfg(not(target_os = "macos"))]
+                            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                             let platform_options = Some(FontInstancePlatformOptions {
                                 hinting: FontHinting::Light,
                                 ..Default::default()
                             });
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(target_os = "macos", target_os = "windows"))]
                             let platform_options = None;
                             txn.add_font_instance(
                                 key,
