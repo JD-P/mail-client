@@ -5,27 +5,41 @@ on:
 permissions:
   contents: read
 jobs:
-  imports:
-    runs-on: windows-2025
+  startup:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [windows-2025, windows-2022]
+    runs-on: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.cargo/git
-            ~/.cargo/registry
-            target/release
-          key: 'windows-gui-X64-a44c3ad9edadbc7e853211b445816d99052cbc06f3c3a57e1337c82903d0d692-0ebfff2003aa26b6b7c5ecb5000846ac74677f11'
-          fail-on-cache-miss: true
-      - name: Check imported DLLs
+      - name: Compare process startup with isolated synthetic console and GUI subsystem workers
         run: |
-          llvm-readobj.exe --coff-imports target/release/lizard-mail-windows-render-worker.exe | Select-String 'Name:'
-          llvm-readobj.exe --coff-imports $env:SystemRoot/System32/dwrite.dll | Select-String 'Name:'
-      - name: Test the production boundary around a minimal console worker
-        run: |
+          Write-Host "PS session $((Get-Process -Id $PID).SessionId)"
+          query session
           $probe = Join-Path $env:RUNNER_TEMP 'lizard-probe'
-          New-Item -ItemType Directory -Path "$probe/src" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$probe/src/bin" -Force | Out-Null
           Copy-Item src/windows_renderer.rs, src/worker.rs "$probe/src"
+          $launcher = Get-Content "$probe/src/windows_renderer.rs" -Raw
+          $launcher = $launcher.Replace('let packages = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;', 'let packages = if selected("regular") { 1u32 } else { PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT };')
+          $launcher = $launcher.Replace('let mitigation = WIN32K_LOCKDOWN;', 'let mitigation = if selected("allow-win32k") { 0 } else { WIN32K_LOCKDOWN };')
+          $launcher = $launcher.Replace('hStdOutput: pipe_handles[1],', 'hStdOutput: pipe_handles[1], hStdError: if selected("valid-stderr") { pipe_handles[1] } else { null_mut() },')
+          $launcher = $launcher.Replace('| CREATE_NO_WINDOW', '| if selected("detached") { 8 } else if selected("no-console-flag") { 0 } else { CREATE_NO_WINDOW }')
+          $launcher += @'
+
+          fn selected(name: &str) -> bool {
+              std::env::var("LIZARD_STARTUP_DIAGNOSTIC").unwrap_or_default().split(',').any(|option| option == name)
+          }
+          pub fn startup() -> Result<()> {
+              with_worker("--synthetic-startup", |_input, mut output| {
+                  let mut marker = [0; 4];
+                  output.read_exact(&mut marker).map_err(|e| Error::Resource(format!("read startup marker: {e}")))?;
+                  println!("User code started with lockdown={} verified sandbox={}", marker[0], marker[1]);
+                  Ok(())
+              })
+          }
+          '@
+          Set-Content "$probe/src/windows_renderer.rs" $launcher
           $manifest = (Get-Content Cargo.toml -Raw).Split("[target.'cfg(windows)'.dependencies]")[1].Split('[build-dependencies]')[0]
           @"
           [package]
@@ -37,38 +51,72 @@ jobs:
           $manifest
           "@ | Set-Content "$probe/Cargo.toml"
           @'
-          mod core {
-              #[derive(Debug)]
-              pub enum Error { Resource(String), Invalid(&'static str), Budget(&'static str) }
-              impl std::fmt::Display for Error {
-                  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") }
-              }
-              impl std::error::Error for Error {}
-              pub type Result<T> = std::result::Result<T, Error>;
-              pub fn image_len(_: u32, _: u32, _: u32, _: usize) -> Result<usize> { Ok(0) }
+          #[derive(Debug)]
+          pub enum Error { Resource(String), Invalid(&'static str), Budget(&'static str) }
+          impl std::fmt::Display for Error {
+              fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") }
           }
+          impl std::error::Error for Error {}
+          pub type Result<T> = std::result::Result<T, Error>;
+          pub fn image_len(_: u32, _: u32, _: u32, _: usize) -> Result<usize> { Ok(0) }
+          '@ | Set-Content "$probe/src/core.rs"
+          @'
+          mod core;
           mod worker;
           mod windows_renderer;
           fn main() -> Result<(), Box<dyn std::error::Error>> {
-              let mut args = std::env::args_os().skip(1);
-              match args.next().as_deref().and_then(|s| s.to_str()) {
-                  Some("--sandbox-probe") => windows_renderer::run_renderer_probe(),
-                  Some("--sid") => { println!("{}", windows_renderer::renderer_package_sid()?); Ok(()) }
-                  _ => { windows_renderer::renderer_probe(std::path::Path::new(&args.next().unwrap()))?; Ok(()) }
+              match std::env::args().nth(1).as_deref() {
+                  Some("--sid") => println!("{}", windows_renderer::renderer_package_sid()?),
+                  Some("--access-probe") => windows_renderer::renderer_probe(std::path::Path::new(&std::env::args_os().nth(2).unwrap()))?,
+                  _ => windows_renderer::startup()?,
               }
+              Ok(())
           }
           '@ | Set-Content "$probe/src/main.rs"
-          cargo build --offline --release --manifest-path "$probe/Cargo.toml"
+          $workerSource = @'
+          #[path = "../core.rs"]
+          mod core;
+          #[path = "../worker.rs"]
+          mod worker;
+          #[path = "../windows_renderer.rs"]
+          mod windows_renderer;
+          use std::io::Write;
+          use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessMitigationPolicy, ProcessSystemCallDisablePolicy};
+          fn main() -> Result<(), Box<dyn std::error::Error>> {
+              if std::env::args().nth(1).as_deref() == Some("--sandbox-probe") {
+                  return windows_renderer::run_renderer_probe();
+              }
+              let mut lockdown = 0u32;
+              unsafe { GetProcessMitigationPolicy(GetCurrentProcess(), ProcessSystemCallDisablePolicy, (&mut lockdown as *mut u32).cast(), 4); }
+              std::io::stdout().write_all(&[lockdown as u8, u8::from(windows_renderer::verify_sandbox().is_ok()), 0, 0])?;
+              std::io::stdout().flush()?;
+              Ok(())
+          }
+          '@
+          Set-Content "$probe/src/bin/console.rs" $workerSource
+          Set-Content "$probe/src/bin/gui.rs" ('#![windows_subsystem = "windows"]' + [Environment]::NewLine + $workerSource)
+          $env:RUSTFLAGS = '-Awarnings'
+          cargo build --release --manifest-path "$probe/Cargo.toml"
           if ($LASTEXITCODE -ne 0) { throw 'Minimal build failed' }
           $exe = Join-Path $probe 'target/release/lizard-probe.exe'
           $worker = Join-Path $probe 'target/release/lizard-mail-windows-render-worker.exe'
-          Copy-Item $exe $worker
           $sid = & $exe --sid
-          icacls.exe $worker '/grant:r' "*$($sid):(RX)"
-          if ($LASTEXITCODE -ne 0) { throw 'Worker ACL failed' }
           $fixture = Join-Path $probe 'private-fixture.txt'
           Set-Content $fixture 'Synthetic private fixture'
           $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
           icacls.exe $fixture '/inheritance:r' '/grant:r' "*$($user):(F)"
-          & $exe --test $fixture
-          if ($LASTEXITCODE -ne 0) { throw 'Minimal probe failed' }
+          foreach ($subsystem in @('console', 'gui')) {
+            Copy-Item "$probe/target/release/$subsystem.exe" $worker -Force
+            icacls.exe $worker '/grant:r' "*$($sid):(RX)"
+            if ($LASTEXITCODE -ne 0) { throw 'Worker ACL failed' }
+            foreach ($option in @('baseline', 'valid-stderr', 'valid-stderr,detached', 'valid-stderr,no-console-flag', 'valid-stderr,detached,allow-win32k', 'valid-stderr,detached,regular', 'valid-stderr,detached,regular,allow-win32k')) {
+              Write-Host "$subsystem / $option"
+              $env:LIZARD_STARTUP_DIAGNOSTIC = $option
+              & $exe --startup
+              if ($LASTEXITCODE -eq 0 -and $option -notmatch 'regular|allow-win32k') {
+                & $exe --access-probe $fixture
+                Write-Host "Access and watchdog test exit code $LASTEXITCODE"
+              }
+            }
+          }
+          exit 0
