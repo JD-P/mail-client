@@ -84,13 +84,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not set probe file ACL.' }
           & (Join-Path $app 'lizard-mail-gui.exe') --renderer-self-test $privateFile
           if ($LASTEXITCODE -ne 0) { throw 'Windows renderer self-test failed.' }
+          $PSNativeCommandUseErrorActionPreference = $false
           & (Join-Path $app 'lizard-mail-windows-render-worker.exe') --sandbox-probe
           if ($LASTEXITCODE -eq 0) { throw 'The worker accepted input before verifying its sandbox.' }
-          & ./target/release/lizard-mail-gui.exe --renderer-self-test $privateFile
+          $standalone = Join-Path $env:RUNNER_TEMP 'Lizard without worker'
+          New-Item -ItemType Directory -Path $standalone | Out-Null
+          Copy-Item (Join-Path $app 'lizard-mail-gui.exe') $standalone
+          & (Join-Path $standalone 'lizard-mail-gui.exe') --renderer-self-test $privateFile
           if ($LASTEXITCODE -eq 0) { throw 'The standalone GUI rendered without the packaged worker.' }
           exit 0
       - name: Save native build cache
-        if: always() && steps.build-cache.outputs.cache-primary-key != '' && steps.build-cache.outputs.cache-hit != 'true'
+        if: always() && steps.build-cache.outputs.cache-primary-key != '' && steps.build-cache.outputs.cache-matched-key == ''
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |

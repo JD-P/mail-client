@@ -15,18 +15,20 @@ use std::{
     },
     path::Path,
     ptr::{null, null_mut},
-    sync::mpsc,
+    sync::{mpsc, Mutex},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{
-        LocalFree, SetHandleInformation, ERROR_INSUFFICIENT_BUFFER, HANDLE, HANDLE_FLAG_INHERIT,
-        WAIT_OBJECT_0, WAIT_TIMEOUT,
+        LocalFree, SetHandleInformation, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, HANDLE,
+        HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{
-        Authorization::ConvertSidToStringSidW, FreeSid, GetTokenInformation,
-        Isolation::DeriveAppContainerSidFromAppContainerName, TokenCapabilities,
-        TokenIsLessPrivilegedAppContainer, PSID, SECURITY_CAPABILITIES, TOKEN_GROUPS, TOKEN_QUERY,
+        Authorization::ConvertSidToStringSidW,
+        FreeSid, GetTokenInformation,
+        Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName},
+        TokenCapabilities, TokenIsLessPrivilegedAppContainer, PSID, SECURITY_CAPABILITIES,
+        TOKEN_GROUPS, TOKEN_QUERY,
     },
     System::{
         JobObjects::{
@@ -74,8 +76,6 @@ struct RendererSid(PSID);
 
 impl RendererSid {
     fn derive() -> Result<Self> {
-        // A deterministic SID identifies the renderer without creating a
-        // writable AppContainer profile or granting any capabilities.
         let mut sid = null_mut();
         let status = unsafe {
             DeriveAppContainerSidFromAppContainerName(wide(CONTAINER).as_ptr(), &mut sid)
@@ -86,6 +86,40 @@ impl RendererSid {
             )));
         }
         Ok(Self(sid))
+    }
+
+    fn for_launch() -> Result<Self> {
+        // Windows looks up the registered per-user profile at process creation.
+        // Hold the lock through the first registration so concurrent renders
+        // cannot start against a partially created profile.
+        static REGISTERED: Mutex<bool> = Mutex::new(false);
+        let mut registered = REGISTERED
+            .lock()
+            .map_err(|_| Error::Resource("lock renderer AppContainer profile".into()))?;
+        if !*registered {
+            let mut sid = null_mut();
+            let status = unsafe {
+                CreateAppContainerProfile(
+                    wide(CONTAINER).as_ptr(),
+                    wide("Lizard Mail Renderer").as_ptr(),
+                    wide("Isolated HTML email renderer").as_ptr(),
+                    null(),
+                    0,
+                    &mut sid,
+                )
+            };
+            if !sid.is_null() {
+                drop(Self(sid));
+            }
+            const PROFILE_EXISTS: i32 = (0x8007_0000 | ERROR_ALREADY_EXISTS) as i32;
+            if status < 0 && status != PROFILE_EXISTS {
+                return Err(Error::Resource(format!(
+                    "register renderer AppContainer: {status:#010x}"
+                )));
+            }
+            *registered = true;
+        }
+        Self::derive()
     }
 }
 
@@ -230,14 +264,18 @@ fn spawn(
     job: &OwnedHandle,
 ) -> Result<(OwnedHandle, OwnedHandle)> {
     let exe = wide(executable);
-    let mut command = wide(format!("\"{WORKER}\" {mode}"));
-    let directory = wide(executable.parent().ok_or(Error::Invalid("renderer path"))?);
+    let mut command: Vec<u16> = std::iter::once(b'"' as u16)
+        .chain(executable.as_os_str().encode_wide())
+        .chain(format!("\" {mode}").encode_utf16())
+        .chain([0])
+        .collect();
     let mut environment: Vec<u16> = "SystemRoot=".encode_utf16().collect();
     let system_root = std::env::var_os("SystemRoot")
         .ok_or_else(|| Error::Resource("SystemRoot is unavailable".into()))?;
+    let directory = wide(&system_root);
     environment.extend(system_root.encode_wide().chain([0, 0]));
 
-    let sid = RendererSid::derive()?;
+    let sid = RendererSid::for_launch()?;
     let capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: sid.0,
         ..Default::default()

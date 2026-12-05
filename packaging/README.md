@@ -119,7 +119,9 @@ icacls.exe .\lizard-mail-windows-render-worker.exe '/grant:r' "*$($sid):(RX)"
 ```
 
 The GUI passes only the job's two pipe handles to a new Less Privileged
-AppContainer with no capabilities. Windows applies Win32k lockdown and a
+AppContainer with no capabilities. Windows registers a dedicated per-user
+profile for the renderer, separate from Lizard's mail profile. Windows
+applies Win32k lockdown and a
 child-process restriction at launch. A Job Object limits the process count,
 CPU time and memory, and kills the worker if the GUI exits or reaches the
 wall deadline. The worker checks its token and Win32k policy before it
