@@ -230,7 +230,6 @@ enum Screen {
     Compose,
     ComposeReview,
     Outgoing(OutgoingView),
-    MessageAttachments,
     RawMessage,
     MessageMove,
     MessageTags,
@@ -1078,7 +1077,6 @@ struct App {
     restricted_overrides: HashSet<MessageId>,
     raw_message: Option<RawMessageView>,
     export_in_progress: bool,
-    attachment_message_id: Option<MessageId>,
     move_message_id: Option<MessageId>,
     tag_message_id: Option<MessageId>,
     tags: Vec<UserTag>,
@@ -1200,7 +1198,6 @@ impl App {
             restricted_overrides: HashSet::new(),
             raw_message: None,
             export_in_progress: false,
-            attachment_message_id: None,
             move_message_id: None,
             tag_message_id: None,
             tags: Vec::new(),
@@ -1444,7 +1441,6 @@ enum UiMessage {
         result: Result<Box<Message>, String>,
     },
     LinkOpened(Result<String, String>),
-    OpenAttachments(MessageId),
     OpenRawMessage(MessageId),
     RawMessageLoaded(Result<RawMessageView, String>),
     BeginAttachmentExport(MessageId, String),
@@ -2915,18 +2911,6 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 ),
                 Err(error) => format!("Could not open the default browser: {error}"),
             };
-            Task::none()
-        }
-        UiMessage::OpenAttachments(id) => {
-            let Some(message) = app.loaded_message(id) else {
-                return Task::none();
-            };
-            if message.attachments.is_empty() {
-                app.status = "This message has no attachments".into();
-                return Task::none();
-            }
-            app.attachment_message_id = Some(id);
-            app.screen = Screen::MessageAttachments;
             Task::none()
         }
         UiMessage::OpenRawMessage(id) => {
@@ -6033,7 +6017,6 @@ fn view(app: &App) -> Element<'_, UiMessage> {
         Screen::Compose => compose_view(app),
         Screen::ComposeReview => compose_review_view(app),
         Screen::Outgoing(view) => outgoing_view(app, view),
-        Screen::MessageAttachments => attachments_view(app),
         Screen::RawMessage => raw_message_view(app),
         Screen::MessageMove => message_move_view(app),
         Screen::MessageTags => message_tags_view(app),
@@ -7105,59 +7088,19 @@ fn outgoing_view(app: &App, view: OutgoingView) -> Element<'_, UiMessage> {
     .into()
 }
 
-fn attachments_view(app: &App) -> Element<'_, UiMessage> {
-    let Some(mail) = app.attachment_message_id.and_then(|id| app.loaded.get(&id)) else {
-        return empty_state(
-            "Message unavailable",
-            "The local verified copy is no longer open.",
-        );
-    };
-    column![
-        management_header(
-            "Attachments",
-            "Detected file types are shown independently of sender-supplied names. Executables cannot be exported here."
-        ),
-        container(
-            button(text("← Message").size(12))
-                .padding([8, 12])
-                .style(nav_button(false, MUTED))
-                .on_press(UiMessage::ReturnToMail)
-        )
-        .padding([10, 24]),
-        scrollable(container(attachment_list(app, mail)).padding([0, 24])).height(Length::Fill),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
-}
-
-fn reader_attachments(app: &App, mail: &LoadedMail) -> Element<'static, UiMessage> {
-    if mail.message.attachments.is_empty() {
-        return Space::with_height(Length::Shrink).into();
-    }
-    container(
-        column![
-            text("Attachments").size(15).color(INK),
-            attachment_list(app, mail),
-        ]
-        .spacing(8),
-    )
-    .padding(16)
-    .width(Length::Fill)
-    .style(panel(PAPER, LINE))
-    .into()
-}
-
 fn attachments_by_size(message: &Message) -> Vec<&Attachment> {
     let mut attachments = message.attachments.iter().collect::<Vec<_>>();
     attachments.sort_by_key(|attachment| std::cmp::Reverse(attachment.decoded_size));
     attachments
 }
 
-fn attachment_list(app: &App, mail: &LoadedMail) -> iced::widget::Column<'static, UiMessage> {
+fn reader_attachments(app: &App, mail: &LoadedMail) -> Element<'static, UiMessage> {
     let message = &mail.message;
+    if message.attachments.is_empty() {
+        return Space::with_height(Length::Shrink).into();
+    }
     let needs_review = mail.needs_sender_review();
-    let mut rows = column![].spacing(8);
+    let mut rows = column![text("Attachments").size(15).color(INK)].spacing(8);
     if needs_review {
         rows = rows.push(
             container(text(BLUE_ATTACHMENT_EXPORT_HELP).size(12).color(INK))
@@ -7220,7 +7163,11 @@ fn attachment_list(app: &App, mail: &LoadedMail) -> iced::widget::Column<'static
             .style(panel(PAPER, LINE)),
         );
     }
-    rows
+    container(rows)
+        .padding(16)
+        .width(Length::Fill)
+        .style(panel(PAPER, LINE))
+        .into()
 }
 
 fn raw_message_view(app: &App) -> Element<'_, UiMessage> {
@@ -9995,20 +9942,6 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
         ListScope::Address(address) => address.clone(),
         ListScope::Search(query) => format!("Search · {query}"),
     };
-    let queue_tab = |queue: Queue| {
-        button(text(queue.label()).size(12).wrapping(text::Wrapping::None))
-            .padding([6, 10])
-            .style(nav_button(app.queue == queue, queue.accent()))
-            .on_press(UiMessage::SelectQueue(queue))
-    };
-    let queue_tabs = row![
-        queue_tab(Queue::Action),
-        queue_tab(Queue::Fyi),
-        queue_tab(Queue::Cold),
-        queue_tab(Queue::Spam),
-    ]
-    .spacing(4);
-    let work_tabs = row![queue_tab(Queue::Waiting), queue_tab(Queue::Done),].spacing(4);
     let modes: &[_] = if app.queue == Queue::Cold {
         &[ViewMode::Inbox, ViewMode::Addresses]
     } else {
@@ -10035,8 +9968,6 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
     .size(12)
     .style(search_style);
     let mut header = column![
-        queue_tabs,
-        work_tabs,
         row![
             column![
                 text(scope_title).size(20).color(Color::WHITE),
@@ -10519,16 +10450,6 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                 .into()
             },
             row![
-                if message.attachments.is_empty() {
-                    Space::with_width(Length::Shrink).into()
-                } else {
-                    reader_action(
-                        "Attachments",
-                        "Jump to a list of the files included with this email.",
-                        COLD,
-                        UiMessage::OpenAttachments(message.summary.id),
-                    )
-                },
                 reader_action(
                     "Raw",
                     "View the original email source and headers, or save an .eml copy.",
