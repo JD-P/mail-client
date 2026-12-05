@@ -34,7 +34,10 @@ fn renderer_self_test() -> Result<(), Box<dyn std::error::Error>> {
             || frame.selection_fragments.is_empty()
             || frame.reader_links.len() != 1
             || frame.reader_links[0].destination != "https://example.test/"
-            || !frame.rgba.chunks_exact(4).any(|rgba| rgba[0] < 240)
+            || !frame
+                .rgba
+                .chunks_exact(4)
+                .any(|rgba| rgba[3] == 255 && rgba[0] < 240)
         {
             return Err("sandboxed renderer returned an unexpected frame".into());
         }

@@ -82,8 +82,8 @@ The GUI finds a private XPC service in the app bundle and hands it three
 anonymous pipe endpoints. The service accepts only pipe descriptors and
 launches the fixed, signed helper with a clean environment and explicit
 standard descriptors. The service supervises the process and acknowledges
-success after reaping it. Only the helper reads the render job. It loads
-the bundled fonts, sets resource limits and installs a deny-by-default
+success after reaping it. Only the helper reads the render job. It sets
+resource limits, loads the bundled fonts and installs a deny-by-default
 Seatbelt policy before reading any job bytes. The launcher uses a regular
 code signature since a child of an App Sandbox service would inherit a
 policy and Seatbelt cannot install a second one. The Seatbelt setup uses

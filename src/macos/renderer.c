@@ -13,12 +13,11 @@
 // XPC carries only anonymous pipe endpoints. Requests and replies use the
 // existing bounded renderer protocol on the pipes.
 void *lizard_renderer_start(int input, int output, int status) {
-    xpc_connection_t connection = xpc_connection_create(SERVICE_NAME, NULL);
-    if (connection == NULL) return NULL;
-
     xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
-    if (request == NULL) {
-        xpc_release(connection);
+    if (request == NULL) return NULL;
+    xpc_connection_t connection = xpc_connection_create(SERVICE_NAME, NULL);
+    if (connection == NULL) {
+        xpc_release(request);
         return NULL;
     }
     xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
@@ -67,8 +66,12 @@ int lizard_renderer_enter_sandbox(void) {
         "(deny default)"
         "(allow sysctl-read"
         " (sysctl-name-prefix \"hw.optional.\")"
-        " (sysctl-name \"hw.activecpu\" \"hw.ncpu\" \"hw.logicalcpu\""
-        "              \"hw.logicalcpu_max\" \"hw.physicalcpu\" \"hw.pagesize\"))";
+        " (sysctl-name \"hw.activecpu\")"
+        " (sysctl-name \"hw.ncpu\")"
+        " (sysctl-name \"hw.logicalcpu\")"
+        " (sysctl-name \"hw.logicalcpu_max\")"
+        " (sysctl-name \"hw.physicalcpu\")"
+        " (sysctl-name \"hw.pagesize\"))";
     char *error = NULL;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"

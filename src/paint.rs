@@ -25,8 +25,14 @@ impl RenderNotifier for Notify {
 
 unsafe extern "C" fn allocation_size(p: *const c_void) -> usize {
     if p.is_null() {
-        0
-    } else {
+        return 0;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        libc::malloc_size(p)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
         libc::malloc_usable_size(p as *mut c_void)
     }
 }
@@ -7178,6 +7184,13 @@ impl<'a> Painter<'a> {
                                 return Err(Error::Budget("font instances"));
                             }
                             let key = api.generate_font_instance_key();
+                            #[cfg(not(target_os = "macos"))]
+                            let platform_options = Some(FontInstancePlatformOptions {
+                                hinting: FontHinting::Light,
+                                ..Default::default()
+                            });
+                            #[cfg(target_os = "macos")]
+                            let platform_options = None;
                             txn.add_font_instance(
                                 key,
                                 font_keys[font],
@@ -7188,10 +7201,7 @@ impl<'a> Painter<'a> {
                                         | FontInstanceFlags::EMBEDDED_BITMAPS,
                                     ..Default::default()
                                 }),
-                                Some(FontInstancePlatformOptions {
-                                    hinting: FontHinting::Light,
-                                    ..Default::default()
-                                }),
+                                platform_options,
                                 vec![],
                             );
                             instances.push((font, run.size, key));

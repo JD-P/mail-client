@@ -39,6 +39,16 @@ jobs:
       CARGO_PROFILE_RELEASE_DEBUG: 0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Restore the native build cache
+        id: build-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/git
+            ~/.cargo/registry
+            target/release
+          key: macos-gui-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: macos-gui-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Fetch and verify bundled fonts
         run: |
           cd "$RUNNER_TEMP"
@@ -53,8 +63,21 @@ jobs:
           bash packaging/build-macos-app.sh "$RUNNER_TEMP/Lizard Mail.app" "$RUNNER_TEMP/dejavu-fonts-ttf-2.37"
       - name: Check bundled rendering and fail-closed standalone launch
         run: |
-          "$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-gui" --renderer-self-test
+          if ! "$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-gui" --renderer-self-test; then
+            /usr/bin/log show --last 2m --style compact \
+              --predicate 'process BEGINSWITH "lizard-mail-render" OR eventMessage CONTAINS "lizard-mail-render"'
+            exit 1
+          fi
           if target/release/lizard-mail-gui --renderer-self-test; then
             echo "Standalone GUI unexpectedly rendered HTML without a bundled service" >&2
             exit 1
           fi
+      - name: Save the native build cache
+        if: always() && steps.build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/git
+            ~/.cargo/registry
+            target/release
+          key: ${{ steps.build-cache.outputs.cache-primary-key }}
