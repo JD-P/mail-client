@@ -80,7 +80,7 @@ pub use lifecycle::{restore_profile_backup, DataLifecycle};
 pub use meta_contact::MetaContacts;
 pub use mime_api::{Mime, SandboxedDocumentExtractor};
 pub use onboarding::Onboarding;
-pub use openpgp::OpenPgp;
+pub use openpgp::{OpenPgp, OpenPgpSigningProfile};
 pub use organization::SavedSearches;
 pub use preferences::Preferences;
 pub use query::{parse_query, QueryExpr, QueryParseError, QueryTerm};

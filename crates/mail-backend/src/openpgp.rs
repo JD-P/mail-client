@@ -52,6 +52,31 @@ const OPENPGP_INLINE_PLAINTEXT: usize = 1024 * 1024;
 #[derive(Clone)]
 pub struct OpenPgp(Backend);
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OpenPgpSigningProfile {
+    #[default]
+    SlhDsaShake256s,
+    MlDsa87Ed448,
+}
+
+impl OpenPgpSigningProfile {
+    pub const ALL: [Self; 2] = [Self::SlhDsaShake256s, Self::MlDsa87Ed448];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SlhDsaShake256s => "SLH-DSA-SHAKE-256s",
+            Self::MlDsa87Ed448 => "ML-DSA-87 + Ed448",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::SlhDsaShake256s => Self::MlDsa87Ed448,
+            Self::MlDsa87Ed448 => Self::SlhDsaShake256s,
+        }
+    }
+}
+
 pub(crate) struct ProtectedMimeEntity {
     pub(crate) bytes: Vec<u8>,
 }
@@ -354,6 +379,22 @@ impl OpenPgp {
         account_id: AccountId,
         user_id: &str,
     ) -> Result<OpenPgpSecretKeyProvider> {
+        self.generate_software_key_with_profile(
+            account_id,
+            user_id,
+            OpenPgpSigningProfile::default(),
+        )
+        .await
+    }
+
+    /// Generate an RFC 9980 key using the selected signing profile and the
+    /// ML-KEM-1024+X448 encryption subkey.
+    pub async fn generate_software_key_with_profile(
+        &self,
+        account_id: AccountId,
+        user_id: &str,
+        profile: OpenPgpSigningProfile,
+    ) -> Result<OpenPgpSecretKeyProvider> {
         if user_id.trim().is_empty() || user_id.len() > 512 || user_id.chars().any(char::is_control)
         {
             return Err(BackendError::InvalidInput(
@@ -362,7 +403,10 @@ impl OpenPgp {
         }
         let params = SecretKeyParamsBuilder::default()
             .version(KeyVersion::V6)
-            .key_type(KeyType::SlhDsaShake256s)
+            .key_type(match profile {
+                OpenPgpSigningProfile::SlhDsaShake256s => KeyType::SlhDsaShake256s,
+                OpenPgpSigningProfile::MlDsa87Ed448 => KeyType::MlDsa87Ed448,
+            })
             .can_certify(true)
             .can_sign(true)
             .feature_seipd_v2(true)
@@ -3128,25 +3172,35 @@ mod tests {
             .unwrap();
         let openpgp = backend.openpgp();
         let sender_key = openpgp
-            .generate_software_key(sender.id, "Sender <sender@example.test>")
+            .generate_software_key_with_profile(
+                sender.id,
+                "Sender <sender@example.test>",
+                OpenPgpSigningProfile::MlDsa87Ed448,
+            )
             .await
             .unwrap();
-        let certificate = openpgp
-            .export_public_certificate(&sender_key.fingerprint)
+        let first = openpgp
+            .generate_software_key(recipient.id, "Recipient One <reader@example.test>")
             .await
             .unwrap();
-        let certificate = parse_public_certificate(&certificate).unwrap();
-        assert_eq!(certificate.primary_key.version(), KeyVersion::V6);
-        assert_eq!(
-            certificate.primary_key.algorithm(),
-            KeyType::SlhDsaShake256s.to_alg()
-        );
-        assert_eq!(certificate.public_subkeys.len(), 1);
-        assert_eq!(
-            certificate.public_subkeys[0].algorithm(),
-            KeyType::MlKem1024X448.to_alg()
-        );
-        assert!(certificate_supports_aead(&certificate));
+        for (provider, signing_key) in [
+            (&sender_key, KeyType::MlDsa87Ed448),
+            (&first, KeyType::SlhDsaShake256s),
+        ] {
+            let certificate = openpgp
+                .export_public_certificate(&provider.fingerprint)
+                .await
+                .unwrap();
+            let certificate = parse_public_certificate(&certificate).unwrap();
+            assert_eq!(certificate.primary_key.version(), KeyVersion::V6);
+            assert_eq!(certificate.primary_key.algorithm(), signing_key.to_alg());
+            assert_eq!(certificate.public_subkeys.len(), 1);
+            assert_eq!(
+                certificate.public_subkeys[0].algorithm(),
+                KeyType::MlKem1024X448.to_alg()
+            );
+            assert!(certificate_supports_aead(&certificate));
+        }
         openpgp
             .set_binding(
                 "sender@example.test",
@@ -3154,10 +3208,6 @@ mod tests {
                 OpenPgpBindingState::Accepted,
                 OpenPgpCertificateSource::Manual,
             )
-            .await
-            .unwrap();
-        let first = openpgp
-            .generate_software_key(recipient.id, "Recipient One <reader@example.test>")
             .await
             .unwrap();
         let classical_key = SecretKeyParamsBuilder::default()

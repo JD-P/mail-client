@@ -33,11 +33,11 @@ use lizard_mail_backend::{
     NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic, NewMailTask, NewMetaContact,
     NewSavedSearch, NewUserTag, OfflineDownloadPolicy, OpenPgpBindingState, OpenPgpCertificate,
     OpenPgpCertificateSource, OpenPgpDraftMode, OpenPgpDraftSecurity, OpenPgpSearchStatus,
-    OpenPgpSecretKeyProvider, Page, ProfileRestoreReport, QueryExpr, RelationshipKind,
-    RemoteContentPolicy, ReplyAudience, SavedSearch, SavedSearchId, SearchRequest, SendingLimits,
-    SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity, SmtpSettings, StorageUsage,
-    Submission, SubmissionId, SubmissionStatus, TagId, ThreadId, ThreadWorkStatus,
-    UserClassification, UserTag, WarmRoute, WorkflowView,
+    OpenPgpSecretKeyProvider, OpenPgpSigningProfile, Page, ProfileRestoreReport, QueryExpr,
+    RelationshipKind, RemoteContentPolicy, ReplyAudience, SavedSearch, SavedSearchId,
+    SearchRequest, SendingLimits, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
+    SmtpSettings, StorageUsage, Submission, SubmissionId, SubmissionStatus, TagId, ThreadId,
+    ThreadWorkStatus, UserClassification, UserTag, WarmRoute, WorkflowView,
 };
 use std::{
     cell::OnceCell,
@@ -940,6 +940,7 @@ impl OpenPgpEditorMode {
 #[derive(Clone)]
 struct OpenPgpEditor {
     mode: OpenPgpEditorMode,
+    signing_profile: OpenPgpSigningProfile,
     account_id: Option<AccountId>,
     value: String,
     auxiliary: String,
@@ -1254,6 +1255,7 @@ impl App {
             openpgp_providers: HashMap::new(),
             openpgp_editor: OpenPgpEditor {
                 mode: OpenPgpEditorMode::GenerateSoftware,
+                signing_profile: OpenPgpSigningProfile::default(),
                 account_id: None,
                 value: String::new(),
                 auxiliary: String::new(),
@@ -1688,6 +1690,7 @@ enum UiMessage {
     OpenPgpToggleSearch,
     OpenPgpSearchChanged(Result<OpenPgpSearchStatus, String>),
     OpenPgpCycleMode,
+    OpenPgpSelectSigningProfile(OpenPgpSigningProfile),
     OpenPgpSelectAccount(AccountId),
     OpenPgpValueChanged(String),
     OpenPgpAuxiliaryChanged(String),
@@ -5592,6 +5595,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         }
         UiMessage::OpenPgpCycleMode => {
             app.openpgp_editor.mode = app.openpgp_editor.mode.next();
+            Task::none()
+        }
+        UiMessage::OpenPgpSelectSigningProfile(profile) => {
+            app.openpgp_editor.signing_profile = profile;
             Task::none()
         }
         UiMessage::OpenPgpSelectAccount(id) => {
@@ -9544,9 +9551,7 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
         }
     }
     let mode_hint = match editor.mode {
-        OpenPgpEditorMode::GenerateSoftware => {
-            "SLH-DSA-SHAKE-256s signing · ML-KEM-1024 + X448 encryption\nEnter a user ID like Alice <alice@example.com>."
-        }
+        OpenPgpEditorMode::GenerateSoftware => "Enter a user ID like Alice <alice@example.com>.",
         OpenPgpEditorMode::ImportSoftware => {
             "Value: secret-key file path; the passphrase is never persisted"
         }
@@ -9557,6 +9562,31 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
             "Value: full fingerprint; auxiliary value: OpenPGP card serial"
         }
     };
+    let mut mode_controls = column![setting_button(
+        format!("Mode · {}", editor.mode.label()),
+        UiMessage::OpenPgpCycleMode,
+        FYI,
+    )]
+    .spacing(8);
+    if editor.mode == OpenPgpEditorMode::GenerateSoftware {
+        let mut profiles = row![].spacing(4);
+        for profile in OpenPgpSigningProfile::ALL {
+            profiles = profiles.push(
+                button(text(profile.label()).size(11))
+                    .padding([6, 8])
+                    .style(nav_button(editor.signing_profile == profile, FYI))
+                    .on_press(UiMessage::OpenPgpSelectSigningProfile(profile)),
+            );
+        }
+        mode_controls = mode_controls
+            .push(text("Signing profile").size(11).color(MUTED))
+            .push(profiles.wrap())
+            .push(
+                text("Encryption · ML-KEM-1024 + X448")
+                    .size(10)
+                    .color(MUTED),
+            );
+    }
     let mut account_buttons = row![].spacing(4);
     for account in &app.accounts {
         account_buttons = account_buttons.push(
@@ -9603,11 +9633,7 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
                     horizontal_rule(1).style(rule_style(LINE)),
                     section_title("Add provider"),
                     account_buttons,
-                    setting_button(
-                        format!("Mode · {}", editor.mode.label()),
-                        UiMessage::OpenPgpCycleMode,
-                        FYI
-                    ),
+                    mode_controls,
                     text(mode_hint).size(10).color(MUTED),
                     text_input("User ID, key path, or fingerprint", &editor.value)
                         .on_input(UiMessage::OpenPgpValueChanged)
@@ -14870,7 +14896,11 @@ async fn register_openpgp_provider(
         OpenPgpEditorMode::GenerateSoftware => {
             backend
                 .openpgp()
-                .generate_software_key(account_id, editor.value.trim())
+                .generate_software_key_with_profile(
+                    account_id,
+                    editor.value.trim(),
+                    editor.signing_profile,
+                )
                 .await
         }
         OpenPgpEditorMode::ImportSoftware => {
