@@ -1854,6 +1854,9 @@ pub struct MessageFilter {
     /// retaining both Warm and Cold mail.
     #[serde(default)]
     pub exclude_spam: bool,
+    /// Exclude messages in completed conversations.
+    #[serde(default)]
+    pub exclude_done: bool,
     #[serde(default)]
     pub direction: Option<MessageDirection>,
     #[serde(default)]
@@ -1878,6 +1881,7 @@ impl Default for MessageFilter {
             list_ids: Vec::new(),
             exclude_meta_mailing_lists: false,
             exclude_spam: false,
+            exclude_done: false,
             direction: None,
             snoozed: None,
             muted: None,
@@ -1928,6 +1932,9 @@ pub struct ContactMessageGroupFilter {
     pub inbox_class: Option<InboxClass>,
     /// When present this opinionated projection supersedes `inbox_class`.
     pub workflow: Option<WorkflowView>,
+    /// Exclude messages in completed conversations from sender totals.
+    #[serde(default)]
+    pub exclude_done: bool,
     /// Optional subset used by a nested contact-group view.
     #[serde(default)]
     pub contact_ids: Vec<ContactId>,

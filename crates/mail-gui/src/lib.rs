@@ -166,6 +166,10 @@ impl Queue {
         }
     }
 
+    const fn excludes_done(self) -> bool {
+        matches!(self, Self::Action | Self::Fyi)
+    }
+
     const fn accent(self) -> Color {
         match self {
             Self::Action => ACTION,
@@ -12275,7 +12279,7 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
 async fn load_queue(backend: Backend, queue: Queue) -> Result<WorkflowPage, String> {
     backend
         .messages()
-        .workflow_page(queue.workflow(), MESSAGE_PAGE_SIZE)
+        .workflow_page_filtered(queue.workflow(), MESSAGE_PAGE_SIZE, queue.excludes_done())
         .await
         .map(|(page, count)| WorkflowPage { page, count })
         .map_err(|error| error.to_string())
@@ -12286,6 +12290,7 @@ async fn load_people(backend: Backend, queue: Queue) -> Result<Vec<ContactMessag
         .messages()
         .contact_message_groups(ContactMessageGroupFilter {
             workflow: Some(queue.workflow()),
+            exclude_done: queue.excludes_done(),
             ..ContactMessageGroupFilter::default()
         })
         .await
@@ -12345,6 +12350,7 @@ async fn load_sender_messages(
             workflow: Some(queue.workflow()),
             sort: queue.workflow().message_sort(),
             from_addresses: addresses,
+            exclude_done: queue.excludes_done(),
             page_size: MESSAGE_PAGE_SIZE,
             cursor,
             ..MessageFilter::default()
@@ -12415,6 +12421,7 @@ async fn load_more(
             .list(MessageFilter {
                 workflow: Some(queue.workflow()),
                 sort: queue.workflow().message_sort(),
+                exclude_done: queue.excludes_done(),
                 page_size: MESSAGE_PAGE_SIZE,
                 cursor: Some(cursor),
                 ..MessageFilter::default()

@@ -6,10 +6,11 @@ mod dovecot;
 
 use lizard::runtime::{RenderJob, SelectionFragment};
 use lizard_mail_backend::{
-    AccountKind, Backend, BackendConfig, CalDavEngineConfig, CredentialStoragePolicy,
-    ImapAccountEngineConfig, ImapCredential, ImapSecurity, ImapSettings, IngestMessage,
-    MessageFilter, NewAccount, SecretValue, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
-    SmtpSettings, SubmissionStatus, UserClassification, WorkflowView,
+    AccountKind, Backend, BackendConfig, CalDavEngineConfig, ContactAddress,
+    CredentialStoragePolicy, ImapAccountEngineConfig, ImapCredential, ImapSecurity, ImapSettings,
+    IngestMessage, MessageFilter, NewAccount, NewContact, SecretValue, SmtpAuthMethod,
+    SmtpEngineConfig, SmtpSecurity, SmtpSettings, SubmissionStatus, UserClassification,
+    WorkflowView,
 };
 use lizard_mail_gui::test_harness::{
     drag_select_rendered_text, GuiHarness, TestBulkAction, TestKey,
@@ -352,6 +353,82 @@ async fn keyboard_interstitial_and_bulk_actions_use_the_real_gui_loop() {
         .await
         .unwrap();
     assert_eq!(done.items.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn done_shortcut_removes_the_conversation_from_the_action_list() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(backend_config(profile.path())).await.unwrap();
+    backend
+        .contacts()
+        .add(NewContact {
+            display_name: "Known sender".into(),
+            addresses: vec![ContactAddress {
+                address: "known@example.test".into(),
+                accepted_name: None,
+            }],
+        })
+        .await
+        .unwrap();
+    for (subject, id, references, received_at) in [
+        ("Keep this", "keep", "", 1_790_000_000),
+        ("Finish this", "finish", "", 1_790_000_001),
+        (
+            "Re: Finish this",
+            "reply",
+            "In-Reply-To: <finish@example.test>\r\nReferences: <finish@example.test>\r\n",
+            1_790_000_002,
+        ),
+    ] {
+        backend
+            .messages()
+            .ingest(IngestMessage {
+                raw: format!(
+                    "From: known@example.test\r\nSubject: {subject}\r\nMessage-ID: <{id}@example.test>\r\n{references}\r\nHello."
+                )
+                .into_bytes(),
+                remote: None,
+                received_at: Some(received_at),
+                user_classification: Some(UserClassification::NotSpam),
+            })
+            .await
+            .unwrap();
+    }
+    drop(backend);
+
+    let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+    gui.press(TestKey::Escape).await.unwrap();
+    assert_eq!(
+        gui.snapshot().subjects,
+        ["Re: Finish this", "Finish this", "Keep this"]
+    );
+    gui.press(TestKey::Enter).await.unwrap();
+    assert_eq!(
+        gui.snapshot().active_subject.as_deref(),
+        Some("Re: Finish this")
+    );
+    gui.press(TestKey::Character('d')).await.unwrap();
+    assert_eq!(gui.snapshot().subjects, ["Keep this"]);
+    gui.press(TestKey::Character('1')).await.unwrap();
+    assert_eq!(gui.snapshot().subjects, ["Keep this"]);
+
+    let done = gui
+        .backend()
+        .unwrap()
+        .messages()
+        .list(MessageFilter {
+            workflow: Some(WorkflowView::Done),
+            ..MessageFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        done.items
+            .iter()
+            .map(|message| message.subject.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        ["Re: Finish this", "Finish this"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

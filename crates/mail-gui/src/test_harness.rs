@@ -690,6 +690,7 @@ mod tests {
         gui.press(TestKey::Character('d')).await.unwrap();
         assert_eq!(gui.app.queue_count(Queue::Action), 0);
         assert_eq!(gui.app.queue_count(Queue::Done), 1);
+        assert!(gui.app.messages.is_empty());
         gui.press(TestKey::Escape).await.unwrap();
         gui.press(TestKey::Character('3')).await.unwrap();
         gui.press(TestKey::Enter).await.unwrap();
@@ -835,8 +836,14 @@ mod tests {
         gui.apply_bulk(TestBulkAction::Done).await.unwrap();
         assert_eq!(gui.app.queue_count(Queue::Action), 1);
         assert_eq!(gui.app.queue_count(Queue::Done), 1);
+        assert!(gui.app.messages.is_empty());
         gui.press(TestKey::Character('1')).await.unwrap();
-        assert_eq!(gui.app.messages.len(), 2);
+        assert_eq!(gui.snapshot().subjects, ["From Zebra"]);
+        gui.dispatch(UiMessage::SelectMode(ViewMode::People))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.people.rows.len(), 1);
+        assert_eq!(gui.app.people.rows[0].name, "Zebra");
     }
 
     #[tokio::test]

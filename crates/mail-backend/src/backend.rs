@@ -47,6 +47,8 @@ const MAX_MESSAGE_FILTER_ADDRESSES: usize = 256;
 const MAX_IMAP_METADATA_UIDS: usize = 100;
 const IMAP_BODY_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_TEMPORARY_DKIM_RETRIES: usize = 256;
+const UNFINISHED_THREAD_PREDICATE: &str =
+    "NOT EXISTS (SELECT 1 FROM thread_work_state tws WHERE tws.thread_id = m.thread_id AND tws.status = 'done')";
 // The isolated IMAP worker and its supervisor intentionally open the same
 // multiprocess-WAL database. Their process-local mutexes cannot serialize one
 // another, so routine write overlap must wait instead of escaping as a user-
@@ -3991,6 +3993,9 @@ impl Messages {
         if filter.exclude_spam {
             clauses.push(format!("NOT ({SPAM_PREDICATE})"));
         }
+        if filter.exclude_done {
+            clauses.push(UNFINISHED_THREAD_PREDICATE.into());
+        }
         if let Some(snoozed) = filter.snoozed {
             if snoozed {
                 clauses.push("m.snoozed_until > ?".into());
@@ -4031,10 +4036,27 @@ impl Messages {
         workflow: WorkflowView,
         page_size: usize,
     ) -> Result<(Page<MessageSummary>, u64)> {
+        self.workflow_page_filtered(workflow, page_size, false)
+            .await
+    }
+
+    /// Load a first workflow page with optional filtering of completed
+    /// conversations. The filter applies before the page limit.
+    pub async fn workflow_page_filtered(
+        &self,
+        workflow: WorkflowView,
+        page_size: usize,
+        exclude_done: bool,
+    ) -> Result<(Page<MessageSummary>, u64)> {
         let predicate = crate::thread::workflow_predicate(workflow);
         let mut count_sql = format!("SELECT count(*) FROM messages m WHERE {predicate}");
-        if matches!(workflow, WorkflowView::WarmAction | WorkflowView::WarmFyi) {
-            count_sql.push_str(" AND NOT EXISTS (SELECT 1 FROM thread_work_state tws WHERE tws.thread_id = m.thread_id AND tws.status = 'done')");
+        if exclude_done || matches!(workflow, WorkflowView::WarmAction | WorkflowView::WarmFyi) {
+            count_sql.push_str(" AND ");
+            count_sql.push_str(UNFINISHED_THREAD_PREDICATE);
+        }
+        let mut clauses = vec![predicate];
+        if exclude_done {
+            clauses.push(UNFINISHED_THREAD_PREDICATE.into());
         }
 
         let mut connection = self.0.inner.connection.lock().await;
@@ -4048,7 +4070,7 @@ impl Messages {
         };
         let page = query_page_on(
             &transaction,
-            vec![predicate],
+            clauses,
             Vec::new(),
             page_size,
             workflow.message_sort(),
@@ -4080,6 +4102,9 @@ impl Messages {
             &[],
             true,
         )?;
+        if filter.exclude_done {
+            clauses.push(UNFINISHED_THREAD_PREDICATE.into());
+        }
         if let Some(meta_contact_id) = filter.meta_contact_id {
             clauses.push(
                 "EXISTS (SELECT 1 FROM meta_contact_members selected_group WHERE selected_group.meta_contact_id = ? AND selected_group.contact_id = ca.contact_id)"
