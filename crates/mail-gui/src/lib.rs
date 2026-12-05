@@ -10484,12 +10484,16 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                         .size(11)
                         .color(Color::from_rgb(0.38, 0.40, 0.43))
                 ]
-                .spacing(4),
-                Space::with_width(Length::Fill),
-                text(format_full_time(message.summary.received_at))
-                    .size(11)
-                    .color(Color::from_rgb(0.39, 0.40, 0.43)),
+                .spacing(4)
+                .width(Length::Fill),
+                text(format_local_datetime(
+                    message.summary.received_at,
+                    "%a, %b %-d, %Y · %-I:%M %p",
+                ))
+                .size(11)
+                .color(Color::from_rgb(0.39, 0.40, 0.43)),
             ]
+            .spacing(12)
             .align_y(alignment::Vertical::Top),
             row![
                 reader_security::hover(
@@ -15264,10 +15268,14 @@ fn format_time(timestamp: i64) -> String {
 }
 
 fn format_full_time(timestamp: i64) -> String {
+    format_local_datetime(timestamp, "%a, %b %-d · %-I:%M %p")
+}
+
+fn format_local_datetime(timestamp: i64, pattern: &str) -> String {
     Local
         .timestamp_opt(timestamp, 0)
         .single()
-        .map(|value| value.format("%a, %b %-d · %-I:%M %p").to_string())
+        .map(|value| value.format(pattern).to_string())
         .unwrap_or_else(|| "unknown time".into())
 }
 
