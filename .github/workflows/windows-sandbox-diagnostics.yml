@@ -21,10 +21,8 @@ jobs:
           New-Item -ItemType Directory -Path "$probe/src/bin" -Force | Out-Null
           Copy-Item src/windows_renderer.rs, src/worker.rs "$probe/src"
           $launcher = Get-Content "$probe/src/windows_renderer.rs" -Raw
-          $launcher = $launcher.Replace('let packages = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;', 'let packages = if selected("regular") { 1u32 } else { PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT };')
+          $launcher = $launcher.Replace('let packages = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;', 'let packages = if selected("regular") { 0u32 } else { PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT };')
           $launcher = $launcher.Replace('let mitigation = WIN32K_LOCKDOWN;', 'let mitigation = if selected("allow-win32k") { 0 } else { WIN32K_LOCKDOWN };')
-          $launcher = $launcher.Replace('hStdOutput: pipe_handles[1],', 'hStdOutput: pipe_handles[1], hStdError: if selected("valid-stderr") { pipe_handles[1] } else { null_mut() },')
-          $launcher = $launcher.Replace('| CREATE_NO_WINDOW', '| if selected("detached") { 8 } else if selected("no-console-flag") { 0 } else { CREATE_NO_WINDOW }')
           $launcher += @'
 
           fn selected(name: &str) -> bool {
@@ -34,6 +32,11 @@ jobs:
               with_worker("--synthetic-startup", |_input, mut output| {
                   let mut marker = [0; 4];
                   output.read_exact(&mut marker).map_err(|e| Error::Resource(format!("read startup marker: {e}")))?;
+                  if marker[0] > 7 {
+                      let mut details = marker.to_vec();
+                      output.read_to_end(&mut details).map_err(|e| Error::Resource(e.to_string()))?;
+                      return Err(Error::Resource(String::from_utf8_lossy(&details).into_owned()));
+                  }
                   println!("User code started with lockdown={} verified sandbox={}", marker[0], marker[1]);
                   Ok(())
               })
@@ -86,9 +89,13 @@ jobs:
               if std::env::args().nth(1).as_deref() == Some("--sandbox-probe") {
                   return windows_renderer::run_renderer_probe();
               }
+              let verified = windows_renderer::verify_sandbox();
+              if let Err(ref error) = verified {
+                  eprintln!("Sandbox verification failed: {error}");
+              }
               let mut lockdown = 0u32;
               unsafe { GetProcessMitigationPolicy(GetCurrentProcess(), ProcessSystemCallDisablePolicy, (&mut lockdown as *mut u32).cast(), 4); }
-              std::io::stdout().write_all(&[lockdown as u8, u8::from(windows_renderer::verify_sandbox().is_ok()), 0, 0])?;
+              std::io::stdout().write_all(&[lockdown as u8, u8::from(verified.is_ok()), 0, 0])?;
               std::io::stdout().flush()?;
               Ok(())
           }
@@ -109,7 +116,7 @@ jobs:
             Copy-Item "$probe/target/release/$subsystem.exe" $worker -Force
             icacls.exe $worker '/grant:r' "*$($sid):(RX)"
             if ($LASTEXITCODE -ne 0) { throw 'Worker ACL failed' }
-            foreach ($option in @('baseline', 'valid-stderr', 'valid-stderr,detached', 'valid-stderr,no-console-flag', 'valid-stderr,detached,allow-win32k', 'valid-stderr,detached,regular', 'valid-stderr,detached,regular,allow-win32k')) {
+            foreach ($option in @('baseline', 'allow-win32k')) {
               Write-Host "$subsystem / $option"
               $env:LIZARD_STARTUP_DIAGNOSTIC = $option
               & $exe --startup

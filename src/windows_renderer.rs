@@ -24,11 +24,15 @@ use windows_sys::Win32::{
         HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{
-        Authorization::ConvertSidToStringSidW,
-        FreeSid, GetTokenInformation,
+        AccessCheck,
+        Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SDDL_REVISION_1,
+        },
+        DuplicateToken, FreeSid, GetTokenInformation,
         Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName},
-        TokenCapabilities, TokenIsLessPrivilegedAppContainer, PSID, SECURITY_CAPABILITIES,
-        TOKEN_GROUPS, TOKEN_QUERY,
+        SecurityIdentification, TokenCapabilities, TokenIsAppContainer, GENERIC_MAPPING,
+        PRIVILEGE_SET, PSID, SECURITY_CAPABILITIES, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_QUERY,
     },
     System::{
         JobObjects::{
@@ -43,9 +47,10 @@ use windows_sys::Win32::{
             CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentThreadId,
             GetExitCodeProcess, GetProcessMitigationPolicy, InitializeProcThreadAttributeList,
             OpenProcessToken, OpenThread, ProcessSystemCallDisablePolicy, ResumeThread,
-            UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-            CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+            UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
+            CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT,
+            LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+            PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
             PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
             PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
@@ -320,10 +325,13 @@ fn spawn(
             dwFlags: STARTF_USESTDHANDLES,
             hStdInput: pipe_handles[0],
             hStdOutput: pipe_handles[1],
+            hStdError: pipe_handles[1],
             ..Default::default()
         },
         lpAttributeList: attributes.raw(),
     };
+    // A console allocation can fail during DLL startup under Win32k lockdown.
+    // Detach instead and use the explicitly inherited handles for I/O.
     let mut process = PROCESS_INFORMATION::default();
     if unsafe {
         CreateProcessW(
@@ -333,7 +341,7 @@ fn spawn(
             null(),
             1,
             CREATE_SUSPENDED
-                | CREATE_NO_WINDOW
+                | DETACHED_PROCESS
                 | CREATE_UNICODE_ENVIRONMENT
                 | EXTENDED_STARTUPINFO_PRESENT,
             environment.as_ptr().cast(),
@@ -466,36 +474,113 @@ pub(crate) fn render(job: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, Ve
     })
 }
 
+fn verify_lpac(token: &OwnedHandle) -> Result<()> {
+    // The user-mode token information API can reject TokenIsLessPrivilegedAppContainer.
+    // Test the access decision in memory. All AppContainers get the Everyone grant
+    // in the normal pass. The restricted pass must allow only the LPAC-specific bit.
+    let mut impersonation = null_mut();
+    if unsafe {
+        DuplicateToken(
+            token.as_raw_handle(),
+            SecurityIdentification,
+            &mut impersonation,
+        )
+    } == 0
+    {
+        return Err(native_error(
+            "duplicate renderer token for LPAC access check",
+        ));
+    }
+    let impersonation = unsafe { OwnedHandle::from_raw_handle(impersonation) };
+    let mut descriptor = null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide("O:SYG:SYD:(A;;0x3;;;WD)(A;;0x1;;;AC)(A;;0x2;;;S-1-15-2-2)").as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(native_error("create LPAC access check descriptor"));
+    }
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    let mut privileges = PRIVILEGE_SET::default();
+    let mut size = size_of_val(&privileges) as u32;
+    let mut granted = 0;
+    let mut allowed = 0;
+    let status = unsafe {
+        AccessCheck(
+            descriptor,
+            impersonation.as_raw_handle(),
+            MAXIMUM_ALLOWED,
+            &GENERIC_MAPPING::default(),
+            &mut privileges,
+            &mut size,
+            &mut granted,
+            &mut allowed,
+        )
+    };
+    let error = (status == 0).then(|| native_error("check renderer LPAC access"));
+    unsafe { LocalFree(descriptor.cast()) };
+    if let Some(error) = error {
+        return Err(error);
+    }
+    if allowed == 0 || granted != 2 {
+        return Err(Error::Resource("renderer token is not an LPAC".into()));
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_sandbox() -> Result<()> {
     let current = unsafe { GetCurrentProcess() };
     let mut token = null_mut();
-    if unsafe { OpenProcessToken(current, TOKEN_QUERY, &mut token) } == 0 {
+    if unsafe { OpenProcessToken(current, TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) } == 0 {
         return Err(native_error("open renderer token"));
     }
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    let mut lpac = 0u32;
+    let mut container = 0u32;
     let mut caps = TOKEN_GROUPS::default();
     let mut bytes = 0;
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenIsAppContainer,
+            (&mut container as *mut u32).cast(),
+            size_of_val(&container) as u32,
+            &mut bytes,
+        ) == 0
+            || container == 0
+            || GetTokenInformation(
+                token.as_raw_handle(),
+                TokenCapabilities,
+                (&mut caps as *mut TOKEN_GROUPS).cast(),
+                size_of_val(&caps) as u32,
+                &mut bytes,
+            ) == 0
+            || caps.GroupCount != 0
+    } {
+        return Err(Error::Resource(
+            "renderer requires an AppContainer with zero capabilities".into(),
+        ));
+    }
+    verify_lpac(&token)?;
     let mut lockdown = 0u32;
     let mut in_job = 0;
     if unsafe {
-        GetTokenInformation(token.as_raw_handle(), TokenIsLessPrivilegedAppContainer,
-            (&mut lpac as *mut u32).cast(), size_of_val(&lpac) as u32, &mut bytes) != 0
-            && lpac != 0
-            && GetTokenInformation(token.as_raw_handle(), TokenCapabilities,
-                (&mut caps as *mut TOKEN_GROUPS).cast(), size_of_val(&caps) as u32, &mut bytes) != 0
-            && caps.GroupCount == 0
-            && GetProcessMitigationPolicy(current, ProcessSystemCallDisablePolicy,
-                (&mut lockdown as *mut u32).cast(), size_of_val(&lockdown)) != 0
-            && lockdown & 1 != 0 // DisallowWin32kSystemCalls
-            && IsProcessInJob(current, null_mut(), &mut in_job) != 0
-            && in_job != 0
+        GetProcessMitigationPolicy(
+            current, ProcessSystemCallDisablePolicy, (&mut lockdown as *mut u32).cast(),
+            size_of_val(&lockdown),
+        ) == 0
+            || lockdown & 1 == 0 // DisallowWin32kSystemCalls
+            || IsProcessInJob(current, null_mut(), &mut in_job) == 0
+            || in_job == 0
     } {
-        return Ok(());
+        return Err(Error::Resource(
+            "renderer requires Win32k lockdown and a Job Object".into(),
+        ));
     }
-    Err(Error::Resource(
-        "renderer started without the required Windows sandbox".into(),
-    ))
+    Ok(())
 }
 
 pub fn renderer_probe(private_file: &Path) -> Result<()> {
