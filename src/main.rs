@@ -1,4 +1,6 @@
-use lizard::{runtime::RenderJob, text::Fonts};
+use lizard::runtime::RenderJob;
+#[cfg(unix)]
+use lizard::text::Fonts;
 use std::{
     fs,
     io::{Read, Write},
@@ -6,6 +8,7 @@ use std::{
 };
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(unix)]
     if args.get(1).map(|x| x.as_str()) == Some("sandbox-self-test") {
         let fonts = Fonts::system()?;
         lizard::sandbox::enter()?;

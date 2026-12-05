@@ -297,6 +297,23 @@ impl Fonts {
                 read_dejavu_face(&face, rpm_directory).ok_or_else(|| Error::Resource(face))?;
             fonts.push(font);
         }
+        Self::with_faces(fonts, needs_arabic, needs_cjk)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn bundled(faces: [&'static [u8]; 12]) -> Result<Self> {
+        let fonts = required_dejavu_faces()
+            .zip(faces)
+            .map(|((name, _), bytes)| FontData {
+                bytes: bytes.to_vec(),
+                path: format!("builtin:{name}"),
+                index: 0,
+            })
+            .collect();
+        Self::with_faces(fonts, false, false)
+    }
+
+    fn with_faces(mut fonts: Vec<FontData>, needs_arabic: bool, needs_cjk: bool) -> Result<Self> {
         for (family_no, family) in ["LiberationSans", "LiberationSerif", "LiberationMono"]
             .iter()
             .enumerate()
@@ -305,20 +322,9 @@ impl Fonts {
                 .iter()
                 .enumerate()
             {
-                let a = format!("/usr/share/fonts/truetype/liberation2/{family}-{suffix}.ttf");
-                let b = format!("/usr/share/fonts/truetype/liberation/{family}-{suffix}.ttf");
-                let path = if std::path::Path::new(&a).is_file() {
-                    a
-                } else {
-                    b
-                };
-                match std::fs::read(&path) {
-                    Ok(bytes) => fonts.push(FontData {
-                        bytes,
-                        path,
-                        index: 0,
-                    }),
-                    Err(_) => {
+                match read_liberation_face(family, suffix) {
+                    Some(font) => fonts.push(font),
+                    None => {
                         let base = match family_no {
                             0 => 1,
                             1 => 0,
@@ -703,6 +709,27 @@ impl Fonts {
         }
         candidates
     }
+}
+
+#[cfg(not(windows))]
+fn read_liberation_face(family: &str, suffix: &str) -> Option<FontData> {
+    let a = format!("/usr/share/fonts/truetype/liberation2/{family}-{suffix}.ttf");
+    let b = format!("/usr/share/fonts/truetype/liberation/{family}-{suffix}.ttf");
+    let path = if std::path::Path::new(&a).is_file() {
+        a
+    } else {
+        b
+    };
+    Some(FontData {
+        bytes: std::fs::read(&path).ok()?,
+        path,
+        index: 0,
+    })
+}
+
+#[cfg(windows)]
+fn read_liberation_face(_: &str, _: &str) -> Option<FontData> {
+    None
 }
 
 fn optional_font(paths: &[&str], index: u32) -> Option<FontData> {

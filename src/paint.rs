@@ -2,9 +2,10 @@
 use crate::core::Au;
 use crate::{core::*, layout::*, text::Fonts};
 use gleam::gl;
+#[cfg(not(windows))]
+use std::ffi::c_void;
 use std::{
     collections::{HashMap, HashSet},
-    ffi::c_void,
     ptr,
     rc::Rc,
     sync::{mpsc, Arc},
@@ -23,6 +24,7 @@ impl RenderNotifier for Notify {
     }
 }
 
+#[cfg(not(windows))]
 unsafe extern "C" fn allocation_size(p: *const c_void) -> usize {
     if p.is_null() {
         return 0;
@@ -5022,7 +5024,10 @@ impl<'a> Painter<'a> {
         let gl: Rc<dyn gl::Gl> = Rc::new(ctx);
         let mut options = WebRenderOptions::default();
         options.enable_debugger = false;
-        options.size_of_op = Some(allocation_size);
+        #[cfg(not(windows))]
+        {
+            options.size_of_op = Some(allocation_size);
+        }
         options.enable_gpu_markers = false;
         options.enable_subpixel_aa = true;
         options.clear_color = ColorF::WHITE;
@@ -7184,12 +7189,12 @@ impl<'a> Painter<'a> {
                                 return Err(Error::Budget("font instances"));
                             }
                             let key = api.generate_font_instance_key();
-                            #[cfg(not(target_os = "macos"))]
+                            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                             let platform_options = Some(FontInstancePlatformOptions {
                                 hinting: FontHinting::Light,
                                 ..Default::default()
                             });
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(target_os = "macos", target_os = "windows"))]
                             let platform_options = None;
                             txn.add_font_instance(
                                 key,

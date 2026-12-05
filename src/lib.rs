@@ -19,4 +19,7 @@ pub mod runtime;
 #[cfg(target_os = "macos")]
 mod macos_renderer;
 
+#[cfg(windows)]
+mod windows_renderer;
+
 mod software_raster;

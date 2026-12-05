@@ -94,3 +94,42 @@ and plaintext fallback. The smoke test exercises the path twice and
 requires a valid rendered frame after file and network denials were checked
 inside each worker. This bundle supports GUI rendering of local mail.
 IMAP, CalDAV, and archive workers require their Linux sandboxes.
+
+## Windows GUI
+
+Use the x64 MSVC Rust target on Windows with Visual Studio C++ Build Tools,
+the Windows SDK and a compatible `clang-cl` (CI uses Clang 22). Extract the
+[DejaVu 2.37 TTF archive](https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2).
+The build embeds its approved faces in the worker and includes their license
+in the output.
+
+```powershell
+.\packaging\build-windows-app.ps1 'target\Lizard Mail' 'C:\path\to\dejavu-fonts-ttf-2.37'
+& '.\target\Lizard Mail\lizard-mail-gui.exe'
+```
+
+Keep the two executables together. The packaging script grants the renderer's
+specific AppContainer SID read/execute access to just the worker executable.
+When copying the binaries with a tool that discards ACLs, restore the grant
+on the copy with `icacls.exe`.
+
+```powershell
+$sid = & .\lizard-mail-gui.exe --renderer-package-sid
+icacls.exe .\lizard-mail-windows-render-worker.exe '/grant:r' "*$($sid):(RX)"
+```
+
+The GUI passes only the job's two pipe handles to a new Less Privileged
+AppContainer with no capabilities. Windows registers a dedicated per-user
+profile for the renderer, separate from Lizard's mail profile. Windows
+applies Win32k lockdown and a child-process restriction at launch. A Job
+Object limits the process count, CPU time, and memory. It kills the worker
+if the GUI exits or the render reaches its eight-second deadline.
+
+The worker verifies its token, Win32k policy, and Job Object membership
+before it reads a job. Rendering uses embedded fonts and DirectWrite.
+The GUI validates each reply and falls back to plaintext if isolation or
+rendering fails. Native CI checks two renders, private file and network
+denials, and termination of a stalled worker.
+
+This package supports GUI rendering of local mail. IMAP, CalDAV, and archive
+workers require their Linux sandboxes.

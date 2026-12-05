@@ -8,6 +8,8 @@ filesystem, or display authority.
 The macOS GUI reader uses the
 [signed desktop bundle](../../packaging/README.md#macos-gui-bundle). The
 bundle supplies the XPC launcher and the reader's fonts.
+The [Windows GUI build](../../packaging/README.md#windows-gui) packages a
+separate AppContainer renderer with its own embedded fonts.
 
 Run it with the platform-default profile:
 

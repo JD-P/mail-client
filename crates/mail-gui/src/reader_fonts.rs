@@ -5,6 +5,13 @@ pub(super) struct Warning {
 }
 
 impl Warning {
+    #[cfg(windows)]
+    pub(super) fn detect() -> Option<Self> {
+        // The Windows renderer embeds its approved faces in the executable.
+        None
+    }
+
+    #[cfg(not(windows))]
     pub(super) fn detect() -> Option<Self> {
         let missing = lizard::text::missing_required_system_fonts();
         if missing.is_empty() {
@@ -22,7 +29,7 @@ fn install_hint() -> Option<&'static str> {
     Some("Open a complete Lizard Mail.app bundle with its renderer and bundled fonts.")
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn install_hint() -> Option<&'static str> {
     let os_release = std::fs::read_to_string("/etc/os-release")
         .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
@@ -30,7 +37,7 @@ fn install_hint() -> Option<&'static str> {
     install_command(&os_release)
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
 fn install_command(os_release: &str) -> Option<&'static str> {
     fn command(id: &str) -> Option<&'static str> {
         match id {
