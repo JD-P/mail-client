@@ -6354,26 +6354,24 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
         .spacing(4),
     ]
     .spacing(3);
-    container(
-        column![
-            brand,
-            compose,
-            queues,
-            horizontal_rule(1).style(rule_style(LINE)),
-            scrollable(folders).height(Length::Fill),
-            horizontal_rule(1).style(rule_style(LINE)),
-            outgoing,
-            contacts_button,
-            account_button,
-            tools
-        ]
-        .spacing(16),
-    )
-    .padding(16)
-    .width(Length::Fixed(220.0))
-    .height(Length::Fill)
-    .style(panel(SIDEBAR, LINE))
-    .into()
+    let navigation = column![
+        queues,
+        horizontal_rule(1).style(rule_style(LINE)),
+        outgoing,
+        folders,
+        contacts_button,
+        account_button,
+        tools
+    ]
+    .spacing(16);
+    let navigation =
+        scrollable(container(navigation).padding(Padding::new(0.0).right(12))).height(Length::Fill);
+    container(column![brand, compose, navigation].spacing(16))
+        .padding(16)
+        .width(Length::Fixed(220.0))
+        .height(Length::Fill)
+        .style(panel(SIDEBAR, LINE))
+        .into()
 }
 
 fn management_header(title: &str, subtitle: &str) -> Element<'static, UiMessage> {
