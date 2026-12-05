@@ -9,6 +9,12 @@ default-run = "lizard-mail-gui"
 [features]
 default = []
 test-harness = ["dep:iced_runtime"]
+macos-renderer = []
+
+[[bin]]
+name = "lizard-mail-render-worker"
+path = "src/macos_render_worker.rs"
+required-features = ["macos-renderer"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

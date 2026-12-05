@@ -232,6 +232,7 @@ fn required_dejavu_faces() -> impl Iterator<Item = (String, &'static str)> {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn read_dejavu_face(face: &str, rpm_directory: &str) -> Option<FontData> {
     [
         "truetype/dejavu",
@@ -252,7 +253,17 @@ fn read_dejavu_face(face: &str, rpm_directory: &str) -> Option<FontData> {
     })
 }
 
-/// Names of required DejaVu faces the renderer cannot read from system packages.
+#[cfg(target_os = "macos")]
+fn read_dejavu_face(face: &str, _: &str) -> Option<FontData> {
+    let path = crate::macos_renderer::font_dir()?.join(face);
+    Some(FontData {
+        bytes: std::fs::read(&path).ok()?,
+        path: path.to_string_lossy().into_owned(),
+        index: 0,
+    })
+}
+
+/// Names of required DejaVu faces the renderer cannot read.
 pub fn missing_required_system_fonts() -> Vec<String> {
     required_dejavu_faces()
         .filter_map(|(face, rpm_directory)| {

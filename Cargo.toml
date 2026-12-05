@@ -35,6 +35,9 @@ gleam = "0.16"
 rayon = "1"
 libc = "0.2"
 
+[build-dependencies]
+cc = "1"
+
 [patch.crates-io]
 gl_generator = { git = "https://github.com/jamienicol/gl-rs", rev = "71c792dbfe0ec5caeb242fc90937e19098386342" }
 wr_malloc_size_of = { path = "vendor/wr/wr_malloc_size_of" }

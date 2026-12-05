@@ -8,9 +8,11 @@ use iced::{
     Background, Border, Color, Element, Font, Length, Padding, Shadow, Size, Subscription, Task,
     Theme,
 };
-use lizard::runtime::{
-    render_isolated, EncodedRemoteImage, ReaderLink, RenderJob, SelectionFragment,
-};
+#[cfg(target_os = "macos")]
+use lizard::runtime::render_gui_isolated as render_isolated;
+#[cfg(not(target_os = "macos"))]
+use lizard::runtime::render_isolated;
+use lizard::runtime::{EncodedRemoteImage, ReaderLink, RenderJob, SelectionFragment};
 use lizard_mail_backend::remote_images::{RemoteImagePreference, RemoteImagePromptAnswer};
 use lizard_mail_backend::security_explanations::{
     finding_summary, OPENPGP_KEY_GENERATION_HINT, OPENPGP_KEY_GENERATION_INPUT_LIMIT,

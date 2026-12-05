@@ -1,5 +1,7 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match std::env::args().nth(1).as_deref() {
+        #[cfg(target_os = "macos")]
+        Some("--renderer-self-test") => return renderer_self_test(),
         Some("worker-stdio") => return lizard::runtime::run_worker_stdio(),
         Some("--version" | "-V") => {
             println!("lizard-mail-gui {}", env!("CARGO_PKG_VERSION"));
@@ -14,5 +16,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     lizard_mail_gui::run()?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn renderer_self_test() -> Result<(), Box<dyn std::error::Error>> {
+    use lizard::runtime::{render_gui_isolated, RenderJob};
+    for text in ["First sandboxed job", "Second sandboxed job"] {
+        let mut job = RenderJob::new(
+            format!("<p><a href='https://example.test/'>{text}</a></p>"),
+            320,
+            180,
+        );
+        job.selection_geometry = true;
+        let frame = render_gui_isolated(&job)?;
+        if !frame.selection_text.contains(text)
+            || frame.selection_fragments.is_empty()
+            || frame.reader_links.len() != 1
+            || frame.reader_links[0].destination != "https://example.test/"
+            || !frame.rgba.chunks_exact(4).any(|rgba| rgba[0] < 240)
+        {
+            return Err("sandboxed renderer returned an unexpected frame".into());
+        }
+    }
     Ok(())
 }

@@ -1,5 +1,3 @@
-use std::fs;
-
 #[derive(Clone)]
 pub(super) struct Warning {
     pub missing: Vec<String>,
@@ -12,16 +10,27 @@ impl Warning {
         if missing.is_empty() {
             return None;
         }
-        let os_release = fs::read_to_string("/etc/os-release")
-            .or_else(|_| fs::read_to_string("/usr/lib/os-release"))
-            .unwrap_or_default();
         Some(Self {
             missing,
-            install: install_command(&os_release),
+            install: install_hint(),
         })
     }
 }
 
+#[cfg(target_os = "macos")]
+fn install_hint() -> Option<&'static str> {
+    Some("Open a complete Lizard Mail.app bundle with its renderer and bundled fonts.")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_hint() -> Option<&'static str> {
+    let os_release = std::fs::read_to_string("/etc/os-release")
+        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+        .unwrap_or_default();
+    install_command(&os_release)
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
 fn install_command(os_release: &str) -> Option<&'static str> {
     fn command(id: &str) -> Option<&'static str> {
         match id {

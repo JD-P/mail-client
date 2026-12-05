@@ -329,8 +329,21 @@ fn collect_remote_images(
 
 /// Render through the same disposable worker boundary used by the CLI.
 pub fn render_isolated(job: &RenderJob) -> Result<RenderFrame> {
+    render_isolated_with(job, crate::worker::render)
+}
+
+/// The macOS desktop bundle has a dedicated renderer service.
+#[cfg(target_os = "macos")]
+pub fn render_gui_isolated(job: &RenderJob) -> Result<RenderFrame> {
+    render_isolated_with(job, crate::macos_renderer::render)
+}
+
+fn render_isolated_with(
+    job: &RenderJob,
+    render: impl FnOnce(&[u8], u32, u32) -> Result<(Vec<u8>, Vec<u8>)>,
+) -> Result<RenderFrame> {
     let packet = serde_json::to_vec(job).map_err(|_| Error::Invalid("render job serialization"))?;
-    let (rgba, metadata) = crate::worker::render(&packet, job.width, job.height)?;
+    let (rgba, metadata) = render(&packet, job.width, job.height)?;
     let metadata: serde_json::Value =
         serde_json::from_slice(&metadata).map_err(|_| Error::Invalid("worker metadata JSON"))?;
     let selection: SelectionMetadata = serde_json::from_value(metadata.clone())
@@ -845,9 +858,30 @@ pub fn validate_selection_fragments(
 #[doc(hidden)]
 pub fn run_worker_stdio() -> std::result::Result<(), Box<dyn std::error::Error>> {
     use crate::worker::FailureStage;
-
-    let frame = (|| {
+    run_worker_stdio_with(|| {
         crate::sandbox::set_limits().map_err(|_| FailureStage::Limits)?;
+        Ok(None)
+    })
+}
+
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub fn run_macos_gui_worker_stdio() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::worker::FailureStage;
+    run_worker_stdio_with(|| {
+        crate::macos_renderer::set_limits().map_err(|_| FailureStage::Limits)?;
+        let fonts = Fonts::system().map_err(|_| FailureStage::Fonts)?;
+        crate::macos_renderer::enter().map_err(|_| FailureStage::Sandbox)?;
+        Ok(Some(fonts))
+    })
+}
+
+fn run_worker_stdio_with(
+    prepare: impl FnOnce() -> std::result::Result<Option<Fonts>, crate::worker::FailureStage>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::worker::FailureStage;
+    let frame = (|| {
+        let fonts = prepare()?;
         let mut input = std::io::stdin().lock();
         let mut length = [0u8; 8];
         input
@@ -863,8 +897,14 @@ pub fn run_worker_stdio() -> std::result::Result<(), Box<dyn std::error::Error>>
             .map_err(|_| FailureStage::Input)?;
         drop(input);
         let job: RenderJob = serde_json::from_slice(&data).map_err(|_| FailureStage::Input)?;
-        let fonts = Fonts::system_for_text(&job.html).map_err(|_| FailureStage::Fonts)?;
-        crate::sandbox::enter().map_err(|_| FailureStage::Sandbox)?;
+        let fonts = match fonts {
+            Some(fonts) => fonts,
+            None => {
+                let fonts = Fonts::system_for_text(&job.html).map_err(|_| FailureStage::Fonts)?;
+                crate::sandbox::enter().map_err(|_| FailureStage::Sandbox)?;
+                fonts
+            }
+        };
         let (rgba, metadata) = render_job(job, Some(fonts)).map_err(|_| FailureStage::Render)?;
         let metadata = serde_json::to_vec(&metadata).map_err(|_| FailureStage::Metadata)?;
         if metadata.len() > MAX_TRACE_BYTES {

@@ -1,0 +1,60 @@
+name: macos-gui-renderer
+
+on:
+  push:
+    paths:
+      - '.github/workflows/macos-gui-renderer.yml'
+      - 'packaging/build-macos-app.sh'
+      - 'packaging/macos/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - 'rust-toolchain.toml'
+      - 'src/**'
+      - 'crates/**'
+      - 'vendor/**'
+  pull_request:
+    paths:
+      - '.github/workflows/macos-gui-renderer.yml'
+      - 'packaging/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - 'rust-toolchain.toml'
+      - 'src/**'
+      - 'crates/**'
+      - 'vendor/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-gui-renderer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  signed-bundle:
+    runs-on: macos-15
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Fetch and verify bundled fonts
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2 \
+            -o dejavu-fonts-ttf-2.37.tar.bz2
+          echo "fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7  dejavu-fonts-ttf-2.37.tar.bz2" | shasum -a 256 -c
+          tar -xjf dejavu-fonts-ttf-2.37.tar.bz2
+      - name: Build and sign the app and XPC service
+        run: |
+          rustup show active-toolchain
+          bash packaging/build-macos-app.sh "$RUNNER_TEMP/Lizard Mail.app" "$RUNNER_TEMP/dejavu-fonts-ttf-2.37"
+      - name: Check bundled rendering and fail-closed standalone launch
+        run: |
+          "$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-gui" --renderer-self-test
+          if target/release/lizard-mail-gui --renderer-self-test; then
+            echo "Standalone GUI unexpectedly rendered HTML without a bundled service" >&2
+            exit 1
+          fi

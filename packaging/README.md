@@ -61,3 +61,36 @@ payloads in clean containers, runs every executable's version probe, checks
 the standalone seccomp probes, verifies `SHA256SUMS`, and emits GitHub build
 provenance attestations. Tagged `vVERSION` builds become permanent GitHub
 Release assets only when the tag, checkout and crate versions all agree.
+
+## macOS GUI bundle
+
+On macOS 14 or later, install the Xcode command-line tools and the Rust
+toolchain pinned in the workspace. Extract the official
+[DejaVu Fonts 2.37 TTF archive](https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2).
+The bundle seals the fonts and their license with its signature.
+
+```sh
+bash packaging/build-macos-app.sh "target/Lizard Mail.app" /path/to/dejavu-fonts-ttf-2.37
+"target/Lizard Mail.app/Contents/MacOS/lizard-mail-gui" --renderer-self-test
+open "target/Lizard Mail.app"
+```
+
+The script uses an ad hoc signature for local builds. Set
+`LIZARD_MACOS_SIGN_IDENTITY` to sign with an installed identity.
+
+The GUI finds a private XPC service in the app bundle and hands it three
+anonymous pipe endpoints. The service accepts only pipe descriptors and
+launches the fixed, signed helper with a clean environment and explicit
+standard descriptors. The service supervises the process and acknowledges
+success after reaping it. Only the helper reads the render job. It loads
+the bundled fonts, sets resource limits and installs a deny-by-default
+Seatbelt policy before reading any job bytes. The launcher uses a regular
+code signature since a child of an App Sandbox service would inherit a
+policy and Seatbelt cannot install a second one. The Seatbelt setup uses
+macOS's deprecated `sandbox_init` API and is checked by the native CI job.
+
+The GUI retains its existing eight-second deadline, response validation,
+and plaintext fallback. The smoke test exercises the path twice and
+requires a valid rendered frame after file and network denials were checked
+inside each worker. This bundle supports GUI rendering of local mail.
+IMAP, CalDAV, and archive workers require their Linux sandboxes.

@@ -5,6 +5,10 @@ uses the backend's Action, FYI, Cold, and Spam projections directly. Sender
 HTML is rendered by a one-message disposable Lizard worker with no network,
 filesystem, or display authority.
 
+The macOS GUI reader uses the
+[signed desktop bundle](../../packaging/README.md#macos-gui-bundle). The
+bundle supplies the XPC launcher and the reader's fonts.
+
 Run it with the platform-default profile:
 
 ```sh

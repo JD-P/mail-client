@@ -16,4 +16,7 @@ pub mod resources;
 
 pub mod runtime;
 
+#[cfg(target_os = "macos")]
+mod macos_renderer;
+
 mod software_raster;

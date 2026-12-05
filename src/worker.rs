@@ -9,6 +9,7 @@ use std::{
 };
 const MAX_JOB: usize = 20_000_000;
 const MAX_TRACE: usize = 16_777_216;
+pub(crate) const WALL_LIMIT: Duration = Duration::from_secs(8);
 
 // Failure headers are outside the valid surface-size range. The host decodes
 // only these fixed labels and never displays sender-controlled worker output.
@@ -87,7 +88,7 @@ fn poll(fd: i32, event: i16, deadline: Instant) -> Result<()> {
         }
     }
 }
-fn nonblocking(fd: i32) -> Result<()> {
+pub(crate) fn nonblocking(fd: i32) -> Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(Error::Resource("worker pipe flags".into()));
@@ -114,7 +115,7 @@ fn write_all(fd: i32, bytes: &[u8], deadline: Instant) -> Result<()> {
     }
     Ok(())
 }
-fn read_exact(fd: i32, bytes: &mut [u8], deadline: Instant) -> Result<()> {
+pub(crate) fn read_exact(fd: i32, bytes: &mut [u8], deadline: Instant) -> Result<()> {
     let mut at = 0;
     while at < bytes.len() {
         poll(fd, libc::POLLIN, deadline)?;
@@ -139,18 +140,56 @@ fn frame_len(fd: i32, deadline: Instant) -> Result<u64> {
     read_exact(fd, &mut b, deadline)?;
     Ok(u64::from_le_bytes(b))
 }
-pub fn render(job: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn render_surface_bytes(job: &[u8], width: u32, height: u32) -> Result<usize> {
     if job.len() > MAX_JOB {
         return Err(Error::Budget("job bytes"));
     }
-    let expected = image_len(
+    image_len(
         width,
         height,
         width
             .checked_mul(4)
             .ok_or(Error::Budget("surface stride"))?,
         67_108_864,
+    )
+}
+
+pub(crate) fn exchange(
+    stdin: impl AsRawFd,
+    stdout: impl AsRawFd,
+    job: &[u8],
+    expected: usize,
+    deadline: Instant,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    nonblocking(stdin.as_raw_fd())?;
+    nonblocking(stdout.as_raw_fd())?;
+    write_all(
+        stdin.as_raw_fd(),
+        &(job.len() as u64).to_le_bytes(),
+        deadline,
     )?;
+    write_all(stdin.as_raw_fd(), job, deadline)?;
+    drop(stdin);
+    let actual = frame_len(stdout.as_raw_fd(), deadline)?;
+    if let Some(stage) = FailureStage::decode(actual) {
+        return Err(Error::Resource(stage.message().into()));
+    }
+    if actual != expected as u64 {
+        return Err(Error::Invalid("worker surface length"));
+    }
+    let mut rgba = vec![0; expected];
+    read_exact(stdout.as_raw_fd(), &mut rgba, deadline)?;
+    let trace_len = frame_len(stdout.as_raw_fd(), deadline)?;
+    if trace_len > MAX_TRACE as u64 {
+        return Err(Error::Budget("worker metadata"));
+    }
+    let mut trace = vec![0; trace_len as usize];
+    read_exact(stdout.as_raw_fd(), &mut trace, deadline)?;
+    Ok((rgba, trace))
+}
+
+pub fn render(job: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+    let expected = render_surface_bytes(job, width, height)?;
     let mut child = Command::new(
         std::env::current_exe().map_err(|_| Error::Resource("worker executable".into()))?,
     )
@@ -165,31 +204,8 @@ pub fn render(job: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, Vec<u8>)>
     let result = (|| {
         let stdin = child.stdin.take().ok_or(Error::Invalid("worker stdin"))?;
         let stdout = child.stdout.take().ok_or(Error::Invalid("worker stdout"))?;
-        nonblocking(stdin.as_raw_fd())?;
-        nonblocking(stdout.as_raw_fd())?;
-        let deadline = Instant::now() + Duration::from_secs(8);
-        write_all(
-            stdin.as_raw_fd(),
-            &(job.len() as u64).to_le_bytes(),
-            deadline,
-        )?;
-        write_all(stdin.as_raw_fd(), job, deadline)?;
-        drop(stdin);
-        let actual = frame_len(stdout.as_raw_fd(), deadline)?;
-        if let Some(stage) = FailureStage::decode(actual) {
-            return Err(Error::Resource(stage.message().into()));
-        }
-        if actual != expected as u64 {
-            return Err(Error::Invalid("worker surface length"));
-        }
-        let mut rgba = vec![0; expected];
-        read_exact(stdout.as_raw_fd(), &mut rgba, deadline)?;
-        let trace_len = frame_len(stdout.as_raw_fd(), deadline)?;
-        if trace_len > MAX_TRACE as u64 {
-            return Err(Error::Budget("worker metadata"));
-        }
-        let mut trace = vec![0; trace_len as usize];
-        read_exact(stdout.as_raw_fd(), &mut trace, deadline)?;
+        let deadline = Instant::now() + WALL_LIMIT;
+        let frame = exchange(stdin, stdout, job, expected, deadline)?;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -207,7 +223,7 @@ pub fn render(job: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, Vec<u8>)>
                 Err(_) => return Err(Error::Resource("worker wait".into())),
             }
         }
-        Ok((rgba, trace))
+        Ok(frame)
     })();
     if result.is_err() {
         let _ = child.kill();
