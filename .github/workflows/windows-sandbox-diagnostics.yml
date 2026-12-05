@@ -23,6 +23,8 @@ jobs:
           $launcher = Get-Content "$probe/src/windows_renderer.rs" -Raw
           $launcher = $launcher.Replace('let packages = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;', 'let packages = if selected("regular") { 0u32 } else { PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT };')
           $launcher = $launcher.Replace('let mitigation = WIN32K_LOCKDOWN;', 'let mitigation = if selected("allow-win32k") { 0 } else { WIN32K_LOCKDOWN };')
+          $launcher = $launcher.Replace('if check != [3] {', 'if check != [3] { let mut details = check.to_vec(); let _ = output.take(8192).read_to_end(&mut details); eprintln!("Probe stdout/stderr: {}", String::from_utf8_lossy(&details));')
+          $launcher = $launcher.Replace('    let network_denied = TcpStream::connect_timeout', '    eprintln!("file denied: {file_denied}"); let network_denied = TcpStream::connect_timeout')
           $launcher += @'
 
           fn selected(name: &str) -> bool {
