@@ -6,6 +6,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use lizard_mail_backend::security_explanations::OPENPGP_KEY_GENERATION_INPUT_LIMIT;
 use lizard_mail_backend::{Backend, BackendConfig, WorkflowView};
 use lizard_mail_tui::app::{AppCommand, KeybindingPreset, MailApp, OpenPgpKeyEditorMode, Screen};
 use ratatui::backend::CrosstermBackend;
@@ -116,17 +117,22 @@ async fn run(
             _ => None,
         };
         if let Some(command) = command {
-            if matches!(command, AppCommand::OpenPgpSaveKey)
+            let generating_key = matches!(command, AppCommand::OpenPgpSaveKey)
                 && app
                     .management
                     .openpgp_key_editor
                     .as_ref()
-                    .is_some_and(|editor| editor.mode == OpenPgpKeyEditorMode::GenerateSoftware)
-            {
-                terminal.draw(lizard_mail_tui::ui::draw_openpgp_key_generation)?;
-            }
-            if let Err(error) = app.dispatch(command).await {
+                    .is_some_and(|editor| editor.mode == OpenPgpKeyEditorMode::GenerateSoftware);
+            let result = if generating_key {
+                generate_openpgp_key(terminal, app).await?
+            } else {
+                app.dispatch(command).await
+            };
+            if let Err(error) = result {
                 app.status = Some(error.to_string());
+            }
+            if generating_key {
+                terminal.draw(|frame| lizard_mail_tui::ui::draw(frame, app))?;
             }
             if let Some(url) = app.take_external_url_request() {
                 if let Err(error) = open_default_browser(&url) {
@@ -136,6 +142,58 @@ async fn run(
         }
     }
     Ok(())
+}
+
+async fn generate_openpgp_key(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut MailApp,
+) -> io::Result<lizard_mail_backend::Result<()>> {
+    let mut input = Zeroizing::new(String::new());
+    terminal.draw(|frame| lizard_mail_tui::ui::draw_openpgp_key_generation(frame, &input))?;
+    let mut generation = std::pin::pin!(app.dispatch(AppCommand::OpenPgpSaveKey));
+    let poll_timeout = Duration::from_millis(1);
+    let result = loop {
+        tokio::select! {
+            result = &mut generation => break result,
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                let mut redraw = false;
+                for _ in 0..32 {
+                    if !event::poll(poll_timeout)? {
+                        break;
+                    }
+                    match event::read()? {
+                        Event::Resize(..) => redraw = true,
+                        Event::Key(key)
+                            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                        {
+                            match (key.code, key.modifiers) {
+                                (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT)
+                                    if !character.is_control()
+                                        && input.len() + character.len_utf8() <= OPENPGP_KEY_GENERATION_INPUT_LIMIT =>
+                                {
+                                    input.push(character);
+                                    redraw = true;
+                                }
+                                (KeyCode::Backspace, KeyModifiers::NONE) => {
+                                    redraw |= input.pop().is_some();
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if redraw {
+                    terminal.draw(|frame| lizard_mail_tui::ui::draw_openpgp_key_generation(frame, &input))?;
+                }
+            }
+        }
+    };
+    // Finish consuming input queued while the generation box was visible.
+    while event::poll(poll_timeout)? {
+        event::read()?;
+    }
+    Ok(result)
 }
 
 static EXTERNAL_EDITOR_NONCE: AtomicU64 = AtomicU64::new(0);
@@ -1304,6 +1362,27 @@ fn default_profile_directory() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_generation_box_follows_the_wrapped_hint() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(42, 12)).unwrap();
+        terminal
+            .draw(|frame| lizard_mail_tui::ui::draw_openpgp_key_generation(frame, "x3qx"))
+            .unwrap();
+        let rows: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(42)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let box_row = rows
+            .iter()
+            .position(|row| row.contains("Type randomly"))
+            .unwrap();
+        assert!(rows[..box_row].iter().any(|row| row.contains("box below.")));
+        assert!(rows[box_row + 1].contains("x3qx"));
+    }
 
     #[test]
     fn explicit_profile_forms_remain_available() {

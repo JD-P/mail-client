@@ -5549,17 +5549,32 @@ fn draw_openpgp_key_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     );
 }
 
-pub fn draw_openpgp_key_generation(frame: &mut Frame<'_>) {
+pub fn draw_openpgp_key_generation(frame: &mut Frame<'_>, input: &str) {
+    let screen = Block::bordered().title("Generating OpenPGP key…");
+    let content = screen.inner(frame.area());
+    frame.render_widget(screen, frame.area());
+    let hint = Paragraph::new(OPENPGP_KEY_GENERATION_HINT).wrap(Wrap { trim: true });
+    let hint_height = hint.line_count(content.width) as u16;
+    let [hint_area, input_area, _] = Layout::vertical([
+        Constraint::Length(hint_height.saturating_add(1)),
+        Constraint::Length(3),
+        Constraint::Min(0),
+    ])
+    .areas(content);
+    frame.render_widget(hint, hint_area);
+
+    let input_box = Block::bordered().title("Type randomly");
+    let input_content = input_box.inner(input_area);
+    let line = Line::raw(safe_single_line_text(input));
+    let cursor_offset = (line.width() as u16).min(input_content.width.saturating_sub(1));
+    let scroll = (line.width() as u16).saturating_sub(cursor_offset);
     frame.render_widget(
-        Paragraph::new(OPENPGP_KEY_GENERATION_HINT)
-            .wrap(Wrap { trim: true })
-            .block(
-                Block::default()
-                    .title("Generating OpenPGP key…")
-                    .borders(Borders::ALL),
-            ),
-        frame.area(),
+        Paragraph::new(line).block(input_box).scroll((0, scroll)),
+        input_area,
     );
+    if !input_content.is_empty() {
+        frame.set_cursor_position((input_content.x + cursor_offset, input_content.y));
+    }
 }
 
 fn draw_openpgp_provider_delete_confirm(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {

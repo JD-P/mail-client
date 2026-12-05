@@ -6,7 +6,8 @@ use crate::{
 };
 use url::Url;
 
-pub const OPENPGP_KEY_GENERATION_HINT: &str = "Key generation relies on randomness collected by your system during use. While you wait, you can move the mouse or tap a few keys in another window.";
+pub const OPENPGP_KEY_GENERATION_HINT: &str = "Key generation relies on randomness collected by your system during use. While you wait, you can move the mouse or type randomly in the box below.";
+pub const OPENPGP_KEY_GENERATION_INPUT_LIMIT: usize = 1024;
 
 pub fn dkim_summary(message: &Message) -> String {
     if !message.dkim.signatures.is_empty() {
