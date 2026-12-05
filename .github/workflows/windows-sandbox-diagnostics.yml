@@ -20,6 +20,12 @@ jobs:
           $probe = Join-Path $env:RUNNER_TEMP 'lizard-probe'
           New-Item -ItemType Directory -Path "$probe/src/bin" -Force | Out-Null
           Copy-Item src/windows_renderer.rs, src/worker.rs "$probe/src"
+          $archive = Join-Path $probe 'fonts.tar.bz2'
+          curl.exe --fail --location --silent --show-error --retry 3 https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2 -o $archive
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $archive -Algorithm SHA256).Hash -ne 'fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7') { throw 'Font archive failed' }
+          tar.exe -xjf $archive -C $probe
+          Copy-Item "$probe/dejavu-fonts-ttf-2.37/ttf/DejaVuSans.ttf" "$probe/src/bin"
+
           $launcher = Get-Content "$probe/src/windows_renderer.rs" -Raw
           $launcher = $launcher.Replace('let packages = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;', 'let packages = if selected("regular") { 0u32 } else { PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT };')
           $launcher = $launcher.Replace('let mitigation = WIN32K_LOCKDOWN;', 'let mitigation = if selected("allow-win32k") { 0 } else { WIN32K_LOCKDOWN };')
@@ -51,6 +57,7 @@ jobs:
           edition = "2021"
           [dependencies]
           serde_json = "1"
+          dwrote = "=0.11.5"
           $manifest
           "@ | Set-Content "$probe/Cargo.toml"
           @'
@@ -92,6 +99,35 @@ jobs:
               let verified = windows_renderer::verify_sandbox();
               if let Err(ref error) = verified {
                   eprintln!("Sandbox verification failed: {error}");
+              }
+              if verified.is_ok() {
+                  use dwrote::*;
+                  let font = FontFile::new_from_buffer(std::sync::Arc::new(include_bytes!("DejaVuSans.ttf").to_vec()))
+                      .ok_or("DirectWrite did not load the approved font")?;
+                  let face = font.create_face(0, DWRITE_FONT_SIMULATIONS_NONE)
+                      .map_err(|hr| format!("create font face HRESULT={hr:#010x}"))?;
+                  let glyphs = face.get_glyph_indices(&[u32::from(b'A')]);
+                  let offsets = [GlyphOffset { advanceOffset: 0.0, ascenderOffset: 0.0 }];
+                  let advances = [0.0];
+                  let run = DWRITE_GLYPH_RUN {
+                      fontFace: unsafe { face.as_ptr() },
+                      fontEmSize: 16.0,
+                      glyphCount: 1,
+                      glyphIndices: glyphs.as_ptr(),
+                      glyphAdvances: advances.as_ptr(),
+                      glyphOffsets: offsets.as_ptr(),
+                      isSideways: 0,
+                      bidiLevel: 0,
+                  };
+                  let analysis = GlyphRunAnalysis::create(&run, 1.0, None, DWRITE_RENDERING_MODE_NATURAL,
+                      DWRITE_MEASURING_MODE_NATURAL, 0.0, 0.0)
+                      .map_err(|hr| format!("glyph analysis HRESULT={hr:#010x}"))?;
+                  let texture = DWRITE_TEXTURE_CLEARTYPE_3x1;
+                  let rect = analysis.get_alpha_texture_bounds(texture)
+                      .map_err(|hr| format!("alpha bounds HRESULT={hr:#010x}"))?;
+                  let pixels = analysis.create_alpha_texture(texture, rect)
+                      .map_err(|hr| format!("alpha texture HRESULT={hr:#010x}"))?;
+                  assert!(pixels.iter().any(|pixel| *pixel != 0));
               }
               let mut lockdown = 0u32;
               unsafe { GetProcessMitigationPolicy(GetCurrentProcess(), ProcessSystemCallDisablePolicy, (&mut lockdown as *mut u32).cast(), 4); }
