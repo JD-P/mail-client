@@ -8,7 +8,6 @@ use chrono::{DateTime, Datelike, Local, Utc};
 #[cfg(test)]
 use lizard_mail_backend::security_explanations::dkim_signature_description;
 use lizard_mail_backend::security_explanations::{dkim_summary, finding_summary};
-#[cfg(test)]
 use lizard_mail_backend::DkimSignatureStatus;
 use lizard_mail_backend::{
     AuthenticationMethodKind, AuthenticationMethodResult, AuthenticationResultsTrust,
@@ -5503,36 +5502,45 @@ fn draw_openpgp_key_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             ("Absolute public-certificate file path", "Unused")
         }
     };
-    let items = vec![
+    let mut items = vec![
         ListItem::new(format!("Account: {}", safe_single_line_text(account))),
         ListItem::new(format!(
             "{value_label}: {}",
             safe_single_line_text(&editor.value)
         )),
-        ListItem::new(format!(
-            "{aux_label}: {}",
-            safe_single_line_text(&editor.auxiliary)
-        )),
-        ListItem::new(format!(
-            "GnuPG home (optional): {}",
-            safe_single_line_text(&editor.gnu_pg_home)
-        )),
-        ListItem::new(format!(
-            "Secret-key passphrase: {}",
-            if editor.passphrase_entered {
-                "entered — hidden"
-            } else {
-                "empty"
-            }
-        )),
     ];
+    if editor.mode == OpenPgpKeyEditorMode::GenerateSoftware {
+        items.push(ListItem::new(format!(
+            "Key profile: {}",
+            editor.key_profile.label()
+        )));
+    } else {
+        items.extend([
+            ListItem::new(format!(
+                "{aux_label}: {}",
+                safe_single_line_text(&editor.auxiliary)
+            )),
+            ListItem::new(format!(
+                "GnuPG home (optional): {}",
+                safe_single_line_text(&editor.gnu_pg_home)
+            )),
+            ListItem::new(format!(
+                "Secret-key passphrase: {}",
+                if editor.passphrase_entered {
+                    "entered — hidden"
+                } else {
+                    "empty"
+                }
+            )),
+        ]);
+    }
     draw_management_list(
         frame,
         area,
         items,
         editor.selected_field,
         &format!(
-            "OpenPGP {:?} · Space cycles account · Ctrl-S applies",
+            "OpenPGP {:?} · Space changes selected choice · Ctrl-S applies",
             editor.mode
         ),
     );
@@ -5887,7 +5895,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Screen::TaskEdit => "type one-line next step · Enter save · Esc cancel",
         Screen::Settings => "j/k move · Enter open · Esc back",
         Screen::EncryptionSettings => "j/k provider · Enter default · e encrypted search · g/i/n/y/p add key · d remove · Esc",
-        Screen::OpenPgpKeyEdit => "Tab fields · Space account · Ctrl-S apply · Esc cancel",
+        Screen::OpenPgpKeyEdit => "Tab fields · Space change choice · Ctrl-S apply · Esc cancel",
         Screen::OpenPgpProviderDeleteConfirm => "y remove provider · Esc cancel",
         Screen::StorageSettings => "j/k account · o offline · r body retention · s spam · q quota · b backup · e export · i import · a audit",
         Screen::StorageTransfer => "type value/path · Ctrl-F format · Enter run · Esc cancel",

@@ -52,6 +52,29 @@ const OPENPGP_INLINE_PLAINTEXT: usize = 1024 * 1024;
 #[derive(Clone)]
 pub struct OpenPgp(Backend);
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OpenPgpKeyProfile {
+    #[default]
+    PostQuantum,
+    Classical,
+}
+
+impl OpenPgpKeyProfile {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PostQuantum => "SLH-DSA-SHAKE-256s / ML-KEM-1024 + X448",
+            Self::Classical => "Ed25519 / X25519",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::PostQuantum => Self::Classical,
+            Self::Classical => Self::PostQuantum,
+        }
+    }
+}
+
 pub(crate) struct ProtectedMimeEntity {
     pub(crate) bytes: Vec<u8>,
 }
@@ -346,13 +369,24 @@ impl OpenPgp {
         })
     }
 
-    /// Generate a modern RFC 9580 Ed25519/X25519 certificate. The secret key
-    /// is stored only in the managed credential vault and is made the default
-    /// signing/decryption provider for this account.
+    /// Generate an RFC 9980 certificate with an SLH-DSA-SHAKE-256s primary
+    /// key and an ML-KEM-1024+X448 encryption subkey.
     pub async fn generate_software_key(
         &self,
         account_id: AccountId,
         user_id: &str,
+    ) -> Result<OpenPgpSecretKeyProvider> {
+        self.generate_software_key_with_profile(account_id, user_id, OpenPgpKeyProfile::default())
+            .await
+    }
+
+    /// Store the generated key in managed credentials and make it the
+    /// account's default signing and decryption provider.
+    pub async fn generate_software_key_with_profile(
+        &self,
+        account_id: AccountId,
+        user_id: &str,
+        profile: OpenPgpKeyProfile,
     ) -> Result<OpenPgpSecretKeyProvider> {
         if user_id.trim().is_empty() || user_id.len() > 512 || user_id.chars().any(char::is_control)
         {
@@ -360,9 +394,26 @@ impl OpenPgp {
                 "OpenPGP user ID must contain 1 to 512 printable bytes".into(),
             ));
         }
-        let params = SecretKeyParamsBuilder::default()
+        let (primary, encryption) = match profile {
+            OpenPgpKeyProfile::PostQuantum => (KeyType::SlhDsaShake256s, KeyType::MlKem1024X448),
+            OpenPgpKeyProfile::Classical => (KeyType::Ed25519, KeyType::X25519),
+        };
+        let mut builder = SecretKeyParamsBuilder::default();
+        if profile == OpenPgpKeyProfile::PostQuantum {
+            builder
+                .feature_seipd_v2(true)
+                .preferred_symmetric_algorithms(
+                    [SymmetricKeyAlgorithm::AES256].into_iter().collect(),
+                )
+                .preferred_aead_algorithms(
+                    [(SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Ocb)]
+                        .into_iter()
+                        .collect(),
+                );
+        }
+        let params = builder
             .version(KeyVersion::V6)
-            .key_type(KeyType::Ed25519)
+            .key_type(primary)
             .can_certify(true)
             .can_sign(true)
             .primary_user_id(user_id.to_owned())
@@ -370,7 +421,7 @@ impl OpenPgp {
             .subkey(
                 SubkeyParamsBuilder::default()
                     .version(KeyVersion::V6)
-                    .key_type(KeyType::X25519)
+                    .key_type(encryption)
                     .can_encrypt(EncryptionCaps::All)
                     .passphrase(None)
                     .build()
@@ -378,10 +429,15 @@ impl OpenPgp {
             )
             .build()
             .map_err(openpgp_error)?;
-        let secret = params.generate(thread_rng()).map_err(openpgp_error)?;
-        let mut bytes = Vec::new();
-        secret.to_writer(&mut bytes).map_err(openpgp_error)?;
-        self.store_software_secret(account_id, Zeroizing::new(bytes), SecretValue::new(""))
+        let bytes = tokio::task::spawn_blocking(move || {
+            let secret = params.generate(thread_rng()).map_err(openpgp_error)?;
+            let mut bytes = Zeroizing::new(Vec::new());
+            secret.to_writer(&mut *bytes).map_err(openpgp_error)?;
+            Ok::<_, BackendError>(bytes)
+        })
+        .await
+        .map_err(|error| BackendError::OpenPgp(format!("key generation task failed: {error}")))??;
+        self.store_software_secret(account_id, bytes, SecretValue::new(""))
             .await
     }
 
@@ -3119,6 +3175,22 @@ mod tests {
             .generate_software_key(sender.id, "Sender <sender@example.test>")
             .await
             .unwrap();
+        let certificate = openpgp
+            .export_public_certificate(&sender_key.fingerprint)
+            .await
+            .unwrap();
+        let certificate = parse_public_certificate(&certificate).unwrap();
+        assert_eq!(certificate.primary_key.version(), KeyVersion::V6);
+        assert_eq!(
+            certificate.primary_key.algorithm(),
+            KeyType::SlhDsaShake256s.to_alg()
+        );
+        assert_eq!(certificate.public_subkeys.len(), 1);
+        assert_eq!(
+            certificate.public_subkeys[0].algorithm(),
+            KeyType::MlKem1024X448.to_alg()
+        );
+        assert!(certificate_supports_aead(&certificate));
         openpgp
             .set_binding(
                 "sender@example.test",
@@ -3133,7 +3205,11 @@ mod tests {
             .await
             .unwrap();
         let second = openpgp
-            .generate_software_key(recipient.id, "Recipient Two <reader@example.test>")
+            .generate_software_key_with_profile(
+                recipient.id,
+                "Recipient Two <reader@example.test>",
+                OpenPgpKeyProfile::Classical,
+            )
             .await
             .unwrap();
         for provider in [&first, &second] {

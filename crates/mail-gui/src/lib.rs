@@ -32,12 +32,12 @@ use lizard_mail_backend::{
     MetaContact, MetaContactId, MetaContactKind, NewAccount, NewCalendarAccount, NewContact,
     NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic, NewMailTask, NewMetaContact,
     NewSavedSearch, NewUserTag, OfflineDownloadPolicy, OpenPgpBindingState, OpenPgpCertificate,
-    OpenPgpCertificateSource, OpenPgpDraftMode, OpenPgpDraftSecurity, OpenPgpSearchStatus,
-    OpenPgpSecretKeyProvider, Page, ProfileRestoreReport, QueryExpr, RelationshipKind,
-    RemoteContentPolicy, ReplyAudience, SavedSearch, SavedSearchId, SearchRequest, SendingLimits,
-    SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity, SmtpSettings, StorageUsage,
-    Submission, SubmissionId, SubmissionStatus, TagId, ThreadId, ThreadWorkStatus,
-    UserClassification, UserTag, WarmRoute, WorkflowView,
+    OpenPgpCertificateSource, OpenPgpDraftMode, OpenPgpDraftSecurity, OpenPgpKeyProfile,
+    OpenPgpSearchStatus, OpenPgpSecretKeyProvider, Page, ProfileRestoreReport, QueryExpr,
+    RelationshipKind, RemoteContentPolicy, ReplyAudience, SavedSearch, SavedSearchId,
+    SearchRequest, SendingLimits, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
+    SmtpSettings, StorageUsage, Submission, SubmissionId, SubmissionStatus, TagId, ThreadId,
+    ThreadWorkStatus, UserClassification, UserTag, WarmRoute, WorkflowView,
 };
 use std::{
     cell::OnceCell,
@@ -940,6 +940,7 @@ impl OpenPgpEditorMode {
 #[derive(Clone)]
 struct OpenPgpEditor {
     mode: OpenPgpEditorMode,
+    key_profile: OpenPgpKeyProfile,
     account_id: Option<AccountId>,
     value: String,
     auxiliary: String,
@@ -1131,6 +1132,7 @@ struct App {
     openpgp_search: OpenPgpSearchStatus,
     openpgp_providers: HashMap<AccountId, Vec<OpenPgpSecretKeyProvider>>,
     openpgp_editor: OpenPgpEditor,
+    openpgp_register_pending: bool,
     draft_security: Option<OpenPgpDraftSecurity>,
     storage_usage: Option<StorageUsage>,
     storage_accounts: Vec<StorageAccountSettings>,
@@ -1253,12 +1255,14 @@ impl App {
             openpgp_providers: HashMap::new(),
             openpgp_editor: OpenPgpEditor {
                 mode: OpenPgpEditorMode::GenerateSoftware,
+                key_profile: OpenPgpKeyProfile::default(),
                 account_id: None,
                 value: String::new(),
                 auxiliary: String::new(),
                 gnu_pg_home: String::new(),
                 passphrase: Zeroizing::new(String::new()),
             },
+            openpgp_register_pending: false,
             draft_security: None,
             storage_usage: None,
             storage_accounts: Vec::new(),
@@ -1686,6 +1690,7 @@ enum UiMessage {
     OpenPgpToggleSearch,
     OpenPgpSearchChanged(Result<OpenPgpSearchStatus, String>),
     OpenPgpCycleMode,
+    OpenPgpCycleKeyProfile,
     OpenPgpSelectAccount(AccountId),
     OpenPgpValueChanged(String),
     OpenPgpAuxiliaryChanged(String),
@@ -5592,6 +5597,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.openpgp_editor.mode = app.openpgp_editor.mode.next();
             Task::none()
         }
+        UiMessage::OpenPgpCycleKeyProfile => {
+            app.openpgp_editor.key_profile = app.openpgp_editor.key_profile.next();
+            Task::none()
+        }
         UiMessage::OpenPgpSelectAccount(id) => {
             app.openpgp_editor.account_id = Some(id);
             Task::none()
@@ -5613,6 +5622,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::OpenPgpRegister => {
+            if app.openpgp_register_pending {
+                return Task::none();
+            }
             let (Some(backend), Some(account_id)) =
                 (app.backend.clone(), app.openpgp_editor.account_id)
             else {
@@ -5620,6 +5632,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             };
             let editor = app.openpgp_editor.clone();
+            app.openpgp_register_pending = true;
             app.status = format!("{}…", editor.mode.label());
             Task::perform(
                 register_openpgp_provider(backend, account_id, editor),
@@ -5627,6 +5640,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             )
         }
         UiMessage::OpenPgpRegistered(result) => {
+            app.openpgp_register_pending = false;
             match result {
                 Ok(status) => {
                     app.status = status;
@@ -9550,6 +9564,19 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
             "Value: full fingerprint; auxiliary value: OpenPGP card serial"
         }
     };
+    let mut mode_controls = column![setting_button(
+        format!("Mode · {}", editor.mode.label()),
+        UiMessage::OpenPgpCycleMode,
+        FYI,
+    )]
+    .spacing(11);
+    if editor.mode == OpenPgpEditorMode::GenerateSoftware {
+        mode_controls = mode_controls.push(setting_button(
+            format!("Key profile · {}", editor.key_profile.label()),
+            UiMessage::OpenPgpCycleKeyProfile,
+            FYI,
+        ));
+    }
     let mut account_buttons = row![].spacing(4);
     for account in &app.accounts {
         account_buttons = account_buttons.push(
@@ -9596,11 +9623,7 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
                     horizontal_rule(1).style(rule_style(LINE)),
                     section_title("Add provider"),
                     account_buttons,
-                    setting_button(
-                        format!("Mode · {}", editor.mode.label()),
-                        UiMessage::OpenPgpCycleMode,
-                        FYI
-                    ),
+                    mode_controls,
                     text(mode_hint).size(10).color(MUTED),
                     text_input("User ID, key path, or fingerprint", &editor.value)
                         .on_input(UiMessage::OpenPgpValueChanged)
@@ -9621,11 +9644,14 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
                         .style(search_style),
                     row![
                         small_button("← Mail", MUTED, UiMessage::ReturnToMail),
-                        small_button(
-                            "Configure provider",
-                            SUCCESS,
-                            UiMessage::OpenPgpRegister
-                        )
+                        button(text(if app.openpgp_register_pending {
+                            "Configuring provider…"
+                        } else {
+                            "Configure provider"
+                        }).size(10))
+                        .padding([5, 8])
+                        .style(nav_button(false, SUCCESS))
+                        .on_press_maybe((!app.openpgp_register_pending).then_some(UiMessage::OpenPgpRegister))
                     ]
                     .spacing(7),
                 ]
@@ -14860,7 +14886,11 @@ async fn register_openpgp_provider(
         OpenPgpEditorMode::GenerateSoftware => {
             backend
                 .openpgp()
-                .generate_software_key(account_id, editor.value.trim())
+                .generate_software_key_with_profile(
+                    account_id,
+                    editor.value.trim(),
+                    editor.key_profile,
+                )
                 .await
         }
         OpenPgpEditorMode::ImportSoftware => {
