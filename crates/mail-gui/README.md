@@ -40,8 +40,10 @@ contents.
 The desktop client includes Action, FYI, Cold, Spam, Waiting, and Done queues,
 Gmail-like search, exact-sender People views, mail tasks, and persistent
 reader tabs. **Waiting** can return a conversation on a reply, at a local date
-and time, or whichever comes first. You can pin it on return and optionally
-keep it visible until then. Existing snoozes appear in the Waiting queue.
+and time, or whichever comes first. Click the time field to pick a time on the
+day slider or enter it as HH:MM. You can pin the conversation on return and
+optionally keep it visible until then. Existing snoozes appear in the Waiting
+queue.
 
 The Blue inbox starts with sender review. **Trust Once** moves the current
 conversation to Action without adding a contact. **Add Contact** opens a

@@ -11567,16 +11567,7 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
     }
     if matches!(key.as_ref(), Key::Named(Named::Escape)) {
         if app.screen == Screen::Waiting {
-            let event = if app
-                .waiting_editor
-                .as_ref()
-                .is_some_and(|editor| editor.calendar_open)
-            {
-                waiting::Event::HideCalendar
-            } else {
-                waiting::Event::Cancel
-            };
-            return waiting::update(app, event);
+            return waiting::update(app, waiting::Event::Dismiss);
         } else if app.screen != Screen::Mail {
             app.pending_link = None;
             app.screen = Screen::Mail;

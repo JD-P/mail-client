@@ -2,13 +2,16 @@ use super::{
     finish_mutation, management_header, nav_button, panel, search_style, App, Screen, UiMessage,
     COLD, LINE, LIST_BG, MUTED, SUCCESS,
 };
-use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
 use iced::widget::{
-    button, checkbox, column, container, mouse_area, radio, row, scrollable, text, text_input,
-    Space,
+    button, checkbox, column, container, mouse_area, radio, row, scrollable, slider, text,
+    text_input, Space,
 };
 use iced::{alignment, Color, Element, Length, Task};
 use lizard_mail_backend::{MessageId, ThreadId, ThreadWaitRule, ThreadWorkStatus};
+
+const DEFAULT_TIME_MINUTES: u16 = 9 * 60;
+const LAST_MINUTE: u16 = 24 * 60 - 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Preset {
@@ -28,6 +31,12 @@ impl Preset {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Picker {
+    Calendar,
+    Time,
+}
+
 #[derive(Clone)]
 pub(super) enum Event {
     Open(MessageId),
@@ -35,15 +44,18 @@ pub(super) enum Event {
     Reply(bool),
     Date(String),
     Time(String),
+    PickTime(u16),
+    UseTime,
     Preset(Preset),
-    ShowCalendar,
-    HideCalendar,
+    ShowPicker(Picker),
+    ClosePicker,
     Month(bool),
     Day(NaiveDate),
     Pin(bool),
     KeepVisible(bool),
     Save,
     Cancel,
+    Dismiss,
     ReturnNow,
     Saved(MessageId, Result<String, String>),
 }
@@ -56,7 +68,7 @@ pub(super) struct Editor {
     date: String,
     time: String,
     month: NaiveDate,
-    pub(super) calendar_open: bool,
+    picker: Option<Picker>,
     pin: bool,
     keep_visible: bool,
     saving: bool,
@@ -70,6 +82,15 @@ fn first_of_month(date: NaiveDate) -> NaiveDate {
 fn parse_date(input: &str) -> Result<NaiveDate, String> {
     NaiveDate::parse_from_str(input.trim(), "%Y/%m/%d")
         .map_err(|_| "Enter a date as YYYY/MM/DD.".into())
+}
+
+fn parse_time(input: &str) -> Result<NaiveTime, String> {
+    NaiveTime::parse_from_str(input.trim(), "%H:%M")
+        .map_err(|_| "Enter a local time as HH:MM.".to_owned())
+}
+
+fn format_time(minutes: u16) -> String {
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 fn local_timestamp(date: NaiveDate, time: NaiveTime) -> Result<i64, String> {
@@ -97,11 +118,14 @@ impl Editor {
             date: date_time
                 .map(|time| time.format("%Y/%m/%d").to_string())
                 .unwrap_or_default(),
-            time: date_time.map_or_else(|| "09:00".into(), |time| time.format("%H:%M").to_string()),
+            time: date_time.map_or_else(
+                || format_time(DEFAULT_TIME_MINUTES),
+                |time| time.format("%H:%M").to_string(),
+            ),
             month: first_of_month(
                 date_time.map_or_else(|| Local::now().date_naive(), |value| value.date_naive()),
             ),
-            calendar_open: false,
+            picker: None,
             pin: existing.is_some_and(|rule| rule.pin_on_return),
             keep_visible: existing.is_some_and(|rule| rule.keep_visible),
             saving: false,
@@ -112,15 +136,20 @@ impl Editor {
     fn set_day(&mut self, day: NaiveDate) {
         self.date = day.format("%Y/%m/%d").to_string();
         self.month = first_of_month(day);
-        self.calendar_open = false;
+        self.picker = None;
+    }
+
+    fn time_minutes(&self) -> u16 {
+        parse_time(&self.time).map_or(DEFAULT_TIME_MINUTES, |time| {
+            (time.num_seconds_from_midnight() / 60) as u16
+        })
     }
 
     fn rule(&self) -> Result<ThreadWaitRule, String> {
         let until_at = if self.date.trim().is_empty() {
             None
         } else {
-            let time = NaiveTime::parse_from_str(self.time.trim(), "%H:%M")
-                .map_err(|_| "Enter a local time as HH:MM.".to_owned())?;
+            let time = parse_time(&self.time)?;
             Some(local_timestamp(parse_date(&self.date)?, time)?)
         };
         if !self.on_reply && until_at.is_none() {
@@ -221,13 +250,18 @@ pub(super) fn update(app: &mut App, event: Event) -> Task<UiMessage> {
                     editor.date = value;
                 }
                 Event::Time(value) => editor.time = value,
+                Event::PickTime(minutes) => editor.time = format_time(minutes.min(LAST_MINUTE)),
+                Event::UseTime => {
+                    editor.time = format_time(editor.time_minutes());
+                    editor.picker = None;
+                }
                 Event::Preset(preset) => {
                     if let Some(date) = preset.date(Local::now().date_naive()) {
                         editor.set_day(date);
                     }
                 }
-                Event::ShowCalendar => editor.calendar_open = true,
-                Event::HideCalendar => editor.calendar_open = false,
+                Event::ShowPicker(picker) => editor.picker = Some(picker),
+                Event::ClosePicker => editor.picker = None,
                 Event::Month(forward) => {
                     let month = if forward {
                         editor.month.checked_add_months(Months::new(1))
@@ -241,7 +275,8 @@ pub(super) fn update(app: &mut App, event: Event) -> Task<UiMessage> {
                 Event::Day(day) => editor.set_day(day),
                 Event::Pin(pin) => editor.pin = pin,
                 Event::KeepVisible(keep) => editor.keep_visible = keep,
-                Event::Cancel => {
+                Event::Dismiss if editor.picker.is_some() => editor.picker = None,
+                Event::Cancel | Event::Dismiss => {
                     app.waiting_editor = None;
                     app.screen = Screen::Mail;
                 }
@@ -304,7 +339,7 @@ fn calendar(editor: &Editor) -> Element<'_, UiMessage> {
             .width(Length::Fill)
             .align_x(alignment::Horizontal::Center),
         header_button("›", Event::Month(true)),
-        header_button("×", Event::HideCalendar),
+        header_button("×", Event::ClosePicker),
     ]
     .align_y(alignment::Vertical::Center)
     .spacing(4);
@@ -367,6 +402,56 @@ fn calendar(editor: &Editor) -> Element<'_, UiMessage> {
         .into()
 }
 
+fn time_picker(editor: &Editor) -> Element<'static, UiMessage> {
+    let minutes = editor.time_minutes();
+    let change_time = |label: String, selected: u16, enabled: bool| {
+        button(text(label).size(12))
+            .padding([4, 7])
+            .style(nav_button(false, MUTED))
+            .on_press_maybe(enabled.then_some(ui(Event::PickTime(selected))))
+    };
+    let landmarks = [0, 6 * 60, 12 * 60, 18 * 60, LAST_MINUTE]
+        .into_iter()
+        .enumerate()
+        .fold(row![], |mut landmarks, (index, time)| {
+            if index > 0 {
+                landmarks = landmarks.push(Space::with_width(Length::Fill));
+            }
+            landmarks.push(change_time(format_time(time), time, true))
+        });
+    container(
+        column![
+            text(format_time(minutes))
+                .size(22)
+                .color(Color::WHITE)
+                .width(Length::Fill)
+                .align_x(alignment::Horizontal::Center),
+            container(
+                slider(0..=LAST_MINUTE, minutes, |value| ui(Event::PickTime(value))).height(24)
+            )
+            .padding([0, 15]),
+            landmarks,
+            row![
+                change_time("-1 min".into(), minutes.saturating_sub(1), minutes > 0),
+                change_time("+1 min".into(), minutes + 1, minutes < LAST_MINUTE),
+                Space::with_width(Length::Fill),
+                button(text("Use time").size(12))
+                    .padding([5, 10])
+                    .style(nav_button(true, COLD))
+                    .on_press(ui(Event::UseTime)),
+            ]
+            .spacing(6)
+            .align_y(alignment::Vertical::Center),
+        ]
+        .spacing(5),
+    )
+    .width(Length::Fill)
+    .max_width(410)
+    .padding(10)
+    .style(panel(LIST_BG, LINE))
+    .into()
+}
+
 pub(super) fn view(app: &App) -> Element<'_, UiMessage> {
     let Some(editor) = app.waiting_editor.as_ref() else {
         return super::empty_state("Waiting rule unavailable", "Return to the conversation.");
@@ -379,13 +464,25 @@ pub(super) fn view(app: &App) -> Element<'_, UiMessage> {
             .padding(8)
             .style(search_style),
     )
-    .on_release(ui(Event::ShowCalendar));
-    let time_input = text_input("HH:MM", &editor.time)
-        .on_input(|value| ui(Event::Time(value)))
-        .on_submit(ui(Event::Save))
-        .width(78)
-        .padding(8)
-        .style(search_style);
+    .on_release(ui(Event::ShowPicker(Picker::Calendar)));
+    let time_input = mouse_area(
+        text_input("HH:MM", &editor.time)
+            .on_input(|value| ui(Event::Time(value)))
+            .on_submit(ui(Event::Save))
+            .width(78)
+            .padding(8)
+            .style(search_style),
+    )
+    .on_release(ui(Event::ShowPicker(Picker::Time)));
+    let time_open = editor.picker == Some(Picker::Time);
+    let time_toggle = button(text("Pick time").size(12))
+        .padding([8, 9])
+        .style(nav_button(time_open, COLD))
+        .on_press(ui(if time_open {
+            Event::ClosePicker
+        } else {
+            Event::ShowPicker(Picker::Time)
+        }));
     let preset = |label, value| {
         button(text(label).size(12))
             .padding([8, 10])
@@ -407,16 +504,20 @@ pub(super) fn view(app: &App) -> Element<'_, UiMessage> {
         .color(MUTED),
         row![
             date_input,
-            time_input,
+            row![time_input, time_toggle]
+                .spacing(3)
+                .align_y(alignment::Vertical::Center),
             text("Local time").size(11).color(MUTED)
         ]
         .spacing(8)
         .align_y(alignment::Vertical::Center),
     ]
     .spacing(10);
-    if editor.calendar_open {
-        content = content.push(calendar(editor));
-    }
+    content = match editor.picker {
+        Some(Picker::Calendar) => content.push(calendar(editor)),
+        Some(Picker::Time) => content.push(time_picker(editor)),
+        None => content,
+    };
     content = content.push(
         row![
             preset("1 day", Preset::OneDay),

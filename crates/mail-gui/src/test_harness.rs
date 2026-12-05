@@ -633,8 +633,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn waiting_editor_saves_a_reply_rule_and_can_return_the_conversation_early() {
-        use waiting::Event;
+    async fn waiting_editor_saves_reply_and_slider_rules_and_can_return_early() {
+        use waiting::{Event, Picker, Preset};
 
         let profile = tempfile::tempdir().unwrap();
         let mut config = BackendConfig::new(profile.path());
@@ -673,6 +673,38 @@ mod tests {
         assert_eq!(gui.app.screen, Screen::Mail);
         assert_eq!(gui.app.queue_count(Queue::Action), 0);
         assert_eq!(gui.app.queue_count(Queue::Waiting), 1);
+
+        gui.dispatch(UiMessage::Waiting(Event::Open(id)))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::Waiting(Event::Preset(Preset::OneDay)))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::Waiting(Event::ShowPicker(Picker::Time)))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::Waiting(Event::PickTime(15 * 60 + 37)))
+            .await
+            .unwrap();
+        gui.press(TestKey::Escape).await.unwrap();
+        assert_eq!(gui.app.screen, Screen::Waiting);
+        gui.dispatch(UiMessage::Waiting(Event::Save)).await.unwrap();
+        assert_eq!(gui.app.screen, Screen::Mail);
+
+        let thread = gui.app.active_message().unwrap().summary.thread_id;
+        let rule = gui
+            .app
+            .backend
+            .as_ref()
+            .unwrap()
+            .threads()
+            .waiting_rule(thread)
+            .await
+            .unwrap()
+            .unwrap();
+        let time = Local.timestamp_opt(rule.until_at.unwrap(), 0).unwrap();
+        assert!(rule.on_reply);
+        assert_eq!(time.format("%H:%M").to_string(), "15:37");
 
         gui.dispatch(UiMessage::Waiting(Event::Open(id)))
             .await
