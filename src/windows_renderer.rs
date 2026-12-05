@@ -72,6 +72,26 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
 }
 
+fn worker_environment(system_root: &OsStr) -> Result<Vec<u16>> {
+    // CreateProcess uses LocalAppData as the base for the container's
+    // redirected LocalAppData and temporary directories.
+    let local = std::env::var_os("LOCALAPPDATA")
+        .ok_or_else(|| Error::Resource("LocalAppData is unavailable".into()))?;
+    let temp = Path::new(&local).join("Temp");
+    let mut block = Vec::new();
+    for (name, value) in [
+        ("LOCALAPPDATA=", local.as_os_str()),
+        ("SystemRoot=", system_root),
+        ("TEMP=", temp.as_os_str()),
+        ("TMP=", temp.as_os_str()),
+    ] {
+        block.extend(name.encode_utf16());
+        block.extend(value.encode_wide().chain([0]));
+    }
+    block.push(0);
+    Ok(block)
+}
+
 struct RendererSid(PSID);
 
 impl RendererSid {
@@ -269,11 +289,10 @@ fn spawn(
         .chain(format!("\" {mode}").encode_utf16())
         .chain([0])
         .collect();
-    let mut environment: Vec<u16> = "SystemRoot=".encode_utf16().collect();
     let system_root = std::env::var_os("SystemRoot")
         .ok_or_else(|| Error::Resource("SystemRoot is unavailable".into()))?;
     let directory = wide(&system_root);
-    environment.extend(system_root.encode_wide().chain([0, 0]));
+    let environment = worker_environment(&system_root)?;
 
     let sid = RendererSid::for_launch()?;
     let capabilities = SECURITY_CAPABILITIES {
@@ -386,7 +405,23 @@ fn with_worker<T>(mode: &str, exchange: impl FnOnce(File, File) -> Result<T>) ->
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             return Err(native_error("resume AppContainer renderer"));
         }
-        let reply = exchange(File::from(host_input), File::from(host_output))?;
+        let reply = match exchange(File::from(host_input), File::from(host_output)) {
+            Ok(reply) => reply,
+            Err(error) => {
+                // Include an immediate loader or process failure when the
+                // worker closed its pipes before sending a frame.
+                let mut code = 0;
+                if unsafe { WaitForSingleObject(process.as_raw_handle(), 25) } == WAIT_OBJECT_0
+                    && unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } != 0
+                    && code >= 0xc000_0000
+                {
+                    return Err(Error::Resource(format!(
+                        "AppContainer renderer exited with {code:#010x}: {error}"
+                    )));
+                }
+                return Err(error);
+            }
+        };
         let wait = deadline
             .saturating_duration_since(Instant::now())
             .as_millis() as u32;
