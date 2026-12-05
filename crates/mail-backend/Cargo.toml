@@ -21,7 +21,7 @@ lizard-verified-kernel = { path = "../verified-kernel" }
 keyring = "4.2"
 mail-parser = { version = "=1.0.1", features = ["full_encoding"] }
 mail-auth = { path = "../../vendor/mail-auth", default-features = false, features = ["dns-hickory", "dns-tls-ring", "rust-crypto"] }
-pgp = { version = "=0.21.1", default-features = false }
+pgp = { version = "=0.21.1", default-features = false, features = ["pqc"] }
 psl = "2"
 rand = "0.8.5"
 reqwest = { version = "=0.13.1", default-features = false, features = ["rustls-no-provider", "http2", "stream"] }

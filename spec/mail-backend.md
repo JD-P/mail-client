@@ -892,11 +892,11 @@ backend neither receives nor maintains a PIN cache. Do not log secret material.
 
 #### OpenPGP implementation provider
 
-The implemented cryptographic core pins rPGP (`pgp`) 0.21.1 and keeps its types
-behind application-level API and evidence records. The repository's
-deterministic GnuPG differential harness and fuzz target exercise the supported
-RSA and modern elliptic-curve operations against an independent
-implementation.
+The cryptographic core pins rPGP (`pgp`) 0.21.1 with its `pqc` feature and keeps
+its types behind application-level APIs and evidence records. The deterministic
+GnuPG harness and fuzz target compare RSA and SEIPDv1 output. The SOP tests
+exercise RFC 9580 and post-quantum RFC 9980 interoperability with GopenPGP
+and OpenSSL-backed Sequoia. [Conformance suite](../tests/openpgp-conformance/README.md)
 
 Three secret-key providers share that public API:
 
