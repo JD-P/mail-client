@@ -23,6 +23,7 @@ use windows_sys::Win32::{
         LocalFree, SetHandleInformation, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, HANDLE,
         HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
+    Networking::WinSock::{WSACleanup, WSAStartup, WSADATA, WSAEACCES, WSASYSCALLFAILURE},
     Security::{
         AccessCheck,
         Authorization::{
@@ -594,6 +595,8 @@ pub fn renderer_probe(private_file: &Path) -> Result<()> {
     let address = listener
         .local_addr()
         .map_err(|error| Error::Resource(format!("read loopback probe address: {error}")))?;
+    TcpStream::connect_timeout(&address, Duration::from_secs(1))
+        .map_err(|error| Error::Resource(format!("connect to control loopback socket: {error}")))?;
     let packet = serde_json::to_vec(&(private_file, address))
         .map_err(|_| Error::Invalid("renderer probe parameters"))?;
     if packet.len() as u64 > MAX_PROBE {
@@ -606,14 +609,15 @@ pub fn renderer_probe(private_file: &Path) -> Result<()> {
                 .map_err(|_| Error::Resource("write renderer probe".into()))
         })?;
         drop(input);
-        let mut check = [0];
+        let mut check = [0; 5];
         output
             .read_exact(&mut check)
             .map_err(|_| Error::Resource("read renderer probe".into()))?;
-        if check != [3] {
+        let file_denied = check[0] == 1;
+        let network_status = i32::from_le_bytes(check[1..].try_into().unwrap());
+        if !file_denied || !matches!(network_status, WSAEACCES | WSASYSCALLFAILURE) {
             return Err(Error::Resource(format!(
-                "AppContainer access probe returned {}",
-                check[0]
+                "AppContainer probe: file denied={file_denied}, Winsock status={network_status}"
             )));
         }
         Ok(())
@@ -653,9 +657,24 @@ pub fn run_renderer_probe() -> std::result::Result<(), Box<dyn std::error::Error
             .write(true)
             .open(file)
             .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied);
-    let network_denied = TcpStream::connect_timeout(&address, Duration::from_secs(1))
-        .is_err_and(|error| error.raw_os_error() == Some(10013)); // WSAEACCES
-    io::stdout().write_all(&[u8::from(file_denied) | (u8::from(network_denied) << 1)])?;
-    io::stdout().flush()?;
+    // From inside an LPAC even Winsock startup can be denied. Rust's socket
+    // API panics in that case, so inspect the startup status directly first.
+    let mut data = WSADATA::default();
+    let startup = unsafe { WSAStartup(0x0202, &mut data) };
+    let network_status = if startup == 0 {
+        let result = TcpStream::connect_timeout(&address, Duration::from_secs(1));
+        unsafe { WSACleanup() };
+        match result {
+            Ok(_) => 0,
+            Err(error) if error.raw_os_error() == Some(WSASYSCALLFAILURE) => -1,
+            Err(error) => error.raw_os_error().unwrap_or(-1),
+        }
+    } else {
+        startup
+    };
+    let mut reply = io::stdout().lock();
+    reply.write_all(&[u8::from(file_denied)])?;
+    reply.write_all(&network_status.to_le_bytes())?;
+    reply.flush()?;
     Ok(())
 }

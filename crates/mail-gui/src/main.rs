@@ -2,6 +2,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match std::env::args().nth(1).as_deref() {
         #[cfg(any(target_os = "macos", windows))]
         Some("--renderer-self-test") => {
+            renderer_self_test()?;
             #[cfg(windows)]
             {
                 let file = std::env::args_os()
@@ -9,7 +10,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .ok_or("missing private probe file")?;
                 lizard::runtime::renderer_probe(std::path::Path::new(&file))?;
             }
-            return renderer_self_test();
+            return Ok(());
         }
         #[cfg(windows)]
         Some("--renderer-package-sid") => {
