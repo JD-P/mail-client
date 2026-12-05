@@ -9895,7 +9895,7 @@ fn help_view(_app: &App) -> Element<'_, UiMessage> {
             container(
                 column![
                     section_title("Keyboard"),
-                    text("1 / 2 / 3 / 4   Action / FYI / Cold / Spam\n5 / 6 / 7 / 8 / 9 / 0   Open an assigned folder\n/               Focus search\n↑ ↓ or k j       Select previous/next; while reading, open previous/next\nEnter           Open the selected message, person, or task\nSpace / a       Toggle one / select all visible messages\nPage Down       Load the next page\nn               New message\nr / f           Reply / forward while reading\nEsc             Close reader or return to Mail\n?               Open this help")
+                    text("1 / 2 / 3 / 4   Action / FYI / Cold / Spam\n5 / 6 / 7 / 8 / 9 / 0   Open an assigned folder\n/               Focus search\n↑ ↓ or k j       Select previous/next; while reading, open previous/next\nEnter           Open the selected message, person, or task\nSpace / a       Toggle one / select all visible messages\nPage Down       Load the next page\nn               New message\nr / f           Reply / forward while reading\nd               Mark the open conversation done\nEsc             Close reader or return to Mail\n?               Open this help")
                         .size(12)
                         .color(Color::WHITE),
                     section_title("Search operators"),
@@ -10655,7 +10655,7 @@ fn reader_work_actions<'a>(app: &'a App, message: &'a Message) -> Element<'a, Ui
     row![
         reader_action(
             "Done",
-            "Mark the whole conversation complete and move it to Done.",
+            "Mark the whole conversation complete and move it to Done. Press d while reading.",
             SUCCESS,
             UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Done),
         ),
@@ -10751,7 +10751,7 @@ fn blue_sender_actions(app: &App, message: &Message, blocked: bool) -> Element<'
         } else {
             reader_action(
                 "Move to Done",
-                "Move this whole conversation out of Blue. You can find it in Done and choose Restore to Blue.",
+                "Move this whole conversation out of Blue. You can find it in Done and choose Restore to Blue. Press d while reading.",
                 MUTED,
                 UiMessage::ReviewBlueMessage(id, BlueDecision::Dismiss),
             )
@@ -11475,7 +11475,13 @@ fn reader_width_for_window(window_width: f32) -> u32 {
 }
 
 fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
-    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+    let keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        modifiers,
+        ..
+    } = event
+    else {
         return Task::none();
     };
     use keyboard::key::Named;
@@ -11525,6 +11531,26 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
         )),
         Key::Character("f") if app.active_tab.is_some() => {
             Task::done(UiMessage::Forward(app.active_tab.expect("guarded above")))
+        }
+        Key::Character("d") if matches!(modified_key.as_ref(), Key::Character("d")) => {
+            let Some(mail) = app.active_tab.and_then(|id| app.loaded.get(&id)) else {
+                return Task::none();
+            };
+            let summary = &mail.message.summary;
+            if mail.needs_sender_review() {
+                if app.queue == Queue::Done {
+                    return Task::none();
+                }
+                Task::done(UiMessage::ReviewBlueMessage(
+                    summary.id,
+                    BlueDecision::Dismiss,
+                ))
+            } else {
+                Task::done(UiMessage::SetWork(
+                    summary.thread_id,
+                    ThreadWorkStatus::Done,
+                ))
+            }
         }
         Key::Named(Named::ArrowDown) | Key::Character("j") => {
             if app.active_tab.is_some() && !app.mode.is_sender_table() {

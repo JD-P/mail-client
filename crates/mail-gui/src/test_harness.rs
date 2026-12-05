@@ -632,6 +632,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lowercase_d_marks_the_open_conversation_done() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut config = BackendConfig::new(profile.path());
+        config.credential_storage = CredentialStoragePolicy::ProfileOnly;
+        let backend = Backend::open(config).await.unwrap();
+        backend
+            .contacts()
+            .add(NewContact {
+                display_name: "Known sender".into(),
+                addresses: vec![ContactAddress {
+                    address: "known@example.test".into(),
+                    accepted_name: None,
+                }],
+            })
+            .await
+            .unwrap();
+        let warm = backend
+            .messages()
+            .ingest(IngestMessage::local(
+                b"From: known@example.test\r\nSubject: Warm mail\r\n\r\nHello.".to_vec(),
+            ))
+            .await
+            .unwrap();
+        let blue = backend
+            .messages()
+            .ingest(IngestMessage::local(
+                b"From: new@example.test\r\nSubject: Blue mail\r\n\r\nHello.".to_vec(),
+            ))
+            .await
+            .unwrap();
+        drop(backend);
+
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        gui.press(TestKey::Escape).await.unwrap();
+        gui.press(TestKey::Character('d')).await.unwrap();
+        assert_eq!(gui.app.queue_count(Queue::Done), 0);
+        gui.press(TestKey::Enter).await.unwrap();
+        assert_eq!(gui.app.active_tab, Some(warm));
+
+        gui.dispatch(UiMessage::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Character("d".into()),
+            modified_key: Key::Character("D".into()),
+            physical_key: key::Physical::Code(key::Code::KeyD),
+            location: Location::Standard,
+            modifiers: Modifiers::SHIFT,
+            text: Some("D".into()),
+        }))
+        .await
+        .unwrap();
+        gui.app.screen = Screen::Compose;
+        gui.press(TestKey::Character('d')).await.unwrap();
+        assert_eq!(gui.app.screen, Screen::Compose);
+        assert_eq!(gui.app.queue_count(Queue::Done), 0);
+        gui.press(TestKey::Escape).await.unwrap();
+
+        gui.press(TestKey::Character('d')).await.unwrap();
+        assert_eq!(gui.app.queue_count(Queue::Action), 0);
+        assert_eq!(gui.app.queue_count(Queue::Done), 1);
+        gui.press(TestKey::Escape).await.unwrap();
+        gui.press(TestKey::Character('3')).await.unwrap();
+        gui.press(TestKey::Enter).await.unwrap();
+        assert_eq!(gui.app.active_tab, Some(blue));
+        gui.press(TestKey::Character('d')).await.unwrap();
+        assert_eq!(gui.app.queue_count(Queue::Cold), 0);
+        assert_eq!(gui.app.queue_count(Queue::Done), 2);
+        assert_ne!(gui.app.active_tab, Some(blue));
+    }
+
+    #[tokio::test]
     async fn waiting_editor_saves_reply_and_slider_rules_and_can_return_early() {
         use waiting::{Event, Picker, Preset};
 
