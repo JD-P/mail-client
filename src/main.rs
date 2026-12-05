@@ -1,4 +1,6 @@
-use lizard::{runtime::RenderJob, text::Fonts};
+use lizard::runtime::RenderJob;
+#[cfg(unix)]
+use lizard::text::Fonts;
 use std::{
     fs,
     io::{Read, Write},

@@ -1,7 +1,21 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match std::env::args().nth(1).as_deref() {
-        #[cfg(target_os = "macos")]
-        Some("--renderer-self-test") => return renderer_self_test(),
+        #[cfg(any(target_os = "macos", windows))]
+        Some("--renderer-self-test") => {
+            #[cfg(windows)]
+            {
+                let file = std::env::args_os()
+                    .nth(2)
+                    .ok_or("missing private probe file")?;
+                lizard::runtime::renderer_probe(std::path::Path::new(&file))?;
+            }
+            return renderer_self_test();
+        }
+        #[cfg(windows)]
+        Some("--renderer-package-sid") => {
+            println!("{}", lizard::runtime::renderer_package_sid()?);
+            return Ok(());
+        }
         Some("worker-stdio") => return lizard::runtime::run_worker_stdio(),
         Some("--version" | "-V") => {
             println!("lizard-mail-gui {}", env!("CARGO_PKG_VERSION"));
@@ -19,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn renderer_self_test() -> Result<(), Box<dyn std::error::Error>> {
     use lizard::runtime::{render_gui_isolated, RenderJob};
     for text in ["First sandboxed job", "Second sandboxed job"] {

@@ -24,7 +24,8 @@ No empirical inbox-coverage claim is made.
 
 The standalone renderer host and sandbox target **Linux x86-64**. The
 [macOS desktop bundle](packaging/README.md#macos-gui-bundle) has a separate
-XPC launch path for the GUI reader. On Linux, install Rust
+XPC launch path for the GUI reader. The [Windows desktop build](packaging/README.md#windows-gui)
+uses a Less Privileged AppContainer worker. On Linux, install Rust
 1.100.0, a C++ compiler, pkg-config, system FreeType development files, DejaVu
 core fonts, Liberation fonts, Noto core fonts and Noto CJK fonts. Liberation
 provides the Arial/Helvetica, Times and Courier

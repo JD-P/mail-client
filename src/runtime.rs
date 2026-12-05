@@ -338,6 +338,16 @@ pub fn render_gui_isolated(job: &RenderJob) -> Result<RenderFrame> {
     render_isolated_with(job, crate::macos_renderer::render)
 }
 
+/// The Windows GUI launches a dedicated AppContainer worker.
+#[cfg(windows)]
+pub fn render_gui_isolated(job: &RenderJob) -> Result<RenderFrame> {
+    render_isolated_with(job, crate::windows_renderer::render)
+}
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub use crate::windows_renderer::{renderer_package_sid, renderer_probe, run_renderer_probe};
+
 fn render_isolated_with(
     job: &RenderJob,
     render: impl FnOnce(&[u8], u32, u32) -> Result<(Vec<u8>, Vec<u8>)>,
@@ -856,12 +866,19 @@ pub fn validate_selection_fragments(
 
 /// Handle the `worker-stdio` mode before a frontend initializes its UI runtime.
 #[doc(hidden)]
+#[cfg(unix)]
 pub fn run_worker_stdio() -> std::result::Result<(), Box<dyn std::error::Error>> {
     use crate::worker::FailureStage;
     run_worker_stdio_with(|| {
         crate::sandbox::set_limits().map_err(|_| FailureStage::Limits)?;
         Ok(None)
     })
+}
+
+#[doc(hidden)]
+#[cfg(not(unix))]
+pub fn run_worker_stdio() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    Err("no standalone renderer sandbox for this platform".into())
 }
 
 #[doc(hidden)]
@@ -872,6 +889,19 @@ pub fn run_macos_gui_worker_stdio() -> std::result::Result<(), Box<dyn std::erro
         crate::macos_renderer::set_limits().map_err(|_| FailureStage::Limits)?;
         let fonts = Fonts::system().map_err(|_| FailureStage::Fonts)?;
         crate::macos_renderer::enter().map_err(|_| FailureStage::Sandbox)?;
+        Ok(Some(fonts))
+    })
+}
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn run_windows_gui_worker_stdio(
+    font_bytes: [&'static [u8]; 12],
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::worker::FailureStage;
+    run_worker_stdio_with(|| {
+        crate::windows_renderer::verify_sandbox().map_err(|_| FailureStage::Sandbox)?;
+        let fonts = Fonts::bundled(font_bytes).map_err(|_| FailureStage::Fonts)?;
         Ok(Some(fonts))
     })
 }
