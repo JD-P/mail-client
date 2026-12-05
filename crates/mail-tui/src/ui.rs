@@ -5510,10 +5510,9 @@ fn draw_openpgp_key_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         )),
     ];
     if editor.mode == OpenPgpKeyEditorMode::GenerateSoftware {
-        items.push(ListItem::new(format!(
-            "Key profile: {}",
-            editor.key_profile.label()
-        )));
+        items.push(ListItem::new(
+            "SLH-DSA-SHAKE-256s signing · ML-KEM-1024 + X448 encryption",
+        ));
     } else {
         items.extend([
             ListItem::new(format!(
@@ -5540,7 +5539,7 @@ fn draw_openpgp_key_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         items,
         editor.selected_field,
         &format!(
-            "OpenPGP {:?} · Space changes selected choice · Ctrl-S applies",
+            "OpenPGP {:?} · Space cycles account · Ctrl-S applies",
             editor.mode
         ),
     );
@@ -5895,7 +5894,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Screen::TaskEdit => "type one-line next step · Enter save · Esc cancel",
         Screen::Settings => "j/k move · Enter open · Esc back",
         Screen::EncryptionSettings => "j/k provider · Enter default · e encrypted search · g/i/n/y/p add key · d remove · Esc",
-        Screen::OpenPgpKeyEdit => "Tab fields · Space change choice · Ctrl-S apply · Esc cancel",
+        Screen::OpenPgpKeyEdit => "Tab fields · Space account · Ctrl-S apply · Esc cancel",
         Screen::OpenPgpProviderDeleteConfirm => "y remove provider · Esc cancel",
         Screen::StorageSettings => "j/k account · o offline · r body retention · s spam · q quota · b backup · e export · i import · a audit",
         Screen::StorageTransfer => "type value/path · Ctrl-F format · Enter run · Esc cancel",

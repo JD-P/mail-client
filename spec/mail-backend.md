@@ -901,9 +901,9 @@ and OpenSSL-backed Sequoia. [Conformance suite](../tests/openpgp-conformance/REA
 Three secret-key providers share that public API:
 
 - **software:** rPGP operates on an explicitly generated/imported transferable
-  key retrieved through the credential boundary. Generation defaults to a v6
+  key retrieved through the credential boundary. New keys use a v6
   SLH-DSA-SHAKE-256s primary key with an ML-KEM-1024+X448 encryption subkey.
-  Ed25519/X25519 is also available;
+  Existing Ed25519/X25519 keys can still be imported and used;
 - **GnuPG:** an optional bounded subprocess adapter references an existing
   GnuPG-owned private key without copying it; and
 - **YubiKey:** the same adapter requires a card-backed GnuPG secret-key stub and

@@ -52,29 +52,6 @@ const OPENPGP_INLINE_PLAINTEXT: usize = 1024 * 1024;
 #[derive(Clone)]
 pub struct OpenPgp(Backend);
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum OpenPgpKeyProfile {
-    #[default]
-    PostQuantum,
-    Classical,
-}
-
-impl OpenPgpKeyProfile {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::PostQuantum => "SLH-DSA-SHAKE-256s / ML-KEM-1024 + X448",
-            Self::Classical => "Ed25519 / X25519",
-        }
-    }
-
-    pub const fn next(self) -> Self {
-        match self {
-            Self::PostQuantum => Self::Classical,
-            Self::Classical => Self::PostQuantum,
-        }
-    }
-}
-
 pub(crate) struct ProtectedMimeEntity {
     pub(crate) bytes: Vec<u8>,
 }
@@ -370,23 +347,12 @@ impl OpenPgp {
     }
 
     /// Generate an RFC 9980 certificate with an SLH-DSA-SHAKE-256s primary
-    /// key and an ML-KEM-1024+X448 encryption subkey.
+    /// key and an ML-KEM-1024+X448 encryption subkey. Store the secret key in
+    /// managed credentials and make it the account's default provider.
     pub async fn generate_software_key(
         &self,
         account_id: AccountId,
         user_id: &str,
-    ) -> Result<OpenPgpSecretKeyProvider> {
-        self.generate_software_key_with_profile(account_id, user_id, OpenPgpKeyProfile::default())
-            .await
-    }
-
-    /// Store the generated key in managed credentials and make it the
-    /// account's default signing and decryption provider.
-    pub async fn generate_software_key_with_profile(
-        &self,
-        account_id: AccountId,
-        user_id: &str,
-        profile: OpenPgpKeyProfile,
     ) -> Result<OpenPgpSecretKeyProvider> {
         if user_id.trim().is_empty() || user_id.len() > 512 || user_id.chars().any(char::is_control)
         {
@@ -394,34 +360,24 @@ impl OpenPgp {
                 "OpenPGP user ID must contain 1 to 512 printable bytes".into(),
             ));
         }
-        let (primary, encryption) = match profile {
-            OpenPgpKeyProfile::PostQuantum => (KeyType::SlhDsaShake256s, KeyType::MlKem1024X448),
-            OpenPgpKeyProfile::Classical => (KeyType::Ed25519, KeyType::X25519),
-        };
-        let mut builder = SecretKeyParamsBuilder::default();
-        if profile == OpenPgpKeyProfile::PostQuantum {
-            builder
-                .feature_seipd_v2(true)
-                .preferred_symmetric_algorithms(
-                    [SymmetricKeyAlgorithm::AES256].into_iter().collect(),
-                )
-                .preferred_aead_algorithms(
-                    [(SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Ocb)]
-                        .into_iter()
-                        .collect(),
-                );
-        }
-        let params = builder
+        let params = SecretKeyParamsBuilder::default()
             .version(KeyVersion::V6)
-            .key_type(primary)
+            .key_type(KeyType::SlhDsaShake256s)
             .can_certify(true)
             .can_sign(true)
+            .feature_seipd_v2(true)
+            .preferred_symmetric_algorithms([SymmetricKeyAlgorithm::AES256].into_iter().collect())
+            .preferred_aead_algorithms(
+                [(SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Ocb)]
+                    .into_iter()
+                    .collect(),
+            )
             .primary_user_id(user_id.to_owned())
             .passphrase(None)
             .subkey(
                 SubkeyParamsBuilder::default()
                     .version(KeyVersion::V6)
-                    .key_type(encryption)
+                    .key_type(KeyType::MlKem1024X448)
                     .can_encrypt(EncryptionCaps::All)
                     .passphrase(None)
                     .build()
@@ -3204,11 +3160,29 @@ mod tests {
             .generate_software_key(recipient.id, "Recipient One <reader@example.test>")
             .await
             .unwrap();
+        let classical_key = SecretKeyParamsBuilder::default()
+            .version(KeyVersion::V6)
+            .key_type(KeyType::Ed25519)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("Recipient Two <reader@example.test>".into())
+            .subkey(
+                SubkeyParamsBuilder::default()
+                    .version(KeyVersion::V6)
+                    .key_type(KeyType::X25519)
+                    .can_encrypt(EncryptionCaps::All)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap()
+            .generate(thread_rng())
+            .unwrap();
         let second = openpgp
-            .generate_software_key_with_profile(
+            .import_software_secret_key(
                 recipient.id,
-                "Recipient Two <reader@example.test>",
-                OpenPgpKeyProfile::Classical,
+                classical_key.to_bytes().unwrap(),
+                SecretValue::new(""),
             )
             .await
             .unwrap();

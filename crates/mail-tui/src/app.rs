@@ -17,13 +17,13 @@ use lizard_mail_backend::{
     MetaContactMessageGroupFilter, MimeStructure, NewAccount, NewCalendarAccount, NewContact,
     NewContactRelationship, NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic,
     NewMailTask, NewMetaContact, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
-    OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource, OpenPgpKeyProfile,
-    OpenPgpSearchPolicy, OpenPgpSearchStatus, OpenPgpSecretKeyProvider, QueryExpr, QueryTerm,
-    RelationshipKind, RemoteContentPolicy, ReplyAudience, Result, SavedSearch, SavedSearchId,
-    SearchRequest, SecretValue, SendingLimits, SimilarityPreview, SimilarityRule, SmtpAccount,
-    SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity, SmtpSettings, Submission, SubmissionId,
-    SubmissionStatus, TagId, Thread, ThreadFilter, ThreadId, ThreadSummary, ThreadWorkStatus,
-    UserClassification, UserTag, WarmRoute, WorkflowView, DEFAULT_SIMILARITY_CUTOFF_MILLIS,
+    OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource, OpenPgpSearchPolicy,
+    OpenPgpSearchStatus, OpenPgpSecretKeyProvider, QueryExpr, QueryTerm, RelationshipKind,
+    RemoteContentPolicy, ReplyAudience, Result, SavedSearch, SavedSearchId, SearchRequest,
+    SecretValue, SendingLimits, SimilarityPreview, SimilarityRule, SmtpAccount, SmtpAuthMethod,
+    SmtpEngineConfig, SmtpSecurity, SmtpSettings, Submission, SubmissionId, SubmissionStatus,
+    TagId, Thread, ThreadFilter, ThreadId, ThreadSummary, ThreadWorkStatus, UserClassification,
+    UserTag, WarmRoute, WorkflowView, DEFAULT_SIMILARITY_CUTOFF_MILLIS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -694,7 +694,6 @@ pub enum OpenPgpKeyEditorMode {
 
 pub struct OpenPgpKeyEditor {
     pub mode: OpenPgpKeyEditorMode,
-    pub key_profile: OpenPgpKeyProfile,
     pub account_index: usize,
     pub value: String,
     pub auxiliary: String,
@@ -6111,7 +6110,6 @@ impl MailApp {
         }
         self.management.openpgp_key_editor = Some(OpenPgpKeyEditor {
             mode,
-            key_profile: OpenPgpKeyProfile::default(),
             account_index: 0,
             value: String::new(),
             auxiliary: String::new(),
@@ -6145,7 +6143,7 @@ impl MailApp {
                 };
                 self.backend
                     .openpgp()
-                    .generate_software_key_with_profile(account_id, &value, editor.key_profile)
+                    .generate_software_key(account_id, &value)
                     .await
                     .map(|_| {
                         "Generated a modern OpenPGP identity and stored it in the credential vault"
@@ -7601,7 +7599,7 @@ impl MailApp {
         if self.screen == Screen::OpenPgpKeyEdit {
             if let Some(editor) = &mut self.management.openpgp_key_editor {
                 let last_field = if editor.mode == OpenPgpKeyEditorMode::GenerateSoftware {
-                    2
+                    1
                 } else {
                     4
                 };
@@ -7813,20 +7811,19 @@ impl MailApp {
             self.toggle_editor_choice();
             return;
         }
-        if self.screen == Screen::OpenPgpKeyEdit {
+        if self.screen == Screen::OpenPgpKeyEdit
+            && self
+                .management
+                .openpgp_key_editor
+                .as_ref()
+                .is_some_and(|editor| editor.selected_field == 0)
+        {
             if let Some(editor) = &mut self.management.openpgp_key_editor {
-                match editor.selected_field {
-                    0 if !self.accounts.is_empty() => {
-                        editor.account_index = (editor.account_index + 1) % self.accounts.len();
-                        return;
-                    }
-                    2 if editor.mode == OpenPgpKeyEditorMode::GenerateSoftware => {
-                        editor.key_profile = editor.key_profile.next();
-                        return;
-                    }
-                    _ => {}
+                if !self.accounts.is_empty() {
+                    editor.account_index = (editor.account_index + 1) % self.accounts.len();
                 }
             }
+            return;
         }
         if self.screen == Screen::FilterRuleEdit {
             if let Some(editor) = &mut self.management.filter_editor {
@@ -8235,11 +8232,7 @@ impl MailApp {
                 if let Some(editor) = &mut self.management.openpgp_key_editor {
                     match editor.selected_field {
                         1 if editor.value.len() < 32 * 1024 => editor.value.push(character),
-                        2 if editor.mode != OpenPgpKeyEditorMode::GenerateSoftware
-                            && editor.auxiliary.len() < 512 =>
-                        {
-                            editor.auxiliary.push(character)
-                        }
+                        2 if editor.auxiliary.len() < 512 => editor.auxiliary.push(character),
                         3 if editor.gnu_pg_home.len() < 32 * 1024 => {
                             editor.gnu_pg_home.push(character)
                         }
