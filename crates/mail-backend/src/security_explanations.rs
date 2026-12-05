@@ -6,6 +6,8 @@ use crate::{
 };
 use url::Url;
 
+pub const OPENPGP_KEY_GENERATION_HINT: &str = "The operating system supplies the randomness. While you wait, you can move the mouse or tap a few keys in another window.";
+
 pub fn dkim_summary(message: &Message) -> String {
     if !message.dkim.signatures.is_empty() {
         let aligned = message

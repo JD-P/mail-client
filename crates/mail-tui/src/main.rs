@@ -7,7 +7,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use lizard_mail_backend::{Backend, BackendConfig, WorkflowView};
-use lizard_mail_tui::app::{AppCommand, KeybindingPreset, MailApp, Screen};
+use lizard_mail_tui::app::{AppCommand, KeybindingPreset, MailApp, OpenPgpKeyEditorMode, Screen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use std::error::Error;
@@ -116,6 +116,15 @@ async fn run(
             _ => None,
         };
         if let Some(command) = command {
+            if matches!(command, AppCommand::OpenPgpSaveKey)
+                && app
+                    .management
+                    .openpgp_key_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.mode == OpenPgpKeyEditorMode::GenerateSoftware)
+            {
+                terminal.draw(lizard_mail_tui::ui::draw_openpgp_key_generation)?;
+            }
             if let Err(error) = app.dispatch(command).await {
                 app.status = Some(error.to_string());
             }

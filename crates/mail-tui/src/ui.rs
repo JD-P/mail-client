@@ -7,7 +7,9 @@ use crate::{LinkKind, LinkReference, RenderedPage};
 use chrono::{DateTime, Datelike, Local, Utc};
 #[cfg(test)]
 use lizard_mail_backend::security_explanations::dkim_signature_description;
-use lizard_mail_backend::security_explanations::{dkim_summary, finding_summary};
+use lizard_mail_backend::security_explanations::{
+    dkim_summary, finding_summary, OPENPGP_KEY_GENERATION_HINT,
+};
 use lizard_mail_backend::DkimSignatureStatus;
 use lizard_mail_backend::{
     AuthenticationMethodKind, AuthenticationMethodResult, AuthenticationResultsTrust,
@@ -5544,6 +5546,19 @@ fn draw_openpgp_key_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             "OpenPGP {:?} · Space changes choice · Ctrl-S applies",
             editor.mode
         ),
+    );
+}
+
+pub fn draw_openpgp_key_generation(frame: &mut Frame<'_>) {
+    frame.render_widget(
+        Paragraph::new(OPENPGP_KEY_GENERATION_HINT)
+            .wrap(Wrap { trim: true })
+            .block(
+                Block::default()
+                    .title("Generating OpenPGP key…")
+                    .borders(Borders::ALL),
+            ),
+        frame.area(),
     );
 }
 
