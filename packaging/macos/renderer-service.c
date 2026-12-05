@@ -88,16 +88,20 @@ static void render(xpc_object_t request) {
     }
 }
 
+static dispatch_queue_t jobs;
+
+static void accept_peer(xpc_connection_t peer) {
+    xpc_connection_set_target_queue(peer, jobs);
+    xpc_connection_set_event_handler(peer, ^(xpc_object_t event) {
+        if (xpc_get_type(event) == XPC_TYPE_DICTIONARY &&
+            xpc_connection_get_euid(peer) == geteuid()) render(event);
+    });
+    xpc_connection_resume(peer);
+}
+
 int main(void) {
     // The GUI may discard a timed-out job while the supervisor reaps the child.
     signal(SIGPIPE, SIG_IGN);
-    dispatch_queue_t jobs = dispatch_queue_create("com.lizardmail.gui.renderer.jobs", NULL);
-    xpc_main(^(xpc_connection_t peer) {
-        xpc_connection_set_target_queue(peer, jobs);
-        xpc_connection_set_event_handler(peer, ^(xpc_object_t event) {
-            if (xpc_get_type(event) == XPC_TYPE_DICTIONARY &&
-                xpc_connection_get_euid(peer) == geteuid()) render(event);
-        });
-        xpc_connection_resume(peer);
-    });
+    jobs = dispatch_queue_create("com.lizardmail.gui.renderer.jobs", NULL);
+    xpc_main(accept_peer);
 }

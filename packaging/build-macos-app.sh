@@ -47,7 +47,7 @@ xcrun clang -std=c11 -D_DARWIN_C_SOURCE -fblocks -Wall -Wextra -Werror -O2 \
     packaging/macos/renderer-service.c -o "$service_contents/MacOS/lizard-mail-renderer-service"
 
 identity=${LIZARD_MACOS_SIGN_IDENTITY:--}
-codesign --sign "$identity" --options runtime "$service_contents/MacOS/lizard-mail-render-worker"
-codesign --sign "$identity" --options runtime "$service"
-codesign --sign "$identity" --options runtime "$app"
+codesign --force --sign "$identity" --options runtime "$service_contents/MacOS/lizard-mail-render-worker"
+codesign --force --sign "$identity" --options runtime "$service"
+codesign --force --sign "$identity" --options runtime "$app"
 codesign --verify --strict --deep "$app"
