@@ -1,17 +1,28 @@
 //! Host-side bounded one-job transport. The child has no authority over paths,
 //! surface dimensions, deadlines, or which subsequent message it receives.
 use crate::core::*;
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 pub use unix::render;
 #[cfg(target_os = "macos")]
-pub(crate) use unix::{exchange, nonblocking, read_exact};
+pub(crate) use unix::{exchange, nonblocking, read_exact, WorkerIo};
 
 #[cfg(not(unix))]
-pub fn render(_: &[u8], _: u32, _: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+pub fn render(
+    _: &[u8],
+    _: u32,
+    _: u32,
+    _: Option<&RenderCancellation>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     Err(Error::Resource(
         "no standalone renderer sandbox for this platform".into(),
     ))
@@ -20,6 +31,29 @@ pub fn render(_: &[u8], _: u32, _: u32) -> Result<(Vec<u8>, Vec<u8>)> {
 const MAX_JOB: usize = 20_000_000;
 const MAX_TRACE: usize = 16_777_216;
 pub(crate) const WALL_LIMIT: Duration = Duration::from_secs(8);
+
+pub(crate) const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Cancels a single disposable renderer job.
+#[derive(Clone, Debug, Default)]
+pub struct RenderCancellation(Arc<AtomicBool>);
+
+impl RenderCancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) fn check_cancelled(cancellation: Option<&RenderCancellation>) -> Result<()> {
+    if cancellation.is_some_and(RenderCancellation::is_cancelled) {
+        return Err(Error::Resource("renderer cancelled".into()));
+    }
+    Ok(())
+}
 
 // Failure headers are outside the valid surface-size range. The host decodes
 // only these fixed labels and never displays sender-controlled worker output.

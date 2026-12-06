@@ -12,7 +12,7 @@
 
 // XPC carries only anonymous pipe endpoints. Requests and replies use the
 // existing bounded renderer protocol on the pipes.
-void *lizard_renderer_start(int input, int output, int status) {
+void *lizard_renderer_start(int input, int output, int status, int cancel) {
     xpc_object_t request = xpc_dictionary_create(NULL, NULL, 0);
     if (request == NULL) return NULL;
     xpc_connection_t connection = xpc_connection_create(SERVICE_NAME, NULL);
@@ -27,6 +27,7 @@ void *lizard_renderer_start(int input, int output, int status) {
     xpc_dictionary_set_fd(request, "input", input);
     xpc_dictionary_set_fd(request, "output", output);
     xpc_dictionary_set_fd(request, "status", status);
+    xpc_dictionary_set_fd(request, "cancel", cancel);
     xpc_connection_send_message(connection, request);
     xpc_release(request);
     return connection;

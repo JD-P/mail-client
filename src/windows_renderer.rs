@@ -362,7 +362,12 @@ fn spawn(
     })
 }
 
-fn with_worker<T>(mode: &str, exchange: impl FnOnce(File, File) -> Result<T>) -> Result<T> {
+fn with_worker<T>(
+    mode: &str,
+    cancellation: Option<&worker::RenderCancellation>,
+    exchange: impl FnOnce(File, File) -> Result<T>,
+) -> Result<T> {
+    worker::check_cancelled(cancellation)?;
     let executable = std::env::current_exe()
         .map_err(|_| Error::Resource("GUI executable path".into()))?
         .with_file_name(WORKER);
@@ -391,11 +396,29 @@ fn with_worker<T>(mode: &str, exchange: impl FnOnce(File, File) -> Result<T>) ->
     let io_thread = unsafe { OwnedHandle::from_raw_handle(io_thread) };
     let deadline = Instant::now() + worker::WALL_LIMIT;
     let (finished, watch) = mpsc::channel::<()>();
+    let cancel_worker = cancellation.cloned();
     let supervisor = std::thread::Builder::new()
         .spawn(move || {
-            let result = watch.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            let interrupted = loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero()
+                    || cancel_worker
+                        .as_ref()
+                        .is_some_and(worker::RenderCancellation::is_cancelled)
+                {
+                    break true;
+                }
+                let interval = if cancel_worker.is_some() {
+                    left.min(worker::CANCEL_POLL_INTERVAL)
+                } else {
+                    left
+                };
+                if watch.recv_timeout(interval) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    break false;
+                }
+            };
             drop(job); // Kill any remaining process, including one stuck in pipe I/O.
-            if result == Err(mpsc::RecvTimeoutError::Timeout) {
+            if interrupted {
                 // A handle inherited by an unrelated process must not hold the
                 // GUI's synchronous pipe operation past the worker's deadline.
                 loop {
@@ -452,15 +475,21 @@ fn with_worker<T>(mode: &str, exchange: impl FnOnce(File, File) -> Result<T>) ->
     })();
     drop(finished);
     let _ = supervisor.join();
+    worker::check_cancelled(cancellation)?;
     if Instant::now() >= deadline {
         return Err(Error::Budget("worker deadline"));
     }
     result
 }
 
-pub(crate) fn render(job: &[u8], width: u32, height: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn render(
+    job: &[u8],
+    width: u32,
+    height: u32,
+    cancellation: Option<&worker::RenderCancellation>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let expected = worker::render_surface_bytes(job, width, height)?;
-    with_worker("", |mut input, mut output| {
+    with_worker("", cancellation, |mut input, mut output| {
         worker::send_job(job, |bytes| {
             input
                 .write_all(bytes)
@@ -602,7 +631,7 @@ pub fn renderer_probe(private_file: &Path) -> Result<()> {
     if packet.len() as u64 > MAX_PROBE {
         return Err(Error::Budget("renderer probe parameters"));
     }
-    with_worker("--sandbox-probe", |mut input, mut output| {
+    with_worker("--sandbox-probe", None, |mut input, mut output| {
         worker::send_job(&packet, |bytes| {
             input
                 .write_all(bytes)
@@ -622,7 +651,27 @@ pub fn renderer_probe(private_file: &Path) -> Result<()> {
         }
         Ok(())
     })?;
-    let stalled = with_worker("--sandbox-probe", |_input, mut output| {
+    let cancellation = worker::RenderCancellation::default();
+    let started = Instant::now();
+    let cancelled = with_worker(
+        "--sandbox-probe",
+        Some(&cancellation),
+        |_input, mut output| {
+            cancellation.cancel();
+            output
+                .read_exact(&mut [0])
+                .map_err(|_| Error::Resource("cancelled renderer pipe closed".into()))
+        },
+    );
+    if !matches!(cancelled, Err(Error::Resource(reason)) if reason == "renderer cancelled")
+        || started.elapsed() >= worker::WALL_LIMIT / 2
+    {
+        return Err(Error::Resource(
+            "cancelled renderer did not exit promptly".into(),
+        ));
+    }
+
+    let stalled = with_worker("--sandbox-probe", None, |_input, mut output| {
         output
             .read_exact(&mut [0])
             .map_err(|_| Error::Resource("stalled renderer pipe closed".into()))

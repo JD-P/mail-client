@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -54,7 +55,7 @@ static int start_renderer(pid_t *pid, int input, int output) {
     return error;
 }
 
-static uint8_t wait_for_renderer(pid_t pid) {
+static uint8_t wait_for_renderer(pid_t pid, int cancel) {
     const uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 8ULL * NSEC_PER_SEC;
     int status;
     for (;;) {
@@ -62,8 +63,11 @@ static uint8_t wait_for_renderer(pid_t pid) {
         if (done == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
         if (done < 0 && errno != EINTR) return 0;
         if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= deadline) break;
-        const struct timespec pause = {.tv_nsec = NSEC_PER_MSEC};
-        nanosleep(&pause, NULL);
+        // Only the supervisor reads this pipe. Closing the GUI's writer
+        // ends the job even when the child has yet to produce output.
+        struct pollfd cancellation = {.fd = cancel, .events = POLLIN};
+        int ready = poll(&cancellation, 1, 1);
+        if (ready > 0 || (ready < 0 && errno != EINTR)) break;
     }
     kill(pid, SIGKILL);
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
@@ -74,18 +78,20 @@ static void render(xpc_object_t request) {
     int input = pipe_end(request, "input", O_RDONLY);
     int output = pipe_end(request, "output", O_WRONLY);
     int status = pipe_end(request, "status", O_WRONLY);
+    int cancel = pipe_end(request, "cancel", O_RDONLY);
     pid_t pid;
-    int started = input >= 0 && output >= 0 && status >= 0 &&
+    int started = input >= 0 && output >= 0 && status >= 0 && cancel >= 0 &&
         start_renderer(&pid, input, output) == 0;
     if (input >= 0) close(input);
     if (output >= 0) close(output);
     if (status >= 0) {
         // Only this supervisor has the status pipe. A successful frame must
         // come from a child that has already exited and been reaped.
-        uint8_t successful = started && wait_for_renderer(pid);
+        uint8_t successful = started && wait_for_renderer(pid, cancel);
         while (write(status, &successful, sizeof(successful)) < 0 && errno == EINTR) {}
         close(status);
     }
+    if (cancel >= 0) close(cancel);
 }
 
 static dispatch_queue_t jobs;

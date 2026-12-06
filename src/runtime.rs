@@ -327,22 +327,43 @@ fn collect_remote_images(
     added
 }
 
+pub use crate::worker::RenderCancellation;
+
 /// Render through the same disposable worker boundary used by the CLI.
 pub fn render_isolated(job: &RenderJob) -> Result<RenderFrame> {
-    render_isolated_with(job, crate::worker::render)
+    render_isolated_with(job, None, crate::worker::render)
 }
 
-/// The macOS desktop bundle has a dedicated renderer service.
+/// Render through the desktop client's platform sandbox.
+pub fn render_gui_isolated(job: &RenderJob) -> Result<RenderFrame> {
+    render_gui_isolated_with(job, None)
+}
+
+/// Render through the desktop client's platform sandbox, with cancellation.
+pub fn render_gui_isolated_cancellable(
+    job: &RenderJob,
+    cancellation: &RenderCancellation,
+) -> Result<RenderFrame> {
+    render_gui_isolated_with(job, Some(cancellation))
+}
+
+fn render_gui_isolated_with(
+    job: &RenderJob,
+    cancellation: Option<&RenderCancellation>,
+) -> Result<RenderFrame> {
+    #[cfg(target_os = "macos")]
+    use crate::macos_renderer::render;
+    #[cfg(windows)]
+    use crate::windows_renderer::render;
+    #[cfg(not(any(target_os = "macos", windows)))]
+    use crate::worker::render;
+
+    render_isolated_with(job, cancellation, render)
+}
+
 #[cfg(target_os = "macos")]
-pub fn render_gui_isolated(job: &RenderJob) -> Result<RenderFrame> {
-    render_isolated_with(job, crate::macos_renderer::render)
-}
-
-/// The Windows GUI launches a dedicated AppContainer worker.
-#[cfg(windows)]
-pub fn render_gui_isolated(job: &RenderJob) -> Result<RenderFrame> {
-    render_isolated_with(job, crate::windows_renderer::render)
-}
+#[doc(hidden)]
+pub use crate::macos_renderer::renderer_cancellation_probe;
 
 #[cfg(windows)]
 #[doc(hidden)]
@@ -350,10 +371,13 @@ pub use crate::windows_renderer::{renderer_package_sid, renderer_probe, run_rend
 
 fn render_isolated_with(
     job: &RenderJob,
-    render: impl FnOnce(&[u8], u32, u32) -> Result<(Vec<u8>, Vec<u8>)>,
+    cancellation: Option<&RenderCancellation>,
+    render: impl FnOnce(&[u8], u32, u32, Option<&RenderCancellation>) -> Result<(Vec<u8>, Vec<u8>)>,
 ) -> Result<RenderFrame> {
+    crate::worker::check_cancelled(cancellation)?;
     let packet = serde_json::to_vec(job).map_err(|_| Error::Invalid("render job serialization"))?;
-    let (rgba, metadata) = render(&packet, job.width, job.height)?;
+    let (rgba, metadata) = render(&packet, job.width, job.height, cancellation)?;
+    crate::worker::check_cancelled(cancellation)?;
     let metadata: serde_json::Value =
         serde_json::from_slice(&metadata).map_err(|_| Error::Invalid("worker metadata JSON"))?;
     let selection: SelectionMetadata = serde_json::from_value(metadata.clone())

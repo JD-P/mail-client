@@ -3,6 +3,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(any(target_os = "macos", windows))]
         Some("--renderer-self-test") => {
             renderer_self_test()?;
+            #[cfg(target_os = "macos")]
+            lizard::runtime::renderer_cancellation_probe()?;
             #[cfg(windows)]
             {
                 let file = std::env::args_os()
