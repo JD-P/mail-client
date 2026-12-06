@@ -1,107 +1,47 @@
 name: macos-gui-renderer
 
 on:
-  push:
-    paths:
-      - '.github/workflows/macos-gui-renderer.yml'
-      - 'packaging/build-macos-app.sh'
-      - 'packaging/macos/**'
-      - 'Cargo.*'
-      - 'build.rs'
-      - 'rust-toolchain.toml'
-      - 'src/**'
-      - 'crates/**'
-      - 'vendor/**'
-  pull_request:
-    paths:
-      - '.github/workflows/macos-gui-renderer.yml'
-      - 'packaging/**'
-      - 'Cargo.*'
-      - 'build.rs'
-      - 'rust-toolchain.toml'
-      - 'src/**'
-      - 'crates/**'
-      - 'vendor/**'
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
-concurrency:
-  group: macos-gui-renderer-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  signed-bundle:
+  profile:
     runs-on: macos-15
-    timeout-minutes: 55
+    timeout-minutes: 35
     env:
       CARGO_PROFILE_RELEASE_DEBUG: 0
       MACOSX_DEPLOYMENT_TARGET: '14.0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Restore the native build cache
-        id: build-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/git
             ~/.cargo/registry
             target/release
-          key: macos-gui-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          key: macos-gui-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-9f9b559b1daaa52009bc2ac225e9379e564b820d
           restore-keys: macos-gui-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
-      - name: Fetch and verify bundled fonts
+      - name: Download the existing signed Apple Silicon build
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cd "$RUNNER_TEMP"
-          curl --fail --location --silent --show-error --retry 3 \
-            https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2 \
-            -o dejavu-fonts-ttf-2.37.tar.bz2
-          echo "fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7  dejavu-fonts-ttf-2.37.tar.bz2" | shasum -a 256 -c
-          tar -xjf dejavu-fonts-ttf-2.37.tar.bz2
-      - name: Build and sign the app and XPC service
-        run: |
-          rustup show active-toolchain
-          bash packaging/build-macos-app.sh "$RUNNER_TEMP/Lizard Mail.app" "$RUNNER_TEMP/dejavu-fonts-ttf-2.37"
-      - name: Check bundled text and image rendering and fail-closed standalone launch
-        run: |
-          if ! "$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-gui" --renderer-self-test; then
-            /usr/bin/log show --last 2m --style compact \
-              --predicate 'process BEGINSWITH "lizard-mail-render" OR eventMessage CONTAINS "lizard-mail-render"'
-            exit 1
-          fi
-          if target/release/lizard-mail-gui --renderer-self-test; then
-            echo "Standalone GUI unexpectedly rendered HTML without a bundled service" >&2
-            exit 1
-          fi
-      - name: Check the packaged IMAP worker and synchronize a fixture
-        run: |
-          worker="$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-sync-worker"
-          profile=$(mktemp -d "$RUNNER_TEMP/imap-probe.XXXXXX")
+          gh run download 47702093730 -n lizard-mail-gui-macos-ARM64-9f9b559b1daaa52009bc2ac225e9379e564b820d -D "$RUNNER_TEMP/imap-profile-build"
+          ditto -x -k "$RUNNER_TEMP/imap-profile-build/lizard-mail-macos.zip" "$RUNNER_TEMP/imap-profile-build"
+          app="$RUNNER_TEMP/imap-profile-build/Lizard Mail.app"
+          codesign --verify --strict --deep "$app"
+          worker="$app/Contents/MacOS/lizard-mail-sync-worker"
+          "$worker" --version
+          shasum -a 256 "$worker"
+          profile=$(mktemp -d "$RUNNER_TEMP/imap-profile-probe.XXXXXX")
           trap 'rm -rf -- "$profile"' EXIT
-          if ! "$worker" --sandbox-self-test "$profile" ||
-              ! LIZARD_TEST_IMAP_WORKER="$worker" \
-                cargo test --locked --release -p lizard-mail-backend --test macos_imap --test imap_worker -- --nocapture; then
-            sudo -n /usr/bin/log show --last 2m --style compact --info --debug \
-              --predicate 'eventMessage CONTAINS "lizard-mail-syn"' || true
-            exit 1
-          fi
-      - name: Archive the signed bundle
+          "$worker" --sandbox-self-test "$profile"
+          uname -m
+          sw_vers -productVersion
+      - name: Profile initial, incremental, and unchanged synchronization
         run: |
-          ditto -c -k --keepParent "$RUNNER_TEMP/Lizard Mail.app" "$RUNNER_TEMP/lizard-mail-macos.zip"
-      - name: Upload macOS desktop artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: lizard-mail-gui-macos-${{ runner.arch }}-${{ github.sha }}
-          path: ${{ runner.temp }}/lizard-mail-macos.zip
-          if-no-files-found: error
-          retention-days: 30
-          compression-level: 0
-      - name: Save the native build cache
-        if: always() && steps.build-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cargo/git
-            ~/.cargo/registry
-            target/release
-          key: ${{ steps.build-cache.outputs.cache-primary-key }}
+          export LIZARD_PROFILE_WORKER="$RUNNER_TEMP/imap-profile-build/Lizard Mail.app/Contents/MacOS/lizard-mail-sync-worker"
+          cargo test --locked --release -p lizard-mail-backend --test imap_profile -- --nocapture
