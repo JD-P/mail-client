@@ -1,17 +1,23 @@
-use super::{panel, shorten_subject, subject_text, tab_button, ReaderTab, UiMessage, LINE, MUTED};
+use super::{
+    panel, shorten_subject, styled_help_tooltip, subject_text, tab_button, ReaderTab, UiMessage,
+    LINE, MUTED,
+};
 use iced::advanced::{
     layout, mouse, overlay, renderer,
     widget::{operation, tree, Tree},
     Clipboard, Layout, Shell, Widget,
 };
-use iced::widget::{button, container, overlay::menu, row, scrollable, text, Scrollable};
+use iced::widget::{
+    button, container, overlay::menu, row, scrollable, stack, text, tooltip, Scrollable, Space,
+};
 use iced::{
-    event, keyboard, window, Color, Element, Event, Length, Point, Rectangle, Renderer, Size,
-    Theme, Vector,
+    border, event, keyboard, window, Border, Color, Element, Event, Length, Point, Rectangle,
+    Renderer, Size, Theme, Vector,
 };
 use lizard_mail_backend::MessageId;
 
 const STRIP_HEIGHT: f32 = 34.0;
+const CLOSE_ALL_SLOT: f32 = 46.0;
 const SCROLL_ID: &str = "reader-tabs";
 const MENU_WIDTH: f32 = 140.0;
 
@@ -57,6 +63,7 @@ pub(super) fn view(tabs: &[ReaderTab], active: Option<MessageId>) -> Element<'_,
             });
         Element::new(TabStrip {
             scroll,
+            close_all: close_all_button(),
             active_at_end: active.filter(|id| tabs.last().is_some_and(|tab| tab.id == *id)),
         })
     };
@@ -67,13 +74,59 @@ pub(super) fn view(tabs: &[ReaderTab], active: Option<MessageId>) -> Element<'_,
         .into()
 }
 
+fn close_all_button() -> Element<'static, UiMessage> {
+    let background = Color::from_rgb8(20, 27, 37);
+    let icon_tab = move |stroke| {
+        move |_: &Theme| container::Style {
+            background: Some(background.into()),
+            border: border::rounded(2).color(stroke).width(1),
+            ..container::Style::default()
+        }
+    };
+    let rear = container(Space::new(13, 10)).style(icon_tab(Color::from_rgb8(141, 154, 176)));
+    let front = container(text("×").size(10))
+        .center_x(13)
+        .center_y(11)
+        .style(icon_tab(Color::from_rgb8(214, 223, 234)));
+    let icon = stack![
+        container(rear).align_right(18).align_top(16),
+        container(front).align_left(18).align_bottom(16),
+    ];
+    let control = button(container(icon).center_x(32).center_y(24))
+        .padding(0)
+        .style(move |_, status| button::Style {
+            background: Some(
+                if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                    Color::from_rgb8(36, 48, 66)
+                } else {
+                    background
+                }
+                .into(),
+            ),
+            text_color: Color::WHITE,
+            border: Border {
+                color: Color::from_rgb8(48, 60, 78),
+                width: 1.0,
+                radius: border::Radius::from(5),
+            },
+            ..button::Style::default()
+        })
+        .on_press(UiMessage::CloseAllTabs);
+    styled_help_tooltip(control, "Close all tabs", tooltip::Position::Bottom)
+        .gap(4)
+        .into()
+}
+
 struct TabStrip<'a> {
     scroll: Scrollable<'a, UiMessage>,
+    close_all: Element<'a, UiMessage>,
     active_at_end: Option<MessageId>,
 }
 
 struct StripState {
     active_at_end: Option<MessageId>,
+    revealed: bool,
+    left_pressed: bool,
     menu: menu::State,
     menu_position: Option<Point>,
     hovered: Option<usize>,
@@ -88,6 +141,8 @@ impl Widget<UiMessage, Theme, Renderer> for TabStrip<'_> {
     fn state(&self) -> tree::State {
         tree::State::new(StripState {
             active_at_end: None,
+            revealed: false,
+            left_pressed: false,
             menu: menu::State::new(),
             menu_position: None,
             hovered: None,
@@ -96,11 +151,15 @@ impl Widget<UiMessage, Theme, Renderer> for TabStrip<'_> {
     }
 
     fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.scroll as &dyn Widget<_, _, _>)]
+        vec![
+            Tree::new(&self.scroll as &dyn Widget<_, _, _>),
+            Tree::new(self.close_all.as_widget()),
+        ]
     }
 
     fn diff(&self, tree: &mut Tree) {
         tree.children[0].diff(&self.scroll as &dyn Widget<_, _, _>);
+        tree.children[1].diff(self.close_all.as_widget());
     }
 
     fn size(&self) -> Size<Length> {
@@ -113,15 +172,21 @@ impl Widget<UiMessage, Theme, Renderer> for TabStrip<'_> {
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let child = &mut tree.children[0];
-        let node = self.scroll.layout(child, renderer, limits);
         let state = tree.state.downcast_mut::<StripState>();
+        let slot_width = if state.revealed {
+            CLOSE_ALL_SLOT.min(limits.max().width)
+        } else {
+            0.0
+        };
+        let scroll_limits = limits.shrink(Size::new(slot_width, 0.0));
+        let scroll_state = &mut tree.children[0];
+        let scroll = self.scroll.layout(scroll_state, renderer, &scroll_limits);
         if state.active_at_end != self.active_at_end {
             state.active_at_end = self.active_at_end;
             if state.active_at_end.is_some() {
                 self.scroll.operate(
-                    child,
-                    Layout::new(&node),
+                    scroll_state,
+                    Layout::new(&scroll),
                     renderer,
                     &mut operation::scrollable::snap_to(
                         scrollable::Id::new(SCROLL_ID).into(),
@@ -130,7 +195,25 @@ impl Widget<UiMessage, Theme, Renderer> for TabStrip<'_> {
                 );
             }
         }
-        node
+        let close_all = if state.revealed {
+            self.close_all
+                .as_widget()
+                .layout(
+                    &mut tree.children[1],
+                    renderer,
+                    &layout::Limits::new(
+                        Size::ZERO,
+                        Size::new((slot_width - 4.0).max(0.0), STRIP_HEIGHT),
+                    ),
+                )
+                .move_to(Point::new(4.0, 4.0))
+        } else {
+            layout::Node::new(Size::ZERO)
+        };
+        layout::Node::with_children(
+            Size::new(scroll.size().width + slot_width, STRIP_HEIGHT),
+            vec![scroll.move_to(Point::new(slot_width, 0.0)), close_all],
+        )
     }
 
     fn on_event(
@@ -178,6 +261,44 @@ impl Widget<UiMessage, Theme, Renderer> for TabStrip<'_> {
             }
             _ => {}
         }
+        let mut children = layout.children();
+        let scroll_layout = children.next().unwrap();
+        let close_all_layout = children.next().unwrap();
+        let close_all_event = if state.revealed {
+            self.close_all.as_widget_mut().on_event(
+                &mut tree.children[1],
+                event.clone(),
+                close_all_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            )
+        } else {
+            event::Status::Ignored
+        };
+
+        let left_press = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+        );
+        let unfocused = matches!(event, Event::Window(window::Event::Unfocused));
+        if unfocused
+            || matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            )
+        {
+            state.left_pressed = false;
+        }
+        let pointer_over_strip = !unfocused
+            && !matches!(event, Event::Mouse(mouse::Event::CursorLeft))
+            && layout
+                .bounds()
+                .intersection(viewport)
+                .is_some_and(|visible| cursor.is_over(visible));
+
         // Preserve a trackpad's horizontal motion and let a vertical wheel scroll the strip too.
         let event = match event {
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
@@ -194,27 +315,52 @@ impl Widget<UiMessage, Theme, Renderer> for TabStrip<'_> {
             }
             event => event,
         };
-        self.scroll.on_event(
-            &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        )
+        let status = if close_all_event == event::Status::Captured {
+            close_all_event
+        } else {
+            self.scroll.on_event(
+                &mut tree.children[0],
+                event,
+                scroll_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            )
+        };
+        // Keep the tab and scrollbar hit areas in place for the duration of a press or drag.
+        if left_press && status == event::Status::Captured {
+            state.left_pressed = true;
+        }
+        if !state.left_pressed && state.revealed != pointer_over_strip {
+            state.revealed = pointer_over_strip;
+            shell.invalidate_layout();
+            shell.request_redraw(window::RedrawRequest::NextFrame);
+        }
+        status
     }
 
     fn overlay<'a>(
         &'a mut self,
         tree: &'a mut Tree,
-        _: Layout<'_>,
-        _: &Renderer,
+        layout: Layout<'_>,
+        renderer: &Renderer,
         translation: Vector,
     ) -> Option<overlay::Element<'a, UiMessage, Theme, Renderer>> {
         let state = tree.state.downcast_mut::<StripState>();
-        let position = state.menu_position?;
+        let Some(position) = state.menu_position else {
+            return if state.revealed {
+                self.close_all.as_widget_mut().overlay(
+                    &mut tree.children[1],
+                    layout.children().nth(1).unwrap(),
+                    renderer,
+                    translation,
+                )
+            } else {
+                None
+            };
+        };
         Some(
             menu::Menu::new(
                 &mut state.menu,
@@ -242,8 +388,27 @@ impl Widget<UiMessage, Theme, Renderer> for TabStrip<'_> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
-        self.scroll
-            .mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+        let state = tree.state.downcast_ref::<StripState>();
+        let mut children = layout.children();
+        let scroll_layout = children.next().unwrap();
+        let close_all_layout = children.next().unwrap();
+        if state.revealed && cursor.is_over(close_all_layout.bounds()) {
+            self.close_all.as_widget().mouse_interaction(
+                &tree.children[1],
+                close_all_layout,
+                cursor,
+                viewport,
+                renderer,
+            )
+        } else {
+            self.scroll.mouse_interaction(
+                &tree.children[0],
+                scroll_layout,
+                cursor,
+                viewport,
+                renderer,
+            )
+        }
     }
 
     fn draw(
@@ -256,15 +421,27 @@ impl Widget<UiMessage, Theme, Renderer> for TabStrip<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        let mut children = layout.children();
         self.scroll.draw(
             &tree.children[0],
             renderer,
             theme,
             style,
-            layout,
+            children.next().unwrap(),
             cursor,
             viewport,
         );
+        if tree.state.downcast_ref::<StripState>().revealed {
+            self.close_all.as_widget().draw(
+                &tree.children[1],
+                renderer,
+                theme,
+                style,
+                children.next().unwrap(),
+                cursor,
+                viewport,
+            );
+        }
     }
 }
 
@@ -275,6 +452,110 @@ mod tests {
     use iced_runtime::user_interface::{Cache, UserInterface};
     use lizard_mail_backend::{InboxClass, ThreadId};
     use mouse::{Button, Cursor, Event as MouseEvent};
+
+    fn render_strip(
+        ui: &mut UserInterface<'_, UiMessage, Theme, Renderer>,
+        renderer: &mut Renderer,
+        cursor: Cursor,
+        viewport: &Viewport,
+    ) -> tiny_skia::Pixmap {
+        ui.draw(
+            renderer,
+            &Theme::Dark,
+            &renderer::Style {
+                text_color: Color::WHITE,
+            },
+            cursor,
+        );
+        let Renderer::Secondary(renderer) = renderer else {
+            unreachable!()
+        };
+        let size = viewport.physical_size();
+        let mut pixmap = tiny_skia::Pixmap::new(size.width, size.height).unwrap();
+        let mut mask = tiny_skia::Mask::new(size.width, size.height).unwrap();
+        renderer.draw::<&str>(
+            &mut pixmap.as_mut(),
+            &mut mask,
+            viewport,
+            &[Rectangle::with_size(viewport.logical_size())],
+            Color::BLACK,
+            &[],
+        );
+        pixmap
+    }
+
+    #[test]
+    fn close_all_button_reveals_without_leaving_an_empty_slot() {
+        let tab = ReaderTab {
+            id: MessageId::new(),
+            thread_id: ThreadId::new(),
+            inbox_class: InboxClass::Warm,
+            subject: "A message in the reader".into(),
+        };
+        let tabs = [tab];
+        let viewport = Viewport::with_physical_size(Size::new(240, 120), 1.0);
+        let mut renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+        ));
+        let mut ui = UserInterface::build(
+            view(&tabs, Some(tabs[0].id)),
+            viewport.logical_size(),
+            Cache::default(),
+            &mut renderer,
+        );
+        let outside = Point::new(18.0, 88.0);
+        let inside = Point::new(78.0, 15.0);
+        let idle = render_strip(
+            &mut ui,
+            &mut renderer,
+            Cursor::Available(outside),
+            &viewport,
+        );
+        let mut messages = Vec::new();
+        let mut clipboard = clipboard::Null;
+        for position in [inside, outside, inside] {
+            ui.update(
+                &[Event::Mouse(MouseEvent::CursorMoved { position })],
+                Cursor::Available(position),
+                &mut renderer,
+                &mut clipboard,
+                &mut messages,
+            );
+            let frame = render_strip(
+                &mut ui,
+                &mut renderer,
+                Cursor::Available(position),
+                &viewport,
+            );
+            if position == outside {
+                assert_eq!(
+                    idle.data(),
+                    frame.data(),
+                    "idle tabs should reclaim the slot"
+                );
+            } else {
+                assert_ne!(
+                    idle.pixel(8, 8),
+                    frame.pixel(8, 8),
+                    "the button should appear"
+                );
+            }
+        }
+        let button = Point::new(18.0, 15.0);
+        ui.update(
+            &[
+                Event::Mouse(MouseEvent::CursorMoved { position: button }),
+                Event::Mouse(MouseEvent::ButtonPressed(Button::Left)),
+                Event::Mouse(MouseEvent::ButtonReleased(Button::Left)),
+            ],
+            Cursor::Available(button),
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        assert!(matches!(messages.as_slice(), [UiMessage::CloseAllTabs]));
+    }
 
     #[test]
     fn overflow_scrollbar_and_close_all_menu_are_interactive() {
@@ -299,28 +580,9 @@ mod tests {
             &mut renderer,
         );
         let mut rail_pixel = |cursor| {
-            ui.draw(
-                &mut renderer,
-                &Theme::Dark,
-                &renderer::Style {
-                    text_color: Color::WHITE,
-                },
-                cursor,
-            );
-            let Renderer::Secondary(renderer) = &mut renderer else {
-                unreachable!()
-            };
-            let mut pixmap = tiny_skia::Pixmap::new(240, 120).unwrap();
-            let mut mask = tiny_skia::Mask::new(240, 120).unwrap();
-            renderer.draw::<&str>(
-                &mut pixmap.as_mut(),
-                &mut mask,
-                &viewport,
-                &[Rectangle::with_size(viewport.logical_size())],
-                Color::BLACK,
-                &[],
-            );
-            pixmap.pixel(214, 31).unwrap()
+            render_strip(&mut ui, &mut renderer, cursor, &viewport)
+                .pixel(214, 31)
+                .unwrap()
         };
         assert_ne!(
             rail_pixel(Cursor::Available(Point::new(110.0, 14.0))),
@@ -359,7 +621,7 @@ mod tests {
         );
         send(6.0, 31.0, &[MouseEvent::ButtonReleased(Button::Left)]);
         assert!(matches!(
-            send(12.0, 12.0, &click).as_slice(),
+            send(CLOSE_ALL_SLOT + 12.0, 12.0, &click).as_slice(),
             [UiMessage::SelectTab(id)] if *id == tabs[0].id
         ));
 
