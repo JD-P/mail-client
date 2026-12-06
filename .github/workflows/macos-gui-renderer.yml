@@ -72,6 +72,17 @@ jobs:
             echo "Standalone GUI unexpectedly rendered HTML without a bundled service" >&2
             exit 1
           fi
+      - name: Archive the signed bundle
+        run: |
+          ditto -c -k --keepParent "$RUNNER_TEMP/Lizard Mail.app" "$RUNNER_TEMP/lizard-mail-macos.zip"
+      - name: Upload macOS desktop artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lizard-mail-gui-macos-${{ runner.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/lizard-mail-macos.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
       - name: Save the native build cache
         if: always() && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4

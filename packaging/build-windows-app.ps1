@@ -28,15 +28,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $build 'lizard-mail-gui.exe') -Destination $outputPath
     Copy-Item -LiteralPath (Join-Path $build 'lizard-mail-windows-render-worker.exe') -Destination $outputPath
     Copy-Item -LiteralPath (Join-Path $fontSource 'LICENSE') -Destination (Join-Path $outputPath 'DejaVu-LICENSE.txt')
-
-    $gui = Join-Path $outputPath 'lizard-mail-gui.exe'
-    $worker = Join-Path $outputPath 'lizard-mail-windows-render-worker.exe'
-    $sid = & $gui --renderer-package-sid
-    if ($LASTEXITCODE -ne 0 -or $sid -notmatch '^S-1-15-2-(?:\d+-){6}\d+$') {
-        throw 'Could not determine the renderer AppContainer SID.'
-    }
-    icacls.exe $worker '/grant:r' "*$($sid):(RX)"
-    if ($LASTEXITCODE -ne 0) { throw 'Could not grant the renderer read/execute access to its executable.' }
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'initialize-windows-renderer.ps1') -Destination $outputPath
+    & (Join-Path $outputPath 'initialize-windows-renderer.ps1')
 } finally {
     $env:LIZARD_WINDOWS_FONT_DIR = $previousFonts
     $env:CC = $previousCc

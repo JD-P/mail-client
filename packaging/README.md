@@ -62,7 +62,25 @@ the standalone seccomp probes, verifies `SHA256SUMS`, and emits GitHub build
 provenance attestations. Tagged `vVERSION` builds become permanent GitHub
 Release assets only when the tag, checkout and crate versions all agree.
 
+## Linux desktop testing artifact
+
+Open a `linux-artifacts` run and download the `lizard-mail-gui-linux-x86_64-…`
+artifact. Unzip the Actions download, extract the inner tarball, and keep the
+three isolated workers beside the GUI executable. The build targets glibc
+2.35 or newer and uses the system FreeType library and DejaVu fonts. On
+Debian and Ubuntu, install `libfreetype6` and `fonts-dejavu-core`.
+
+```sh
+tar -xzf lizard-mail-gui-linux-x86_64.tar.gz
+cd lizard-mail-gui-linux-x86_64
+./lizard-mail-gui
+```
+
 ## macOS GUI bundle
+
+Download the desktop artifact from a `macos-gui-renderer` run and expand
+the inner ZIP to obtain `Lizard Mail.app`. The artifact uses the runner's
+architecture and an ad hoc signature.
 
 On macOS 14 or later, install the Xcode command-line tools and the Rust
 toolchain pinned in the workspace. Extract the official
@@ -111,8 +129,9 @@ in the output.
 
 Keep the two executables together. The packaging script grants the renderer's
 specific AppContainer SID read/execute access to just the worker executable.
-When copying the binaries with a tool that discards ACLs, restore the grant
-on the copy with `icacls.exe`.
+After extracting a desktop artifact from a `windows-gui-renderer` run, run the
+bundled `initialize-windows-renderer.ps1` in PowerShell to restore the grant.
+You can also apply it directly with `icacls.exe`.
 
 ```powershell
 $sid = & .\lizard-mail-gui.exe --renderer-package-sid

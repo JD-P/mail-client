@@ -24,6 +24,50 @@ env:
   TARGET: x86_64-unknown-linux-musl
 
 jobs:
+  desktop-linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Install desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfreetype-dev pkg-config
+
+      - name: Build and package the Linux desktop client
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p lizard-mail-gui -p lizard-mail-backend \
+            --bin lizard-mail-gui --bin lizard-mail-sync-worker \
+            --bin lizard-mail-caldav-worker --bin lizard-mail-archive-worker
+          bundle=lizard-mail-gui-linux-x86_64
+          mkdir -p "$RUNNER_TEMP/$bundle"
+          version=$(target/release/lizard-mail-gui --version)
+          version=${version#lizard-mail-gui }
+          for binary in lizard-mail-gui lizard-mail-sync-worker \
+              lizard-mail-caldav-worker lizard-mail-archive-worker; do
+            install -m 755 "target/release/$binary" "$RUNNER_TEMP/$bundle/$binary"
+            test "$("$RUNNER_TEMP/$bundle/$binary" --version)" = "$binary $version"
+          done
+          cp packaging/README.md "$RUNNER_TEMP/$bundle/README.md"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/$bundle.tar.gz" "$bundle"
+
+      - name: Upload Linux desktop artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lizard-mail-gui-linux-x86_64-${{ github.sha }}
+          path: ${{ runner.temp }}/lizard-mail-gui-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
   portable-linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 90

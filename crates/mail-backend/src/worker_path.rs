@@ -20,14 +20,21 @@ fn discover_from(executable: Option<&Path>, name: &str, libexec: &Path) -> PathB
         return beside;
     }
 
-    // Cargo integration tests run from target/{profile}/deps while package
-    // binaries are emitted one directory above it.
-    if directory.file_name().is_some_and(|value| value == "deps") {
-        if let Some(parent) = directory.parent() {
-            let cargo_binary = parent.join(name);
-            if cargo_binary.is_file() {
-                return cargo_binary;
-            }
+    // Cargo keeps the public binaries in the profile directory. Test
+    // executables can be under deps/ or under build/<crate-hash>/out/.
+    let cargo_profile = match directory.file_name().and_then(|value| value.to_str()) {
+        Some("deps") => directory.parent(),
+        Some("out") => directory
+            .parent()
+            .and_then(Path::parent)
+            .filter(|build| build.ends_with("build"))
+            .and_then(Path::parent),
+        _ => None,
+    };
+    if let Some(profile) = cargo_profile {
+        let cargo_binary = profile.join(name);
+        if cargo_binary.is_file() {
+            return cargo_binary;
         }
     }
 
@@ -83,6 +90,28 @@ mod tests {
         assert_eq!(
             discover_from(Some(executable), "worker", Path::new("relative")),
             Path::new("/tmp/lizard/bin/worker")
+        );
+    }
+
+    #[test]
+    fn finds_cargo_workers_from_the_build_output_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let debug = root.path().join("target/debug");
+        let name = "lizard-mail-worker";
+        let executable = debug.join("build/lizard-mail-gui-1234/out/gui_workflows");
+        let libexec = root.path().join("usr/libexec/lizard-mail");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&libexec).unwrap();
+        std::fs::write(debug.join(name), b"worker").unwrap();
+        std::fs::write(libexec.join(name), b"worker").unwrap();
+        assert_eq!(
+            discover_from(Some(&executable), name, &libexec),
+            debug.join(name)
+        );
+        let unrelated = debug.join("unrelated/lizard-mail-gui-1234/out/gui_workflows");
+        assert_eq!(
+            discover_from(Some(&unrelated), name, &libexec),
+            libexec.join(name)
         );
     }
 }

@@ -702,7 +702,8 @@ async fn gui_discovers_and_syncs_caldav_with_oauth_and_private_tls() {
     gui.open_calendars().await.unwrap();
     assert_eq!(gui.snapshot().calendar_accounts, 1);
     gui.discover_calendar_account(account.id).await.unwrap();
-    assert_eq!(gui.snapshot().calendars, 1);
+    let snapshot = gui.snapshot();
+    assert_eq!(snapshot.calendars, 1, "{}", snapshot.status);
     let calendar = gui
         .backend()
         .unwrap()
@@ -762,9 +763,11 @@ async fn hostile_caldav_response_is_bounded_before_it_reaches_gui_state() {
     gui.discover_calendar_account(account.id).await.unwrap();
     let snapshot = gui.snapshot();
     assert_eq!(snapshot.calendars, 0);
-    assert!(snapshot
-        .status
-        .contains("response exceeds the 512-byte limit"));
+    assert!(
+        snapshot.status.contains("response exceeds the 512-byte limit"),
+        "{}",
+        snapshot.status
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -803,7 +806,7 @@ async fn caldav_oauth_credential_never_follows_a_cross_origin_redirect() {
     assert_eq!(snapshot.calendars, 0);
     assert!(snapshot.status.contains("CalDAV discovery failed"));
     let requests = server.requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 2, "{}", snapshot.status);
     assert!(requests.iter().any(|request| request.path == "/dav/"));
     assert!(requests
         .iter()

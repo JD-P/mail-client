@@ -93,6 +93,13 @@ jobs:
           & (Join-Path $standalone 'lizard-mail-gui.exe') --renderer-self-test $privateFile
           if ($LASTEXITCODE -eq 0) { throw 'The standalone GUI rendered without the packaged worker.' }
           exit 0
+      - name: Upload Windows desktop artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lizard-mail-gui-windows-${{ runner.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/Lizard Mail/
+          if-no-files-found: error
+          retention-days: 30
       - name: Save native build cache
         if: always() && steps.build-cache.outputs.cache-primary-key != '' && steps.build-cache.outputs.cache-matched-key == ''
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4

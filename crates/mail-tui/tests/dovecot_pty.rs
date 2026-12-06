@@ -2094,7 +2094,7 @@ async fn security_policy_is_visible_in_real_dovecot_terminal_workflows() {
 
     let malformed = cases_by_id["malformed-sender"];
     tui.send(b"5");
-    tui.wait_for(&["FOLDER / MESSAGES", "Malformed policy fixture"]);
+    tui.wait_for(&["FOLDER / MAIL", "Malformed policy fixture"]);
     tui.send(b"\r");
     tui.wait_for_policy_case(malformed, "FOLDER / MESSAGE");
     tui.assert_policy_evidence(malformed, "FOLDER / MESSAGE");
