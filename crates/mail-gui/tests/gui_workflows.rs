@@ -8,9 +8,9 @@ use lizard::runtime::{RenderJob, SelectionFragment};
 use lizard_mail_backend::{
     AccountKind, Backend, BackendConfig, CalDavEngineConfig, ContactAddress,
     CredentialStoragePolicy, ImapAccountEngineConfig, ImapCredential, ImapSecurity, ImapSettings,
-    IngestMessage, MessageFilter, NewAccount, NewContact, SecretValue, SmtpAuthMethod,
-    SmtpEngineConfig, SmtpSecurity, SmtpSettings, SubmissionStatus, UserClassification,
-    WorkflowView,
+    IngestMessage, MessageFilter, NewAccount, NewContact, NewSavedSearch, SearchRequest,
+    SecretValue, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity, SmtpSettings, SubmissionStatus,
+    UserClassification, WorkflowView,
 };
 use lizard_mail_gui::test_harness::{
     drag_select_rendered_text, GuiHarness, TestBulkAction, TestKey,
@@ -353,6 +353,104 @@ async fn keyboard_interstitial_and_bulk_actions_use_the_real_gui_loop() {
         .await
         .unwrap();
     assert_eq!(done.items.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reporting_spam_updates_action_search_results() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(backend_config(profile.path())).await.unwrap();
+    backend
+        .contacts()
+        .add(NewContact {
+            display_name: "Known sender".into(),
+            addresses: vec![ContactAddress {
+                address: "known@example.test".into(),
+                accepted_name: None,
+            }],
+        })
+        .await
+        .unwrap();
+    for (offset, (id, subject)) in [
+        ("keep", "Archive keep"),
+        ("bulk", "Archive bulk"),
+        ("reader", "Archive reader"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        backend.messages().ingest(IngestMessage {
+            raw: format!("From: known@example.test\r\nSubject: {subject}\r\nMessage-ID: <{id}@example.test>\r\n\r\nHello.").into_bytes(),
+            remote: None,
+            received_at: Some(1_790_000_000 + offset as i64),
+            user_classification: Some(UserClassification::NotSpam),
+        }).await.unwrap();
+    }
+    drop(backend);
+
+    let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+    gui.press(TestKey::Escape).await.unwrap();
+    gui.press(TestKey::Character('1')).await.unwrap();
+    assert_eq!(gui.snapshot().queue, "Action");
+    gui.search("subject:archive").await.unwrap();
+    assert_eq!(
+        gui.snapshot().subjects,
+        ["Archive reader", "Archive bulk", "Archive keep"]
+    );
+    gui.press(TestKey::Enter).await.unwrap();
+    assert_eq!(
+        gui.snapshot().active_subject.as_deref(),
+        Some("Archive reader")
+    );
+    gui.report_active_message_as_spam().await.unwrap();
+    assert_eq!(gui.snapshot().subjects, ["Archive bulk", "Archive keep"]);
+    gui.search("subject:archive").await.unwrap();
+    assert_eq!(gui.snapshot().subjects, ["Archive bulk", "Archive keep"]);
+
+    let backend = gui.backend().unwrap();
+    let first_page = backend
+        .search()
+        .search_inbox(SearchRequest {
+            query: "subject:archive".into(),
+            page_size: 1,
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(first_page.items[0].subject.as_deref(), Some("Archive bulk"));
+    let second_page = backend
+        .search()
+        .search_inbox(SearchRequest {
+            query: "subject:archive".into(),
+            page_size: 1,
+            cursor: Some(first_page.next_cursor.unwrap()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        second_page.items[0].subject.as_deref(),
+        Some("Archive keep")
+    );
+    assert!(second_page.next_cursor.is_none());
+
+    let saved = backend
+        .saved_searches()
+        .add(NewSavedSearch {
+            name: "Bulk archive".into(),
+            query: "subject:bulk".into(),
+        })
+        .await
+        .unwrap();
+    gui.run_saved_search(saved.id).await.unwrap();
+    assert_eq!(gui.snapshot().subjects, ["Archive bulk"]);
+    gui.select_all_visible().await.unwrap();
+    gui.apply_bulk(TestBulkAction::ReportSpam).await.unwrap();
+    assert!(gui.snapshot().subjects.is_empty());
+    gui.run_saved_search(saved.id).await.unwrap();
+    assert!(gui.snapshot().subjects.is_empty());
+    gui.search("subject:archive").await.unwrap();
+    assert_eq!(gui.snapshot().subjects, ["Archive keep"]);
+    gui.search("subject:archive is:spam").await.unwrap();
+    assert_eq!(gui.snapshot().subjects, ["Archive reader", "Archive bulk"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

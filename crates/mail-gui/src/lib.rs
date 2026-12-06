@@ -1164,6 +1164,8 @@ struct App {
     compose_return_screen: Screen,
     queue_cache: HashMap<Queue, WorkflowPage>,
     workflow_revision: u64,
+    search_request: u64,
+    search_refresh_revision: Option<u64>,
     completing_threads: HashSet<ThreadId>,
     messages: Vec<MessageSummary>,
     next_cursor: Option<String>,
@@ -1291,6 +1293,8 @@ impl App {
             compose_return_screen: Screen::Mail,
             queue_cache: HashMap::new(),
             workflow_revision: 0,
+            search_request: 0,
+            search_refresh_revision: None,
             completing_threads: HashSet::new(),
             messages: Vec::new(),
             next_cursor: None,
@@ -1479,6 +1483,9 @@ impl App {
     }
 
     fn reset_to_queue(&mut self) {
+        self.search_request += 1;
+        self.search_refresh_revision = None;
+        self.loading_list = false;
         self.scope = ListScope::Queue;
         if let Some(loaded) = self.queue_cache.get(&self.queue) {
             self.messages.clone_from(&loaded.page.items);
@@ -1540,7 +1547,8 @@ enum UiMessage {
     FolderLoaded(FolderId, String, Result<PagedMessages, String>),
     SearchChanged(String),
     SearchSubmit,
-    SearchLoaded(String, Result<PagedMessages, String>),
+    SearchLoaded(u64, u64, Queue, String, Result<PagedMessages, String>),
+    SearchRefreshed(u64, u64, Queue, String, Result<PagedMessages, String>),
     LoadMore,
     MoreLoaded(
         u64,
@@ -1554,7 +1562,7 @@ enum UiMessage {
     BulkSelectVisible,
     BulkClear,
     BulkApply(BulkAction),
-    BulkFinished(Result<String, String>),
+    BulkFinished(BulkAction, Result<String, String>),
     OpenMessage(MessageSummary),
     SelectTab(MessageId),
     CloseTab(MessageId),
@@ -1768,7 +1776,13 @@ enum UiMessage {
     SavedSearchDelete(SavedSearchId),
     SavedSearchDeleted(SavedSearchId, Result<(), String>),
     RunSavedSearch(SavedSearchId),
-    SavedSearchRun(SavedSearch, Result<PagedMessages, String>),
+    SavedSearchRun(
+        u64,
+        u64,
+        Queue,
+        SavedSearchId,
+        Result<(SavedSearch, PagedMessages), String>,
+    ),
     TagNew(AccountId),
     TagEdit(TagId),
     TagEditorChanged(String),
@@ -2567,16 +2581,16 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 app.status = "Search cleared".into();
                 return Task::none();
             }
-            let Some(backend) = app.backend.clone() else {
-                return Task::none();
-            };
-            app.loading_list = true;
-            app.status = format!("Searching for {query}");
-            Task::perform(search(backend, query.clone()), move |result| {
-                UiMessage::SearchLoaded(query.clone(), result)
-            })
+            begin_search(app, query)
         }
-        UiMessage::SearchLoaded(query, result) => {
+        UiMessage::SearchLoaded(request, revision, queue, query, result) => {
+            if request != app.search_request || queue != app.queue {
+                return Task::none();
+            }
+            if revision != app.workflow_revision {
+                return begin_search(app, query);
+            }
+            app.search_refresh_revision = None;
             app.loading_list = false;
             match result {
                 Ok(page) => {
@@ -2592,6 +2606,39 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.status = format!("{} results for {query}", app.messages.len());
                 }
                 Err(error) => app.status = format!("Search failed: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::SearchRefreshed(request, revision, queue, query, result) => {
+            if app.search_refresh_revision != Some(revision) {
+                return Task::none();
+            }
+            app.search_refresh_revision = None;
+            if request != app.search_request
+                || queue != app.queue
+                || !matches!(&app.scope, ListScope::Search(active) if active == &query)
+            {
+                return Task::none();
+            }
+            match result {
+                Ok(page) => {
+                    let selected = app
+                        .messages
+                        .get(app.list_selected)
+                        .map(|message| message.id);
+                    let visible = page
+                        .items
+                        .iter()
+                        .map(|message| message.id)
+                        .collect::<HashSet<_>>();
+                    app.selected_messages.retain(|id| visible.contains(id));
+                    app.messages = page.items;
+                    app.next_cursor = page.next_cursor;
+                    app.search_index_complete = page.index_complete;
+                    app.search_content_complete = page.content_complete;
+                    preserve_message_selection(app, selected);
+                }
+                Err(error) => app.status = format!("Could not refresh search: {error}"),
             }
             Task::none()
         }
@@ -2676,14 +2723,18 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             }
             app.status = format!("Applying bulk action to {} messages…", ids.len());
-            Task::perform(
-                apply_bulk_action(backend, ids, action),
-                UiMessage::BulkFinished,
-            )
+            Task::perform(apply_bulk_action(backend, ids, action), move |result| {
+                UiMessage::BulkFinished(action, result)
+            })
         }
-        UiMessage::BulkFinished(result) => {
+        UiMessage::BulkFinished(action, result) => {
             app.selected_messages.clear();
-            finish_mutation(app, result)
+            let search = if matches!(action, BulkAction::ReportSpam) {
+                refresh_active_search(app)
+            } else {
+                Task::none()
+            };
+            Task::batch([search, finish_mutation(app, result)])
         }
         UiMessage::OpenMessage(summary) => {
             let id = summary.id;
@@ -3240,7 +3291,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 } else {
                     Task::none()
                 };
-                let mut tasks = vec![reader, start_next_account_sync(app)];
+                let search = if result.remove_from_view {
+                    refresh_active_search(app)
+                } else {
+                    Task::none()
+                };
+                let mut tasks = vec![reader, search, start_next_account_sync(app)];
                 tasks.extend(reload_all_queues(app));
                 Task::batch(tasks)
             }
@@ -4983,24 +5039,28 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::RunSavedSearch(id) => {
-            let (Some(backend), Some(saved)) = (
-                app.backend.clone(),
-                app.saved_searches
-                    .iter()
-                    .find(|search| search.id == id)
-                    .cloned(),
-            ) else {
+            let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
-            Task::perform(run_saved_search(backend, saved.clone()), move |result| {
-                UiMessage::SavedSearchRun(saved.clone(), result)
+            app.search_request += 1;
+            let (request, revision, queue) = (app.search_request, app.workflow_revision, app.queue);
+            Task::perform(run_saved_search(backend, queue, id), move |result| {
+                UiMessage::SavedSearchRun(request, revision, queue, id, result)
             })
         }
-        UiMessage::SavedSearchRun(saved, result) => {
+        UiMessage::SavedSearchRun(request, revision, queue, id, result) => {
+            if request != app.search_request || queue != app.queue {
+                return Task::none();
+            }
+            if revision != app.workflow_revision {
+                return update(app, UiMessage::RunSavedSearch(id));
+            }
             app.screen = Screen::Mail;
-            app.search_input = saved.query.clone();
+            app.search_refresh_revision = None;
+            app.loading_list = false;
             match result {
-                Ok(page) => {
+                Ok((saved, page)) => {
+                    app.search_input = saved.query.clone();
                     app.mode = ViewMode::Inbox;
                     app.scope = ListScope::Search(saved.query);
                     app.messages = page.items;
@@ -5008,6 +5068,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.loading_more = false;
                     app.search_index_complete = page.index_complete;
                     app.search_content_complete = page.content_complete;
+                    app.selected_messages.clear();
+                    app.list_selected = 0;
                     app.status = format!("Saved search · {}", saved.name);
                 }
                 Err(error) => app.status = format!("Saved search failed: {error}"),
@@ -12909,22 +12971,80 @@ async fn load_folders(backend: Backend) -> Result<Vec<Folder>, String> {
         .map_err(|error| error.to_string())
 }
 
-async fn search(backend: Backend, query: String) -> Result<PagedMessages, String> {
-    backend
-        .search()
-        .search(SearchRequest {
-            query,
-            page_size: MESSAGE_PAGE_SIZE,
-            cursor: None,
-        })
-        .await
-        .map(|page| PagedMessages {
-            items: page.items,
-            next_cursor: page.next_cursor,
-            index_complete: page.index_results_complete,
-            content_complete: page.content_results_complete,
-        })
-        .map_err(|error| error.to_string())
+fn begin_search(app: &mut App, query: String) -> Task<UiMessage> {
+    let Some(backend) = app.backend.clone() else {
+        return Task::none();
+    };
+    app.search_request += 1;
+    let (request, revision, queue) = (app.search_request, app.workflow_revision, app.queue);
+    app.loading_list = true;
+    app.status = format!("Searching for {query}");
+    Task::perform(
+        load_search_page(backend, queue, query.clone(), None, MESSAGE_PAGE_SIZE),
+        move |result| UiMessage::SearchLoaded(request, revision, queue, query.clone(), result),
+    )
+}
+
+async fn load_search_page(
+    backend: Backend,
+    queue: Queue,
+    query: String,
+    cursor: Option<String>,
+    page_size: usize,
+) -> Result<PagedMessages, String> {
+    let request = SearchRequest {
+        query,
+        page_size,
+        cursor,
+    };
+    let search = backend.search();
+    let page = if queue == Queue::Spam {
+        search.search(request).await
+    } else {
+        search.search_inbox(request).await
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(PagedMessages {
+        items: page.items,
+        next_cursor: page.next_cursor,
+        index_complete: page.index_results_complete,
+        content_complete: page.content_results_complete,
+    })
+}
+
+fn refresh_active_search(app: &mut App) -> Task<UiMessage> {
+    let (ListScope::Search(query), Some(backend)) = (&app.scope, app.backend.clone()) else {
+        return Task::none();
+    };
+    let query = query.clone();
+    let depth = app.messages.len().max(MESSAGE_PAGE_SIZE);
+    app.workflow_revision += 1;
+    let (request, revision, queue) = (app.search_request, app.workflow_revision, app.queue);
+    app.search_refresh_revision = Some(revision);
+    app.loading_more = false;
+    Task::perform(
+        reload_search(backend, queue, query.clone(), depth),
+        move |result| UiMessage::SearchRefreshed(request, revision, queue, query.clone(), result),
+    )
+}
+
+async fn reload_search(
+    backend: Backend,
+    queue: Queue,
+    query: String,
+    depth: usize,
+) -> Result<PagedMessages, String> {
+    let mut page = load_search_page(backend.clone(), queue, query.clone(), None, depth).await?;
+    extend_loaded_pages(
+        &backend,
+        queue,
+        &ListScope::Search(query),
+        depth,
+        &mut page.items,
+        &mut page.next_cursor,
+    )
+    .await?;
+    Ok(page)
 }
 
 async fn load_more(
@@ -12975,26 +13095,17 @@ async fn load_more(
         ListScope::Address(address) => {
             load_sender_messages(backend, Queue::Cold, vec![address], Some(cursor), page_size).await
         }
-        ListScope::Search(query) => backend
-            .search()
-            .search(SearchRequest {
-                query,
-                page_size,
-                cursor: Some(cursor),
-            })
-            .await
-            .map(|page| PagedMessages {
-                items: page.items,
-                next_cursor: page.next_cursor,
-                index_complete: page.index_results_complete,
-                content_complete: page.content_results_complete,
-            })
-            .map_err(|error| error.to_string()),
+        ListScope::Search(query) => {
+            load_search_page(backend, queue, query, Some(cursor), page_size).await
+        }
     }
 }
 
 fn request_more_messages(app: &mut App, open_next: bool) -> Task<UiMessage> {
-    if app.loading_more || app.mode.is_sender_table() {
+    if app.loading_more
+        || (matches!(app.scope, ListScope::Search(_)) && app.search_refresh_revision.is_some())
+        || app.mode.is_sender_table()
+    {
         return Task::none();
     }
     let (Some(backend), Some(cursor)) = (app.backend.clone(), app.next_cursor.clone()) else {
@@ -14588,18 +14699,19 @@ async fn delete_saved_search(backend: Backend, id: SavedSearchId) -> Result<(), 
         .map_err(|error| error.to_string())
 }
 
-async fn run_saved_search(backend: Backend, saved: SavedSearch) -> Result<PagedMessages, String> {
-    backend
+async fn run_saved_search(
+    backend: Backend,
+    queue: Queue,
+    id: SavedSearchId,
+) -> Result<(SavedSearch, PagedMessages), String> {
+    let saved = backend
         .saved_searches()
-        .run(saved.id, MESSAGE_PAGE_SIZE, None)
+        .get(id)
         .await
-        .map(|page| PagedMessages {
-            items: page.items,
-            next_cursor: page.next_cursor,
-            index_complete: page.index_results_complete,
-            content_complete: page.content_results_complete,
-        })
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    let page =
+        load_search_page(backend, queue, saved.query.clone(), None, MESSAGE_PAGE_SIZE).await?;
+    Ok((saved, page))
 }
 
 async fn save_global_tag(

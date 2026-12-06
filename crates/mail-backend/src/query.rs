@@ -14,6 +14,22 @@ pub enum QueryExpr {
     Not(Box<QueryExpr>),
 }
 
+impl QueryExpr {
+    pub(crate) fn requests_spam(&self, negated: bool) -> bool {
+        match self {
+            Self::Term(term) => {
+                !negated
+                    && term.field.as_deref() == Some("is")
+                    && term.value.eq_ignore_ascii_case("spam")
+            }
+            Self::And(items) | Self::Or(items) => {
+                items.iter().any(|item| item.requests_spam(negated))
+            }
+            Self::Not(item) => item.requests_spam(!negated),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QueryTerm {
     pub field: Option<String>,

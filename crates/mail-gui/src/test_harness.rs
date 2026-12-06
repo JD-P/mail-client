@@ -151,6 +151,24 @@ impl GuiHarness {
         self.press(TestKey::Character('a')).await
     }
 
+    pub async fn search(&mut self, query: &str) -> Result<(), String> {
+        self.dispatch(UiMessage::SearchChanged(query.into()))
+            .await?;
+        self.dispatch(UiMessage::SearchSubmit).await
+    }
+
+    pub async fn run_saved_search(&mut self, id: SavedSearchId) -> Result<(), String> {
+        self.dispatch(UiMessage::RunSavedSearch(id)).await
+    }
+
+    pub async fn report_active_message_as_spam(&mut self) -> Result<(), String> {
+        let id = self
+            .app
+            .active_tab
+            .ok_or_else(|| "no active message".to_owned())?;
+        self.dispatch(UiMessage::ReportSpam(id)).await
+    }
+
     /// Activate one of the visible bulk-action toolbar commands.
     pub async fn apply_bulk(&mut self, action: TestBulkAction) -> Result<(), String> {
         let action = match action {

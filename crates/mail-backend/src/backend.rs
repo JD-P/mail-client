@@ -4560,8 +4560,32 @@ pub struct Search(Backend);
 
 impl Search {
     pub async fn search(&self, request: SearchRequest) -> Result<SearchPage> {
-        let expression = parse_query(&request.query)?;
+        self.search_with_spam_default(request, true).await
+    }
+
+    /// Search outside Spam. Quarantined messages require an explicit `is:spam` selector.
+    pub async fn search_inbox(&self, request: SearchRequest) -> Result<SearchPage> {
+        self.search_with_spam_default(request, false).await
+    }
+
+    async fn search_with_spam_default(
+        &self,
+        request: SearchRequest,
+        include_spam: bool,
+    ) -> Result<SearchPage> {
+        use crate::{QueryExpr, QueryTerm};
+        let mut expression = parse_query(&request.query)?;
         let requires_complete_content = query_requires_complete_content(&expression);
+        if !include_spam && !expression.requests_spam(false) {
+            let spam = QueryExpr::Term(QueryTerm {
+                field: Some("is".into()),
+                value: "spam".into(),
+                phrase: false,
+                start: 0,
+                end: 0,
+            });
+            expression = QueryExpr::And(vec![expression, QueryExpr::Not(Box::new(spam))]);
+        }
         let _search_guard = self.0.inner.search_sync.read().await;
         let publication_was_active = self
             .0
