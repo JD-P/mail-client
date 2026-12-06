@@ -3702,6 +3702,12 @@ fn validate_folder_shortcut_digit(digit: u8) -> Result<()> {
 #[derive(Clone)]
 pub struct Messages(Backend);
 
+enum LocalFolderChange {
+    Add,
+    Remove,
+    Move,
+}
+
 impl Messages {
     pub async fn ingest(&self, request: IngestMessage) -> Result<MessageId> {
         self.0.ingest(request).await
@@ -4410,11 +4416,19 @@ impl Messages {
     }
 
     pub async fn add_to_local_folder(&self, id: MessageId, folder_id: FolderId) -> Result<()> {
-        self.set_local_folder_membership(id, folder_id, true).await
+        self.change_local_folder_membership(id, folder_id, LocalFolderChange::Add)
+            .await
     }
 
     pub async fn remove_from_local_folder(&self, id: MessageId, folder_id: FolderId) -> Result<()> {
-        self.set_local_folder_membership(id, folder_id, false).await
+        self.change_local_folder_membership(id, folder_id, LocalFolderChange::Remove)
+            .await
+    }
+
+    /// Replace the message's local folder placement in one transaction.
+    pub async fn move_to_local_folder(&self, id: MessageId, folder_id: FolderId) -> Result<()> {
+        self.change_local_folder_membership(id, folder_id, LocalFolderChange::Move)
+            .await
     }
 
     /// Irreversibly remove a message which has no remote IMAP instance. Mail
@@ -4480,11 +4494,11 @@ impl Messages {
         Ok(())
     }
 
-    async fn set_local_folder_membership(
+    async fn change_local_folder_membership(
         &self,
         id: MessageId,
         folder_id: FolderId,
-        present: bool,
+        change: LocalFolderChange,
     ) -> Result<()> {
         let _search_guard = self.0.inner.search_sync.write().await;
         let now = Utc::now().timestamp();
@@ -4514,34 +4528,43 @@ impl Messages {
         }
         drop(rows);
         let transaction = connection.transaction().await?;
-        let changed = if present {
-            transaction
-                .execute(
-                    "INSERT OR IGNORE INTO local_folder_memberships(message_id, folder_id, created_at) VALUES (?1, ?2, ?3)",
-                    (id.to_string(), folder_id.to_string(), now),
+        let (mut changed, event_kind) = match change {
+            LocalFolderChange::Add | LocalFolderChange::Move => {
+                let inserted = transaction.execute(
+                        "INSERT OR IGNORE INTO local_folder_memberships(message_id, folder_id, created_at) VALUES (?1, ?2, ?3)",
+                        (id.to_string(), folder_id.to_string(), now),
+                    ).await?;
+                (
+                    inserted,
+                    if matches!(change, LocalFolderChange::Move) {
+                        "message_moved_to_local_folder"
+                    } else {
+                        "local_folder_added"
+                    },
                 )
-                .await?
-        } else {
-            transaction
-                .execute(
-                    "DELETE FROM local_folder_memberships WHERE message_id = ?1 AND folder_id = ?2",
-                    (id.to_string(), folder_id.to_string()),
-                )
-                .await?
+            }
+            LocalFolderChange::Remove => {
+                let removed = transaction.execute(
+                        "DELETE FROM local_folder_memberships WHERE message_id = ?1 AND folder_id = ?2",
+                        (id.to_string(), folder_id.to_string()),
+                    ).await?;
+                (removed, "local_folder_removed")
+            }
         };
+        if matches!(change, LocalFolderChange::Move) {
+            changed += transaction.execute(
+                    "DELETE FROM local_folder_memberships WHERE message_id = ?1 AND folder_id != ?2",
+                    (id.to_string(), folder_id.to_string()),
+                ).await?;
+        }
         if changed == 0 {
             transaction.commit().await?;
             return Ok(());
         }
-        let kind = if present {
-            "local_folder_added"
-        } else {
-            "local_folder_removed"
-        };
         let event = insert_event(
             &transaction,
             now,
-            kind,
+            event_kind,
             id.to_string(),
             json!({"message_id": id, "folder_id": folder_id}),
         )

@@ -422,6 +422,122 @@ mod tests {
     use sender_table::Column;
 
     #[tokio::test]
+    async fn select_visible_moves_the_search_selection_and_refreshes_open_folders() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        gui.press(TestKey::Escape).await.unwrap();
+        let backend = gui.backend().unwrap();
+        let mut folders = Vec::new();
+        for name in ["Triage", "Archive"] {
+            folders.push(
+                backend
+                    .folders()
+                    .add(NewFolder {
+                        name: name.into(),
+                        kind: FolderKind::Local,
+                        account_id: None,
+                        remote_name: None,
+                    })
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        let (triage, archive) = (folders[0], folders[1]);
+        let mut messages = Vec::new();
+        for (i, subject) in ["Budget first", "Budget second", "Keep here"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut input = IngestMessage::local(format!(
+                "From: sender@example.test\r\nTo: reader@example.test\r\nSubject: {subject}\r\nMessage-ID: <bulk-move-{i}@example.test>\r\n\r\nHello."
+            ).into_bytes());
+            input.user_classification = Some(UserClassification::NotSpam);
+            let message = backend.ingest(input).await.unwrap();
+            backend
+                .messages()
+                .add_to_local_folder(message, triage)
+                .await
+                .unwrap();
+            messages.push(message);
+        }
+        // The destination can already hold a copy of the first selected message.
+        backend
+            .messages()
+            .add_to_local_folder(messages[0], archive)
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::FoldersReloaded(
+            load_folders(backend.clone()).await,
+        ))
+        .await
+        .unwrap();
+        let query = "in:triage subject:budget";
+        gui.search(query).await.unwrap();
+        assert_eq!(gui.app.messages.len(), 2, "{}", gui.app.status);
+        gui.dispatch(UiMessage::BulkSelectVisible).await.unwrap();
+        gui.dispatch(UiMessage::Move(message_move::Event::OpenBulk))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.screen, Screen::MessageMove);
+        gui.press(TestKey::Escape).await.unwrap();
+        assert_eq!(gui.app.screen, Screen::Mail);
+        assert_eq!(gui.app.selected_messages.len(), 2);
+        gui.dispatch(UiMessage::Move(message_move::Event::OpenBulk))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::Move(message_move::Event::Confirm(archive)))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.scope, ListScope::Search(query.into()));
+        assert!(gui.app.messages.is_empty());
+        assert!(gui.app.selected_messages.is_empty());
+        assert_eq!(gui.app.status, "Moved 2 messages to Archive");
+
+        for message in &messages[..2] {
+            assert_eq!(
+                backend
+                    .messages()
+                    .get(*message)
+                    .await
+                    .unwrap()
+                    .local_folder_ids,
+                [archive]
+            );
+        }
+        assert_eq!(
+            backend
+                .messages()
+                .get(messages[2])
+                .await
+                .unwrap()
+                .local_folder_ids,
+            [triage]
+        );
+
+        gui.dispatch(UiMessage::OpenFolder(triage)).await.unwrap();
+        assert_eq!(gui.app.messages.len(), 1);
+        gui.dispatch(UiMessage::BulkSelectVisible).await.unwrap();
+        gui.dispatch(UiMessage::Move(message_move::Event::OpenBulk))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::Move(message_move::Event::Confirm(archive)))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.scope, ListScope::Folder(triage, "Triage".into()));
+        assert!(gui.app.messages.is_empty());
+        assert_eq!(
+            backend
+                .messages()
+                .get(messages[2])
+                .await
+                .unwrap()
+                .local_folder_ids,
+            [archive]
+        );
+    }
+
+    #[tokio::test]
     async fn blue_addresses_group_the_full_queue_and_page_by_exact_from_address() {
         let profile = tempfile::tempdir().unwrap();
         let mut config = BackendConfig::new(profile.path());

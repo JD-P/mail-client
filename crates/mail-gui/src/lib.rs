@@ -58,6 +58,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use zeroize::{Zeroize, Zeroizing};
 
 mod delayed_tooltip;
+mod message_move;
 mod reader_copy_menu;
 mod reader_fonts;
 mod reader_links;
@@ -825,7 +826,6 @@ struct ReaderMutationResult {
     message_id: MessageId,
     status: String,
     accounts_to_sync: Vec<AccountId>,
-    remove_from_view: bool,
 }
 
 #[derive(Clone)]
@@ -1166,7 +1166,7 @@ struct App {
     queue_cache: HashMap<Queue, WorkflowPage>,
     workflow_revision: u64,
     search_request: u64,
-    search_refresh_revision: Option<u64>,
+    filtered_refresh_revision: Option<u64>,
     completing_threads: HashSet<ThreadId>,
     messages: Vec<MessageSummary>,
     next_cursor: Option<String>,
@@ -1188,7 +1188,8 @@ struct App {
     restricted_overrides: HashSet<MessageId>,
     raw_message: Option<RawMessageView>,
     export_in_progress: bool,
-    move_message_id: Option<MessageId>,
+    move_picker: Option<message_move::Picker>,
+    move_request: u64,
     tag_message_id: Option<MessageId>,
     tags: Vec<UserTag>,
     message_tags: HashSet<TagId>,
@@ -1295,7 +1296,7 @@ impl App {
             queue_cache: HashMap::new(),
             workflow_revision: 0,
             search_request: 0,
-            search_refresh_revision: None,
+            filtered_refresh_revision: None,
             completing_threads: HashSet::new(),
             messages: Vec::new(),
             next_cursor: None,
@@ -1317,7 +1318,8 @@ impl App {
             restricted_overrides: HashSet::new(),
             raw_message: None,
             export_in_progress: false,
-            move_message_id: None,
+            move_picker: None,
+            move_request: 0,
             tag_message_id: None,
             tags: Vec::new(),
             message_tags: HashSet::new(),
@@ -1485,7 +1487,7 @@ impl App {
 
     fn reset_to_queue(&mut self) {
         self.search_request += 1;
-        self.search_refresh_revision = None;
+        self.filtered_refresh_revision = None;
         self.loading_list = false;
         self.scope = ListScope::Queue;
         if let Some(loaded) = self.queue_cache.get(&self.queue) {
@@ -1545,11 +1547,11 @@ enum UiMessage {
         Result<PagedMessages, String>,
     ),
     OpenFolder(FolderId),
-    FolderLoaded(FolderId, String, Result<PagedMessages, String>),
+    FolderLoaded(u64, FolderId, String, Result<PagedMessages, String>),
     SearchChanged(String),
     SearchSubmit,
     SearchLoaded(u64, u64, Queue, String, Result<PagedMessages, String>),
-    SearchRefreshed(u64, u64, Queue, String, Result<PagedMessages, String>),
+    FilteredListRefreshed(u64, u64, Queue, ListScope, Result<PagedMessages, String>),
     LoadMore,
     MoreLoaded(
         u64,
@@ -1607,8 +1609,7 @@ enum UiMessage {
     BeginAttachmentExport(MessageId, String),
     BeginRawExport(MessageId),
     Exported(Result<Option<String>, String>),
-    OpenMessageMove(MessageId),
-    MoveMessageTo(FolderId),
+    Move(message_move::Event),
     TrashMessage(MessageId),
     ReportSpam(MessageId),
     RescueSpam(MessageId),
@@ -2187,6 +2188,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         }
         UiMessage::AccountSynced(id, result) => {
             app.syncing_accounts.remove(&id);
+            let refresh_filtered = result
+                .as_ref()
+                .is_ok_and(|report| report.mutations.applied > 0);
             match result {
                 Ok(report) => {
                     app.status = format!(
@@ -2209,6 +2213,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 Task::perform(load_folders(backend.clone()), UiMessage::FoldersReloaded),
                 start_next_account_sync(app),
             ];
+            if refresh_filtered {
+                tasks.push(refresh_active_filtered_list(app));
+            }
             tasks.extend(reload_workflow_pages(app, &backend));
             Task::batch(tasks)
         }
@@ -2292,6 +2299,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         }
         UiMessage::ReturnToMail => {
             app.pending_link = None;
+            app.move_picker = None;
             app.screen = Screen::Mail;
             if let Some(id) = app.active_tab {
                 load_active_reader(app, id)
@@ -2549,12 +2557,20 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
+            app.search_request += 1;
+            let request = app.search_request;
+            app.filtered_refresh_revision = None;
             app.loading_list = true;
-            Task::perform(load_folder(backend, id), move |result| {
-                UiMessage::FolderLoaded(id, folder.name.clone(), result)
-            })
+            Task::perform(
+                load_folder_page(backend, id, None, MESSAGE_PAGE_SIZE),
+                move |result| UiMessage::FolderLoaded(request, id, folder.name.clone(), result),
+            )
         }
-        UiMessage::FolderLoaded(id, name, result) => {
+        UiMessage::FolderLoaded(request, id, name, result) => {
+            if request != app.search_request {
+                return Task::none();
+            }
+            app.filtered_refresh_revision = None;
             app.loading_list = false;
             match result {
                 Ok(page) => {
@@ -2591,7 +2607,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             if revision != app.workflow_revision {
                 return begin_search(app, query);
             }
-            app.search_refresh_revision = None;
+            app.filtered_refresh_revision = None;
             app.loading_list = false;
             match result {
                 Ok(page) => {
@@ -2610,15 +2626,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::none()
         }
-        UiMessage::SearchRefreshed(request, revision, queue, query, result) => {
-            if app.search_refresh_revision != Some(revision) {
+        UiMessage::FilteredListRefreshed(request, revision, queue, scope, result) => {
+            if app.filtered_refresh_revision != Some(revision) {
                 return Task::none();
             }
-            app.search_refresh_revision = None;
-            if request != app.search_request
-                || queue != app.queue
-                || !matches!(&app.scope, ListScope::Search(active) if active == &query)
-            {
+            app.filtered_refresh_revision = None;
+            if request != app.search_request || queue != app.queue || app.scope != scope {
                 return Task::none();
             }
             match result {
@@ -2639,7 +2652,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.search_content_complete = page.content_complete;
                     preserve_message_selection(app, selected);
                 }
-                Err(error) => app.status = format!("Could not refresh search: {error}"),
+                Err(error) => app.status = format!("Message list refresh failed. {error}"),
             }
             Task::none()
         }
@@ -3236,22 +3249,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             };
             Task::none()
         }
-        UiMessage::OpenMessageMove(id) => {
-            app.move_message_id = Some(id);
-            app.screen = Screen::MessageMove;
-            Task::none()
-        }
-        UiMessage::MoveMessageTo(folder_id) => {
-            let (Some(backend), Some(message_id)) = (app.backend.clone(), app.move_message_id)
-            else {
-                return Task::none();
-            };
-            app.status = "Queueing a durable folder move…".into();
-            Task::perform(
-                move_message(backend, message_id, folder_id),
-                UiMessage::ReaderMutationFinished,
-            )
-        }
+        UiMessage::Move(event) => message_move::update_move(app, event),
         UiMessage::TrashMessage(id) => {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
@@ -3287,16 +3285,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     queue_account_sync(app, account);
                 }
                 app.screen = Screen::Mail;
-                let reader = if result.remove_from_view {
-                    remove_message_from_view(app, result.message_id)
-                } else {
-                    Task::none()
-                };
-                let search = if result.remove_from_view {
-                    refresh_active_search(app)
-                } else {
-                    Task::none()
-                };
+                let reader = remove_message_from_view(app, result.message_id);
+                let search = refresh_active_search(app);
                 let mut tasks = vec![reader, search, start_next_account_sync(app)];
                 tasks.extend(reload_all_queues(app));
                 Task::batch(tasks)
@@ -5057,7 +5047,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return update(app, UiMessage::RunSavedSearch(id));
             }
             app.screen = Screen::Mail;
-            app.search_refresh_revision = None;
+            app.filtered_refresh_revision = None;
             app.loading_list = false;
             match result {
                 Ok((saved, page)) => {
@@ -6381,7 +6371,7 @@ fn view(app: &App) -> Element<'_, UiMessage> {
         Screen::ComposeReview => compose_review_view(app),
         Screen::Outgoing(view) => outgoing_view(app, view),
         Screen::RawMessage => raw_message_view(app),
-        Screen::MessageMove => message_move_view(app),
+        Screen::MessageMove => message_move::view(app),
         Screen::MessageTags => message_tags_view(app),
         Screen::SecurityEvidence => security_evidence_view(app),
         Screen::LinkReview => link_review_view(app),
@@ -7575,74 +7565,6 @@ fn raw_message_view(app: &App) -> Element<'_, UiMessage> {
             .style(panel(READER_CHROME, LINE))
         )
         .height(Length::Fill),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
-}
-
-fn message_move_view(app: &App) -> Element<'_, UiMessage> {
-    let Some(id) = app.move_message_id else {
-        return empty_state("No message selected", "Return to mail.");
-    };
-    let Some(message) = app.loaded_message(id) else {
-        return empty_state(
-            "Message unavailable",
-            "The local verified copy is no longer open.",
-        );
-    };
-    let mut rows = column![].spacing(7);
-    for folder in &app.folders {
-        let compatible = match folder.kind {
-            FolderKind::Local => !message.local_folder_ids.contains(&folder.id),
-            FolderKind::Remote => folder.account_id.is_some_and(|account_id| {
-                message.instances.iter().any(|instance| {
-                    instance.account_id == account_id && instance.folder_id != folder.id
-                })
-            }),
-        };
-        if !compatible {
-            continue;
-        }
-        let account = folder.account_id.and_then(|id| {
-            app.accounts
-                .iter()
-                .find(|account| account.id == id)
-                .map(|account| account.name.as_str())
-        });
-        rows = rows.push(
-            button(
-                row![
-                    column![
-                        text(&folder.name).size(14).color(Color::WHITE),
-                        text(account.unwrap_or("Local folder"))
-                            .size(10)
-                            .color(MUTED),
-                    ],
-                    Space::with_width(Length::Fill),
-                    text("Move →").size(11),
-                ]
-                .align_y(alignment::Vertical::Center),
-            )
-            .padding(12)
-            .width(Length::Fill)
-            .style(nav_button(false, COLD))
-            .on_press(UiMessage::MoveMessageTo(folder.id)),
-        );
-    }
-    column![
-        management_header(
-            "Move message",
-            "Remote moves enter the durable IMAP mutation outbox; local folder placement is immediate."
-        ),
-        container(
-            button(text("Cancel").size(12))
-                .padding([8, 12])
-                .style(nav_button(false, MUTED))
-                .on_press(UiMessage::ReturnToMail)
-        )
-        .padding([10, 24]),
-        scrollable(container(rows).padding([0, 24])).height(Length::Fill),
     ]
     .width(Length::Fill)
     .height(Length::Fill)
@@ -10519,6 +10441,10 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
             .padding([4, 6])
             .style(nav_button(false, SPAM))
             .on_press(UiMessage::BulkApply(BulkAction::ReportSpam)),
+        button(text("Move").size(10))
+            .padding([4, 6])
+            .style(nav_button(false, COLD))
+            .on_press(UiMessage::Move(message_move::Event::OpenBulk)),
         button(text("Trash").size(10))
             .padding([4, 6])
             .style(nav_button(false, DANGER))
@@ -10530,6 +10456,7 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
     ]
     .spacing(4)
     .align_y(alignment::Vertical::Center)
+    .wrap()
     .into()
 }
 
@@ -10876,7 +10803,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                     "Move",
                     "Choose a folder for this message.",
                     COLD,
-                    UiMessage::OpenMessageMove(message.summary.id),
+                    UiMessage::Move(message_move::Event::Open(message.summary.id)),
                 ),
                 reader_action(
                     "Tags",
@@ -12089,6 +12016,7 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
             return waiting::update(app, waiting::Event::Dismiss);
         } else if app.screen != Screen::Mail {
             app.pending_link = None;
+            app.move_picker = None;
             app.screen = Screen::Mail;
         } else if let Some(id) = app.active_tab {
             return Task::done(UiMessage::CloseTab(id));
@@ -12948,12 +12876,18 @@ async fn load_sender_messages(
         .map_err(|error| error.to_string())
 }
 
-async fn load_folder(backend: Backend, id: FolderId) -> Result<PagedMessages, String> {
+async fn load_folder_page(
+    backend: Backend,
+    id: FolderId,
+    cursor: Option<String>,
+    page_size: usize,
+) -> Result<PagedMessages, String> {
     backend
         .messages()
         .list(MessageFilter {
             folder_id: Some(id),
-            page_size: MESSAGE_PAGE_SIZE,
+            page_size,
+            cursor,
             ..MessageFilter::default()
         })
         .await
@@ -13016,32 +12950,51 @@ async fn load_search_page(
 }
 
 fn refresh_active_search(app: &mut App) -> Task<UiMessage> {
-    let (ListScope::Search(query), Some(backend)) = (&app.scope, app.backend.clone()) else {
+    if matches!(app.scope, ListScope::Search(_)) {
+        refresh_active_filtered_list(app)
+    } else {
+        Task::none()
+    }
+}
+
+fn refresh_active_filtered_list(app: &mut App) -> Task<UiMessage> {
+    let Some(backend) = app.backend.clone() else {
         return Task::none();
     };
-    let query = query.clone();
+    if !matches!(app.scope, ListScope::Search(_) | ListScope::Folder(..)) {
+        return Task::none();
+    }
+    let scope = app.scope.clone();
     let depth = app.messages.len().max(MESSAGE_PAGE_SIZE);
     app.workflow_revision += 1;
     let (request, revision, queue) = (app.search_request, app.workflow_revision, app.queue);
-    app.search_refresh_revision = Some(revision);
+    app.filtered_refresh_revision = Some(revision);
     app.loading_more = false;
     Task::perform(
-        reload_search(backend, queue, query.clone(), depth),
-        move |result| UiMessage::SearchRefreshed(request, revision, queue, query.clone(), result),
+        reload_filtered_list(backend, queue, scope.clone(), depth),
+        move |result| {
+            UiMessage::FilteredListRefreshed(request, revision, queue, scope.clone(), result)
+        },
     )
 }
 
-async fn reload_search(
+async fn reload_filtered_list(
     backend: Backend,
     queue: Queue,
-    query: String,
+    scope: ListScope,
     depth: usize,
 ) -> Result<PagedMessages, String> {
-    let mut page = load_search_page(backend.clone(), queue, query.clone(), None, depth).await?;
+    let mut page = match &scope {
+        ListScope::Search(query) => {
+            load_search_page(backend.clone(), queue, query.clone(), None, depth).await?
+        }
+        ListScope::Folder(id, _) => load_folder_page(backend.clone(), *id, None, depth).await?,
+        _ => unreachable!("only search and folder lists can use this refresh"),
+    };
     extend_loaded_pages(
         &backend,
         queue,
-        &ListScope::Search(query),
+        &scope,
         depth,
         &mut page.items,
         &mut page.next_cursor,
@@ -13076,22 +13029,7 @@ async fn load_more(
                 content_complete: true,
             })
             .map_err(|error| error.to_string()),
-        ListScope::Folder(id, _) => backend
-            .messages()
-            .list(MessageFilter {
-                folder_id: Some(id),
-                page_size,
-                cursor: Some(cursor),
-                ..MessageFilter::default()
-            })
-            .await
-            .map(|page| PagedMessages {
-                items: page.items,
-                next_cursor: page.next_cursor,
-                index_complete: true,
-                content_complete: true,
-            })
-            .map_err(|error| error.to_string()),
+        ListScope::Folder(id, _) => load_folder_page(backend, id, Some(cursor), page_size).await,
         ListScope::Person(_, addresses) => {
             load_sender_messages(backend, queue, addresses, Some(cursor), page_size).await
         }
@@ -13106,7 +13044,8 @@ async fn load_more(
 
 fn request_more_messages(app: &mut App, open_next: bool) -> Task<UiMessage> {
     if app.loading_more
-        || (matches!(app.scope, ListScope::Search(_)) && app.search_refresh_revision.is_some())
+        || (matches!(app.scope, ListScope::Search(_) | ListScope::Folder(..))
+            && app.filtered_refresh_revision.is_some())
         || app.mode.is_sender_table()
     {
         return Task::none();
@@ -13448,66 +13387,6 @@ async fn export_target(
     Ok(format!("Exported a new file to {}", path.display()))
 }
 
-async fn move_message(
-    backend: Backend,
-    message_id: MessageId,
-    folder_id: FolderId,
-) -> Result<ReaderMutationResult, String> {
-    let folder = backend
-        .folders()
-        .get(folder_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let message = backend
-        .messages()
-        .get(message_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut accounts_to_sync = Vec::new();
-    match folder.kind {
-        FolderKind::Local => {
-            for existing in message.local_folder_ids.iter().copied() {
-                if existing != folder_id {
-                    backend
-                        .messages()
-                        .remove_from_local_folder(message_id, existing)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                }
-            }
-            backend
-                .messages()
-                .add_to_local_folder(message_id, folder_id)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        FolderKind::Remote => {
-            let account_id = folder
-                .account_id
-                .ok_or_else(|| "remote folder has no account".to_owned())?;
-            let source = message
-                .instances
-                .iter()
-                .find(|instance| {
-                    instance.account_id == account_id && instance.folder_id != folder_id
-                })
-                .ok_or_else(|| "message has no movable copy in that folder's account".to_owned())?;
-            backend
-                .imap_mutations()
-                .move_to(message_id, source.folder_id, folder_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            accounts_to_sync.push(account_id);
-        }
-    }
-    Ok(ReaderMutationResult {
-        message_id,
-        status: format!("Moved message to {}", folder.name),
-        accounts_to_sync,
-        remove_from_view: false,
-    })
-}
-
 async fn trash_message(
     backend: Backend,
     message_id: MessageId,
@@ -13542,7 +13421,6 @@ async fn trash_message(
             "Queued server copies for Trash".into()
         },
         accounts_to_sync: accounts.into_iter().collect(),
-        remove_from_view: true,
     })
 }
 
@@ -13565,7 +13443,6 @@ async fn classify_message(
             }
         },
         accounts_to_sync: Vec::new(),
-        remove_from_view: true,
     })
 }
 
