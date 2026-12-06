@@ -687,11 +687,31 @@ mod tests {
         assert_eq!(gui.app.queue_count(Queue::Done), 0);
         gui.press(TestKey::Escape).await.unwrap();
 
-        gui.press(TestKey::Character('d')).await.unwrap();
+        let thread = gui.app.loaded[&warm].message.summary.thread_id;
+        let stale_page = gui.app.queue_cache[&Queue::Action].clone();
+        let revision = gui.app.workflow_revision;
+        let save = update(
+            &mut gui.app,
+            UiMessage::SetWork(thread, ThreadWorkStatus::Done),
+        );
+        let mut saved = into_stream(save).unwrap();
+        let Some(Action::Output(completed)) = saved.next().await else {
+            panic!("expected the saved workflow state");
+        };
+        let refresh = update(&mut gui.app, completed);
+        assert!(gui.app.messages.is_empty());
+        assert!(gui.app.tabs.is_empty());
+        assert_eq!(gui.app.active_tab, None);
+        assert!(!gui.app.loading_list);
+        let _ = update(
+            &mut gui.app,
+            UiMessage::QueueLoaded(revision, Queue::Action, Ok(stale_page)),
+        );
+        assert!(gui.app.messages.is_empty());
+        gui.run_task(refresh).await.unwrap();
         assert_eq!(gui.app.queue_count(Queue::Action), 0);
         assert_eq!(gui.app.queue_count(Queue::Done), 1);
-        assert!(gui.app.messages.is_empty());
-        gui.press(TestKey::Escape).await.unwrap();
+
         gui.press(TestKey::Character('3')).await.unwrap();
         gui.press(TestKey::Enter).await.unwrap();
         assert_eq!(gui.app.active_tab, Some(blue));

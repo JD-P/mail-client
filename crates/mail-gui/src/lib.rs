@@ -479,7 +479,15 @@ enum ListScope {
 #[derive(Clone, Debug)]
 struct ReaderTab {
     id: MessageId,
+    thread_id: ThreadId,
     subject: String,
+}
+
+#[derive(Clone)]
+struct ReaderPosition {
+    id: MessageId,
+    queue: Queue,
+    scope: ListScope,
 }
 
 struct LoadedMail {
@@ -1068,6 +1076,7 @@ struct App {
     compose_account_candidates: Vec<AccountId>,
     compose_return_screen: Screen,
     queue_cache: HashMap<Queue, WorkflowPage>,
+    workflow_revision: u64,
     messages: Vec<MessageSummary>,
     next_cursor: Option<String>,
     loading_more: bool,
@@ -1191,6 +1200,7 @@ impl App {
             compose_account_candidates: Vec::new(),
             compose_return_screen: Screen::Mail,
             queue_cache: HashMap::new(),
+            workflow_revision: 0,
             messages: Vec::new(),
             next_cursor: None,
             loading_more: false,
@@ -1395,7 +1405,7 @@ enum UiMessage {
     Keyboard(keyboard::Event),
     SelectQueue(Queue),
     SelectMode(ViewMode),
-    QueueLoaded(Queue, Result<WorkflowPage, String>),
+    QueueLoaded(u64, Queue, Result<WorkflowPage, String>),
     PeopleLoaded(u64, Queue, Result<Vec<ContactMessageGroup>, String>),
     BlueAddressesLoaded(u64, Result<Vec<ColdAddressGroup>, String>),
     SortSenders(sender_table::Column),
@@ -1414,7 +1424,7 @@ enum UiMessage {
     SearchSubmit,
     SearchLoaded(String, Result<PagedMessages, String>),
     LoadMore,
-    MoreLoaded(Queue, ListScope, String, Result<PagedMessages, String>),
+    MoreLoaded(u64, Queue, ListScope, String, Result<PagedMessages, String>),
     ToggleBulk(MessageId),
     BulkSelectVisible,
     BulkClear,
@@ -1428,7 +1438,7 @@ enum UiMessage {
         Result<(Box<Message>, bool, RemoteImagePreference), String>,
     ),
     ReviewBlueMessage(MessageId, BlueDecision),
-    BlueMessageReviewed(MessageId, ThreadId, BlueDecision, Result<(), String>),
+    BlueMessageReviewed(ReaderPosition, ThreadId, BlueDecision, Result<(), String>),
     MessageRendered(MessageId, bool, Result<RenderedPixels, String>),
     LoadRemoteImages(MessageId),
     RemoteImagesAuthorized(
@@ -1478,11 +1488,16 @@ enum UiMessage {
     OpenSecurityEvidence(MessageId),
     Waiting(waiting::Event),
     WaitsChecked(Result<usize, String>),
-    PersonScopeRefreshed(Queue, ListScope, Result<PagedMessages, String>),
+    PersonScopeRefreshed(u64, Queue, ListScope, Result<PagedMessages, String>),
     UnpinThread(ThreadId),
     ThreadUnpinned(ThreadId, Result<(), String>),
     SetWork(ThreadId, ThreadWorkStatus),
-    WorkSet(ThreadId, ThreadWorkStatus, Result<String, String>),
+    WorkSet(
+        ThreadId,
+        ThreadWorkStatus,
+        Option<ReaderPosition>,
+        Result<String, String>,
+    ),
     RouteThread(ThreadId, WarmRoute),
     RouteSet(Result<String, String>),
     StartCompose,
@@ -2045,12 +2060,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 Task::perform(load_folders(backend.clone()), UiMessage::FoldersReloaded),
                 start_next_account_sync(app),
             ];
-            for queue in Queue::ALL {
-                tasks.push(Task::perform(
-                    load_queue(backend.clone(), queue),
-                    move |value| UiMessage::QueueLoaded(queue, value),
-                ));
-            }
+            tasks.extend(reload_workflow_pages(app.workflow_revision, &backend));
             Task::batch(tasks)
         }
         UiMessage::AccountStatesLoaded(result) => {
@@ -2174,7 +2184,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 ViewMode::Tasks => Task::none(),
             }
         }
-        UiMessage::QueueLoaded(queue, result) => {
+        UiMessage::QueueLoaded(revision, queue, result) => {
+            if revision != app.workflow_revision {
+                return Task::none();
+            }
             app.loading_list = false;
             match result {
                 Ok(loaded) => {
@@ -2184,9 +2197,16 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         }
                     }
                     if app.queue == queue && matches!(app.scope, ListScope::Queue) {
+                        let selected = app
+                            .messages
+                            .get(app.list_selected)
+                            .map(|message| message.id);
                         app.messages.clone_from(&loaded.page.items);
                         app.next_cursor.clone_from(&loaded.page.next_cursor);
                         app.loading_more = false;
+                        if app.mode == ViewMode::Inbox {
+                            preserve_message_selection(app, selected);
+                        }
                     }
                     app.queue_cache.insert(queue, loaded);
                     app.status = "Mail list refreshed".into();
@@ -2432,15 +2452,19 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             };
             app.loading_more = true;
+            let revision = app.workflow_revision;
             let queue = app.queue;
             let scope = app.scope.clone();
             Task::perform(
                 load_more(backend, queue, scope.clone(), cursor.clone()),
-                move |result| UiMessage::MoreLoaded(queue, scope.clone(), cursor.clone(), result),
+                move |result| {
+                    UiMessage::MoreLoaded(revision, queue, scope.clone(), cursor.clone(), result)
+                },
             )
         }
-        UiMessage::MoreLoaded(queue, scope, cursor, result) => {
-            if app.queue != queue
+        UiMessage::MoreLoaded(revision, queue, scope, cursor, result) => {
+            if revision != app.workflow_revision
+                || app.queue != queue
                 || app.scope != scope
                 || app.next_cursor.as_ref() != Some(&cursor)
                 || !app.loading_more
@@ -2522,6 +2546,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 }
                 app.tabs.push(ReaderTab {
                     id,
+                    thread_id: summary.thread_id,
                     subject: summary
                         .subject
                         .clone()
@@ -2543,6 +2568,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             })
         }
         UiMessage::SelectTab(id) => {
+            if !app.tabs.iter().any(|tab| tab.id == id) {
+                return Task::none();
+            }
             app.active_tab = Some(id);
             app.trace_reader_state("tab-selected");
             if app.loaded.contains_key(&id) {
@@ -2582,7 +2610,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::MessageLoaded(id, result) => {
-            app.loading_reader = false;
+            let Some(tab) = app.tabs.iter_mut().find(|tab| tab.id == id) else {
+                return Task::none();
+            };
+            if app.active_tab == Some(id) {
+                app.loading_reader = false;
+            }
             trace_reader(format_args!(
                 "message-load message={id} success={} active={}",
                 result.is_ok(),
@@ -2590,6 +2623,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             ));
             match result {
                 Ok((message, actionable_once, preference)) => {
+                    tab.thread_id = message.summary.thread_id;
                     app.status = "Opened verified local copy".into();
                     app.loaded.insert(
                         id,
@@ -2627,12 +2661,20 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             }
             let thread = mail.message.summary.thread_id;
+            let position = ReaderPosition {
+                id,
+                queue: app.queue,
+                scope: app.scope.clone(),
+            };
             Task::perform(
                 apply_blue_decision(backend, thread, decision),
-                move |result| UiMessage::BlueMessageReviewed(id, thread, decision, result),
+                move |result| {
+                    UiMessage::BlueMessageReviewed(position.clone(), thread, decision, result)
+                },
             )
         }
-        UiMessage::BlueMessageReviewed(id, thread, decision, result) => {
+        UiMessage::BlueMessageReviewed(position, thread, decision, result) => {
+            let id = position.id;
             let mut render = Task::none();
             if result.is_ok() {
                 match decision {
@@ -2651,7 +2693,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             render = maybe_render_active(app, id);
                         }
                     }
-                    BlueDecision::Dismiss => remove_message_from_view(app, id),
+                    BlueDecision::Dismiss => {
+                        return finish_completed_conversation(
+                            app,
+                            thread,
+                            Some(position),
+                            "Moved this conversation to Done. Open it there and choose Restore to Blue.".into(),
+                        );
+                    }
                     BlueDecision::Restore => {
                         if app.screen == Screen::Mail && app.active_tab == Some(id) {
                             app.queue = Queue::Cold;
@@ -3148,15 +3197,18 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 }
             }
         }
-        UiMessage::PersonScopeRefreshed(queue, scope, result) => {
-            if app.queue == queue && app.scope == scope {
+        UiMessage::PersonScopeRefreshed(revision, queue, scope, result) => {
+            if revision == app.workflow_revision && app.queue == queue && app.scope == scope {
                 match result {
                     Ok(page) => {
+                        let selected = app
+                            .messages
+                            .get(app.list_selected)
+                            .map(|message| message.id);
                         app.messages = page.items;
                         app.next_cursor = page.next_cursor;
                         app.loading_more = false;
-                        app.list_selected =
-                            app.list_selected.min(app.messages.len().saturating_sub(1));
+                        preserve_message_selection(app, selected);
                     }
                     Err(error) => app.status = format!("Could not refresh contact mail: {error}"),
                 }
@@ -3194,24 +3246,22 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
+            let position = app.active_tab.map(|id| ReaderPosition {
+                id,
+                queue: app.queue,
+                scope: app.scope.clone(),
+            });
             app.status = "Saving conversation state…".into();
             Task::perform(set_work(backend, thread, status), move |result| {
-                UiMessage::WorkSet(thread, status, result)
+                UiMessage::WorkSet(thread, status, position.clone(), result)
             })
         }
-        UiMessage::WorkSet(thread, status, result) => {
-            if result.is_ok() && status == ThreadWorkStatus::Done {
-                for mail in app
-                    .loaded
-                    .values_mut()
-                    .filter(|mail| mail.message.summary.thread_id == thread)
-                {
-                    mail.message.summary.inbox_pinned_at = None;
-                }
+        UiMessage::WorkSet(thread, status, position, result) => match result {
+            Ok(message) if status == ThreadWorkStatus::Done => {
+                finish_completed_conversation(app, thread, position, message)
             }
-            app.screen = Screen::Mail;
-            finish_mutation(app, result)
-        }
+            result => finish_mutation(app, result),
+        },
         UiMessage::RouteThread(thread, route) => {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
@@ -10737,7 +10787,7 @@ fn reader_work_actions<'a>(app: &'a App, message: &'a Message) -> Element<'a, Ui
     row![
         reader_action(
             "Done",
-            "Mark the whole conversation complete and move it to Done. Press d while reading.",
+            "Complete this conversation and open the next message in the list. Press d while reading.",
             SUCCESS,
             UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Done),
         ),
@@ -11499,6 +11549,108 @@ fn check_reader_fonts() -> Task<UiMessage> {
         async { reader_fonts::Warning::detect() },
         UiMessage::ReaderFontsChecked,
     )
+}
+
+fn preserve_message_selection(app: &mut App, selected: Option<MessageId>) {
+    app.list_selected = selected
+        .and_then(|id| app.messages.iter().position(|message| message.id == id))
+        .unwrap_or_else(|| app.list_selected.min(app.messages.len().saturating_sub(1)));
+}
+
+fn finish_completed_conversation(
+    app: &mut App,
+    thread: ThreadId,
+    position: Option<ReaderPosition>,
+    status: String,
+) -> Task<UiMessage> {
+    // Compute the neighbor in the current order before removing any rows.
+    let next = position
+        .filter(|position| {
+            app.screen == Screen::Mail
+                && app.mode == ViewMode::Inbox
+                && app.queue == position.queue
+                && app.scope == position.scope
+                && app.active_tab == Some(position.id)
+        })
+        .and_then(|position| {
+            let index = app
+                .messages
+                .iter()
+                .position(|message| message.id == position.id && message.thread_id == thread)?;
+            app.messages[index + 1..]
+                .iter()
+                .chain(app.messages[..index].iter().rev())
+                .find(|message| message.thread_id != thread)
+                .cloned()
+        });
+
+    // Older refreshes may still contain this conversation. Invalidate them
+    // before scheduling a new refresh from the committed workflow state.
+    app.workflow_revision += 1;
+    app.blue_list_request += 1;
+    app.loading_more = false;
+    if app.queue != Queue::Done
+        && matches!(
+            app.scope,
+            ListScope::Queue | ListScope::Person(..) | ListScope::Address(_)
+        )
+    {
+        let selected = next.as_ref().map(|message| message.id).or_else(|| {
+            app.messages
+                .get(app.list_selected)
+                .map(|message| message.id)
+        });
+        app.messages.retain(|message| {
+            if message.thread_id == thread {
+                app.selected_messages.remove(&message.id);
+                false
+            } else {
+                true
+            }
+        });
+        if app.mode == ViewMode::Inbox {
+            preserve_message_selection(app, selected);
+        }
+    }
+    for (queue, loaded) in &mut app.queue_cache {
+        if *queue != Queue::Done {
+            loaded
+                .page
+                .items
+                .retain(|message| message.thread_id != thread);
+        }
+    }
+
+    let mut closed_active = false;
+    app.tabs.retain(|tab| {
+        if tab.thread_id == thread {
+            closed_active |= app.active_tab == Some(tab.id);
+            app.loaded.remove(&tab.id);
+            app.rendered.remove(&tab.id);
+            app.restricted_overrides.remove(&tab.id);
+            false
+        } else {
+            true
+        }
+    });
+    if closed_active {
+        app.active_tab = None;
+        app.loading_reader = false;
+    }
+    app.status = status;
+    let reader = if let Some(summary) = next {
+        preserve_message_selection(app, Some(summary.id));
+        update(app, UiMessage::OpenMessage(summary))
+    } else if closed_active {
+        app.tabs
+            .last()
+            .map(|tab| tab.id)
+            .map_or_else(Task::none, |id| update(app, UiMessage::SelectTab(id)))
+    } else {
+        Task::none()
+    };
+    // Open from the in-memory list before competing with workflow queries.
+    reader.chain(Task::batch(reload_all_queues(app)))
 }
 
 fn finish_mutation(app: &mut App, result: Result<String, String>) -> Task<UiMessage> {
@@ -13000,24 +13152,29 @@ fn remove_message_from_view(app: &mut App, id: MessageId) {
     }
 }
 
+fn reload_workflow_pages(
+    revision: u64,
+    backend: &Backend,
+) -> impl Iterator<Item = Task<UiMessage>> + '_ {
+    Queue::ALL.into_iter().map(move |queue| {
+        Task::perform(load_queue(backend.clone(), queue), move |result| {
+            UiMessage::QueueLoaded(revision, queue, result)
+        })
+    })
+}
+
 fn reload_all_queues(app: &mut App) -> Vec<Task<UiMessage>> {
     let Some(backend) = app.backend.clone() else {
         return Vec::new();
     };
-    let mut tasks = Queue::ALL
-        .into_iter()
-        .map(|queue| {
-            Task::perform(load_queue(backend.clone(), queue), move |result| {
-                UiMessage::QueueLoaded(queue, result)
-            })
-        })
-        .collect::<Vec<_>>();
+    let revision = app.workflow_revision;
+    let mut tasks = reload_workflow_pages(revision, &backend).collect::<Vec<_>>();
     if let ListScope::Person(_, addresses) = &app.scope {
         let queue = app.queue;
         let scope = app.scope.clone();
         tasks.push(Task::perform(
             load_sender_messages(backend, queue, addresses.clone(), None),
-            move |result| UiMessage::PersonScopeRefreshed(queue, scope.clone(), result),
+            move |result| UiMessage::PersonScopeRefreshed(revision, queue, scope.clone(), result),
         ));
     }
     tasks
@@ -15758,7 +15915,16 @@ mod tests {
                 assert!(result.is_ok());
                 let _ = update(
                     &mut app,
-                    UiMessage::BlueMessageReviewed(id, thread, BlueDecision::TrustOnce, result),
+                    UiMessage::BlueMessageReviewed(
+                        ReaderPosition {
+                            id,
+                            queue: Queue::Cold,
+                            scope: ListScope::Queue,
+                        },
+                        thread,
+                        BlueDecision::TrustOnce,
+                        result,
+                    ),
                 );
                 assert_eq!(app.queue, Queue::Action);
                 assert!(!app.loaded[&id].needs_sender_review());

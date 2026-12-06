@@ -356,7 +356,7 @@ async fn keyboard_interstitial_and_bulk_actions_use_the_real_gui_loop() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn done_shortcut_removes_the_conversation_from_the_action_list() {
+async fn done_shortcut_removes_the_conversation_and_opens_the_next_message() {
     let profile = tempfile::tempdir().unwrap();
     let backend = Backend::open(backend_config(profile.path())).await.unwrap();
     backend
@@ -409,6 +409,7 @@ async fn done_shortcut_removes_the_conversation_from_the_action_list() {
     );
     gui.press(TestKey::Character('d')).await.unwrap();
     assert_eq!(gui.snapshot().subjects, ["Keep this"]);
+    assert_eq!(gui.snapshot().active_subject.as_deref(), Some("Keep this"));
     gui.press(TestKey::Character('1')).await.unwrap();
     assert_eq!(gui.snapshot().subjects, ["Keep this"]);
 
@@ -429,6 +430,10 @@ async fn done_shortcut_removes_the_conversation_from_the_action_list() {
             .collect::<Vec<_>>(),
         ["Re: Finish this", "Finish this"]
     );
+
+    gui.press(TestKey::Character('d')).await.unwrap();
+    assert!(gui.snapshot().subjects.is_empty());
+    assert!(gui.snapshot().active_subject.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
