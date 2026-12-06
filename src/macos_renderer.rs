@@ -93,12 +93,11 @@ fn launch() -> Result<Worker> {
 
 pub(crate) fn render(
     job: &[u8],
-    width: u32,
-    height: u32,
+    surface: worker::SurfaceRequest,
     cancellation: Option<&RenderCancellation>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     worker::check_cancelled(cancellation)?;
-    let expected = worker::render_surface_bytes(job, width, height)?;
+    let surface = surface.response(job)?;
     let io = WorkerIo::new(cancellation);
     let Worker {
         input,
@@ -107,7 +106,7 @@ pub(crate) fn render(
         cancel: _cancel,
         connection: _connection,
     } = launch()?;
-    let frame = worker::exchange(input, output, job, expected, &io)?;
+    let frame = worker::exchange(input, output, job, surface, &io)?;
     let mut exit_status = [0];
     worker::nonblocking(status.as_raw_fd())?;
     worker::read_exact(status.as_raw_fd(), &mut exit_status, &io)?;

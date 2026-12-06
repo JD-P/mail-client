@@ -66,8 +66,11 @@ Chrome's full layered sandbox.
 
 The host owns dimensions, paths, expected RGBA length, reply limits and an
 8-second wall deadline. Nonblocking pipes cover both job writes and reply reads;
-errors kill and reap the child. Pixels cross as fixed-size raw RGBA, with PNG
-encoding in the host. Child metadata is untrusted input for the application.
+errors kill and reap the child. Pixels cross as raw RGBA. The CLI receives the
+full viewport and encodes PNG in the host. The desktop reader can receive fewer
+complete rows after laying out the full viewport. The host validates dimensions
+and interaction geometry against the returned surface and treats all child
+metadata as untrusted input.
 The syscall/transport/graphics adapters contain explicitly separate unsafe code.
 The core/DOM/CSS/style/text/layout/resource modules forbid local unsafe Rust.
 

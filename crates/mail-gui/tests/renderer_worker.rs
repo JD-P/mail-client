@@ -25,6 +25,7 @@ fn run_worker(job: serde_json::Value) -> (Vec<u8>, serde_json::Value) {
 
     let width = job["width"].as_u64().unwrap() as usize;
     let height = job["height"].as_u64().unwrap() as usize;
+    let compact = job["compact_surface"].as_bool().unwrap_or_default();
     let packet = serde_json::to_vec(&job).expect("encode renderer job");
     let mut input = child.stdin.take().expect("worker stdin");
     input
@@ -37,7 +38,12 @@ fn run_worker(job: serde_json::Value) -> (Vec<u8>, serde_json::Value) {
     let mut length = [0; 8];
     output.read_exact(&mut length).expect("RGBA length");
     let rgba_length = u64::from_le_bytes(length) as usize;
-    assert_eq!(rgba_length, width * height * 4);
+    if compact {
+        assert!((1..=width * height * 4).contains(&rgba_length));
+        assert_eq!(rgba_length % (width * 4), 0);
+    } else {
+        assert_eq!(rgba_length, width * height * 4);
+    }
     let mut rgba = vec![0; rgba_length];
     output.read_exact(&mut rgba).expect("RGBA pixels");
     assert!(rgba.iter().any(|channel| *channel != 0));
@@ -78,6 +84,38 @@ fn gui_binary_serves_one_disposable_renderer_job() {
     assert_eq!(links[0]["destination"], "https://example.test/path?a=1&b=2");
     assert!(!links[0]["rectangles"].as_array().unwrap().is_empty());
     assert!(details["reader_content_height"].as_u64().unwrap() < 500);
+}
+
+#[test]
+fn compact_reader_keeps_viewport_layout_and_painted_overflow() {
+    let mut job = serde_json::json!({
+        "html": "<style>html{background:#dfefd6}body{margin:0;padding-top:2vh}</style>\
+                 <p style='width:30px;outline:8px solid red;outline-offset:690px'>Hi</p>\
+                 <a href='https://example.test'>Link</a>",
+        "width": 320,
+        "height": 3200,
+        "selection_geometry": true,
+    });
+    let (full, full_metadata) = run_worker(job.clone());
+    job["compact_surface"] = true.into();
+    let (compact, compact_metadata) = run_worker(job);
+
+    assert!(compact.len() > 690 * 320 * 4);
+    assert!(compact.len() < full.len());
+    assert!(full_metadata["reader_content_height"].as_u64().unwrap() < 512);
+    assert!(compact[690 * 320 * 4..]
+        .chunks_exact(4)
+        .any(|pixel| pixel == [255, 0, 0, 255]));
+    assert!(compact == full[..compact.len()], "retained pixels changed");
+    let background = &compact[compact.len() - 4..];
+    assert!(full[compact.len()..]
+        .chunks_exact(4)
+        .all(|pixel| pixel == background));
+    assert_eq!(compact_metadata, full_metadata);
+    assert!(!compact_metadata["reader_links"][0]["rectangles"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

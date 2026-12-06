@@ -484,11 +484,10 @@ fn with_worker<T>(
 
 pub(crate) fn render(
     job: &[u8],
-    width: u32,
-    height: u32,
+    surface: worker::SurfaceRequest,
     cancellation: Option<&worker::RenderCancellation>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let expected = worker::render_surface_bytes(job, width, height)?;
+    let surface = surface.response(job)?;
     with_worker("", cancellation, |mut input, mut output| {
         worker::send_job(job, |bytes| {
             input
@@ -496,7 +495,7 @@ pub(crate) fn render(
                 .map_err(|error| Error::Resource(format!("renderer pipe write: {error}")))
         })?;
         drop(input);
-        worker::receive_frame(expected, |bytes| {
+        worker::receive_frame(surface, |bytes| {
             output
                 .read_exact(bytes)
                 .map_err(|error| Error::Resource(format!("renderer pipe read: {error}")))

@@ -1,5 +1,5 @@
 use super::{
-    check_cancelled, receive_frame, render_surface_bytes, send_job, RenderCancellation,
+    check_cancelled, receive_frame, send_job, RenderCancellation, SurfaceRequest, SurfaceResponse,
     CANCEL_POLL_INTERVAL, WALL_LIMIT,
 };
 use crate::core::*;
@@ -116,24 +116,23 @@ pub(crate) fn exchange(
     stdin: impl AsRawFd,
     stdout: impl AsRawFd,
     job: &[u8],
-    expected: usize,
+    surface: SurfaceResponse,
     io: &WorkerIo<'_>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     nonblocking(stdin.as_raw_fd())?;
     nonblocking(stdout.as_raw_fd())?;
     send_job(job, |bytes| write_all(stdin.as_raw_fd(), bytes, io))?;
     drop(stdin);
-    receive_frame(expected, |bytes| read_exact(stdout.as_raw_fd(), bytes, io))
+    receive_frame(surface, |bytes| read_exact(stdout.as_raw_fd(), bytes, io))
 }
 
-pub fn render(
+pub(crate) fn render_surface(
     job: &[u8],
-    width: u32,
-    height: u32,
+    surface: SurfaceRequest,
     cancellation: Option<&RenderCancellation>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     check_cancelled(cancellation)?;
-    let expected = render_surface_bytes(job, width, height)?;
+    let surface = surface.response(job)?;
     let mut child = Command::new(
         std::env::current_exe().map_err(|_| Error::Resource("worker executable".into()))?,
     )
@@ -149,7 +148,7 @@ pub fn render(
         let stdin = child.stdin.take().ok_or(Error::Invalid("worker stdin"))?;
         let stdout = child.stdout.take().ok_or(Error::Invalid("worker stdout"))?;
         let io = WorkerIo::new(cancellation);
-        let frame = exchange(stdin, stdout, job, expected, &io)?;
+        let frame = exchange(stdin, stdout, job, surface, &io)?;
         loop {
             check_cancelled(cancellation)?;
             match child.try_wait() {

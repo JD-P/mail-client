@@ -1,6 +1,10 @@
 //! The explicit native boundary: WebRender's Rust API and SWGL's C++ rasterizer.
 use crate::core::Au;
-use crate::{core::*, layout::*, text::Fonts};
+use crate::{
+    core::*,
+    layout::*,
+    text::{Fonts, Run},
+};
 use gleam::gl;
 #[cfg(not(windows))]
 use std::ffi::c_void;
@@ -4992,6 +4996,8 @@ impl Drop for ContextOwner {
     }
 }
 
+const PICTURE_TILE_HEIGHT: u32 = 512;
+
 /// Retain this object for a message's lifetime. Scrolling reuses its display
 /// list, scene, glyphs and picture caches; it does not repeat HTML layout.
 pub struct Painter<'a> {
@@ -5000,13 +5006,14 @@ pub struct Painter<'a> {
     api: RenderApi,
     doc: DocumentId,
     pipe: PipelineId,
-    font_keys: Vec<FontKey>,
+    font_keys: Vec<Option<FontKey>>,
     image_keys: Vec<ImageKey>,
     instances: Vec<(usize, Au, FontInstanceKey)>,
     rx: mpsc::Receiver<()>,
     gl: Rc<dyn gl::Gl>,
     width: u32,
     height: u32,
+    viewport_height: u32,
     document_height: Au,
     epoch: u32,
     frame_id: u64,
@@ -5014,7 +5021,21 @@ pub struct Painter<'a> {
 }
 impl<'a> Painter<'a> {
     pub fn new(fonts: &'a Fonts, width: u32, height: u32) -> Result<Self> {
-        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        Self::with_surface(fonts, width, height, height)
+    }
+
+    fn with_surface(
+        fonts: &'a Fonts,
+        width: u32,
+        viewport_height: u32,
+        height: u32,
+    ) -> Result<Self> {
+        if width == 0
+            || height == 0
+            || width > 4096
+            || height > viewport_height
+            || viewport_height > 4096
+        {
             return Err(Error::Budget("surface size"));
         }
         let context = ContextOwner(swgl::Context::create());
@@ -5040,7 +5061,7 @@ impl<'a> Painter<'a> {
             } else {
                 1024
             },
-            512,
+            PICTURE_TILE_HEIGHT as i32,
         ));
         options.enable_shared_instance_buffer = !cfg!(target_os = "windows");
         options.workers = Some(Arc::new(
@@ -5058,31 +5079,24 @@ impl<'a> Painter<'a> {
         )
         .map_err(|e| Error::Resource(format!("WebRender init: {e:?}")))?;
 
-        let mut api = sender.create_api();
+        let api = sender.create_api();
         let doc = api.add_document(DeviceIntSize::new(width as i32, height as i32));
         let pipe = PipelineId(0, 0);
-        let mut txn = Transaction::new();
-        let mut font_keys = vec![];
-        for f in &fonts.fonts {
-            let key = api.generate_font_key();
-            txn.add_raw_font(key, f.bytes.clone(), f.index);
-            font_keys.push(key);
-        }
-        api.send_transaction(doc, txn);
         Ok(Self {
             fonts,
             renderer: Some(renderer),
             api,
             doc,
             pipe,
-            font_keys,
+            font_keys: vec![None; fonts.fonts.len()],
             image_keys: vec![],
             instances: vec![],
             rx,
             gl,
             width,
             height,
-            document_height: height as Au * PX,
+            viewport_height,
+            document_height: viewport_height as Au * PX,
             epoch: 0,
             frame_id: 0,
             context,
@@ -6741,10 +6755,9 @@ impl<'a> Painter<'a> {
             });
             Some(index)
         };
-        self.document_height = scene.height;
         let api = &mut self.api;
         let mut txn = Transaction::new();
-        for key in self.image_keys.drain(..) {
+        for &key in &self.image_keys {
             txn.delete_image(key);
         }
         let mut image_keys = vec![];
@@ -6763,8 +6776,8 @@ impl<'a> Painter<'a> {
             );
             image_keys.push(key);
         }
-        let instances = &mut self.instances;
-        let font_keys = &self.font_keys;
+        let mut instances = self.instances.clone();
+        let mut font_keys = self.font_keys.clone();
         let pipe = self.pipe;
         let scroll = 0;
         let mut builder = DisplayListBuilder::new(pipe);
@@ -6778,12 +6791,12 @@ impl<'a> Painter<'a> {
                     0,
                     0,
                     self.width as Au * PX,
-                    scene.height.max(self.height as Au * PX),
+                    scene.height.max(self.viewport_height as Au * PX),
                 ),
                 0,
             ),
             rect(
-                Rect::new(0, 0, self.width as Au * PX, self.height as Au * PX),
+                Rect::new(0, 0, self.width as Au * PX, self.viewport_height as Au * PX),
                 0,
             ),
             LayoutVector2D::zero(),
@@ -7162,15 +7175,7 @@ impl<'a> Painter<'a> {
                     if has_distinct_clusters && clusters_descend {
                         glyphs.reverse();
                     }
-                    let bounds = rect(
-                        Rect::new(
-                            *x - 4 * PX,
-                            *baseline - run.ascent - PX,
-                            run.width.max(PX) + PX * 8,
-                            run.ascent + run.descent + PX * 2,
-                        ),
-                        scroll,
-                    );
+                    let bounds = rect(text_bounds(*x, *baseline, run), scroll);
                     let clip_bounds = bounds.inflate(1.0, 1.0);
                     let mut first = 0;
                     while first < glyphs.len() {
@@ -7196,9 +7201,15 @@ impl<'a> Painter<'a> {
                             });
                             #[cfg(any(target_os = "macos", target_os = "windows"))]
                             let platform_options = None;
+                            let font_key = *font_keys[font].get_or_insert_with(|| {
+                                let face = &self.fonts.fonts[font];
+                                let key = api.generate_font_key();
+                                txn.add_raw_font(key, face.bytes.clone(), face.index);
+                                key
+                            });
                             txn.add_font_instance(
                                 key,
-                                font_keys[font],
+                                font_key,
                                 run.size as f32 / 60.0,
                                 Some(FontInstanceOptions {
                                     render_mode: FontRenderMode::Alpha,
@@ -7665,7 +7676,10 @@ impl<'a> Painter<'a> {
             .checked_add(1)
             .ok_or(Error::Budget("scene epochs"))?;
         api.send_transaction(self.doc, txn);
+        self.document_height = scene.height;
         self.image_keys = image_keys;
+        self.font_keys = font_keys;
+        self.instances = instances;
         Ok(())
     }
     pub fn frame(&mut self, scroll: Au) -> Result<Vec<u8>> {
@@ -7673,7 +7687,7 @@ impl<'a> Painter<'a> {
             return Err(Error::Invalid("scroll offset"));
         }
         self.context.0.make_current();
-        let scroll = scroll.min((self.document_height - self.height as Au * PX).max(0));
+        let scroll = scroll.min((self.document_height - self.viewport_height as Au * PX).max(0));
         let mut txn = Transaction::new();
         txn.set_scroll_offsets(
             ExternalScrollId(1, self.pipe),
@@ -7719,6 +7733,83 @@ impl Drop for Painter<'_> {
         }
     }
 }
+
+fn text_bounds(x: Au, baseline: Au, run: &Run) -> Rect {
+    Rect::new(
+        x - 4 * PX,
+        baseline - run.ascent - PX,
+        run.width.max(PX) + PX * 8,
+        run.ascent + run.descent + PX * 2,
+    )
+}
+
+fn reader_surface_height(scene: &Scene, width: u32, height: u32, minimum: Au) -> u32 {
+    let viewport = Rect::new(0, 0, Au::from(width) * PX, Au::from(height) * PX);
+    let contains_viewport = |rect: Rect| {
+        rect.x <= 0 && rect.y <= 0 && rect.right() >= viewport.w && rect.bottom() >= viewport.h
+    };
+    let mut bottom = minimum;
+    for primitive in &scene.primitives {
+        if bottom >= viewport.h {
+            return height;
+        }
+        let paint_bottom = match &primitive.draw {
+            Draw::Rect { rect, color, .. } if color & 255 == 0 || rect.w == 0 || rect.h == 0 => {
+                continue
+            }
+            Draw::Rect {
+                rect,
+                color,
+                radius,
+            } if color & 255 == 255
+                && primitive.opacity == 1000
+                && *radius == [0; 4]
+                && primitive.clip_radius == [0; 4]
+                && primitive.fixed_clip.is_none()
+                && contains_viewport(*rect)
+                && contains_viewport(primitive.clip) =>
+            {
+                // A solid canvas fill can extend through the omitted rows.
+                // Those rows will still have the same color as the last row.
+                continue;
+            }
+            Draw::Text {
+                x, baseline, run, ..
+            } => {
+                // The WebRender text clip and the terminal descender correction.
+                (text_bounds(*x, *baseline, run).bottom() + PX).max(*baseline + 2 * PX)
+            }
+            Draw::Border { rect, widths, .. } => rect.bottom().max(rect.y + widths[0]),
+            Draw::Rect { rect, .. }
+            | Draw::Decoration { rect, .. }
+            | Draw::DiscMarker { rect, .. }
+            | Draw::Image { rect, .. }
+            | Draw::TiledImage { rect, .. }
+            | Draw::Gradient { rect, .. } => rect.bottom(),
+            Draw::BeginOpacity { .. } | Draw::EndOpacity => return height,
+        };
+        bottom = bottom.max(paint_bottom);
+    }
+    // Keep raster snapping and a row of uniform background below the last
+    // painted pixel. Retain complete picture tiles above that boundary.
+    let rows = (bottom.clamp(0, viewport.h) + PX - 1) / PX + 3;
+    ((rows as u32).div_ceil(PICTURE_TILE_HEIGHT) * PICTURE_TILE_HEIGHT).min(height)
+}
+
+pub(crate) fn render_reader(
+    scene: &Scene,
+    fonts: &Fonts,
+    images: &[ImageResource],
+    width: u32,
+    height: u32,
+    minimum: Au,
+) -> Result<Vec<u8>> {
+    let surface_height = reader_surface_height(scene, width, height, minimum);
+    let mut painter = Painter::with_surface(fonts, width, height, surface_height)?;
+    painter.set_scene(scene, images)?;
+    painter.frame(0)
+}
+
 pub fn render(
     scene: &Scene,
     fonts: &Fonts,

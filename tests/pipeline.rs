@@ -57,6 +57,16 @@ fn retained_scroll_restores_pixels_and_scene_replacement_drops_content() {
     s.primitives.clear();
     painter.set_scene(&s, &[]).unwrap();
     assert!(painter.frame(0).unwrap().iter().all(|v| *v == 255));
+    let monospace = scene(
+        "<p style='font-family:monospace'>New font</p>",
+        &fonts,
+        160,
+        80,
+    );
+    painter.set_scene(&monospace, &[]).unwrap();
+    let retained = painter.frame(0).unwrap();
+    assert!(retained.iter().any(|channel| *channel != 255));
+    assert!(retained == lizard::paint::render(&monospace, &fonts, &[], 160, 80, 0).unwrap());
     // Public scenes cannot underflow or leave open native stacking contexts.
     let mut bad = scene("<p>x</p>", &fonts, 160, 80);
     bad.primitives[0].draw = Draw::EndOpacity;

@@ -12,15 +12,31 @@ use std::{
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use unix::render;
+pub(crate) use unix::render_surface;
 #[cfg(target_os = "macos")]
 pub(crate) use unix::{exchange, nonblocking, read_exact, WorkerIo};
 
-#[cfg(not(unix))]
 pub fn render(
+    job: &[u8],
+    width: u32,
+    height: u32,
+    cancellation: Option<&RenderCancellation>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    render_surface(
+        job,
+        SurfaceRequest {
+            width,
+            height,
+            compact: false,
+        },
+        cancellation,
+    )
+}
+
+#[cfg(not(unix))]
+pub(crate) fn render_surface(
     _: &[u8],
-    _: u32,
-    _: u32,
+    _: SurfaceRequest,
     _: Option<&RenderCancellation>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     Err(Error::Resource(
@@ -97,18 +113,35 @@ impl FailureStage {
     }
 }
 
-pub(crate) fn render_surface_bytes(job: &[u8], width: u32, height: u32) -> Result<usize> {
-    if job.len() > MAX_JOB {
-        return Err(Error::Budget("job bytes"));
-    }
-    image_len(
-        width,
-        height,
-        width
+#[derive(Clone, Copy)]
+pub(crate) struct SurfaceRequest {
+    pub width: u32,
+    pub height: u32,
+    pub compact: bool,
+}
+
+pub(crate) struct SurfaceResponse {
+    max_bytes: usize,
+    row_bytes: usize,
+    compact: bool,
+}
+
+impl SurfaceRequest {
+    pub(crate) fn response(self, job: &[u8]) -> Result<SurfaceResponse> {
+        if job.len() > MAX_JOB {
+            return Err(Error::Budget("job bytes"));
+        }
+        let stride = self
+            .width
             .checked_mul(4)
-            .ok_or(Error::Budget("surface stride"))?,
-        67_108_864,
-    )
+            .ok_or(Error::Budget("surface stride"))?;
+        let max_bytes = image_len(self.width, self.height, stride, 67_108_864)?;
+        Ok(SurfaceResponse {
+            max_bytes,
+            row_bytes: stride as usize,
+            compact: self.compact,
+        })
+    }
 }
 
 pub(crate) fn send_job(job: &[u8], mut write: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
@@ -117,7 +150,7 @@ pub(crate) fn send_job(job: &[u8], mut write: impl FnMut(&[u8]) -> Result<()>) -
 }
 
 pub(crate) fn receive_frame(
-    expected: usize,
+    surface: SurfaceResponse,
     mut read: impl FnMut(&mut [u8]) -> Result<()>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut length = [0; 8];
@@ -126,10 +159,15 @@ pub(crate) fn receive_frame(
     if let Some(stage) = FailureStage::decode(actual) {
         return Err(Error::Resource(stage.message().into()));
     }
-    if actual != expected as u64 {
+    if actual != surface.max_bytes as u64
+        && (!surface.compact
+            || actual == 0
+            || actual > surface.max_bytes as u64
+            || !actual.is_multiple_of(surface.row_bytes as u64))
+    {
         return Err(Error::Invalid("worker surface length"));
     }
-    let mut rgba = vec![0; expected];
+    let mut rgba = vec![0; actual as usize];
     read(&mut rgba)?;
     read(&mut length)?;
     let trace_len = u64::from_le_bytes(length);
@@ -139,4 +177,47 @@ pub(crate) fn receive_frame(
     let mut trace = vec![0; trace_len as usize];
     read(&mut trace)?;
     Ok((rgba, trace))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Read};
+
+    #[test]
+    fn compact_frames_must_contain_whole_rows_within_the_requested_surface() {
+        let request = SurfaceRequest {
+            width: 3,
+            height: 4,
+            compact: true,
+        };
+        for (compact, length, valid) in [
+            (true, 12u64, true),
+            (true, 0, false),
+            (true, 11, false),
+            (true, 60, false),
+            (false, 12, false),
+            (false, 48, true),
+        ] {
+            let surface = SurfaceRequest { compact, ..request }
+                .response(b"{}")
+                .unwrap();
+            let mut packet = Cursor::new([length.to_le_bytes().as_slice(), &[0; 68]].concat());
+            let result = receive_frame(surface, |bytes| {
+                packet
+                    .read_exact(bytes)
+                    .map_err(|_| Error::Invalid("short frame"))
+            });
+            assert_eq!(result.is_ok(), valid, "compact={compact}, length={length}");
+            if let Ok((rgba, _)) = result {
+                assert_eq!(rgba.len(), length as usize);
+            } else {
+                assert_eq!(
+                    packet.position(),
+                    8,
+                    "reject the length before reading pixels"
+                );
+            }
+        }
+    }
 }

@@ -6,11 +6,12 @@
 //! their long-lived UI process.
 
 use crate::{
-    core::{image_len, px, Au, Budget, Error, Limits, Rect, Result},
+    core::{image_len, px, Au, Budget, Error, Limits, Rect, Result, PX},
     dom::{Document, Kind, NodeId},
     layout::{Draw, Engine, ImageResource, Scene},
     style::{Display, Style, WhiteSpace},
     text::Fonts,
+    worker::SurfaceRequest,
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -79,6 +80,14 @@ impl RenderJob {
             selection_geometry: false,
         }
     }
+}
+
+#[derive(Deserialize, Serialize)]
+struct WorkerJob<T> {
+    #[serde(flatten)]
+    job: T,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    compact_surface: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -152,8 +161,16 @@ const fn default_height() -> u32 {
 }
 
 pub fn render_job(
+    job: RenderJob,
+    preloaded: Option<Fonts>,
+) -> Result<(Vec<u8>, serde_json::Value)> {
+    render_job_with_surface(job, preloaded, false)
+}
+
+fn render_job_with_surface(
     mut job: RenderJob,
     preloaded: Option<Fonts>,
+    compact_surface: bool,
 ) -> Result<(Vec<u8>, serde_json::Value)> {
     let limits = Limits::default();
     if job.width == 0 || job.height == 0 || job.width > 4096 || job.height > 4096 {
@@ -222,24 +239,54 @@ pub fn render_job(
         px(job.height as i64),
     )
     .run()?;
+    let viewport = Rect::new(0, 0, px(job.width.into()), px(job.height.into()));
     let (selection_text, selection_fragments, selection_complete) = if job.selection_geometry {
-        selection_surface(
-            &document,
-            &styles,
-            &scene,
-            Rect::new(0, 0, px(job.width as i64), px(job.height as i64)),
-        )
+        selection_surface(&document, &styles, &scene, viewport)
     } else {
         (String::new(), Vec::new(), true)
     };
-    let rgba = crate::paint::render(
-        &scene,
-        &fonts,
-        &job.resources,
-        job.width,
-        job.height,
-        px(job.scroll),
-    )?;
+    let reader_geometry = (job.selection_geometry && job.scroll == 0).then(|| {
+        let content_height = scene
+            .boxes
+            .iter()
+            .flatten()
+            .map(|b| b.border.bottom())
+            .max()
+            .unwrap_or(0);
+        let content_height =
+            ((content_height.max(0) + PX - 1) / PX).clamp(1, i64::from(job.height));
+        let links = reader_link_surface(&document, &styles, &scene, viewport);
+        (content_height, links)
+    });
+    let rgba = match &reader_geometry {
+        Some((content_height, links)) if compact_surface && !job.diagnostic_trace => {
+            let minimum = selection_fragments
+                .iter()
+                .map(|fragment| fragment.y + fragment.height)
+                .chain(
+                    links
+                        .iter()
+                        .flat_map(|link| link.rectangles.iter().map(|rect| rect.bottom())),
+                )
+                .fold(px(*content_height), Au::max);
+            crate::paint::render_reader(
+                &scene,
+                &fonts,
+                &job.resources,
+                job.width,
+                job.height,
+                minimum,
+            )
+        }
+        _ => crate::paint::render(
+            &scene,
+            &fonts,
+            &job.resources,
+            job.width,
+            job.height,
+            px(job.scroll),
+        ),
+    }?;
     let mut metadata = if job.diagnostic_trace {
         serde_json::json!({
             "document": document,
@@ -265,23 +312,11 @@ pub fn render_job(
             "verified": false,
         })
     };
-    if job.selection_geometry && job.scroll == 0 {
-        let viewport = Rect::new(0, 0, px(job.width.into()), px(job.height.into()));
-        let content_height = scene
-            .boxes
-            .iter()
-            .flatten()
-            .map(|b| b.border.bottom())
-            .max()
-            .unwrap_or(0);
-        metadata["reader_content_height"] =
-            serde_json::json!(
-                (content_height.max(0).saturating_add(59) / 60).clamp(1, i64::from(job.height))
-            );
+    if let Some((content_height, links)) = reader_geometry {
+        metadata["reader_content_height"] = serde_json::json!(content_height);
         metadata["remote_image_sources"] = serde_json::json!(remote_image_sources);
         metadata["remote_images_decoded"] = serde_json::json!(remote_images_decoded);
-        metadata["reader_links"] =
-            serde_json::json!(reader_link_surface(&document, &styles, &scene, viewport));
+        metadata["reader_links"] = serde_json::json!(links);
     }
     Ok((rgba, metadata))
 }
@@ -331,10 +366,11 @@ pub use crate::worker::RenderCancellation;
 
 /// Render through the same disposable worker boundary used by the CLI.
 pub fn render_isolated(job: &RenderJob) -> Result<RenderFrame> {
-    render_isolated_with(job, None, crate::worker::render)
+    render_isolated_with(job, None, false, crate::worker::render_surface)
 }
 
 /// Render through the desktop client's platform sandbox.
+/// Unscrolled reader frames can be shorter than the requested layout viewport.
 pub fn render_gui_isolated(job: &RenderJob) -> Result<RenderFrame> {
     render_gui_isolated_with(job, None)
 }
@@ -356,9 +392,10 @@ fn render_gui_isolated_with(
     #[cfg(windows)]
     use crate::windows_renderer::render;
     #[cfg(not(any(target_os = "macos", windows)))]
-    use crate::worker::render;
+    use crate::worker::render_surface as render;
 
-    render_isolated_with(job, cancellation, render)
+    let compact = job.selection_geometry && job.scroll == 0 && !job.diagnostic_trace;
+    render_isolated_with(job, cancellation, compact, render)
 }
 
 #[cfg(target_os = "macos")]
@@ -372,12 +409,30 @@ pub use crate::windows_renderer::{renderer_package_sid, renderer_probe, run_rend
 fn render_isolated_with(
     job: &RenderJob,
     cancellation: Option<&RenderCancellation>,
-    render: impl FnOnce(&[u8], u32, u32, Option<&RenderCancellation>) -> Result<(Vec<u8>, Vec<u8>)>,
+    compact: bool,
+    render: impl FnOnce(
+        &[u8],
+        SurfaceRequest,
+        Option<&RenderCancellation>,
+    ) -> Result<(Vec<u8>, Vec<u8>)>,
 ) -> Result<RenderFrame> {
     crate::worker::check_cancelled(cancellation)?;
-    let packet = serde_json::to_vec(job).map_err(|_| Error::Invalid("render job serialization"))?;
-    let (rgba, metadata) = render(&packet, job.width, job.height, cancellation)?;
+    let packet = serde_json::to_vec(&WorkerJob {
+        job,
+        compact_surface: compact,
+    })
+    .map_err(|_| Error::Invalid("render job serialization"))?;
+    let (rgba, metadata) = render(
+        &packet,
+        SurfaceRequest {
+            width: job.width,
+            height: job.height,
+            compact,
+        },
+        cancellation,
+    )?;
     crate::worker::check_cancelled(cancellation)?;
+    let height = (rgba.len() / (job.width as usize * 4)) as u32;
     let metadata: serde_json::Value =
         serde_json::from_slice(&metadata).map_err(|_| Error::Invalid("worker metadata JSON"))?;
     let selection: SelectionMetadata = serde_json::from_value(metadata.clone())
@@ -386,9 +441,9 @@ fn render_isolated_with(
         &selection.selection_text,
         &selection.selection_fragments,
         job.width,
-        job.height,
+        height,
     )?;
-    validate_reader_links(&selection.reader_links, job.width, job.height)?;
+    validate_reader_links(&selection.reader_links, job.width, height)?;
     if selection.remote_image_sources.len() > crate::resources::MAX_REMOTE_IMAGES
         || selection
             .remote_image_sources
@@ -400,13 +455,13 @@ fn render_isolated_with(
     }
     if selection
         .reader_content_height
-        .is_some_and(|height| height == 0 || height > job.height)
+        .is_some_and(|content_height| content_height == 0 || content_height > height)
     {
         return Err(Error::Invalid("reader content height"));
     }
     Ok(RenderFrame {
         width: job.width,
-        height: job.height,
+        height,
         rgba,
         metadata,
         selection_text: selection.selection_text,
@@ -950,7 +1005,10 @@ fn run_worker_stdio_with(
             .read_exact(&mut data)
             .map_err(|_| FailureStage::Input)?;
         drop(input);
-        let job: RenderJob = serde_json::from_slice(&data).map_err(|_| FailureStage::Input)?;
+        let WorkerJob {
+            job,
+            compact_surface,
+        }: WorkerJob<RenderJob> = serde_json::from_slice(&data).map_err(|_| FailureStage::Input)?;
         let fonts = match fonts {
             Some(fonts) => fonts,
             None => {
@@ -959,7 +1017,8 @@ fn run_worker_stdio_with(
                 fonts
             }
         };
-        let (rgba, metadata) = render_job(job, Some(fonts)).map_err(|_| FailureStage::Render)?;
+        let (rgba, metadata) = render_job_with_surface(job, Some(fonts), compact_surface)
+            .map_err(|_| FailureStage::Render)?;
         let metadata = serde_json::to_vec(&metadata).map_err(|_| FailureStage::Metadata)?;
         if metadata.len() > MAX_TRACE_BYTES {
             return Err(FailureStage::Metadata);
