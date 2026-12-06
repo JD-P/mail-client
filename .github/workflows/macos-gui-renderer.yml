@@ -79,7 +79,7 @@ jobs:
           trap 'rm -rf -- "$profile"' EXIT
           "$worker" --sandbox-self-test "$profile"
           LIZARD_TEST_IMAP_WORKER="$worker" \
-            cargo test --locked --release -p lizard-mail-backend --test macos_imap -- --nocapture
+            cargo test --locked --release -p lizard-mail-backend --test macos_imap --test imap_worker -- --nocapture
       - name: Archive the signed bundle
         run: |
           ditto -c -k --keepParent "$RUNNER_TEMP/Lizard Mail.app" "$RUNNER_TEMP/lizard-mail-macos.zip"

@@ -114,12 +114,7 @@ fn write_path_rule(
         return Err("IMAP worker profile path contains control characters".into());
     }
     let quoted = path.replace('\\', "\\\\").replace('"', "\\\"");
-    writeln!(
-        policy,
-        "({} {} ({} \"{}\"))",
-        "allow", rights, filter, quoted
-    )
-    .unwrap();
+    writeln!(policy, "(allow {rights} ({filter} \"{quoted}\"))").unwrap();
     Ok(())
 }
 
@@ -241,7 +236,7 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
         "connecting to an unlisted TCP port",
     )?;
     require_denied(
-        TcpStream::connect(([127, 0, 0, 2], address.port())),
+        TcpStream::connect(SocketAddr::from(([127, 0, 0, 2], address.port()))),
         "connecting to an unlisted IP on the IMAP port",
     )?;
     require_denied(UdpSocket::bind("127.0.0.1:0"), "binding a UDP socket")?;
