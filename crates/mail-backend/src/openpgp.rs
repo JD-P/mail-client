@@ -201,7 +201,13 @@ impl OpenPgp {
         let mut removed_any = false;
         for hash in removed_hashes {
             if !self.0.blob_is_referenced(&hash).await? {
-                removed_any |= self.0.inner.blobs.remove_unreferenced(&hash).await?;
+                removed_any |= self
+                    .0
+                    .inner
+                    .blobs
+                    .remove_unreferenced(&hash)
+                    .await?
+                    .is_some();
             }
         }
         if removed_any {

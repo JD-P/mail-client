@@ -111,8 +111,16 @@ macOS's deprecated `sandbox_init` API and is checked by the native CI job.
 The GUI retains its existing eight-second deadline, response validation,
 and plaintext fallback. The smoke test exercises the path twice and
 requires a valid rendered frame after file and network denials were checked
-inside each worker. This bundle supports GUI rendering of local mail.
-IMAP, CalDAV, and archive workers require their Linux sandboxes.
+inside each worker. The smoke test also checks inline images and decoding
+image bytes supplied by the GUI after an authorized download.
+
+The app bundles a separate, signed IMAP sync worker. It runs with a
+deny-by-default Seatbelt policy that limits file access to the mail database,
+blobs and partial downloads. The sandbox permits outbound TCP on the account's
+IMAP port and the encrypted DKIM resolver port. The IMAP client uses the
+account addresses resolved by the parent. CI checks the sandbox denials and
+imports a test message over TLS using XOAUTH2. CalDAV and archive workers
+currently require their Linux sandboxes.
 
 ## Windows GUI
 

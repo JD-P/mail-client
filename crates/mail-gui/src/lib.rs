@@ -1143,6 +1143,7 @@ struct App {
     accounts: Vec<Account>,
     smtp_accounts: HashMap<AccountId, SmtpAccount>,
     account_states: HashMap<AccountId, ImapAccountSyncState>,
+    account_sync_errors: HashMap<AccountId, String>,
     syncing_accounts: HashSet<AccountId>,
     sync_queue: VecDeque<AccountId>,
     last_auto_sync: Instant,
@@ -1273,6 +1274,7 @@ impl App {
             accounts: Vec::new(),
             smtp_accounts: HashMap::new(),
             account_states: HashMap::new(),
+            account_sync_errors: HashMap::new(),
             syncing_accounts: HashSet::new(),
             sync_queue: VecDeque::new(),
             last_auto_sync: Instant::now(),
@@ -2195,13 +2197,17 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 .is_ok_and(|report| report.mutations.applied > 0);
             match result {
                 Ok(report) => {
+                    app.account_sync_errors.remove(&id);
                     app.status = format!(
                         "Synchronization complete · {} folders · {} full messages downloaded",
                         report.folders.len(),
                         report.offline_downloaded_messages
                     )
                 }
-                Err(error) => app.status = format!("Synchronization failed: {error}"),
+                Err(error) => {
+                    app.status = format!("Synchronization failed: {error}");
+                    app.account_sync_errors.insert(id, error);
+                }
             }
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
@@ -2286,6 +2292,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.accounts.retain(|account| account.id != id);
                     app.smtp_accounts.remove(&id);
                     app.account_states.remove(&id);
+                    app.account_sync_errors.remove(&id);
                     app.sync_queue.retain(|candidate| *candidate != id);
                     app.account_delete_pending = None;
                     app.account_delete_text.clear();
@@ -6762,9 +6769,11 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
             })
             .unwrap_or_else(|| "Local storage".into());
         let state = app.account_states.get(&account.id);
-        let state_copy = state
-            .map(sync_state_label)
-            .unwrap_or_else(|| "Not synchronized yet".into());
+        let state_copy = account_sync_label(app, account.id);
+        let sync_failed = !app.syncing_accounts.contains(&account.id)
+            && !app.sync_queue.contains(&account.id)
+            && (app.account_sync_errors.contains_key(&account.id)
+                || state.is_some_and(|state| state.status == ImapAccountSyncStatus::Error));
         let progress = state
             .filter(|state| state.hydration_total_messages > 0)
             .map(|state| {
@@ -6817,7 +6826,7 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
             row![
                 text(format!("{state_copy}{progress}"))
                     .size(11)
-                    .color(MUTED),
+                    .color(if sync_failed { DANGER } else { MUTED }),
                 Space::with_width(Length::Fill),
                 sync,
                 button(text("Edit").size(11))
@@ -15924,6 +15933,9 @@ const fn smtp_security_label(value: SmtpSecurity) -> &'static str {
 
 fn sync_state_label(state: &ImapAccountSyncState) -> String {
     match state.status {
+        ImapAccountSyncStatus::Idle if state.last_success_at.is_none() => {
+            "Not synchronized yet".into()
+        }
         ImapAccountSyncStatus::Idle => "Idle".into(),
         ImapAccountSyncStatus::Connecting => "Connecting securely…".into(),
         ImapAccountSyncStatus::Authenticating => "Authenticating…".into(),
@@ -15938,6 +15950,31 @@ fn sync_state_label(state: &ImapAccountSyncState) -> String {
         ),
         ImapAccountSyncStatus::Stopped => "Stopped".into(),
     }
+}
+
+fn account_sync_label(app: &App, id: AccountId) -> String {
+    let state = app.account_states.get(&id);
+    if app.syncing_accounts.contains(&id) {
+        return state
+            .filter(|state| {
+                matches!(
+                    state.status,
+                    ImapAccountSyncStatus::Connecting
+                        | ImapAccountSyncStatus::Authenticating
+                        | ImapAccountSyncStatus::Discovering
+                        | ImapAccountSyncStatus::Synchronizing
+                        | ImapAccountSyncStatus::Hydrating
+                )
+            })
+            .map_or_else(|| "Starting synchronization…".into(), sync_state_label);
+    }
+    if app.sync_queue.contains(&id) {
+        return "Synchronization queued".into();
+    }
+    if let Some(error) = app.account_sync_errors.get(&id) {
+        return format!("Synchronization failed · {}", shorten(error, 200));
+    }
+    state.map_or_else(|| "Not synchronized yet".into(), sync_state_label)
 }
 
 fn pending_submission_count(values: &[Submission]) -> usize {
@@ -16264,6 +16301,57 @@ fn rule_style(color: Color) -> impl Fn(&Theme) -> iced::widget::rule::Style {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn account_sync_failure_survives_a_refresh_and_clears_after_success() {
+        let (mut app, _) = App::new(PathBuf::new());
+        let id = AccountId::new();
+        let idle = ImapAccountSyncState {
+            account_id: id,
+            capabilities: vec![],
+            status: ImapAccountSyncStatus::Idle,
+            last_attempt_at: None,
+            last_success_at: None,
+            next_retry_at: None,
+            failure_count: 0,
+            last_error: None,
+            organization_sync: Default::default(),
+            hydration_completed_messages: 0,
+            hydration_total_messages: 0,
+        };
+        let _ = update(
+            &mut app,
+            UiMessage::AccountSynced(id, Err("IMAP sync worker is unavailable".into())),
+        );
+        let _ = update(
+            &mut app,
+            UiMessage::AccountStatesLoaded(Ok(HashMap::from([(id, idle)]))),
+        );
+        app.status = "Mail list refreshed".into();
+        assert_eq!(
+            account_sync_label(&app, id),
+            "Synchronization failed · IMAP sync worker is unavailable"
+        );
+        app.syncing_accounts.insert(id);
+        assert_eq!(account_sync_label(&app, id), "Starting synchronization…");
+        let _ = update(
+            &mut app,
+            UiMessage::AccountSynced(
+                id,
+                Ok(ImapAccountSyncReport {
+                    account_id: id,
+                    capabilities: vec![],
+                    mutations: Default::default(),
+                    folders: vec![],
+                    offline_downloaded_messages: 0,
+                    offline_download_failures: 0,
+                    offline_copy_complete: true,
+                    evicted_cached_bodies: 0,
+                }),
+            ),
+        );
+        assert_eq!(account_sync_label(&app, id), "Not synchronized yet");
+    }
+
     #[test]
     fn closing_all_tabs_cancels_pending_reader_work() {
         let (mut app, _) = App::new(PathBuf::new());

@@ -94,14 +94,20 @@ impl BlobStore {
     /// Remove a blob only after its caller has established that no durable
     /// database row references it. The per-hash writer lock prevents racing a
     /// concurrent content-addressed insertion of the same bytes.
-    pub(crate) async fn remove_unreferenced(&self, hash: &str) -> Result<bool> {
+    pub(crate) async fn remove_unreferenced(&self, hash: &str) -> Result<Option<u64>> {
         validate_hash(hash)?;
         let write_lock = self.write_lock(hash).await;
         let _write_guard = write_lock.lock().await;
         let path = self.path(hash);
+        let size = match fs::symlink_metadata(&path).await {
+            Ok(metadata) if metadata.is_file() => metadata.len(),
+            Ok(_) => 0,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(BackendError::Io { path, source }),
+        };
         match fs::remove_file(&path).await {
-            Ok(()) => Ok(true),
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Ok(()) => Ok(Some(size)),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(BackendError::Io { path, source }),
         }
     }

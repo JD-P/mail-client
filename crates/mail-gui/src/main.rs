@@ -4,7 +4,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("--renderer-self-test") => {
             renderer_self_test()?;
             #[cfg(target_os = "macos")]
-            lizard::runtime::renderer_cancellation_probe()?;
+            {
+                macos_image_self_test()?;
+                lizard::runtime::renderer_cancellation_probe()?;
+            }
             #[cfg(windows)]
             {
                 let file = std::env::args_os()
@@ -33,6 +36,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     lizard_mail_gui::run()?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_image_self_test() -> Result<(), Box<dyn std::error::Error>> {
+    use lizard::runtime::{render_gui_isolated, EncodedRemoteImage, RenderJob};
+
+    // A 1×1 PNG with the opaque color #255ad3. The remote case supplies
+    // bytes through the normal renderer protocol without a network request.
+    const DATA: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNQjbr8HwAETAJSezQkwgAAAABJRU5ErkJggg==";
+    const PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 80, 141, 186, 252,
+        31, 0, 4, 76, 2, 82, 123, 52, 36, 194, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    const REMOTE: &str = "https://example.test/probe.png";
+    for (source, remote) in [(DATA, false), (REMOTE, true)] {
+        let mut job = RenderJob::new(
+            format!("<img src='{source}' width='16' height='16'>"),
+            160,
+            80,
+        );
+        job.selection_geometry = true;
+        if remote {
+            job.remote_images
+                .push(EncodedRemoteImage::new(source.into(), PNG));
+        }
+        let frame = render_gui_isolated(&job)?;
+        if frame.remote_images_decoded != usize::from(remote)
+            || !frame
+                .rgba
+                .chunks_exact(4)
+                .any(|pixel| pixel == [37, 90, 211, 255])
+        {
+            return Err(format!(
+                "macOS renderer did not paint the {} image",
+                if remote { "supplied remote" } else { "inline" }
+            )
+            .into());
+        }
+    }
     Ok(())
 }
 

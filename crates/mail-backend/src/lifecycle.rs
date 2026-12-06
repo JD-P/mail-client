@@ -429,23 +429,11 @@ impl DataLifecycle {
         let mut removed = 0u64;
         for hash in removable {
             if !self.0.blob_is_referenced(&hash).await? {
-                if let Ok(metadata) = fs::metadata(
-                    self.0
-                        .inner
-                        .config
-                        .profile_dir
-                        .join("blobs")
-                        .join(&hash[..2])
-                        .join(&hash[2..]),
-                )
-                .await
-                {
-                    removed = removed.saturating_add(metadata.len());
-                }
-                self.0.inner.blobs.remove_unreferenced(&hash).await?;
+                let bytes = self.0.inner.blobs.remove_unreferenced(&hash).await?;
+                removed = removed.saturating_add(bytes.unwrap_or_default());
             }
         }
-        self.0.inner.storage.measure().await?;
+        self.0.inner.storage.reconcile_removed_blobs(removed).await?;
         drop(_search_guard);
         Ok(removed)
     }
