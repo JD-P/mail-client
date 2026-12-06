@@ -727,6 +727,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn done_advances_while_the_reader_is_loading_or_rendering() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut config = BackendConfig::new(profile.path());
+        config.credential_storage = CredentialStoragePolicy::ProfileOnly;
+        let backend = Backend::open(config).await.unwrap();
+        backend
+            .contacts()
+            .add(NewContact {
+                display_name: "Known sender".into(),
+                addresses: vec![ContactAddress {
+                    address: "known@example.test".into(),
+                    accepted_name: None,
+                }],
+            })
+            .await
+            .unwrap();
+        for n in 0..3 {
+            backend
+                .messages()
+                .ingest(IngestMessage {
+                    raw: format!(
+                        "From: Known sender <known@example.test>\r\nTo: reader@example.test\r\nDate: Mon, 21 Sep 2026 14:13:20 +0000\r\nSubject: Message {n}\r\nMessage-ID: <triage-{n}@example.test>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hello.</p>"
+                    ).into_bytes(),
+                    remote: None,
+                    received_at: Some(1_790_000_000 + n),
+                    user_classification: Some(UserClassification::NotSpam),
+                })
+                .await
+                .unwrap();
+        }
+        drop(backend);
+
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        gui.press(TestKey::Escape).await.unwrap();
+        let rows = gui.app.messages.clone();
+        let body_load = update(&mut gui.app, UiMessage::OpenMessage(rows[0].clone()));
+        assert!(!gui.app.loaded.contains_key(&rows[0].id));
+
+        let save = update(&mut gui.app, UiMessage::DoneFromTab(rows[0].id));
+        let Some(Action::Output(saved)) = into_stream(save).unwrap().next().await else {
+            panic!("Done should save even while the body is loading");
+        };
+        let advance = update(&mut gui.app, saved);
+        assert_eq!(gui.app.active_tab, Some(rows[1].id));
+        assert!(into_stream(body_load).unwrap().next().await.is_none());
+
+        let mut advance = into_stream(advance).unwrap();
+        let Some(Action::Output(loaded)) = advance.next().await else {
+            panic!("expected the next message to load");
+        };
+        let pending_render = update(&mut gui.app, loaded);
+        let _pending_render = if gui.app.reader_work.is_none() {
+            update(&mut gui.app, UiMessage::ReadRestricted(rows[1].id))
+        } else {
+            pending_render
+        };
+        let work = gui.app.reader_work.as_ref().expect("a render request");
+        let ReaderOperation::Render(cancellation) = &work.operation else {
+            panic!("expected the next message to start rendering");
+        };
+        let cancellation = cancellation.clone();
+        let request = work.request;
+        assert!(!cancellation.is_cancelled());
+
+        gui.press(TestKey::Character('d')).await.unwrap();
+        assert!(cancellation.is_cancelled());
+        assert_eq!(gui.app.active_tab, Some(rows[2].id));
+        assert_eq!(gui.app.queue_count(Queue::Done), 2);
+
+        let status = gui.app.status.clone();
+        let _ = update(
+            &mut gui.app,
+            UiMessage::MessageRendered(rows[1].id, request, false, Err("stale result".into())),
+        );
+        assert_eq!(gui.app.status, status);
+        assert_eq!(gui.app.active_tab, Some(rows[2].id));
+    }
+
+    #[tokio::test]
     async fn lowercase_d_marks_the_open_conversation_done() {
         let profile = tempfile::tempdir().unwrap();
         let mut config = BackendConfig::new(profile.path());

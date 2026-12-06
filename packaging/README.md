@@ -78,11 +78,12 @@ open "target/Lizard Mail.app"
 The script uses an ad hoc signature for local builds. Set
 `LIZARD_MACOS_SIGN_IDENTITY` to sign with an installed identity.
 
-The GUI finds a private XPC service in the app bundle and hands it three
-anonymous pipe endpoints. The service accepts only pipe descriptors and
+The GUI finds a private XPC service in the app bundle and passes anonymous
+pipe endpoints for input, output, exit status, and cancellation. The service
 launches the fixed, signed helper with a clean environment and explicit
-standard descriptors. The service supervises the process and acknowledges
-success after reaping it. Only the helper reads the render job. It sets
+standard descriptors. It also terminates the helper if the GUI closes the
+cancellation pipe and acknowledges success after reaping the process.
+Only the helper reads the render job. It sets
 resource limits, loads the bundled fonts and installs a deny-by-default
 Seatbelt policy before reading any job bytes. The launcher uses a regular
 code signature since a child of an App Sandbox service would inherit a
@@ -129,7 +130,7 @@ The worker verifies its token, Win32k policy, and Job Object membership
 before it reads a job. Rendering uses embedded fonts and DirectWrite.
 The GUI validates each reply and falls back to plaintext if isolation or
 rendering fails. Native CI checks two renders, private file and network
-denials, and termination of a stalled worker.
+denials, cancellation, and termination of a stalled worker.
 
 This package supports GUI rendering of local mail. IMAP, CalDAV, and archive
 workers require their Linux sandboxes.

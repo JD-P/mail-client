@@ -8,11 +8,10 @@ use iced::{
     Background, Border, Color, Element, Font, Length, Padding, Shadow, Size, Subscription, Task,
     Theme,
 };
-#[cfg(any(target_os = "macos", windows))]
-use lizard::runtime::render_gui_isolated as render_isolated;
-#[cfg(not(any(target_os = "macos", windows)))]
-use lizard::runtime::render_isolated;
-use lizard::runtime::{EncodedRemoteImage, ReaderLink, RenderJob, SelectionFragment};
+use lizard::runtime::{
+    render_gui_isolated_cancellable, EncodedRemoteImage, ReaderLink, RenderCancellation, RenderJob,
+    SelectionFragment,
+};
 use lizard_mail_backend::remote_images::{RemoteImagePreference, RemoteImagePromptAnswer};
 use lizard_mail_backend::security_explanations::{
     finding_summary, OPENPGP_KEY_GENERATION_HINT, OPENPGP_KEY_GENERATION_INPUT_LIMIT,
@@ -486,7 +485,28 @@ enum EmptyPersonScope {
 struct ReaderTab {
     id: MessageId,
     thread_id: ThreadId,
+    inbox_class: InboxClass,
     subject: String,
+}
+
+struct ReaderWork {
+    id: MessageId,
+    request: u64,
+    operation: ReaderOperation,
+}
+
+enum ReaderOperation {
+    Load(iced::task::Handle),
+    Render(RenderCancellation),
+}
+
+impl Drop for ReaderWork {
+    fn drop(&mut self) {
+        match &self.operation {
+            ReaderOperation::Load(task) => task.abort(),
+            ReaderOperation::Render(cancellation) => cancellation.cancel(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1169,6 +1189,8 @@ struct App {
     task_input: String,
     loading_list: bool,
     loading_reader: bool,
+    reader_work: Option<ReaderWork>,
+    reader_request: u64,
     checking_reader_fonts: bool,
     reader_font_warning: Option<reader_fonts::Warning>,
     reader_render_width: u32,
@@ -1309,6 +1331,8 @@ impl App {
             task_input: String::new(),
             loading_list: true,
             loading_reader: false,
+            reader_work: None,
+            reader_request: 0,
             checking_reader_fonts: true,
             reader_font_warning: None,
             reader_render_width: DEFAULT_RENDER_WIDTH,
@@ -1366,6 +1390,31 @@ impl App {
             return None;
         }
         self.contact_for_address(message.summary.from_address.as_deref()?)
+    }
+
+    fn active_reader_tab(&self) -> Option<&ReaderTab> {
+        let id = self.active_tab?;
+        self.tabs.iter().find(|tab| tab.id == id)
+    }
+
+    fn cancel_reader_work(&mut self, id: MessageId) {
+        if self.reader_work.as_ref().is_some_and(|work| work.id == id) {
+            self.reader_work = None;
+            self.loading_reader = false;
+        }
+    }
+
+    fn finish_reader_work(&mut self, id: MessageId, request: u64) -> bool {
+        if self
+            .reader_work
+            .as_ref()
+            .is_some_and(|work| work.id == id && work.request == request)
+        {
+            self.cancel_reader_work(id);
+            true
+        } else {
+            false
+        }
     }
 
     fn reset_to_queue(&mut self) {
@@ -1450,11 +1499,12 @@ enum UiMessage {
     CloseTab(MessageId),
     MessageLoaded(
         MessageId,
+        u64,
         Result<(Box<Message>, bool, RemoteImagePreference), String>,
     ),
     ReviewBlueMessage(MessageId, BlueDecision),
     BlueMessageReviewed(ReaderPosition, ThreadId, BlueDecision, Result<(), String>),
-    MessageRendered(MessageId, bool, Result<RenderedPixels, String>),
+    MessageRendered(MessageId, u64, bool, Result<RenderedPixels, String>),
     LoadRemoteImages(MessageId),
     RemoteImagesAuthorized(
         MessageId,
@@ -1513,6 +1563,7 @@ enum UiMessage {
     ),
     UnpinThread(ThreadId),
     ThreadUnpinned(ThreadId, Result<(), String>),
+    DoneFromTab(MessageId),
     SetWork(ThreadId, ThreadWorkStatus),
     WorkSet(
         ThreadId,
@@ -2167,7 +2218,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.pending_link = None;
             app.screen = Screen::Mail;
             if let Some(id) = app.active_tab {
-                maybe_render_active(app, id)
+                load_active_reader(app, id)
             } else {
                 Task::none()
             }
@@ -2330,7 +2381,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.reset_to_queue();
             app.mode = ViewMode::Inbox;
             app.scope = ListScope::Address(address);
-            app.active_tab = None;
+            if let Some(id) = app.active_tab.take() {
+                app.cancel_reader_work(id);
+            }
             app.messages.clear();
             app.next_cursor = None;
             app.loading_blue_list = true;
@@ -2579,6 +2632,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             } else {
                 if app.tabs.len() == MAX_OPEN_TABS {
                     let removed = app.tabs.remove(0);
+                    app.cancel_reader_work(removed.id);
                     app.loaded.remove(&removed.id);
                     app.rendered.remove(&removed.id);
                     app.restricted_overrides.remove(&removed.id);
@@ -2586,6 +2640,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 app.tabs.push(ReaderTab {
                     id,
                     thread_id: summary.thread_id,
+                    inbox_class: summary.inbox_class,
                     subject: summary
                         .subject
                         .clone()
@@ -2594,17 +2649,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             app.active_tab = Some(id);
             app.trace_reader_state("message-open");
-            if app.loaded.contains_key(&id) {
-                return maybe_render_active(app, id);
-            }
-            let Some(backend) = app.backend.clone() else {
-                return Task::none();
-            };
-            app.loading_reader = true;
-            app.status = "Opening local verified copy…".into();
-            Task::perform(load_message(backend, id), move |result| {
-                UiMessage::MessageLoaded(id, result)
-            })
+            load_active_reader(app, id)
         }
         UiMessage::SelectTab(id) => {
             if !app.tabs.iter().any(|tab| tab.id == id) {
@@ -2612,20 +2657,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             app.active_tab = Some(id);
             app.trace_reader_state("tab-selected");
-            if app.loaded.contains_key(&id) {
-                return maybe_render_active(app, id);
-            }
-            let Some(backend) = app.backend.clone() else {
-                return Task::none();
-            };
-            app.loading_reader = true;
-            Task::perform(load_message(backend, id), move |result| {
-                UiMessage::MessageLoaded(id, result)
-            })
+            load_active_reader(app, id)
         }
         UiMessage::CloseTab(id) => {
             let position = app.tabs.iter().position(|tab| tab.id == id);
             let was_active = app.active_tab == Some(id);
+            app.cancel_reader_work(id);
             app.tabs.retain(|tab| tab.id != id);
             app.loaded.remove(&id);
             app.rendered.remove(&id);
@@ -2642,19 +2679,19 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.trace_reader_state("tab-closed");
             if was_active {
                 if let Some(id) = app.active_tab {
-                    return maybe_render_active(app, id);
+                    return load_active_reader(app, id);
                 }
                 app.loading_reader = false;
             }
             Task::none()
         }
-        UiMessage::MessageLoaded(id, result) => {
+        UiMessage::MessageLoaded(id, request, result) => {
+            if !app.finish_reader_work(id, request) {
+                return Task::none();
+            }
             let Some(tab) = app.tabs.iter_mut().find(|tab| tab.id == id) else {
                 return Task::none();
             };
-            if app.active_tab == Some(id) {
-                app.loading_reader = false;
-            }
             trace_reader(format_args!(
                 "message-load message={id} success={} active={}",
                 result.is_ok(),
@@ -2663,6 +2700,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             match result {
                 Ok((message, actionable_once, preference)) => {
                     tab.thread_id = message.summary.thread_id;
+                    tab.inbox_class = message.summary.inbox_class;
                     app.status = "Opened verified local copy".into();
                     app.loaded.insert(
                         id,
@@ -2700,8 +2738,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             }
             let thread = mail.message.summary.thread_id;
-            if matches!(decision, BlueDecision::Dismiss) && !app.completing_threads.insert(thread) {
-                return Task::none();
+            if matches!(decision, BlueDecision::Dismiss) {
+                if !app.completing_threads.insert(thread) {
+                    return Task::none();
+                }
+                app.cancel_reader_work(id);
             }
             let position = ReaderPosition {
                 id,
@@ -2754,6 +2795,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         }
                     }
                 }
+            } else if matches!(decision, BlueDecision::Dismiss)
+                && app.screen == Screen::Mail
+                && app.active_tab == Some(id)
+            {
+                render = load_active_reader(app, id);
             }
             let refresh = finish_mutation(
                 app,
@@ -2768,16 +2814,16 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             );
             Task::batch([refresh, render])
         }
-        UiMessage::MessageRendered(id, with_remote_images, result) => {
+        UiMessage::MessageRendered(id, request, with_remote_images, result) => {
+            if !app.finish_reader_work(id, request) {
+                return Task::none();
+            }
             let Some(mail) = app.loaded.get_mut(&id) else {
                 return Task::none();
             };
             let expects_images = !mail.remote.render_images().is_empty();
             if mail.needs_sender_review() || expects_images != with_remote_images {
                 return Task::none();
-            }
-            if app.active_tab == Some(id) {
-                app.loading_reader = false;
             }
             match result {
                 Ok(frame) => {
@@ -3131,11 +3177,13 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 for account in result.accounts_to_sync {
                     queue_account_sync(app, account);
                 }
-                if result.remove_from_view {
-                    remove_message_from_view(app, result.message_id);
-                }
                 app.screen = Screen::Mail;
-                let mut tasks = vec![start_next_account_sync(app)];
+                let reader = if result.remove_from_view {
+                    remove_message_from_view(app, result.message_id)
+                } else {
+                    Task::none()
+                };
+                let mut tasks = vec![reader, start_next_account_sync(app)];
                 tasks.extend(reload_all_queues(app));
                 Task::batch(tasks)
             }
@@ -3297,6 +3345,25 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             finish_mutation(app, result.map(|()| "Unpinned conversation".into()))
         }
+        UiMessage::DoneFromTab(id) => {
+            let Some(tab) = app.active_reader_tab().filter(|tab| tab.id == id) else {
+                return Task::none();
+            };
+            let thread = tab.thread_id;
+            let mail = app.loaded.get(&id);
+            if mail.map_or(
+                tab.inbox_class == InboxClass::Cold,
+                LoadedMail::needs_sender_review,
+            ) {
+                if app.queue == Queue::Done {
+                    return Task::none();
+                }
+                if mail.is_some() {
+                    return update(app, UiMessage::ReviewBlueMessage(id, BlueDecision::Dismiss));
+                }
+            }
+            update(app, UiMessage::SetWork(thread, ThreadWorkStatus::Done))
+        }
         UiMessage::SetWork(thread, status) => {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
@@ -3306,14 +3373,18 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 queue: app.queue,
                 scope: app.scope.clone(),
             });
-            if status == ThreadWorkStatus::Done
-                && (!app
-                    .tabs
-                    .iter()
-                    .any(|tab| app.active_tab == Some(tab.id) && tab.thread_id == thread)
-                    || !app.completing_threads.insert(thread))
-            {
-                return Task::none();
+            if status == ThreadWorkStatus::Done {
+                let Some(id) = app
+                    .active_reader_tab()
+                    .filter(|tab| tab.thread_id == thread)
+                    .map(|tab| tab.id)
+                else {
+                    return Task::none();
+                };
+                if !app.completing_threads.insert(thread) {
+                    return Task::none();
+                }
+                app.cancel_reader_work(id);
             }
             app.status = "Saving conversation state…".into();
             Task::perform(set_work(backend, thread, status), move |result| {
@@ -3326,6 +3397,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 if let Ok(message) = result {
                     return finish_completed_conversation(app, thread, position, message);
                 }
+                let reader = position
+                    .filter(|position| {
+                        app.screen == Screen::Mail && app.active_tab == Some(position.id)
+                    })
+                    .map_or_else(Task::none, |position| load_active_reader(app, position.id));
+                return Task::batch([reader, finish_mutation(app, result)]);
             }
             finish_mutation(app, result)
         }
@@ -4159,6 +4236,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.contact_editor = None;
                     app.screen = output.origin.return_screen();
                     app.status = "Contact and future-mail workflow saved".into();
+                    let mut reader = Task::none();
                     if let ContactEditorOrigin::BlueSender(id) = output.origin {
                         let saved_sender = app
                             .loaded_message(id)
@@ -4169,10 +4247,13 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                                 })
                             });
                         if saved_sender {
-                            remove_message_from_view(app, id);
+                            reader = remove_message_from_view(app, id);
                         }
                     }
-                    return Task::batch(reload_queues(app, EmptyPersonScope::ReturnToPeople));
+                    return reader.chain(Task::batch(reload_queues(
+                        app,
+                        EmptyPersonScope::ReturnToPeople,
+                    )));
                 }
                 Err(error) => app.status = format!("Could not save contact: {error}"),
             }
@@ -10497,10 +10578,23 @@ fn reader(app: &App) -> Element<'_, UiMessage> {
     let content: Element<'_, UiMessage> =
         if let Some(mail) = app.active_tab.and_then(|id| app.loaded.get(&id)) {
             reader_message(app, mail)
-        } else if app.loading_reader {
-            container(text("Opening local verified copy…").size(15).color(MUTED))
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
+        } else if let Some(tab) = app.active_reader_tab() {
+            let mut message = column![text(&tab.subject).size(20).color(INK),].spacing(10);
+            if app.queue != Queue::Done || tab.inbox_class != InboxClass::Cold {
+                message = message.push(reader_action(
+                    "Done",
+                    "Complete this conversation and open the next message. Press d while reading.",
+                    SUCCESS,
+                    UiMessage::DoneFromTab(tab.id),
+                ));
+            }
+            if app.loading_reader {
+                message = message.push(text("Opening local verified copy…").size(15).color(MUTED));
+            }
+            container(message)
+                .padding(20)
+                .width(Length::Fill)
+                .height(Length::Fill)
                 .into()
         } else {
             reader_empty(app)
@@ -11572,17 +11666,56 @@ fn dkim_summary(message: &Message) -> String {
     }
 }
 
+fn load_active_reader(app: &mut App, id: MessageId) -> Task<UiMessage> {
+    if app.reader_work.as_ref().is_some_and(|work| work.id == id) {
+        return Task::none();
+    }
+    app.reader_work = None;
+    app.loading_reader = false;
+    let Some(tab) = app.active_reader_tab() else {
+        return Task::none();
+    };
+    if app.completing_threads.contains(&tab.thread_id) {
+        return Task::none();
+    }
+    if app.loaded.contains_key(&id) {
+        return maybe_render_active(app, id);
+    }
+    let Some(backend) = app.backend.clone() else {
+        return Task::none();
+    };
+    app.reader_request += 1;
+    let request = app.reader_request;
+    let (load, handle) = Task::perform(load_message(backend, id), move |result| {
+        UiMessage::MessageLoaded(id, request, result)
+    })
+    .abortable();
+    app.reader_work = Some(ReaderWork {
+        id,
+        request,
+        operation: ReaderOperation::Load(handle),
+    });
+    app.loading_reader = true;
+    app.status = "Opening local verified copy…".into();
+    load
+}
+
 fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
     let Some(mail) = app.loaded.get(&id) else {
         return Task::none();
     };
     let message = &mail.message;
+    if app.active_tab != Some(id) || app.completing_threads.contains(&message.summary.thread_id) {
+        return Task::none();
+    }
     if message_is_blocked(message) && !app.restricted_overrides.contains(&id) {
         trace_reader(format_args!("render-blocked message={id}"));
+        app.cancel_reader_work(id);
         app.loading_reader = false;
         return Task::none();
     }
     if mail.needs_sender_review() {
+        app.cancel_reader_work(id);
         app.loading_reader = false;
         trace_reader(format_args!("reader-plain-blue message={id}"));
         return Task::none();
@@ -11599,19 +11732,29 @@ fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
         rendered.width == app.reader_render_width
             && rendered.with_remote_images == with_remote_images
     }) {
+        app.cancel_reader_work(id);
         return reader_remote::start(app, id, false);
     }
     app.rendered.remove(&id);
     let html = email_document(message);
     let has_html = message.body_html.is_some();
     let width = app.reader_render_width;
+    app.reader_request += 1;
+    let request = app.reader_request;
+    let cancellation = RenderCancellation::default();
+    app.reader_work = Some(ReaderWork {
+        id,
+        request,
+        operation: ReaderOperation::Render(cancellation.clone()),
+    });
     app.loading_reader = true;
     trace_reader(format_args!(
         "render-start message={id} width={width} has_html={has_html}",
     ));
-    Task::perform(render_mail(html, width, images), move |result| {
-        UiMessage::MessageRendered(id, with_remote_images, result)
-    })
+    Task::perform(
+        render_mail(html, width, images, cancellation),
+        move |result| UiMessage::MessageRendered(id, request, with_remote_images, result),
+    )
 }
 
 fn check_reader_fonts() -> Task<UiMessage> {
@@ -11714,6 +11857,7 @@ fn finish_completed_conversation(
         }
     });
     if closed_active {
+        app.reader_work = None;
         app.active_tab = None;
         app.loading_reader = false;
     }
@@ -11861,26 +12005,9 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
         Key::Character("f") if app.active_tab.is_some() => {
             Task::done(UiMessage::Forward(app.active_tab.expect("guarded above")))
         }
-        Key::Character("d") if matches!(modified_key.as_ref(), Key::Character("d")) => {
-            let Some(mail) = app.active_tab.and_then(|id| app.loaded.get(&id)) else {
-                return Task::none();
-            };
-            let summary = &mail.message.summary;
-            if mail.needs_sender_review() {
-                if app.queue == Queue::Done {
-                    return Task::none();
-                }
-                Task::done(UiMessage::ReviewBlueMessage(
-                    summary.id,
-                    BlueDecision::Dismiss,
-                ))
-            } else {
-                Task::done(UiMessage::SetWork(
-                    summary.thread_id,
-                    ThreadWorkStatus::Done,
-                ))
-            }
-        }
+        Key::Character("d") if matches!(modified_key.as_ref(), Key::Character("d")) => app
+            .active_tab
+            .map_or_else(Task::none, |id| update(app, UiMessage::DoneFromTab(id))),
         Key::Named(Named::ArrowDown) | Key::Character("j") => {
             if app.active_tab.is_some() && !app.mode.is_sender_table() {
                 Task::done(UiMessage::NavigateMessage(1))
@@ -13332,7 +13459,8 @@ async fn apply_bulk_action(
     Ok(format!("Applied {action:?} to {count} message(s)"))
 }
 
-fn remove_message_from_view(app: &mut App, id: MessageId) {
+fn remove_message_from_view(app: &mut App, id: MessageId) -> Task<UiMessage> {
+    app.cancel_reader_work(id);
     app.messages.retain(|message| message.id != id);
     for loaded in app.queue_cache.values_mut() {
         loaded.page.items.retain(|message| message.id != id);
@@ -13343,7 +13471,11 @@ fn remove_message_from_view(app: &mut App, id: MessageId) {
     app.restricted_overrides.remove(&id);
     if app.active_tab == Some(id) {
         app.active_tab = app.tabs.last().map(|tab| tab.id);
+        if let Some(active) = app.active_tab {
+            return load_active_reader(app, active);
+        }
     }
+    Task::none()
 }
 
 fn reload_workflow_pages<'a>(
@@ -14218,12 +14350,14 @@ async fn render_mail(
     html: String,
     width: u32,
     remote_images: Arc<Vec<EncodedRemoteImage>>,
+    cancellation: RenderCancellation,
 ) -> Result<RenderedPixels, String> {
     tokio::task::spawn_blocking(move || {
         let mut job = RenderJob::new(html, width, RENDER_HEIGHT);
         job.selection_geometry = true;
         job.remote_images = Arc::unwrap_or_clone(remote_images);
-        let mut frame = render_isolated(&job).map_err(|error| error.to_string())?;
+        let mut frame = render_gui_isolated_cancellable(&job, &cancellation)
+            .map_err(|error| error.to_string())?;
         let height = compact_reader_height(&frame);
         frame
             .rgba
