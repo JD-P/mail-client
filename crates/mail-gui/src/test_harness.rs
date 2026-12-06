@@ -789,6 +789,11 @@ mod tests {
             &mut gui.app,
             UiMessage::SetWork(thread, ThreadWorkStatus::Done),
         );
+        let repeated = update(
+            &mut gui.app,
+            UiMessage::SetWork(thread, ThreadWorkStatus::Done),
+        );
+        assert!(into_stream(repeated).is_none());
         let mut saved = into_stream(save).unwrap();
         let Some(Action::Output(completed)) = saved.next().await else {
             panic!("expected the saved workflow state");
@@ -800,7 +805,7 @@ mod tests {
         assert!(!gui.app.loading_list);
         let _ = update(
             &mut gui.app,
-            UiMessage::QueueLoaded(revision, Queue::Action, Ok(stale_page)),
+            UiMessage::QueueLoaded(revision, Queue::Action, MESSAGE_PAGE_SIZE, Ok(stale_page)),
         );
         assert!(gui.app.messages.is_empty());
         gui.run_task(refresh).await.unwrap();

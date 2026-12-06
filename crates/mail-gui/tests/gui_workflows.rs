@@ -437,6 +437,63 @@ async fn done_shortcut_removes_the_conversation_and_opens_the_next_message() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_done_keeps_advancing_past_the_first_page() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(backend_config(profile.path())).await.unwrap();
+    backend
+        .contacts()
+        .add(NewContact {
+            display_name: "Known sender".into(),
+            addresses: vec![ContactAddress {
+                address: "known@example.test".into(),
+                accepted_name: None,
+            }],
+        })
+        .await
+        .unwrap();
+    for index in 0..104 {
+        backend
+            .messages()
+            .ingest(IngestMessage {
+                raw: format!(
+                    "From: known@example.test\r\nSubject: Conversation {index}\r\nMessage-ID: <done-{index}@example.test>\r\n\r\nHello."
+                )
+                .into_bytes(),
+                remote: None,
+                received_at: Some(1_790_000_000 + index),
+                user_classification: Some(UserClassification::NotSpam),
+            })
+            .await
+            .unwrap();
+    }
+    drop(backend);
+
+    let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+    gui.press(TestKey::Escape).await.unwrap();
+    assert_eq!(gui.snapshot().subjects.len(), 100);
+    for _ in 0..99 {
+        gui.press(TestKey::ArrowDown).await.unwrap();
+    }
+    gui.press(TestKey::Enter).await.unwrap();
+    assert_eq!(
+        gui.snapshot().active_subject.as_deref(),
+        Some("Conversation 4")
+    );
+
+    for expected in [
+        "Conversation 3",
+        "Conversation 2",
+        "Conversation 1",
+        "Conversation 0",
+    ] {
+        gui.press(TestKey::Character('d')).await.unwrap();
+        let snapshot = gui.snapshot();
+        assert_eq!(snapshot.active_subject.as_deref(), Some(expected));
+        assert!(snapshot.subjects.iter().any(|subject| subject == expected));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gui_composition_reaches_smtp_xoauth2_and_sent() {
     let server = SmtpOAuthServer::start().await;
     let profile = tempfile::tempdir().unwrap();
