@@ -114,14 +114,22 @@ async fn bundled_worker_syncs_a_message_over_tls_with_xoauth2() {
         .sync_once(account.id)
         .await
         .expect("synchronize using the macOS sandbox");
-    assert_eq!(report.offline_downloaded_messages, 1);
-    assert!(report.offline_copy_complete);
     let messages = backend
         .messages()
         .list(MessageFilter::default())
         .await
         .unwrap();
-    assert_eq!(messages.items.len(), 1);
+    assert_eq!(messages.items.len(), 1, "sync report: {report:?}");
+    let content = backend
+        .messages()
+        .content_status(messages.items[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        report.offline_downloaded_messages, 1,
+        "sync report: {report:?}, content: {content:?}"
+    );
+    assert!(report.offline_copy_complete, "sync report: {report:?}");
     let message = backend.messages().get(messages.items[0].id).await.unwrap();
     assert!(message.body_text.contains(BODY.trim()));
     server.await.unwrap();
@@ -144,6 +152,7 @@ async fn serve_mail(listener: TcpListener, tls: TlsAcceptor) {
             "IMAP worker closed before logout"
         );
         let (tag, request) = line.trim_end().split_once(' ').unwrap();
+        eprintln!("fixture IMAP command: {request}");
         let response = match request {
             "CAPABILITY" => "* CAPABILITY IMAP4rev1 AUTH=XOAUTH2\r\n".into(),
             "AUTHENTICATE XOAUTH2" => {

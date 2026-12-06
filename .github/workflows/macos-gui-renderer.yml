@@ -81,8 +81,8 @@ jobs:
           if ! "$worker" --sandbox-self-test "$profile" ||
               ! LIZARD_TEST_IMAP_WORKER="$worker" \
                 cargo test --locked --release -p lizard-mail-backend --test macos_imap --test imap_worker -- --nocapture; then
-            /usr/bin/log show --last 2m --style compact \
-              --predicate 'eventMessage CONTAINS "lizard-mail-sync"' || true
+            sudo -n /usr/bin/log show --last 2m --style compact --info --debug \
+              --predicate 'eventMessage CONTAINS "lizard-mail-syn"' || true
             exit 1
           fi
       - name: Archive the signed bundle
