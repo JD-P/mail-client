@@ -10299,7 +10299,7 @@ fn help_view(_app: &App) -> Element<'_, UiMessage> {
                         .size(12)
                         .color(Color::WHITE),
                     section_title("Search operators"),
-                    text("from:  to:  cc:  bcc:  subject:  list:  account:  in:  label:\nhas:attachment  has:userlabels  is:read  is:unread  is:starred\nis:done  is:undone  is:waiting  is:muted  is:snoozed\npriority:high|normal|low  larger:10m  smaller:2k  size:1234\nafter:YYYY-MM-DD  before:YYYY-MM-DD  newer:  older:\nhas:security-warning  dkim:pass|fail|unsigned  pgp:encrypted|signed\nspam:provider|local|user  thread:trusted|mixed  tag:name\n\nUse quotes for phrases, a leading - for NOT, braces for OR, and parentheses for grouping.")
+                    text("Plain search terms match subjects and bodies.\nfrom:  to:  cc:  bcc:  subject:  body:  list:  account:  in:  label:\nhas:attachment  has:userlabels  is:read  is:unread  is:starred\nis:done  is:undone  is:waiting  is:muted  is:snoozed\npriority:high|normal|low  larger:10m  smaller:2k  size:1234\nafter:YYYY-MM-DD  before:YYYY-MM-DD  newer:  older:\nhas:security-warning  dkim:pass|fail|unsigned  pgp:encrypted|signed\nspam:provider|local|user  thread:trusted|mixed  tag:name\n\nUse quotes for phrases, a leading - for NOT, braces for OR, and parentheses for grouping.")
                         .size(11)
                         .color(MUTED),
                     section_title("Safety"),
@@ -14868,7 +14868,8 @@ fn filter_conditions_from_search(
                     return Err("a search check has an empty value".into());
                 }
                 output.push(match term.field.as_deref() {
-                    None => FilterCondition::BodyContains {
+                    None => return Err("Plain terms search both the subject and body. Use subject: or body: to choose one field before creating a rule.".into()),
+                    Some("body") => FilterCondition::BodyContains {
                         value: value.into(),
                     },
                     Some("subject") => FilterCondition::SubjectContains {
@@ -16730,6 +16731,11 @@ mod tests {
         );
         assert!(filter_conditions_from_search("-subject:spam", &[], &[]).is_err());
         assert!(filter_conditions_from_search("from:partial", &[], &[]).is_err());
+        assert!(filter_conditions_from_search("invoice", &[], &[]).is_err());
+        let (body, _) = filter_conditions_from_search("body:invoice", &[], &[]).unwrap();
+        assert!(
+            matches!(body.as_slice(), [FilterCondition::BodyContains { value }] if value == "invoice")
+        );
     }
 
     #[test]

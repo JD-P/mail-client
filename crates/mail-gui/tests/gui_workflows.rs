@@ -391,7 +391,7 @@ async fn reporting_spam_updates_action_search_results() {
     gui.press(TestKey::Escape).await.unwrap();
     gui.press(TestKey::Character('1')).await.unwrap();
     assert_eq!(gui.snapshot().queue, "Action");
-    gui.search("subject:archive").await.unwrap();
+    gui.search("archive").await.unwrap();
     assert_eq!(
         gui.snapshot().subjects,
         ["Archive reader", "Archive bulk", "Archive keep"]
@@ -403,7 +403,7 @@ async fn reporting_spam_updates_action_search_results() {
     );
     gui.report_active_message_as_spam().await.unwrap();
     assert_eq!(gui.snapshot().subjects, ["Archive bulk", "Archive keep"]);
-    gui.search("subject:archive").await.unwrap();
+    gui.search("archive").await.unwrap();
     assert_eq!(gui.snapshot().subjects, ["Archive bulk", "Archive keep"]);
 
     let backend = gui.backend().unwrap();

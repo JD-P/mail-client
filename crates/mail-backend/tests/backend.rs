@@ -629,6 +629,43 @@ async fn keyset_pagination_is_stable() {
 }
 
 #[tokio::test]
+async fn full_text_search_checks_subjects_and_bodies() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    for (id, subject, body, received_at) in [
+        ("title", "Quarterly budget", "The details are ready.", 1000),
+        ("body", "Update", "Quarterly budget", 900),
+        ("split", "Quarterly", "Budget", 800),
+    ] {
+        let mut request = IngestMessage::local(format!(
+            "From: example@example.test\r\nMessage-ID: <{id}@example.test>\r\nSubject: {subject}\r\n\r\n{body}\r\n"
+        ).into_bytes());
+        request.received_at = Some(received_at);
+        backend.ingest(request).await.unwrap();
+    }
+
+    for (query, expected) in [
+        ("budget", &[1000, 900, 800][..]),
+        ("quarterly budget", &[1000, 900, 800][..]),
+        (r#""quarterly budget""#, &[1000, 900][..]),
+        (r#"subject:"quarterly budget""#, &[1000][..]),
+        (r#"body:"quarterly budget""#, &[900][..]),
+        ("subject:quarterly -budget", &[][..]),
+        ("quarter", &[][..]),
+    ] {
+        let page = search_after_projection(&backend, query).await;
+        let received = page
+            .items
+            .iter()
+            .map(|item| item.received_at)
+            .collect::<Vec<_>>();
+        assert_eq!(received, expected, "query {query:?}");
+    }
+}
+
+#[tokio::test]
 async fn full_text_search_is_exact_across_sparse_history_and_pages() {
     let profile = tempfile::tempdir().unwrap();
     let backend = Backend::open(BackendConfig::new(profile.path()))

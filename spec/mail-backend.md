@@ -359,9 +359,9 @@ thread behavior.
 
 The first supported set should include:
 
-- bare full-text terms and quoted phrases;
+- bare full-text terms and quoted phrases across subjects and bodies;
 - parentheses, `AND`, `OR` and unary `-`;
-- `from:`, `to:`, `cc:`, `bcc:`, `subject:` and `deliveredto:`;
+- `from:`, `to:`, `cc:`, `bcc:`, `subject:`, `body:` and `deliveredto:`;
 - `after:`, `before:`, `older:`, `newer:`, `older_than:` and `newer_than:`;
 - `in:`, `label:`, `account:` and `is:` state predicates;
 - `has:attachment`, `filename:`, `size:`, `larger:` and `smaller:`;
@@ -488,7 +488,7 @@ hardware.
 
 ### Filters are not searches
 
-Gmail-shaped search is a retrieval language with substring and current-state
+Gmail-shaped search is a retrieval language with tokenized text and current-state
 semantics. Filter conditions are a separate structured model with exact typed
 fields. A filter is an ordered series of pure Boolean checks with an implicit
 AND; evaluation stops on the first false check, and an empty series is an

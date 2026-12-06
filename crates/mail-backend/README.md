@@ -224,8 +224,10 @@ set-based path exposed as `Backend::ingest_batch` and
 `Messages::ingest_batch`; `ingest_imap_header_batch` is the corresponding
 transport-neutral header projection boundary.
 
-The initial search grammar supports bare terms, quoted phrases, parentheses,
-`AND`, `OR`, unary `-`, `from:`, `to:`, `cc:`, `bcc:`, `subject:`,
+Bare terms and quoted phrases search the subject and locally indexed body.
+Text matches case-insensitive tokens, and a quoted phrase must occur within one
+field. Use `subject:` or `body:` to search one field. The grammar also supports
+parentheses, `AND`, `OR`, unary `-`, `from:`, `to:`, `cc:`, `bcc:`,
 `deliveredto:`, `after:`, `before:`, `older:`, `newer:`, `older_than:`,
 `newer_than:`, `in:`, `label:`, `account:`, `is:`, `has:attachment`,
 `filename:`, `list:`, `size:`, `larger:`, `smaller:` and exact `rfc822msgid:` or

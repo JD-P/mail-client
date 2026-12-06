@@ -451,8 +451,12 @@ impl SearchIndex {
         };
         let normalized = |field, value: &str| exact(field, &normalize(value));
         match term.field.as_deref() {
-            None => self.text_query(self.fields.body_text, &term.value, term),
+            None => Ok(Box::new(BooleanQuery::union(vec![
+                self.text_query(self.fields.subject, &term.value, term)?,
+                self.text_query(self.fields.body_text, &term.value, term)?,
+            ]))),
             Some("subject") => self.text_query(self.fields.subject, &term.value, term),
+            Some("body") => self.text_query(self.fields.body_text, &term.value, term),
             Some("from") => self.text_query(self.fields.from_address, &term.value, term),
             Some("to") => self.text_query(self.fields.to_address, &term.value, term),
             Some("cc") => self.text_query(self.fields.cc_address, &term.value, term),

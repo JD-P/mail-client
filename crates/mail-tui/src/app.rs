@@ -10693,7 +10693,10 @@ fn filter_condition_from_search_term(
     }
     let quoted = |value: &str| format!("{value:?}");
     match term.field.as_deref() {
-        None => Ok((
+        None => Err(BackendError::InvalidInput(
+            "Plain terms search both the subject and body. Use subject: or body: to choose one field before creating a rule.".into(),
+        )),
+        Some("body") => Ok((
             FilterCondition::BodyContains {
                 value: value.to_owned(),
             },
@@ -11219,6 +11222,12 @@ mod tests {
         assert!(partial_sender
             .to_string()
             .contains("complete email address"));
+
+        assert!(filter_conditions_from_search("invoice", &[], &[]).is_err());
+        let (body, _) = filter_conditions_from_search("body:invoice", &[], &[]).unwrap();
+        assert!(
+            matches!(body.as_slice(), [FilterCondition::BodyContains { value }] if value == "invoice")
+        );
     }
 
     #[test]

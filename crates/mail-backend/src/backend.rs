@@ -7800,10 +7800,9 @@ fn content_unavailable(id: MessageId, availability: MessageContentAvailability) 
 
 fn query_requires_complete_content(expression: &crate::QueryExpr) -> bool {
     match expression {
-        crate::QueryExpr::Term(term) => term
-            .field
-            .as_deref()
-            .is_none_or(|field| field.eq_ignore_ascii_case("filename")),
+        crate::QueryExpr::Term(term) => {
+            matches!(term.field.as_deref(), None | Some("body" | "filename"))
+        }
         crate::QueryExpr::And(items) | crate::QueryExpr::Or(items) => {
             items.iter().any(query_requires_complete_content)
         }

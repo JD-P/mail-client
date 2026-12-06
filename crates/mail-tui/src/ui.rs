@@ -1516,10 +1516,10 @@ fn draw_search_input(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     frame.render_widget(
         Paragraph::new(Text::from(vec![
             Line::styled(
-                "Words search message bodies; quote multiword phrases.",
+                "Words search subjects and bodies. Quote phrases to keep words together.",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Line::raw("Text: subject: from: to: cc: bcc: deliveredto: filename: list:"),
+            Line::raw("Text: subject: body: from: to: cc: bcc: deliveredto: filename: list:"),
             Line::raw("State: has:attachment · is:read/unread/starred/warm/cold/spam"),
             Line::raw("Dates: after:/newer:YYYY-MM-DD · before:/older:YYYY-MM-DD"),
             Line::raw("Age: newer_than:/older_than:7d, 2w, 3m, or 1y"),
