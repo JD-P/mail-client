@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const CLIPBOARD_PROOF: &str = "NATIVE CLIPBOARD PROOF";
+const INPUT_SETTLE: Duration = Duration::from_millis(100);
 
 struct ChildGuard(Child);
 
@@ -89,64 +90,40 @@ fn clipboard_text() -> Option<String> {
         .then(|| String::from_utf8_lossy(&result.stdout).into_owned())
 }
 
+fn move_pointer(window: &str, x: u32, y: u32) {
+    require_success(
+        "xdotool",
+        &[
+            "mousemove",
+            "--sync",
+            "--window",
+            window,
+            &x.to_string(),
+            &y.to_string(),
+        ],
+    );
+    // XSync only waits for the X server. Give the client time to consume the
+    // move before sending a button event at the new position.
+    thread::sleep(INPUT_SETTLE);
+}
+
 fn native_drag(window: &str, y: u32) {
-    require_success(
-        "xdotool",
-        &[
-            "mousemove",
-            "--sync",
-            "--window",
-            window,
-            "625",
-            &y.to_string(),
-        ],
-    );
+    move_pointer(window, 625, y);
     require_success("xdotool", &["mousedown", "1"]);
-    require_success(
-        "xdotool",
-        &[
-            "mousemove",
-            "--sync",
-            "--window",
-            window,
-            "1450",
-            &y.to_string(),
-        ],
-    );
+    thread::sleep(INPUT_SETTLE);
+    move_pointer(window, 1450, y);
     require_success("xdotool", &["mouseup", "1"]);
 }
 
 fn copy_from_context_menu(window: &str, y: u32) {
     let y = if y == 460 { y + 1 } else { y };
-    require_success(
-        "xdotool",
-        &[
-            "mousemove",
-            "--sync",
-            "--window",
-            window,
-            "790",
-            &y.to_string(),
-            "click",
-            "3",
-        ],
-    );
-    thread::sleep(Duration::from_millis(150));
+    move_pointer(window, 790, y);
+    require_success("xdotool", &["click", "3"]);
+    thread::sleep(INPUT_SETTLE);
     // The menu opens above the pointer in the lower half of the 920px window.
     let item_y = if y < 460 { y + 12 } else { y - 12 };
-    require_success(
-        "xdotool",
-        &[
-            "mousemove",
-            "--sync",
-            "--window",
-            window,
-            "805",
-            &item_y.to_string(),
-            "click",
-            "1",
-        ],
-    );
+    move_pointer(window, 805, item_y);
+    require_success("xdotool", &["click", "1"]);
 }
 
 fn fixture_message(fallback: bool) -> Vec<u8> {
@@ -329,12 +306,15 @@ async fn verify_native_copy(fallback: bool) {
         for y in rows {
             clear_clipboard();
             native_drag(&window, y);
-            thread::sleep(Duration::from_millis(150));
             if fallback {
+                thread::sleep(INPUT_SETTLE);
                 require_success("xdotool", &["key", "--clearmodifiers", "ctrl+c"]);
-                thread::sleep(Duration::from_millis(150));
             }
-            if let Some(text) = clipboard_text().filter(|text| text.contains(CLIPBOARD_PROOF)) {
+            // Let the client finish the clipboard write before another drag
+            // can clear its selection or make a late write look like success.
+            if let Some(text) = wait_for_clipboard(Duration::from_secs(1), |text| {
+                text.contains(CLIPBOARD_PROOF)
+            }) {
                 break 'outer (y, text);
             }
         }
@@ -360,15 +340,21 @@ async fn verify_native_copy(fallback: bool) {
 }
 
 fn assert_clipboard(expected: &str, action: &str) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    assert!(
+        wait_for_clipboard(Duration::from_secs(3), |text| text == expected).is_some(),
+        "{action} did not copy the selected prose"
+    );
+}
+
+fn wait_for_clipboard(timeout: Duration, matches: impl Fn(&str) -> bool) -> Option<String> {
+    let deadline = Instant::now() + timeout;
     loop {
-        if clipboard_text().as_deref() == Some(expected) {
-            break;
+        if let Some(text) = clipboard_text().filter(|text| matches(text)) {
+            return Some(text);
         }
-        assert!(
-            Instant::now() < deadline,
-            "{action} did not copy the selected prose"
-        );
+        if Instant::now() >= deadline {
+            return None;
+        }
         thread::sleep(Duration::from_millis(100));
     }
 }

@@ -30,7 +30,7 @@ jobs:
       - name: Install renderer build dependencies
         run: >-
           sudo apt-get update && sudo apt-get install -y
-          libfreetype-dev pkg-config xvfb xauth xclip xdotool
+          libfreetype-dev fonts-dejavu libxkbcommon-x11-0 pkg-config xvfb xauth xclip xdotool
 
       - name: Build the fail-closed network workers
         run: >-
@@ -43,6 +43,9 @@ jobs:
           --lib --test gui_workflows -- --nocapture --test-threads=1
 
       - name: Drag rendered prose through a native window and OS clipboard
+        env:
+          ICED_BACKEND: tiny-skia
+          LIZARD_MAIL_READER_TRACE: "1"
         run: >-
           xvfb-run -a -s "-screen 0 1920x1080x24"
           cargo test --locked -p lizard-mail-gui --features test-harness
