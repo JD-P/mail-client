@@ -476,6 +476,12 @@ enum ListScope {
     Search(String),
 }
 
+#[derive(Clone, Copy)]
+enum EmptyPersonScope {
+    Stay,
+    ReturnToPeople,
+}
+
 #[derive(Clone, Debug)]
 struct ReaderTab {
     id: MessageId,
@@ -1488,7 +1494,13 @@ enum UiMessage {
     OpenSecurityEvidence(MessageId),
     Waiting(waiting::Event),
     WaitsChecked(Result<usize, String>),
-    PersonScopeRefreshed(u64, Queue, ListScope, Result<PagedMessages, String>),
+    PersonScopeRefreshed(
+        u64,
+        Queue,
+        ListScope,
+        EmptyPersonScope,
+        Result<PagedMessages, String>,
+    ),
     UnpinThread(ThreadId),
     ThreadUnpinned(ThreadId, Result<(), String>),
     SetWork(ThreadId, ThreadWorkStatus),
@@ -3197,10 +3209,17 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 }
             }
         }
-        UiMessage::PersonScopeRefreshed(revision, queue, scope, result) => {
+        UiMessage::PersonScopeRefreshed(revision, queue, scope, empty_scope, result) => {
             if revision == app.workflow_revision && app.queue == queue && app.scope == scope {
                 match result {
                     Ok(page) => {
+                        if page.items.is_empty()
+                            && matches!(empty_scope, EmptyPersonScope::ReturnToPeople)
+                            && app.mode == ViewMode::Inbox
+                            && ViewMode::People.available_in(queue)
+                        {
+                            return update(app, UiMessage::SelectMode(ViewMode::People));
+                        }
                         let selected = app
                             .messages
                             .get(app.list_selected)
@@ -3268,7 +3287,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             };
             Task::perform(route_thread(backend, thread, route), UiMessage::RouteSet)
         }
-        UiMessage::RouteSet(result) => finish_mutation(app, result),
+        UiMessage::RouteSet(result) => {
+            finish_mutation_with_contact_refresh(app, result, EmptyPersonScope::ReturnToPeople)
+        }
+
         UiMessage::StartCompose => {
             let candidates = app
                 .accounts
@@ -4102,7 +4124,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             remove_message_from_view(app, id);
                         }
                     }
-                    return Task::batch(reload_all_queues(app));
+                    return Task::batch(reload_queues(app, EmptyPersonScope::ReturnToPeople));
                 }
                 Err(error) => app.status = format!("Could not save contact: {error}"),
             }
@@ -11654,6 +11676,14 @@ fn finish_completed_conversation(
 }
 
 fn finish_mutation(app: &mut App, result: Result<String, String>) -> Task<UiMessage> {
+    finish_mutation_with_contact_refresh(app, result, EmptyPersonScope::Stay)
+}
+
+fn finish_mutation_with_contact_refresh(
+    app: &mut App,
+    result: Result<String, String>,
+    empty_scope: EmptyPersonScope,
+) -> Task<UiMessage> {
     match result {
         Ok(status) => app.status = status,
         Err(error) => {
@@ -11662,7 +11692,7 @@ fn finish_mutation(app: &mut App, result: Result<String, String>) -> Task<UiMess
         }
     }
     app.loading_list = true;
-    Task::batch(reload_all_queues(app))
+    Task::batch(reload_queues(app, empty_scope))
 }
 
 fn subscription(_: &App) -> Subscription<UiMessage> {
@@ -13163,7 +13193,11 @@ fn reload_workflow_pages(
     })
 }
 
-fn reload_all_queues(app: &mut App) -> Vec<Task<UiMessage>> {
+fn reload_all_queues(app: &App) -> Vec<Task<UiMessage>> {
+    reload_queues(app, EmptyPersonScope::Stay)
+}
+
+fn reload_queues(app: &App, empty_scope: EmptyPersonScope) -> Vec<Task<UiMessage>> {
     let Some(backend) = app.backend.clone() else {
         return Vec::new();
     };
@@ -13174,7 +13208,9 @@ fn reload_all_queues(app: &mut App) -> Vec<Task<UiMessage>> {
         let scope = app.scope.clone();
         tasks.push(Task::perform(
             load_sender_messages(backend, queue, addresses.clone(), None),
-            move |result| UiMessage::PersonScopeRefreshed(revision, queue, scope.clone(), result),
+            move |result| {
+                UiMessage::PersonScopeRefreshed(revision, queue, scope.clone(), empty_scope, result)
+            },
         ));
     }
     tasks

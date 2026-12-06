@@ -632,6 +632,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn routing_mail_returns_to_people_when_the_contact_view_empties() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut config = BackendConfig::new(profile.path());
+        config.credential_storage = CredentialStoragePolicy::ProfileOnly;
+        let backend = Backend::open(config).await.unwrap();
+        let contact = backend
+            .contacts()
+            .add(NewContact {
+                display_name: "Known sender".into(),
+                addresses: vec![ContactAddress {
+                    address: "known@example.test".into(),
+                    accepted_name: None,
+                }],
+            })
+            .await
+            .unwrap();
+        for index in 0..2 {
+            backend
+                .messages()
+                .ingest(IngestMessage {
+                    raw: format!(
+                        "From: known@example.test\r\nSubject: Conversation {index}\r\nMessage-ID: <route-{index}@example.test>\r\n\r\nHello."
+                    )
+                    .into_bytes(),
+                    remote: None,
+                    received_at: Some(1_790_000_000 + index),
+                    user_classification: Some(UserClassification::NotSpam),
+                })
+                .await
+                .unwrap();
+        }
+        drop(backend);
+
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        for (source, destination) in [(Queue::Action, Queue::Fyi), (Queue::Fyi, Queue::Action)] {
+            gui.dispatch(UiMessage::SelectQueue(source)).await.unwrap();
+            gui.dispatch(UiMessage::SelectMode(ViewMode::People))
+                .await
+                .unwrap();
+            gui.press(TestKey::Enter).await.unwrap();
+            assert!(matches!(gui.app.scope, ListScope::Person(..)));
+            assert_eq!(gui.app.messages.len(), 2);
+
+            let message = gui.app.messages[0].clone();
+            gui.dispatch(UiMessage::OpenMessage(message.clone()))
+                .await
+                .unwrap();
+            gui.dispatch(UiMessage::EditReaderContact(message.id))
+                .await
+                .unwrap();
+            gui.dispatch(UiMessage::ContactToggleRoute).await.unwrap();
+            gui.dispatch(UiMessage::ContactSave).await.unwrap();
+            assert_eq!(gui.app.queue, source);
+            assert_eq!(gui.app.mode, ViewMode::People);
+            assert_eq!(gui.app.scope, ListScope::Queue);
+            assert!(gui.app.people.rows.is_empty());
+            assert_eq!(gui.app.queue_count(destination), 2);
+        }
+
+        gui.dispatch(UiMessage::SelectQueue(Queue::Action))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::SelectMode(ViewMode::People))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::OpenPerson(contact.id))
+            .await
+            .unwrap();
+        let scope = gui.app.scope.clone();
+        let conversations = gui.app.messages.clone();
+
+        gui.dispatch(UiMessage::RouteThread(
+            conversations[0].thread_id,
+            WarmRoute::Fyi,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(gui.app.mode, ViewMode::Inbox);
+        assert_eq!(gui.app.scope, scope);
+        assert_eq!(gui.app.messages.len(), 1);
+        assert_eq!(gui.app.messages[0].id, conversations[1].id);
+
+        gui.dispatch(UiMessage::RouteThread(
+            conversations[1].thread_id,
+            WarmRoute::Fyi,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(gui.app.queue, Queue::Action);
+        assert_eq!(gui.app.mode, ViewMode::People);
+        assert_eq!(gui.app.scope, ListScope::Queue);
+        assert!(gui.app.people.rows.is_empty());
+    }
+
+    #[tokio::test]
     async fn lowercase_d_marks_the_open_conversation_done() {
         let profile = tempfile::tempdir().unwrap();
         let mut config = BackendConfig::new(profile.path());
