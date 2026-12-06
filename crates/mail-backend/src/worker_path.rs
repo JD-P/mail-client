@@ -21,12 +21,12 @@ fn discover_from(executable: Option<&Path>, name: &str, libexec: &Path) -> PathB
     }
 
     // Cargo keeps the public binaries in the profile directory. Test
-    // executables can be under deps/ or under build/<crate-hash>/out/.
+    // executables can be under deps/ or under build/<crate>/<hash>/out/.
     let cargo_profile = match directory.file_name().and_then(|value| value.to_str()) {
         Some("deps") => directory.parent(),
         Some("out") => directory
-            .parent()
-            .and_then(Path::parent)
+            .ancestors()
+            .nth(3)
             .filter(|build| build.ends_with("build"))
             .and_then(Path::parent),
         _ => None,
@@ -98,7 +98,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let debug = root.path().join("target/debug");
         let name = "lizard-mail-worker";
-        let executable = debug.join("build/lizard-mail-gui-1234/out/gui_workflows");
+        let executable = debug.join("build/lizard-mail-gui/640a0519e4165e9a/out/gui_workflows");
         let libexec = root.path().join("usr/libexec/lizard-mail");
         std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&libexec).unwrap();
@@ -108,7 +108,7 @@ mod tests {
             discover_from(Some(&executable), name, &libexec),
             debug.join(name)
         );
-        let unrelated = debug.join("unrelated/lizard-mail-gui-1234/out/gui_workflows");
+        let unrelated = debug.join("unrelated/lizard-mail-gui/640a0519e4165e9a/out/gui_workflows");
         assert_eq!(
             discover_from(Some(&unrelated), name, &libexec),
             libexec.join(name)

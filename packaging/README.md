@@ -68,7 +68,7 @@ Open a `linux-artifacts` run and download the `lizard-mail-gui-linux-x86_64-…`
 artifact. Unzip the Actions download, extract the inner tarball, and keep the
 three isolated workers beside the GUI executable. The build targets glibc
 2.35 or newer and uses the system FreeType library and DejaVu fonts. On
-Debian and Ubuntu, install `libfreetype6` and `fonts-dejavu-core`.
+Debian and Ubuntu, install `libfreetype6` and `fonts-dejavu`.
 
 ```sh
 tar -xzf lizard-mail-gui-linux-x86_64.tar.gz
