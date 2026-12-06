@@ -806,6 +806,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn done_advances_when_an_inbox_refresh_arrives_before_the_save_callback() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut config = BackendConfig::new(profile.path());
+        config.credential_storage = CredentialStoragePolicy::ProfileOnly;
+        let backend = Backend::open(config).await.unwrap();
+        backend
+            .contacts()
+            .add(NewContact {
+                display_name: "Known sender".into(),
+                addresses: vec![ContactAddress {
+                    address: "known@example.test".into(),
+                    accepted_name: None,
+                }],
+            })
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for (index, (subject, references)) in [
+            ("Last", ""),
+            ("Next", ""),
+            ("Finish this", ""),
+            ("Above", ""),
+            (
+                "Re: Finish this",
+                "In-Reply-To: <overlap-2@example.test>\r\nReferences: <overlap-2@example.test>\r\n",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ids.push(
+                backend
+                    .messages()
+                    .ingest(IngestMessage {
+                        raw: format!(
+                            "From: known@example.test\r\nSubject: {subject}\r\nMessage-ID: <overlap-{index}@example.test>\r\n{references}\r\nHello."
+                        ).into_bytes(),
+                        remote: None,
+                        received_at: Some(1_790_000_000 + index as i64),
+                        user_classification: Some(UserClassification::NotSpam),
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        drop(backend);
+
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        gui.press(TestKey::Escape).await.unwrap();
+        assert_eq!(gui.app.messages[0].thread_id, gui.app.messages[2].thread_id);
+        let mut events = gui.app.backend.as_ref().unwrap().events().subscribe();
+        let target = gui.app.messages[2].clone();
+        let _pending_reader = update(&mut gui.app, UiMessage::OpenMessage(target));
+
+        let mut advance = Task::none();
+        for (current, next) in [(ids[2], ids[1]), (ids[1], ids[0])] {
+            let save = update(&mut gui.app, UiMessage::DoneFromTab(current));
+            let Some(Action::Output(saved)) = into_stream(save).unwrap().next().await else {
+                panic!("expected Done to save");
+            };
+            // Let the live update refresh the list from the committed state
+            // before the reader receives its own completion callback.
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.kind, "thread_work_state_changed");
+            gui.dispatch(UiMessage::BackendEvents(vec![event]))
+                .await
+                .unwrap();
+            assert!(!gui.app.messages.iter().any(|message| message.id == current));
+            assert_eq!(gui.app.active_tab, Some(current));
+            gui.press(TestKey::Character('d')).await.unwrap();
+
+            advance = update(&mut gui.app, saved);
+            assert_eq!(gui.app.active_tab, Some(next));
+        }
+        gui.run_task(advance).await.unwrap();
+        assert_eq!(gui.app.queue_count(Queue::Done), 3);
+        assert_eq!(gui.snapshot().subjects, ["Above", "Last"]);
+    }
+
+    #[tokio::test]
     async fn lowercase_d_marks_the_open_conversation_done() {
         let profile = tempfile::tempdir().unwrap();
         let mut config = BackendConfig::new(profile.path());

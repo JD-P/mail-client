@@ -514,6 +514,67 @@ struct ReaderPosition {
     id: MessageId,
     queue: Queue,
     scope: ListScope,
+    list_position: Option<ReaderListPosition>,
+}
+
+#[derive(Clone)]
+struct ReaderListPosition {
+    previous: Option<MessageId>,
+    next: Option<MessageId>,
+    offset: usize,
+}
+
+impl ReaderPosition {
+    fn capture(app: &App, id: MessageId, thread: ThreadId) -> Self {
+        let list_position = app
+            .messages
+            .iter()
+            .position(|message| message.id == id && message.thread_id == thread)
+            .map(|index| {
+                let mut preceding = app.messages[..index]
+                    .iter()
+                    .rev()
+                    .filter(|message| message.thread_id != thread)
+                    .peekable();
+                let previous = preceding.peek().map(|message| message.id);
+                let next = app.messages[index + 1..]
+                    .iter()
+                    .find(|message| message.thread_id != thread)
+                    .map(|message| message.id);
+                ReaderListPosition {
+                    previous,
+                    next,
+                    offset: preceding.count(),
+                }
+            });
+        Self {
+            id,
+            queue: app.queue,
+            scope: app.scope.clone(),
+            list_position,
+        }
+    }
+
+    fn following_index(&self, messages: &[MessageSummary], thread: ThreadId) -> Option<usize> {
+        if let Some(index) = messages
+            .iter()
+            .position(|message| message.id == self.id && message.thread_id == thread)
+        {
+            return Some(index + 1);
+        }
+
+        // A live refresh may omit a committed conversation before its
+        // completion reaches the reader. Find its former place by its neighbors.
+        let position = self.list_position.as_ref()?;
+        let locate = |id| messages.iter().position(|message| message.id == id);
+        Some(
+            position
+                .next
+                .and_then(locate)
+                .or_else(|| position.previous.and_then(locate).map(|index| index + 1))
+                .unwrap_or_else(|| position.offset.min(messages.len())),
+        )
+    }
 }
 
 struct LoadedMail {
@@ -2744,11 +2805,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 }
                 app.cancel_reader_work(id);
             }
-            let position = ReaderPosition {
-                id,
-                queue: app.queue,
-                scope: app.scope.clone(),
-            };
+            let position = ReaderPosition::capture(app, id, thread);
             Task::perform(
                 apply_blue_decision(backend, thread, decision),
                 move |result| {
@@ -3368,11 +3425,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
-            let position = app.active_tab.map(|id| ReaderPosition {
-                id,
-                queue: app.queue,
-                scope: app.scope.clone(),
-            });
+            let position = app
+                .active_tab
+                .map(|id| ReaderPosition::capture(app, id, thread));
             if status == ThreadWorkStatus::Done {
                 let Some(id) = app
                     .active_reader_tab()
@@ -11792,11 +11847,8 @@ fn finish_completed_conversation(
                 && app.active_tab == Some(position.id)
         })
         .and_then(|position| {
-            let index = app
-                .messages
-                .iter()
-                .position(|message| message.id == position.id && message.thread_id == thread)?;
-            let following = app.messages[index + 1..]
+            let index = position.following_index(&app.messages, thread)?;
+            let following = app.messages[index..]
                 .iter()
                 .find(|message| message.thread_id != thread);
             if following.is_none() && removes_from_list && app.next_cursor.is_some() {
@@ -16262,14 +16314,11 @@ mod tests {
                 let result =
                     apply_blue_decision(backend.clone(), thread, BlueDecision::TrustOnce).await;
                 assert!(result.is_ok());
+                let position = ReaderPosition::capture(&app, id, thread);
                 let _ = update(
                     &mut app,
                     UiMessage::BlueMessageReviewed(
-                        ReaderPosition {
-                            id,
-                            queue: Queue::Cold,
-                            scope: ListScope::Queue,
-                        },
+                        position,
                         thread,
                         BlueDecision::TrustOnce,
                         result,
