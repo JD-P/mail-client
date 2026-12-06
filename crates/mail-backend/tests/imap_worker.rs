@@ -56,31 +56,45 @@ fn worker_path() -> PathBuf {
 #[tokio::test]
 async fn a_missing_worker_is_recorded_in_account_sync_state() {
     let profile = tempfile::tempdir().unwrap();
-    let backend = Backend::open(BackendConfig::new(profile.path())).await.unwrap();
-    let account = backend.accounts().add(NewAccount {
-        name: "Missing IMAP worker".into(),
-        kind: AccountKind::Imap,
-        credential_ref: None,
-        imap: Some(ImapSettings {
-            host: "127.0.0.1".into(),
-            port: 993,
-            username: "reader@example.test".into(),
-            security: ImapSecurity::ImplicitTls,
-        }),
-    }).await.unwrap();
-    let engine = backend.isolated_imap_account_engine(
-        Arc::new(FixtureCredentials),
-        ImapAccountEngineConfig::default(),
-        ImapSyncIsolationConfig {
-            worker_path: profile.path().join("missing-worker"),
-            ..ImapSyncIsolationConfig::default()
-        },
-    ).unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let account = backend
+        .accounts()
+        .add(NewAccount {
+            name: "Missing IMAP worker".into(),
+            kind: AccountKind::Imap,
+            credential_ref: None,
+            imap: Some(ImapSettings {
+                host: "127.0.0.1".into(),
+                port: 993,
+                username: "reader@example.test".into(),
+                security: ImapSecurity::ImplicitTls,
+            }),
+        })
+        .await
+        .unwrap();
+    let engine = backend
+        .isolated_imap_account_engine(
+            Arc::new(FixtureCredentials),
+            ImapAccountEngineConfig::default(),
+            ImapSyncIsolationConfig {
+                worker_path: profile.path().join("missing-worker"),
+                ..ImapSyncIsolationConfig::default()
+            },
+        )
+        .unwrap();
     let error = engine.sync_once(account.id).await.unwrap_err().to_string();
     let state = engine.state(account.id).await.unwrap();
-    assert_eq!(state.status, lizard_mail_backend::ImapAccountSyncStatus::Error);
+    assert_eq!(
+        state.status,
+        lizard_mail_backend::ImapAccountSyncStatus::Error
+    );
     assert!(error.contains("IMAP sync worker is unavailable"));
-    assert!(state.last_error.unwrap().contains("IMAP sync worker is unavailable"));
+    assert!(state
+        .last_error
+        .unwrap()
+        .contains("IMAP sync worker is unavailable"));
 }
 
 #[test]

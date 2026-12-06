@@ -1093,6 +1093,19 @@ impl StorageBudget {
         Ok(usage)
     }
 
+    pub(crate) async fn reconcile_removed_blobs(&self, removed_bytes: u64) -> Result<()> {
+        if self.refresh_profile {
+            self.measure().await?;
+        } else {
+            // Disposable workers start with the supervisor's usage snapshot
+            // and can account for their own removals without opening the
+            // rest of the profile.
+            let mut state = lock_state(&self.state);
+            state.observed_blob_bytes = state.observed_blob_bytes.saturating_sub(removed_bytes);
+        }
+        Ok(())
+    }
+
     async fn refresh_if_stale(&self) -> Result<()> {
         if !self.refresh_profile {
             return Ok(());

@@ -2033,10 +2033,10 @@ impl Backend {
         transaction.commit().await?;
         drop(connection);
         drop(blob_guard);
-        let removed_projection = {
+        let removed_bytes = {
             let _blob_guard = self.inner.blob_references.write().await;
             if self.blob_is_referenced(&previous_blob_hash).await? {
-                false
+                None
             } else {
                 self.inner
                     .blobs
@@ -2044,8 +2044,11 @@ impl Backend {
                     .await?
             }
         };
-        if removed_projection {
-            self.inner.storage.measure().await?;
+        if let Some(removed_bytes) = removed_bytes {
+            self.inner
+                .storage
+                .reconcile_removed_blobs(removed_bytes)
+                .await?;
         }
         self.openpgp().refresh_message_evidence(message_id).await?;
         self.flush_search_projection().await?;
