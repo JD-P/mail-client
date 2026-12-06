@@ -2,7 +2,6 @@ use super::WorkerLimits;
 use std::ffi::{CStr, CString};
 use std::fmt::Write;
 use std::io;
-use std::net::SocketAddr;
 use std::path::Path;
 
 unsafe extern "C" {
@@ -14,11 +13,7 @@ unsafe extern "C" {
     fn sandbox_free_error(error: *mut libc::c_char);
 }
 
-pub(super) fn install(
-    profile: &Path,
-    imap_addresses: &[SocketAddr],
-    limits: &WorkerLimits,
-) -> Result<(), String> {
+pub(super) fn install(profile: &Path, limits: &WorkerLimits) -> Result<(), String> {
     if !profile.is_absolute() {
         return Err("IMAP worker profile path must be absolute".into());
     }
@@ -54,23 +49,13 @@ pub(super) fn install(
             &profile.join(name),
         )?;
     }
-    for address in imap_addresses {
+    // Seatbelt's TCP filter accepts localhost or a wildcard host. Restrict
+    // the destination ports, as on Linux. The IMAP engine separately uses
+    // the account addresses resolved by the parent for this request.
+    for port in &limits.tcp_ports {
         writeln!(
             policy,
-            r#"(allow network-outbound (remote tcp "{address}"))"#
-        )
-        .unwrap();
-    }
-    // Match the encrypted DKIM resolver in authentication.rs (Hickory's QUAD9).
-    for address in [
-        "9.9.9.9:853",
-        "149.112.112.112:853",
-        "[2620:fe::fe]:853",
-        "[2620:fe::9]:853",
-    ] {
-        writeln!(
-            policy,
-            r#"(allow network-outbound (remote tcp "{address}"))"#
+            r#"(allow network-outbound (remote tcp "*:{port}"))"#
         )
         .unwrap();
     }
@@ -205,7 +190,6 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
     let other = denied.local_addr().map_err(|error| error.to_string())?;
     install(
         &profile,
-        &[address],
         &WorkerLimits {
             memory_bytes: 512 * 1024 * 1024,
             cpu_seconds: 30,
@@ -234,10 +218,6 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
     require_denied(
         TcpStream::connect(other),
         "connecting to an unlisted TCP port",
-    )?;
-    require_denied(
-        TcpStream::connect(SocketAddr::from(([127, 0, 0, 2], address.port()))),
-        "connecting to an unlisted IP on the IMAP port",
     )?;
     require_denied(UdpSocket::bind("127.0.0.1:0"), "binding a UDP socket")?;
     println!("macOS IMAP sandbox verified");

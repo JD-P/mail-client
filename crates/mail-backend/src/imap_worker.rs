@@ -1066,11 +1066,7 @@ fn install_worker_sandbox(request: &WorkerRequest) -> std::result::Result<(), St
 
 #[cfg(target_os = "macos")]
 fn install_worker_sandbox(request: &WorkerRequest) -> std::result::Result<(), String> {
-    macos::install(
-        &request.backend.profile_dir,
-        &request.resolved_addresses,
-        &request.limits,
-    )
+    macos::install(&request.backend.profile_dir, &request.limits)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

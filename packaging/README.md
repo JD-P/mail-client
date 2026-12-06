@@ -116,10 +116,11 @@ image bytes supplied by the GUI after an authorized download.
 
 The app bundles a separate, signed IMAP sync worker. It runs with a
 deny-by-default Seatbelt policy that limits file access to the mail database,
-blobs and partial downloads, and limits outbound TCP to the account's
-resolved IMAP endpoints and the encrypted DKIM resolver. CI checks the
-denials and imports a test message over TLS using XOAUTH2. CalDAV and archive
-workers currently require their Linux sandboxes.
+blobs and partial downloads. The sandbox permits outbound TCP on the account's
+IMAP port and the encrypted DKIM resolver port. The IMAP client uses the
+account addresses resolved by the parent. CI checks the sandbox denials and
+imports a test message over TLS using XOAUTH2. CalDAV and archive workers
+currently require their Linux sandboxes.
 
 ## Windows GUI
 
