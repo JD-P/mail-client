@@ -5453,6 +5453,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "unicode-segmentation",
  "zeroize",
 ]
 

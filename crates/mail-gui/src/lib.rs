@@ -54,6 +54,7 @@ use std::{
 use tokio::io::AsyncWriteExt;
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
+use unicode_segmentation::UnicodeSegmentation;
 use zeroize::{Zeroize, Zeroizing};
 
 mod delayed_tooltip;
@@ -7343,7 +7344,7 @@ fn compose_review_view(app: &App) -> Element<'_, UiMessage> {
         scrollable(
             container(
                 column![
-                    text(&composer.draft.content.subject).size(22).color(Color::WHITE),
+                    subject_text(&composer.draft.content.subject).size(22).color(Color::WHITE),
                     text(recipients).size(13).color(Color::from_rgb(0.80, 0.83, 0.88)),
                     horizontal_rule(1).style(rule_style(LINE)),
                     text("Attachments").size(11).color(MUTED),
@@ -8921,7 +8922,7 @@ fn draft_row(draft: &Draft) -> Element<'_, UiMessage> {
     container(
         row![
             column![
-                text(if draft.content.subject.trim().is_empty() {
+                subject_text(if draft.content.subject.trim().is_empty() {
                     "(no subject)"
                 } else {
                     &draft.content.subject
@@ -10577,7 +10578,9 @@ fn message_row<'a>(
                     text(format_time(message.received_at)).size(10).color(MUTED)
                 ]
                 .spacing(6),
-                text(shorten(subject, 47)).size(13).color(weight_color),
+                subject_text(shorten_subject(subject, 47))
+                    .size(13)
+                    .color(weight_color),
                 text(format!("{}{}", shorten(&message.preview, 58), attachment))
                     .size(11)
                     .color(MUTED),
@@ -10648,7 +10651,7 @@ fn task_rows(app: &App) -> Element<'_, UiMessage> {
                         .padding(0)
                         .style(transparent_button)
                         .on_press(UiMessage::OpenMessage(task.message.clone())),
-                    text(format!(
+                    subject_text(format!(
                         "{} · {}",
                         task.message
                             .from_address
@@ -10696,7 +10699,7 @@ fn reader(app: &App) -> Element<'_, UiMessage> {
         if let Some(mail) = app.active_tab.and_then(|id| app.loaded.get(&id)) {
             reader_message(app, mail)
         } else if let Some(tab) = app.active_reader_tab() {
-            let mut message = column![text(&tab.subject).size(20).color(INK),].spacing(10);
+            let mut message = column![subject_text(&tab.subject).size(20).color(INK)].spacing(10);
             if app.queue != Queue::Done || tab.inbox_class != InboxClass::Cold {
                 message = message.push(reader_action(
                     "Done",
@@ -10736,7 +10739,7 @@ fn reader_tabs(app: &App) -> Element<'_, UiMessage> {
             let active = app.active_tab == Some(tab.id);
             tabs = tabs.push(
                 row![
-                    button(text(shorten(&tab.subject, 24)).size(11))
+                    button(subject_text(shorten_subject(&tab.subject, 24)).size(11))
                         .padding([7, 10])
                         .style(tab_button(active))
                         .on_press(UiMessage::SelectTab(tab.id)),
@@ -10820,7 +10823,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         column![
             row![
                 column![
-                    text(message.summary.subject.as_deref().unwrap_or("(no subject)"))
+                    subject_text(message.summary.subject.as_deref().unwrap_or("(no subject)"))
                         .size(22)
                         .color(INK),
                     sender,
@@ -16146,6 +16149,28 @@ fn shorten(value: &str, maximum: usize) -> String {
         .collect()
 }
 
+fn shorten_subject(subject: &str, maximum: usize) -> String {
+    let mut clusters = subject.grapheme_indices(true);
+    if let Some((end, _)) = clusters.nth(maximum.saturating_sub(1)) {
+        if maximum == 0 || clusters.next().is_some() {
+            return format!("{}…", &subject[..end]);
+        }
+    }
+    subject.to_owned()
+}
+
+fn subject_text<'a>(
+    subject: impl iced::advanced::text::IntoFragment<'a>,
+) -> iced::widget::Text<'a> {
+    let subject = subject.into_fragment();
+    let shaping = if subject.is_ascii() {
+        text::Shaping::Basic
+    } else {
+        text::Shaping::Advanced
+    };
+    text(subject).shaping(shaping)
+}
+
 fn compact_path(path: &std::path::Path) -> String {
     shorten(&path.display().to_string(), 48)
 }
@@ -16628,6 +16653,90 @@ mod tests {
     fn shortening_is_unicode_safe() {
         assert_eq!(shorten("Abigail Marie", 8), "Abigail…");
         assert_eq!(shorten("郵便", 8), "郵便");
+        assert_eq!(shorten_subject("A❤️BC", 3), "A❤️…");
+        assert_eq!(shorten_subject("A❤️B", 3), "A❤️B");
+        assert_eq!(shorten_subject("A👩‍🦰BC", 3), "A👩‍🦰…");
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[tokio::test]
+    async fn mime_encoded_heart_subject_uses_font_fallback() {
+        use iced::advanced::{graphics::Viewport, mouse, renderer};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        use lizard_mail_backend::IngestMessage;
+
+        let profile = tempfile::tempdir().unwrap();
+        let backend = Backend::open(BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let raw = b"From: friend@example.test\r\nSubject: =?UTF-8?Q?Love_=E2=9D=A4=EF=B8=8F_?=\r\n =?UTF-8?B?8J+ptw==?=\r\n\r\nHello.";
+        let id = backend
+            .ingest(IngestMessage::local(raw.to_vec()))
+            .await
+            .unwrap();
+        let message = backend.messages().get(id).await.unwrap();
+        let subject = message.summary.subject.as_deref().unwrap();
+        assert_eq!(subject, "Love ❤️ 🩷");
+
+        // Pixel coverage here depends on an installed font with the pink heart glyph.
+        let has_pink_heart = {
+            let mut fonts = iced_tiny_skia::graphics::text::font_system()
+                .write()
+                .unwrap();
+            let fonts = fonts.raw();
+            let id = fonts
+                .db()
+                .faces()
+                .find(|face| {
+                    face.families
+                        .iter()
+                        .any(|(name, _)| name == "Noto Color Emoji")
+                })
+                .map(|face| face.id);
+            id.and_then(|id| fonts.get_font(id))
+                .is_some_and(|font| font.as_swash().charmap().map('🩷') != 0)
+        };
+        if !has_pink_heart {
+            return;
+        }
+        let viewport = Viewport::with_physical_size(Size::new(300, 60), 1.0);
+        let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            Font::DEFAULT,
+            iced::Pixels(16.0),
+        ));
+        let label: Element<'_, UiMessage> = subject_text(subject).size(26).color(INK).into();
+        let mut ui = UserInterface::build(
+            label,
+            viewport.logical_size(),
+            Cache::default(),
+            &mut renderer,
+        );
+        ui.draw(
+            &mut renderer,
+            &Theme::Light,
+            &renderer::Style { text_color: INK },
+            mouse::Cursor::Unavailable,
+        );
+        let iced::Renderer::Secondary(mut renderer) = renderer else {
+            unreachable!()
+        };
+        let mut pixels = tiny_skia::Pixmap::new(300, 60).unwrap();
+        let mut mask = tiny_skia::Mask::new(300, 60).unwrap();
+        renderer.draw::<&str>(
+            &mut pixels.as_mut(),
+            &mut mask,
+            &viewport,
+            &[iced::Rectangle::with_size(viewport.logical_size())],
+            Color::WHITE,
+            &[],
+        );
+        assert!(
+            pixels
+                .pixels()
+                .iter()
+                .any(|pixel| pixel.red() > 160 && pixel.red().saturating_sub(pixel.green()) > 32),
+            "the subject should display the colored emoji glyph"
+        );
     }
 
     #[test]
