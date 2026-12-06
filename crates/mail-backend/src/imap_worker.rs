@@ -4,7 +4,8 @@
 //! worker receives one resolved credential, operates on the durable profile,
 //! and exits.  On Linux the worker fails closed unless Landlock, no-new-privs,
 //! resource limits, signal scoping, TCP port restrictions, and the small
-//! seccomp adapter below are all installed.
+//! seccomp adapter below are all installed. On macOS it requires resource
+//! limits and a deny-by-default Seatbelt profile.
 
 use crate::{
     backend::DownloadAttemptGuard, AccountId, Backend, BackendConfig, BackendError,
@@ -27,6 +28,9 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(target_os = "macos")]
+mod macos;
 
 const WORKER_PROTOCOL_VERSION: u32 = 3;
 const MAX_WORKER_REQUEST_BYTES: usize = 2 * 1024 * 1024;
@@ -84,7 +88,7 @@ impl IsolatedImapAccountEngine {
         backend: Backend,
         credentials: Arc<dyn CredentialProvider>,
         engine_config: ImapAccountEngineConfig,
-        mut isolation: ImapSyncIsolationConfig,
+        isolation: ImapSyncIsolationConfig,
     ) -> Result<Self> {
         if isolation.memory_limit_bytes < 256 * 1024 * 1024
             || isolation.cpu_time_seconds == 0
@@ -98,13 +102,6 @@ impl IsolatedImapAccountEngine {
         if backend.inner.config.dkim_dns != DkimDnsResolver::Quad9Tls {
             return Err(BackendError::InvalidInput(
                 "isolated IMAP synchronization requires the encrypted TCP DKIM resolver".into(),
-            ));
-        }
-        isolation.worker_path = std::fs::canonicalize(&isolation.worker_path)
-            .map_err(|source| crate::error::io_error(isolation.worker_path.clone(), source))?;
-        if !isolation.worker_path.is_absolute() {
-            return Err(BackendError::InvalidInput(
-                "isolated IMAP worker path must be absolute".into(),
             ));
         }
         let engine = ImapAccountEngine::new(
@@ -358,6 +355,11 @@ impl IsolatedImapAccountEngine {
         operation: WorkerOperation,
         wall_timeout: Duration,
     ) -> std::result::Result<WorkerResult, WorkerFailure> {
+        let worker_path = std::fs::canonicalize(&self.isolation.worker_path).map_err(|error| {
+            WorkerFailure::infrastructure(format!(
+                "IMAP sync worker is unavailable. Install a complete Lizard Mail build ({error})."
+            ))
+        })?;
         let account = self
             .engine
             .load_imap_account(account_id)
@@ -450,11 +452,12 @@ impl IsolatedImapAccountEngine {
             },
             observed_storage,
         };
-        self.spawn_worker(request, wall_timeout).await
+        self.spawn_worker(&worker_path, request, wall_timeout).await
     }
 
     async fn spawn_worker(
         &self,
+        worker_path: &Path,
         request: WorkerRequest,
         wall_timeout: Duration,
     ) -> std::result::Result<WorkerResult, WorkerFailure> {
@@ -471,7 +474,7 @@ impl IsolatedImapAccountEngine {
         }
         let length = u32::try_from(payload.len())
             .map_err(|_| WorkerFailure::infrastructure("worker request length overflow"))?;
-        let mut child = Command::new(&self.isolation.worker_path)
+        let mut child = Command::new(worker_path)
             .arg("--worker-v1")
             .env_clear()
             .env("RUST_BACKTRACE", "0")
@@ -617,7 +620,7 @@ impl WorkerFailure {
     fn operation_wire(error: WireWorkerError) -> Self {
         Self {
             detail: bounded_error(&error.detail),
-            infrastructure: false,
+            infrastructure: error.sandbox_setup_failed,
             database_error: error.database_error,
         }
     }
@@ -718,6 +721,8 @@ struct WorkerResponse {
 struct WireWorkerError {
     detail: String,
     database_error: Option<WireDatabaseError>,
+    #[serde(default)]
+    sandbox_setup_failed: bool,
 }
 
 impl WireWorkerError {
@@ -736,6 +741,7 @@ impl WireWorkerError {
         Self {
             detail: bounded_error(&detail),
             database_error,
+            sandbox_setup_failed: false,
         }
     }
 }
@@ -851,12 +857,19 @@ pub(crate) fn run_worker_process() -> std::result::Result<(), String> {
         .enable_all()
         .build()
         .map_err(|error| format!("creating worker runtime: {error}"))?;
-    install_worker_sandbox(&request)?;
-
-    let response = runtime.block_on(run_worker_request(request));
+    let result = match install_worker_sandbox(&request) {
+        Ok(()) => runtime
+            .block_on(run_worker_request(request))
+            .map_err(|error| WireWorkerError::from_backend(&error)),
+        Err(error) => Err(WireWorkerError {
+            detail: bounded_error(&format!("Could not isolate the IMAP worker: {error}")),
+            database_error: None,
+            sandbox_setup_failed: true,
+        }),
+    };
     let response = WorkerResponse {
         protocol: WORKER_PROTOCOL_VERSION,
-        result: response.map_err(|error| WireWorkerError::from_backend(&error)),
+        result,
     };
     let bytes = serde_json::to_vec(&response)
         .map_err(|error| format!("serializing worker response: {error}"))?;
@@ -954,7 +967,12 @@ fn sandbox_self_test(profile: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn sandbox_self_test(profile: &Path) -> std::result::Result<(), String> {
+    macos::self_test(profile)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn sandbox_self_test(_profile: &Path) -> std::result::Result<(), String> {
     Err("isolated IMAP sandbox self-test is unavailable on this platform".into())
 }
@@ -1046,7 +1064,16 @@ fn install_worker_sandbox(request: &WorkerRequest) -> std::result::Result<(), St
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn install_worker_sandbox(request: &WorkerRequest) -> std::result::Result<(), String> {
+    macos::install(
+        &request.backend.profile_dir,
+        &request.resolved_addresses,
+        &request.limits,
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn install_worker_sandbox(_request: &WorkerRequest) -> std::result::Result<(), String> {
     Err("isolated IMAP synchronization has no fail-closed sandbox on this platform".into())
 }

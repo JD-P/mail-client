@@ -17,8 +17,9 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
 export MACOSX_DEPLOYMENT_TARGET=14.0
 
-cargo build --locked --release -p lizard-mail-gui --features macos-renderer \
-    --bin lizard-mail-gui --bin lizard-mail-render-worker
+cargo build --locked --release -p lizard-mail-gui -p lizard-mail-backend \
+    --features lizard-mail-gui/macos-renderer \
+    --bin lizard-mail-gui --bin lizard-mail-render-worker --bin lizard-mail-sync-worker
 artifacts=${CARGO_TARGET_DIR:-target}/release
 version=$("$artifacts/lizard-mail-gui" --version)
 
@@ -35,6 +36,7 @@ done
 cp "$dejavu/LICENSE" "$fonts/LICENSE"
 
 install -m 755 "$artifacts/lizard-mail-gui" "$contents/MacOS/"
+install -m 755 "$artifacts/lizard-mail-sync-worker" "$contents/MacOS/"
 install -m 755 "$artifacts/lizard-mail-render-worker" "$service_contents/MacOS/"
 cp packaging/macos/app-info.plist "$contents/Info.plist"
 cp packaging/macos/service-info.plist "$service_contents/Info.plist"
@@ -47,6 +49,7 @@ xcrun clang -std=c11 -D_DARWIN_C_SOURCE -fblocks -Wall -Wextra -Werror -O2 \
     packaging/macos/renderer-service.c -o "$service_contents/MacOS/lizard-mail-renderer-service"
 
 identity=${LIZARD_MACOS_SIGN_IDENTITY:--}
+codesign --force --sign "$identity" --options runtime "$contents/MacOS/lizard-mail-sync-worker"
 codesign --force --sign "$identity" --options runtime "$service_contents/MacOS/lizard-mail-render-worker"
 codesign --force --sign "$identity" --options runtime "$service"
 codesign --force --sign "$identity" --options runtime "$app"

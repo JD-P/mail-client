@@ -61,7 +61,7 @@ jobs:
         run: |
           rustup show active-toolchain
           bash packaging/build-macos-app.sh "$RUNNER_TEMP/Lizard Mail.app" "$RUNNER_TEMP/dejavu-fonts-ttf-2.37"
-      - name: Check bundled rendering and fail-closed standalone launch
+      - name: Check bundled text and image rendering and fail-closed standalone launch
         run: |
           if ! "$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-gui" --renderer-self-test; then
             /usr/bin/log show --last 2m --style compact \
@@ -72,6 +72,14 @@ jobs:
             echo "Standalone GUI unexpectedly rendered HTML without a bundled service" >&2
             exit 1
           fi
+      - name: Check the packaged IMAP worker and synchronize a fixture
+        run: |
+          worker="$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-sync-worker"
+          profile=$(mktemp -d "$RUNNER_TEMP/imap-probe.XXXXXX")
+          trap 'rm -rf -- "$profile"' EXIT
+          "$worker" --sandbox-self-test "$profile"
+          LIZARD_TEST_IMAP_WORKER="$worker" \
+            cargo test --locked --release -p lizard-mail-backend --test macos_imap -- --nocapture
       - name: Archive the signed bundle
         run: |
           ditto -c -k --keepParent "$RUNNER_TEMP/Lizard Mail.app" "$RUNNER_TEMP/lizard-mail-macos.zip"
