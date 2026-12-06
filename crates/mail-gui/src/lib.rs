@@ -64,6 +64,7 @@ mod reader_fonts;
 mod reader_links;
 mod reader_remote;
 mod reader_security;
+mod reader_tabs;
 mod selectable_image;
 mod sender_table;
 mod waiting;
@@ -1569,6 +1570,7 @@ enum UiMessage {
     OpenMessage(MessageSummary),
     SelectTab(MessageId),
     CloseTab(MessageId),
+    CloseAllTabs,
     MessageLoaded(
         MessageId,
         u64,
@@ -2809,6 +2811,18 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 }
                 app.loading_reader = false;
             }
+            Task::none()
+        }
+        UiMessage::CloseAllTabs => {
+            app.reader_work = None;
+            app.loading_reader = false;
+            app.tabs.clear();
+            app.active_tab = None;
+            app.loaded.clear();
+            app.rendered.clear();
+            app.restricted_overrides.clear();
+            app.status = "Closed all reader tabs".into();
+            app.trace_reader_state("tabs-closed");
             Task::none()
         }
         UiMessage::MessageLoaded(id, request, result) => {
@@ -10646,44 +10660,10 @@ fn reader(app: &App) -> Element<'_, UiMessage> {
         } else {
             reader_empty(app)
         };
-    container(column![reader_tabs(app), content])
+    container(column![reader_tabs::view(&app.tabs, app.active_tab), content])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(panel(READER_CHROME, LINE))
-        .into()
-}
-
-fn reader_tabs(app: &App) -> Element<'_, UiMessage> {
-    let mut tabs = row![].spacing(2);
-    if app.tabs.is_empty() {
-        tabs = tabs.push(
-            container(text("No message open").size(11).color(MUTED))
-                .padding([7, 12])
-                .width(Length::Fill),
-        );
-    } else {
-        for tab in &app.tabs {
-            let active = app.active_tab == Some(tab.id);
-            tabs = tabs.push(
-                row![
-                    button(subject_text(shorten_subject(&tab.subject, 24)).size(11))
-                        .padding([7, 10])
-                        .style(tab_button(active))
-                        .on_press(UiMessage::SelectTab(tab.id)),
-                    button(text("×").size(12))
-                        .padding([7, 6])
-                        .style(tab_button(active))
-                        .on_press(UiMessage::CloseTab(tab.id)),
-                ]
-                .spacing(0),
-            );
-        }
-        tabs = tabs.push(Space::with_width(Length::Fill));
-    }
-    container(tabs)
-        .height(Length::Fixed(34.0))
-        .width(Length::Fill)
-        .style(panel(Color::from_rgb(0.043, 0.052, 0.071), LINE))
         .into()
 }
 
@@ -16284,6 +16264,42 @@ fn rule_style(color: Color) -> impl Fn(&Theme) -> iced::widget::rule::Style {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn closing_all_tabs_cancels_pending_reader_work() {
+        let (mut app, _) = App::new(PathBuf::new());
+        app.tabs = (0..2)
+            .map(|index| ReaderTab {
+                id: MessageId::new(),
+                thread_id: ThreadId::new(),
+                inbox_class: InboxClass::Warm,
+                subject: format!("Message {index}"),
+            })
+            .collect();
+        let id = app.tabs[1].id;
+        let cancellation = RenderCancellation::default();
+        app.active_tab = Some(id);
+        app.loading_reader = true;
+        app.restricted_overrides.insert(id);
+        app.reader_work = Some(ReaderWork {
+            id,
+            request: 1,
+            operation: ReaderOperation::Render(cancellation.clone()),
+        });
+
+        let _ = update(&mut app, UiMessage::CloseAllTabs);
+        let _ = update(
+            &mut app,
+            UiMessage::MessageRendered(id, 1, false, Err("stale render".into())),
+        );
+        assert!(cancellation.is_cancelled());
+        assert!(app.tabs.is_empty());
+        assert!(app.active_tab.is_none());
+        assert!(app.reader_work.is_none());
+        assert!(!app.loading_reader);
+        assert!(app.restricted_overrides.is_empty());
+        assert_eq!(app.status, "Closed all reader tabs");
+    }
+
     #[tokio::test]
     async fn blue_sender_decisions_separate_one_conversation_from_future_mail() {
         use lizard_mail_backend::IngestMessage;
