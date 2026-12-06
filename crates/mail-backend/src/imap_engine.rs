@@ -38,6 +38,9 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize;
 
+mod initial_import;
+pub use initial_import::{InitialImportProgress, InitialImportReport, InitialImportStep};
+
 const MAX_QRESYNC_UID_SET_BYTES: usize = 32 * 1024;
 const MAX_TRACKED_UIDS: usize = 10_000_000;
 const MAX_IMAP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -783,69 +786,9 @@ impl ImapAccountEngine {
         mutations.attempted += projected.attempted;
         mutations.applied += projected.applied;
         mutations.conflicts += projected.conflicts;
-        let mut offline_downloaded_messages = 0usize;
-        let mut offline_download_failures = 0usize;
-        if self.config.offline_download_batch_size > 0 {
-            let mut hydration_progress = self
-                .backend
-                .data_lifecycle()
-                .offline_download_progress(account_id)
-                .await?;
-            self.store_hydration_progress(account_id, hydration_progress)
-                .await?;
-            let batch_size = self
-                .config
-                .offline_download_batch_size
-                .min(crate::lifecycle::MAX_OFFLINE_BATCH);
-            let mut failed_this_pass = std::collections::HashSet::new();
-            loop {
-                let candidates = self
-                    .backend
-                    .data_lifecycle()
-                    .offline_download_candidates(account_id, batch_size)
-                    .await?;
-                if candidates.is_empty() {
-                    break;
-                }
-                let mut completed_in_batch = 0usize;
-                for message_id in candidates {
-                    if failed_this_pass.contains(&message_id) {
-                        continue;
-                    }
-                    match timeout(
-                        self.config.folder_sync_timeout,
-                        self.backend.sync().fetch_imap_message_content(
-                            &mut session,
-                            account_id,
-                            message_id,
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => {
-                            offline_downloaded_messages += 1;
-                            completed_in_batch += 1;
-                            hydration_progress.completed_messages = hydration_progress
-                                .completed_messages
-                                .saturating_add(1)
-                                .min(hydration_progress.total_messages);
-                            self.store_hydration_progress(account_id, hydration_progress)
-                                .await?;
-                        }
-                        Ok(Err(_)) | Err(_) => {
-                            offline_download_failures += 1;
-                            failed_this_pass.insert(message_id);
-                        }
-                    }
-                }
-                // Do not spin forever on permanently malformed messages or a
-                // provider that repeatedly rejects the same body fetch. A
-                // later synchronization retries durable failures.
-                if completed_in_batch == 0 {
-                    break;
-                }
-            }
-        }
+        let (offline_downloaded_messages, offline_download_failures) = self
+            .hydrate_offline_bodies(&mut session, account_id, false)
+            .await?;
         // This query also makes a deliberately disabled hydration batch
         // visible as incomplete instead of reporting a false success.
         let offline_copy_complete = self
@@ -2041,6 +1984,109 @@ impl ImapAccountEngine {
             refreshed_instances,
             used_qresync,
         })
+    }
+
+    async fn hydrate_offline_bodies(
+        &self,
+        session: &mut Session<ImapTransport>,
+        account_id: AccountId,
+        initial: bool,
+    ) -> Result<(usize, usize)> {
+        let mut offline_downloaded_messages = 0usize;
+        let mut offline_download_failures = 0usize;
+        if self.config.offline_download_batch_size > 0 {
+            let mut hydration_progress = self
+                .backend
+                .data_lifecycle()
+                .offline_download_progress(account_id)
+                .await?;
+            self.store_hydration_progress(account_id, hydration_progress)
+                .await?;
+            let batch_size = self
+                .config
+                .offline_download_batch_size
+                .min(crate::lifecycle::MAX_OFFLINE_BATCH);
+            let mut failed_this_pass = std::collections::HashSet::new();
+            loop {
+                let candidates = self
+                    .backend
+                    .data_lifecycle()
+                    .offline_download_candidates_scoped(account_id, batch_size, initial)
+                    .await?;
+                if candidates.is_empty() {
+                    break;
+                }
+                let mut completed_in_batch = 0usize;
+                // Keep one IMAP stream, and overlap its downloads with a
+                // bounded number of MIME, DKIM and local publication jobs.
+                for chunk in candidates.chunks(4) {
+                    let mut finishing = tokio::task::JoinSet::new();
+                    let mut results = Vec::with_capacity(chunk.len());
+                    let mut pending_bytes = 0_u64;
+                    for &message_id in chunk {
+                        if failed_this_pass.contains(&message_id) {
+                            continue;
+                        }
+                        let downloaded = timeout(
+                            self.config.folder_sync_timeout,
+                            self.backend
+                                .sync()
+                                .download_imap_body(session, account_id, message_id),
+                        )
+                        .await;
+                        if let Ok(Ok(body)) = downloaded {
+                            if pending_bytes + body.pending_bytes() > 64 * 1024 * 1024 {
+                                while let Some(result) = finishing.join_next().await {
+                                    results.push(result);
+                                }
+                                pending_bytes = 0;
+                            }
+                            pending_bytes += body.pending_bytes();
+                            let sync = self.backend.sync();
+                            let deadline = self.config.folder_sync_timeout;
+                            finishing.spawn(async move {
+                                let complete = matches!(
+                                    timeout(deadline, sync.finish_imap_body(body)).await,
+                                    Ok(Ok(_))
+                                );
+                                (message_id, complete)
+                            });
+                        } else {
+                            offline_download_failures += 1;
+                            failed_this_pass.insert(message_id);
+                        }
+                    }
+                    while let Some(result) = finishing.join_next().await {
+                        results.push(result);
+                    }
+                    for result in results {
+                        let (message_id, complete) = result.map_err(|error| {
+                            BackendError::Imap(format!("message processing task failed: {error}"))
+                        })?;
+                        if complete {
+                            offline_downloaded_messages += 1;
+                            completed_in_batch += 1;
+                            hydration_progress.completed_messages = hydration_progress
+                                .completed_messages
+                                .saturating_add(1)
+                                .min(hydration_progress.total_messages);
+                        } else {
+                            offline_download_failures += 1;
+                            failed_this_pass.insert(message_id);
+                        }
+                    }
+                    self.store_hydration_progress(account_id, hydration_progress)
+                        .await?;
+                }
+                // Do not spin forever on permanently malformed messages or a
+                // provider that repeatedly rejects the same body fetch. A
+                // later synchronization retries durable failures.
+                if completed_in_batch == 0 {
+                    break;
+                }
+            }
+        }
+        Ok((offline_downloaded_messages, offline_download_failures))
     }
 
     async fn load_mailbox_target(&self, folder_id: FolderId) -> Result<MailboxTarget> {

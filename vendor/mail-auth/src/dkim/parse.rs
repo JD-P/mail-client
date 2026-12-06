@@ -303,6 +303,7 @@ impl SignatureParser for Iter<'_, u8> {
 impl TxtRecordParser for DomainKey {
     #[allow(clippy::while_let_on_iterator)]
     fn parse(header: &[u8]) -> crate::Result<Self> {
+        let raw_record = header;
         let mut header = header.iter();
         let mut flags = 0;
         let mut key_type = VerifyingKeyType::Rsa;
@@ -375,6 +376,7 @@ impl TxtRecordParser for DomainKey {
             }
             Some(public_key) => Ok(DomainKey {
                 p: key_type.verifying_key(&public_key)?,
+                raw_record: std::sync::Arc::from(raw_record),
                 f: flags,
                 hash_present,
                 service_present,

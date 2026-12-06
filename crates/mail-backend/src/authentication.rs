@@ -2,11 +2,17 @@ use crate::{
     DkimAuthentication, DkimAuthenticationStatus, DkimDnsResolver, DkimSignatureEvidence,
     DkimSignatureStatus,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use mail_auth::{
     crypto::Algorithm,
     dkim::{DkimError, DkimVerificationOptions},
-    AuthenticatedMessage, AuthenticationLimits, DkimResult, Error, MessageAuthenticator,
+    AuthenticatedMessage, AuthenticationLimits, DkimResult, DnsCache, Error, MessageAuthenticator,
+    NoCache, Parameters, ResolverCache, TxtRecord,
 };
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -19,9 +25,13 @@ use std::time::{Duration, Instant};
 const DKIM_DNS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 const DKIM_TIMEOUT: Duration = Duration::from_secs(3);
 const DKIM_DNS_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_KEY_CACHE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_KEY_CACHE_ENTRIES: usize = 1024;
+const MAX_ARCHIVED_KEY_BYTES: usize = 8192;
 
 pub(crate) struct DkimVerifier {
     authenticator: MessageAuthenticator,
+    keys: DkimKeyCache,
     dns_retry_at: Mutex<Option<Instant>>,
 }
 
@@ -36,6 +46,7 @@ impl DkimVerifier {
         .map_err(|error| error.to_string())?;
         Ok(Self {
             authenticator,
+            keys: DkimKeyCache::default(),
             dns_retry_at: Mutex::new(None),
         })
     }
@@ -72,7 +83,7 @@ impl DkimVerifier {
             };
         }
         let verification = self.authenticator.verify_dkim_with_options(
-            &message,
+            Parameters::new(&message).with_cache(&self.keys),
             DkimVerificationOptions {
                 max_signatures: 16,
                 max_dns_lookups: 16,
@@ -140,6 +151,10 @@ impl DkimVerifier {
                     }),
                     key_bits: output.key_bits().and_then(|bits| u32::try_from(bits).ok()),
                     key_testing: output.key_is_testing(),
+                    dns_key_record: output
+                        .key_record()
+                        .filter(|record| record.len() <= MAX_ARCHIVED_KEY_BYTES)
+                        .map(|record| STANDARD.encode(record)),
                     raw_header_value: output
                         .raw_header()
                         .map(|(_, value)| String::from_utf8_lossy(value).into_owned()),
@@ -195,6 +210,97 @@ impl DkimVerifier {
     }
 }
 
+#[derive(Default)]
+struct DkimKeyCache {
+    records: Mutex<HashMap<Box<str>, (TxtRecord, Instant)>>,
+    misses: [tokio::sync::Mutex<()>; 32],
+}
+
+impl ResolverCache<Box<str>, TxtRecord> for DkimKeyCache {
+    fn lock_txt_miss(&self, name: &str) -> Option<mail_auth::TxtLookupLock<'_>> {
+        let mut hasher = std::hash::DefaultHasher::new();
+        name.hash(&mut hasher);
+        let lock = &self.misses[hasher.finish() as usize % self.misses.len()];
+        Some(Box::pin(async move {
+            Box::new(lock.lock().await) as Box<dyn Send + '_>
+        }))
+    }
+
+    fn get<Q>(&self, name: &Q) -> Option<TxtRecord>
+    where
+        Box<str>: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let map = self
+            .records
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (record, expires) = map.get(name)?;
+        (*expires > Instant::now()).then(|| record.clone())
+    }
+
+    fn remove<Q>(&self, name: &Q) -> Option<TxtRecord>
+    where
+        Box<str>: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.records
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(name)
+            .map(|(record, _)| record)
+    }
+
+    fn insert(&self, key: Box<str>, record: TxtRecord, valid_until: Instant) {
+        let now = Instant::now();
+        if valid_until <= now {
+            return;
+        }
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if map.len() >= MAX_KEY_CACHE_ENTRIES {
+            map.retain(|_, (_, expires)| *expires > now);
+            if map.len() >= MAX_KEY_CACHE_ENTRIES && !map.contains_key(key.as_ref()) {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (_, expires))| *expires)
+                    .map(|(name, _)| name.clone())
+                {
+                    map.remove(oldest.as_ref());
+                }
+            }
+        }
+        // Do not extend the TTL advertised by DNS, especially across key rotations.
+        map.insert(key, (record, valid_until.min(now + MAX_KEY_CACHE_AGE)));
+    }
+}
+
+impl DnsCache for DkimKeyCache {
+    type Txt = Self;
+    type Mx = NoCache;
+    type Ipv4 = NoCache;
+    type Ipv6 = NoCache;
+    type Ptr = NoCache;
+
+    fn txt(&self) -> Option<&Self::Txt> {
+        Some(self)
+    }
+    fn mx(&self) -> Option<&Self::Mx> {
+        None
+    }
+    fn ipv4(&self) -> Option<&Self::Ipv4> {
+        None
+    }
+    fn ipv6(&self) -> Option<&Self::Ipv6> {
+        None
+    }
+    fn ptr(&self) -> Option<&Self::Ptr> {
+        None
+    }
+}
+
 fn temporary_signature_evidence(
     header: &mail_auth::headers::Header<'_, mail_auth::dkim::Signature>,
     from_domain: Option<&str>,
@@ -213,6 +319,7 @@ fn temporary_signature_evidence(
         from_domain_aligned: from_domain.map(|from| domains_align(from, &signature.d)),
         key_bits: None,
         key_testing: false,
+        dns_key_record: None,
         raw_header_value: Some(String::from_utf8_lossy(header.value).into_owned()),
     }
 }

@@ -366,6 +366,20 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 skipped INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS imap_import_pending (
+                message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS imap_import_pending_account
+                ON imap_import_pending(account_id);
+
+            CREATE TABLE IF NOT EXISTS dkim_verified_bodies (
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                blob_hash TEXT NOT NULL,
+                evidence_json TEXT NOT NULL,
+                PRIMARY KEY (message_id, blob_hash)
+            );
+
             CREATE TABLE IF NOT EXISTS attachments (
                 message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
                 ordinal INTEGER NOT NULL,

@@ -91,9 +91,14 @@ use super::{Mx, Negative, RecordSet, TxtRecord};
 use crate::Instant;
 use std::{
     borrow::Borrow,
+    future::Future,
     hash::Hash,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    pin::Pin,
 };
+
+/// A future acquiring a guard for a single in-flight TXT lookup.
+pub type TxtLookupLock<'a> = Pin<Box<dyn Future<Output = Box<dyn Send + 'a>> + Send + 'a>>;
 
 /// A cache for one DNS record type, keyed by `K` and holding values of type
 /// `V`.
@@ -105,6 +110,12 @@ use std::{
 /// check expiry themselves. See the [module documentation](self) for an
 /// example.
 pub trait ResolverCache<K, V>: Sized {
+    /// Optionally serialize concurrent TXT cache misses for this name. The
+    /// lookup rechecks the cache once the returned guard has been acquired.
+    fn lock_txt_miss(&self, _name: &str) -> Option<TxtLookupLock<'_>> {
+        None
+    }
+
     /// Returns a copy of the cached value for `name`, or `None` if there is
     /// none. Implementations should return `None` for expired entries.
     fn get<Q>(&self, name: &Q) -> Option<V>

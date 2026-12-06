@@ -66,6 +66,17 @@ impl MessageAuthenticator {
             return T::unwrap_txt(value);
         }
 
+        let _miss_guard =
+            if let Some(guard) = cache.and_then(|cache| cache.lock_txt_miss(key.as_ref())) {
+                let guard = guard.await;
+                if let Some(value) = cache.and_then(|cache| cache.get::<str>(key.as_ref())) {
+                    return T::unwrap_txt(value);
+                }
+                Some(guard)
+            } else {
+                None
+            };
+
         let DnsEntry {
             entry: records,
             expires,

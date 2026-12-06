@@ -340,7 +340,10 @@ impl MessageAuthenticator {
                         .await
                     {
                         Ok(_) => {
-                            output.push(with_key(DkimOutput::pass().with_atps()));
+                            output.push(
+                                with_key(DkimOutput::pass().with_atps())
+                                    .with_key_record(record.raw_record.clone()),
+                            );
                         }
                         Err(err) => {
                             output.push(with_key(DkimOutput::dns_error(err).with_atps()));
@@ -350,7 +353,7 @@ impl MessageAuthenticator {
                 }
             }
 
-            output.push(with_key(DkimOutput::pass()));
+            output.push(with_key(DkimOutput::pass()).with_key_record(record.raw_record.clone()));
         }
 
         if options.discover_failure_reports && report_requested {
@@ -879,6 +882,12 @@ pub(crate) mod test {
                 );
             } else {
                 assert_eq!(dkim.last().unwrap().result(), &DkimResult::Pass);
+                assert!(
+                    dkim.last()
+                        .unwrap()
+                        .key_record()
+                        .is_some_and(|record| !record.is_empty())
+                );
             }
         }
     }

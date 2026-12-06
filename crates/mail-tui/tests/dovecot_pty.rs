@@ -1133,6 +1133,7 @@ fn dkim_signature(domain: &str, aligned: bool) -> DkimSignatureEvidence {
         from_domain_aligned: Some(aligned),
         key_bits: Some(2048),
         key_testing: false,
+        dns_key_record: None,
         raw_header_value: None,
     }
 }

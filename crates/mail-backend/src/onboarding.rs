@@ -15,11 +15,9 @@ impl Onboarding {
         Self(backend)
     }
 
-    /// Suggests the most frequent recent correspondents for one account,
-    /// including inbound senders and recipients of the user's outbound mail.
-    /// Existing contacts, the user's own identities, spam and prior onboarding
-    /// decisions are excluded. The result is intentionally bounded and
-    /// contains message-supplied names only as claims.
+    /// Alternates frequent senders and people the account has replied to.
+    /// Sender frequency uses the most recent 90 days. `since` bounds reply
+    /// history, and sent recipients fill any unused places in the reply list.
     pub async fn contact_suggestions(
         &self,
         account_id: AccountId,
@@ -31,145 +29,142 @@ impl Onboarding {
                 "contact suggestion start time must be positive Unix seconds".into(),
             ));
         }
+        self.0.accounts().get(account_id).await?;
         let limit = limit.clamp(1, 100);
+        let since = since.max((Utc::now() - chrono::Duration::days(183)).timestamp());
+        let senders_since = since.max((Utc::now() - chrono::Duration::days(90)).timestamp());
         let connection = self.0.inner.connection.lock().await;
-        let mut account_rows = connection
-            .query(
-                "SELECT 1 FROM accounts WHERE id = ?1",
-                (account_id.to_string(),),
-            )
-            .await?;
-        if account_rows.next().await?.is_none() {
-            return Err(BackendError::NotFound {
-                entity: "account",
-                id: account_id.to_string(),
-            });
-        }
-        drop(account_rows);
         let sql = format!(
-            r#"WITH candidate_messages(address, claimed_name, message_id,
-                    received_at, list_message, outbound_message) AS (
-                SELECT lower(m.from_address), NULLIF(trim(m.from_name), ''),
-                    m.id, m.received_at,
-                    CASE WHEN m.list_id IS NOT NULL THEN 1 ELSE 0 END, 0
+            r#"
+            WITH history AS (
+                SELECT m.id, m.rfc_message_id, m.from_address, m.from_name, m.received_at,
+                    m.list_id, m.to_addresses, m.cc_addresses, m.bcc_addresses,
+                    m.in_reply_to_json, m.references_json,
+                    EXISTS(SELECT 1 FROM account_identities ai WHERE ai.account_id = ?2
+                        AND ai.email_address = m.from_address COLLATE NOCASE) AS from_self
                 FROM messages m
-                WHERE m.received_at >= ?1
-                  AND m.from_address IS NOT NULL AND trim(m.from_address) != ''
-                  AND EXISTS (
-                    SELECT 1 FROM message_instances mi
-                    WHERE mi.message_id = m.id AND mi.account_id = ?2
-                  )
-                  AND NOT ({SPAM_PREDICATE})
-
+                WHERE m.received_at >= ?1 AND NOT ({SPAM_PREDICATE})
+                AND EXISTS(SELECT 1 FROM message_instances mi
+                    WHERE mi.account_id = ?2 AND mi.message_id = m.id)
+            ), candidates(address, name, id, received_at, list_mail, kind) AS (
+                SELECT lower(from_address), NULLIF(trim(from_name), ''), COALESCE(rfc_message_id, id), received_at,
+                    list_id IS NOT NULL, 0
+                FROM history WHERE from_self = 0 AND received_at >= ?4
                 UNION ALL
-
-                SELECT lower(trim(recipient.value)), NULL, m.id, m.received_at, 0, 1
-                FROM messages m
-                JOIN json_each(
-                    json_array(m.to_addresses, m.cc_addresses, m.bcc_addresses)
-                ) address_arrays
-                JOIN json_each(address_arrays.value) recipient
-                WHERE m.received_at >= ?1
-                  AND trim(recipient.value) != ''
-                  AND EXISTS (
-                    SELECT 1 FROM message_instances mi
-                    WHERE mi.message_id = m.id AND mi.account_id = ?2
-                  )
-                  AND EXISTS (
-                    SELECT 1 FROM account_identities sender_identity
-                    WHERE sender_identity.account_id = ?2
-                      AND sender_identity.email_address = m.from_address COLLATE NOCASE
-                  )
-                  AND NOT ({SPAM_PREDICATE})
+                SELECT lower(original.from_address), NULLIF(trim(original.from_name), ''),
+                    COALESCE(reply.rfc_message_id, reply.id), reply.received_at, 0, 1
+                FROM history reply
+                JOIN json_each(CASE WHEN json_array_length(reply.in_reply_to_json) > 0
+                    THEN reply.in_reply_to_json
+                    ELSE json_array(json_extract(reply.references_json, '$[#-1]')) END) refs
+                JOIN history original ON original.rfc_message_id = refs.value
+                WHERE reply.from_self = 1 AND original.from_self = 0
+                UNION ALL
+                SELECT lower(trim(recipient.value)), NULL, COALESCE(m.rfc_message_id, m.id), m.received_at, 0, 2
+                FROM history m
+                JOIN json_each(json_array(m.to_addresses, m.cc_addresses, m.bcc_addresses)) arrays
+                JOIN json_each(arrays.value) recipient
+                WHERE m.from_self = 1
+            ), totals AS (
+                SELECT address, MAX(name) AS name, COUNT(DISTINCT id) AS messages,
+                    MAX(received_at) AS latest, SUM(list_mail) AS list_count,
+                    COUNT(DISTINCT CASE WHEN kind = 0 THEN id END) AS senders,
+                    COUNT(DISTINCT CASE WHEN kind = 1 THEN id END) AS replies,
+                    COUNT(DISTINCT CASE WHEN kind = 2 THEN id END) AS outgoing
+                FROM candidates c
+                WHERE c.address IS NOT NULL AND trim(c.address) != ''
+                AND NOT EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = c.address COLLATE NOCASE)
+                AND NOT EXISTS (SELECT 1 FROM account_identities ai WHERE ai.email_address = c.address COLLATE NOCASE)
+                AND NOT EXISTS (SELECT 1 FROM onboarding_contact_decisions o
+                    WHERE o.account_id = ?2 AND o.address = c.address COLLATE NOCASE)
+                GROUP BY address
+            ), ranked AS (
+                SELECT *, ROW_NUMBER() OVER(ORDER BY senders DESC, latest DESC, address) AS sender_rank,
+                    ROW_NUMBER() OVER(ORDER BY replies DESC, outgoing DESC, latest DESC, address) AS reply_rank
+                FROM totals
             )
-            SELECT cm.address, MAX(cm.claimed_name),
-                COUNT(DISTINCT cm.message_id), MAX(cm.received_at),
-                SUM(cm.list_message), SUM(cm.outbound_message)
-            FROM candidate_messages cm
-            WHERE NOT EXISTS (
-                    SELECT 1 FROM contact_addresses ca
-                    WHERE ca.address = cm.address COLLATE NOCASE
-                )
-              AND NOT EXISTS (
-                    SELECT 1 FROM account_identities ai
-                    WHERE ai.email_address = cm.address COLLATE NOCASE
-                )
-              AND NOT EXISTS (
-                    SELECT 1 FROM onboarding_contact_decisions ocd
-                    WHERE ocd.account_id = ?2
-                      AND ocd.address = cm.address COLLATE NOCASE
-                )
-            GROUP BY cm.address
-            ORDER BY COUNT(DISTINCT cm.message_id) DESC, MAX(cm.received_at) DESC,
-                cm.address
-            LIMIT ?3"#
+            SELECT address, name, messages, latest, list_count, senders, replies, outgoing,
+                sender_rank, reply_rank
+            FROM ranked WHERE (senders > 0 AND sender_rank <= ?3)
+                OR ((replies > 0 OR outgoing > 0) AND reply_rank <= ?3)"#
         );
         let mut rows = connection
             .query(
-                sql,
-                turso::params![since, account_id.to_string(), limit as i64],
+                &sql,
+                turso::params![since, account_id.to_string(), limit as i64, senders_since],
             )
             .await?;
-        let mut suggestions = Vec::new();
+        let mut candidates = Vec::new();
+        let mut senders = Vec::new();
+        let mut replies = Vec::new();
         while let Some(row) = rows.next().await? {
             let address: String = row.get(0)?;
-            let claimed_name = row.get(1)?;
-            let message_count = row.get::<i64>(2)?.max(0) as u64;
-            let latest_received_at = row.get(3)?;
-            let list_messages = row.get::<i64>(4)?.max(0) as u64;
-            let outbound_messages = row.get::<i64>(5)?.max(0) as u64;
-            let automated = looks_automated(&address);
-            let list_like = list_messages.saturating_mul(2) >= message_count;
-            let (kind, route, obligations, reasons) = if list_like {
-                (
-                    RelationshipKind::Newsletter,
-                    WarmRoute::Fyi,
-                    false,
-                    vec![format!(
-                        "{list_messages} of {message_count} recent messages identify themselves as mailing-list traffic"
-                    )],
-                )
-            } else if outbound_messages > 0 {
-                (
-                    RelationshipKind::Person,
-                    WarmRoute::Action,
-                    true,
-                    vec![format!(
-                        "you wrote to this address in {outbound_messages} recent conversation(s)"
-                    )],
-                )
-            } else if automated {
-                (
-                    RelationshipKind::AutomatedService,
-                    WarmRoute::Fyi,
-                    false,
-                    vec![
-                        "the address looks automated and no recent outgoing correspondence was found"
-                            .into(),
-                    ],
-                )
+            let received = row.get::<i64>(5)?.max(0) as u64;
+            let replied = row.get::<i64>(6)?.max(0) as u64;
+            let outgoing = row.get::<i64>(7)?.max(0) as u64;
+            let list_count = row.get::<i64>(4)?.max(0) as u64;
+            let index = candidates.len();
+            if received > 0 {
+                senders.push((row.get::<i64>(8)?, index));
+            }
+            if replied > 0 || outgoing > 0 {
+                replies.push((row.get::<i64>(9)?, index));
+            }
+            let kind = if replied > 0 || outgoing > 0 {
+                RelationshipKind::Person
+            } else if list_count > 0 && list_count.saturating_mul(2) >= received {
+                RelationshipKind::Newsletter
+            } else if looks_automated(&address) {
+                RelationshipKind::AutomatedService
             } else {
-                (
-                    RelationshipKind::Person,
-                    WarmRoute::Action,
-                    true,
-                    vec![
-                        "no strong mailing-list or automated-sender signal was found; uncertain correspondents stay actionable"
-                            .into(),
-                    ],
-                )
+                RelationshipKind::Person
             };
-            suggestions.push(ContactSuggestion {
+            let action = kind == RelationshipKind::Person;
+            let mut reasons = Vec::new();
+            if received > 0 {
+                reasons.push(format!("{received} received in the past 90 days"));
+            }
+            if replied > 0 {
+                reasons.push(format!("{replied} replies in the past six months"));
+            } else if outgoing > 0 {
+                reasons.push(format!(
+                    "{outgoing} messages you sent in the past six months"
+                ));
+            }
+            candidates.push(Some(ContactSuggestion {
                 account_id,
                 address,
-                claimed_name,
-                message_count,
-                latest_received_at,
+                claimed_name: row.get(1)?,
+                message_count: row.get::<i64>(2)?.max(0) as u64,
+                latest_received_at: row.get(3)?,
                 suggested_kind: kind,
-                suggested_warm_route: route,
-                suggested_may_create_obligations: obligations,
+                suggested_warm_route: if action {
+                    WarmRoute::Action
+                } else {
+                    WarmRoute::Fyi
+                },
+                suggested_may_create_obligations: action,
                 suggestion_reasons: reasons,
-            });
+            }));
+        }
+        senders.sort_unstable();
+        replies.sort_unstable();
+        let mut lists = [replies.into_iter(), senders.into_iter()];
+        let mut suggestions = Vec::new();
+        while suggestions.len() < limit {
+            let mut added = false;
+            for list in &mut lists {
+                if let Some(candidate) = list.find_map(|(_, index)| candidates[index].take()) {
+                    suggestions.push(candidate);
+                    added = true;
+                    if suggestions.len() == limit {
+                        break;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
         }
         Ok(suggestions)
     }

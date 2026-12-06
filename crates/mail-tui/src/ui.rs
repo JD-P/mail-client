@@ -6347,6 +6347,7 @@ mod tests {
                 from_domain_aligned: aligned,
                 key_bits: None,
                 key_testing: false,
+                dns_key_record: None,
                 raw_header_value: None,
             };
         let mut signatures = vec![

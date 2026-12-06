@@ -75,6 +75,7 @@ pub use imap_engine::{
     SecretValue,
 };
 pub use imap_mutation::ImapMutations;
+pub use imap_engine::{InitialImportProgress, InitialImportReport, InitialImportStep};
 pub use imap_worker::{ImapSyncIsolationConfig, IsolatedImapAccountEngine};
 pub use lifecycle::{restore_profile_backup, DataLifecycle};
 pub use meta_contact::MetaContacts;

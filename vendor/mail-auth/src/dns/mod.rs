@@ -54,7 +54,7 @@ mod lookup;
 mod query;
 mod txt;
 
-pub use cache::{DnsCache, NoCache, Parameters, ResolverCache};
+pub use cache::{DnsCache, NoCache, Parameters, ResolverCache, TxtLookupLock};
 #[cfg(feature = "dns-doh")]
 pub use doh::DohResolver;
 #[cfg(any(test, feature = "test"))]
