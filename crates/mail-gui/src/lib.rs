@@ -10692,7 +10692,9 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
     let can_select_all = app.queue == Queue::Spam
         || matches!(app.scope, ListScope::Search(_) | ListScope::Person(..) | ListScope::Address(_));
     if count == 0 {
-        let loaded = !app.loading_list && !app.loading_addresses && !app.messages.is_empty();
+        let loading_sender =
+            app.loading_addresses && matches!(app.scope, ListScope::Address(_));
+        let loaded = !app.loading_list && !loading_sender && !app.messages.is_empty();
         let label = if can_select_all && app.next_cursor.is_none() {
             "Select all"
         } else {
