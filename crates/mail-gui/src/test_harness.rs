@@ -424,6 +424,82 @@ mod tests {
     use sender_table::Column;
 
     #[tokio::test]
+    async fn keyboard_browsing_replaces_the_active_tab_and_resumes_at_the_current_row() {
+        let profile = tempfile::tempdir().unwrap();
+        let backend = Backend::open(BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        for index in 0..4 {
+            backend
+                .messages()
+                .ingest(IngestMessage {
+                    raw: format!(
+                        "From: sender@example.test\r\nSubject: Invitation {index}\r\nMessage-ID: <keyboard-{index}@example.test>\r\n\r\nHello."
+                    )
+                    .into_bytes(),
+                    remote: None,
+                    received_at: Some(1_790_000_000 + index),
+                    user_classification: Some(UserClassification::NotSpam),
+                })
+                .await
+                .unwrap();
+        }
+        drop(backend);
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        for key in [
+            TestKey::ArrowDown,
+            TestKey::ArrowUp,
+            TestKey::Character('j'),
+            TestKey::Character('k'),
+        ] {
+            gui.press(TestKey::Character('3')).await.unwrap();
+            assert_eq!(gui.app.message_cursor, None);
+            assert_eq!(gui.app.active_tab, None);
+            gui.press(key).await.unwrap();
+            assert_eq!(gui.app.message_cursor, Some(0));
+            assert_eq!(gui.app.active_tab, None);
+        }
+
+        let rows = gui.app.messages.clone();
+        assert_eq!(rows.len(), 4);
+        gui.press(TestKey::ArrowDown).await.unwrap();
+        gui.press(TestKey::Enter).await.unwrap();
+        assert_eq!(gui.app.active_tab, Some(rows[1].id));
+        gui.press(TestKey::ArrowDown).await.unwrap();
+        assert_eq!(gui.app.active_tab, Some(rows[2].id));
+        assert_eq!(gui.app.message_cursor, Some(2));
+        assert_eq!(gui.app.tabs.len(), 1);
+        assert!(!gui.app.loaded.contains_key(&rows[1].id));
+        gui.press(TestKey::Character('k')).await.unwrap();
+        assert_eq!(gui.app.active_tab, Some(rows[1].id));
+        assert_eq!(gui.app.tabs.len(), 1);
+
+        // Keep an explicitly opened tab while replacing the tab being read.
+        gui.dispatch(UiMessage::OpenMessage(rows[3].clone()))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::SelectTab(rows[1].id)).await.unwrap();
+        gui.press(TestKey::Character('j')).await.unwrap();
+        assert_eq!(
+            gui.app.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [rows[2].id, rows[3].id]
+        );
+        gui.press(TestKey::ArrowDown).await.unwrap();
+        assert_eq!(gui.app.active_tab, Some(rows[3].id));
+        assert_eq!(gui.app.tabs.len(), 1);
+        gui.press(TestKey::ArrowDown).await.unwrap();
+        assert_eq!(gui.app.active_tab, Some(rows[3].id));
+        assert_eq!(gui.app.tabs.len(), 1);
+
+        gui.press(TestKey::Escape).await.unwrap();
+        assert_eq!(gui.app.active_tab, None);
+        assert_eq!(gui.app.message_cursor, Some(3));
+        gui.press(TestKey::ArrowUp).await.unwrap();
+        gui.press(TestKey::Enter).await.unwrap();
+        assert_eq!(gui.app.active_tab, Some(rows[2].id));
+    }
+
+    #[tokio::test]
     async fn select_visible_moves_the_search_selection_and_refreshes_open_folders() {
         let profile = tempfile::tempdir().unwrap();
         let mut gui = GuiHarness::open(profile.path()).await.unwrap();
@@ -1014,11 +1090,18 @@ mod tests {
         };
         let advance = update(&mut gui.app, saved);
         assert_eq!(gui.app.active_tab, Some(rows[1].id));
-        assert!(into_stream(body_load).unwrap().next().await.is_none());
+        let mut body_load = into_stream(body_load).unwrap();
+        while let Some(action) = body_load.next().await {
+            assert!(!matches!(action, Action::Output(_)));
+        }
 
         let mut advance = into_stream(advance).unwrap();
-        let Some(Action::Output(loaded)) = advance.next().await else {
-            panic!("expected the next message to load");
+        let loaded = loop {
+            match advance.next().await {
+                Some(Action::Output(loaded)) => break loaded,
+                Some(_) => {}
+                None => panic!("expected the next message to load"),
+            }
         };
         let pending_render = update(&mut gui.app, loaded);
         let _pending_render = if gui.app.reader_work.is_none() {
