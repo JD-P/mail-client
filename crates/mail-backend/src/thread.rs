@@ -996,7 +996,7 @@ async fn load_work_state_on(connection: &Connection, id: ThreadId) -> Result<Thr
     })
 }
 
-const NOT_TRASHED: &str = r#"
+pub(crate) const NOT_TRASHED: &str = r#"
     NOT EXISTS (
         SELECT 1
         FROM message_instances trashed_instance

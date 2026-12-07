@@ -42,7 +42,7 @@ impl SenderRow {
     pub fn open(&self) -> UiMessage {
         match &self.sender {
             Sender::Contact(id) => UiMessage::OpenPerson(*id),
-            Sender::Address(address) => UiMessage::OpenBlueAddress(address.clone()),
+            Sender::Address(address) => UiMessage::OpenSenderAddress(address.clone()),
         }
     }
 }

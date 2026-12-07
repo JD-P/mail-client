@@ -22,7 +22,7 @@ use lizard_mail_backend::{
     Attachment, AutomationEvaluationStatus, Backend, BackendConfig, BackendEvent,
     BodyRetentionPolicy, CalDavEngineConfig, CalendarAccount, CalendarAccountId, CalendarAttendee,
     CalendarCollection, CalendarEvent, CalendarEventDraft, CalendarEventFilter, CalendarEventId,
-    CalendarId, CalendarMoment, ColdAddressGroup, Contact, ContactAddress,
+    CalendarId, CalendarMoment, AddressMessageGroup, Contact, ContactAddress,
     ContactAddressHistoryEntry, ContactId, ContactMessageGroup, ContactMessageGroupFilter,
     ContactRelationship, DkimAuthenticationStatus, DkimSignatureStatus, Draft,
     DraftAttachmentDisposition, DraftContent, DraftId, DraftStatus, FilterAction, FilterCondition,
@@ -222,7 +222,7 @@ impl ViewMode {
         match self {
             Self::Inbox => true,
             Self::People => matches!(queue, Queue::Action | Queue::Fyi),
-            Self::Addresses => matches!(queue, Queue::Cold),
+            Self::Addresses => matches!(queue, Queue::Cold | Queue::Spam),
             Self::Tasks => !matches!(queue, Queue::Cold),
         }
     }
@@ -244,6 +244,7 @@ enum Screen {
     Outgoing(OutgoingView),
     RawMessage,
     MessageMove,
+    SpamRescue,
     MessageTags,
     SecurityEvidence,
     LinkReview,
@@ -855,6 +856,12 @@ enum BulkAction {
     Trash,
 }
 
+#[derive(Clone)]
+enum SpamRescueTarget {
+    Messages(Vec<MessageId>),
+    Domain(String),
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum AppearanceMode {
     #[default]
@@ -1179,13 +1186,17 @@ struct App {
     loading_more: bool,
     search_index_complete: bool,
     search_content_complete: bool,
-    selected_messages: HashSet<MessageId>,
+    selected_messages: HashMap<MessageId, InboxClass>,
+    bulk_selection_request: u64,
+    bulk_selection_task: Option<iced::task::Handle>,
+    rescue_prompt: Option<(MessageId, String)>,
+    rescuing_spam: bool,
     list_selected: usize,
     people: SenderTable,
-    blue_addresses: SenderTable,
+    sender_addresses: SenderTable,
     people_list_request: u64,
-    blue_list_request: u64,
-    loading_blue_list: bool,
+    address_list_request: u64,
+    loading_addresses: bool,
     tabs: Vec<ReaderTab>,
     active_tab: Option<MessageId>,
     loaded: HashMap<MessageId, LoadedMail>,
@@ -1311,13 +1322,17 @@ impl App {
             loading_more: false,
             search_index_complete: true,
             search_content_complete: true,
-            selected_messages: HashSet::new(),
+            selected_messages: HashMap::new(),
+            bulk_selection_request: 0,
+            bulk_selection_task: None,
+            rescue_prompt: None,
+            rescuing_spam: false,
             list_selected: 0,
             people: SenderTable::default(),
-            blue_addresses: SenderTable::default(),
+            sender_addresses: SenderTable::default(),
             people_list_request: 0,
-            blue_list_request: 0,
-            loading_blue_list: false,
+            address_list_request: 0,
+            loading_addresses: false,
             tabs: Vec::new(),
             active_tab: None,
             loaded: HashMap::new(),
@@ -1495,6 +1510,8 @@ impl App {
 
     fn reset_to_queue(&mut self) {
         self.search_request += 1;
+        self.address_list_request += 1;
+        self.loading_addresses = false;
         self.filtered_refresh_revision = None;
         self.loading_list = false;
         self.scope = ListScope::Queue;
@@ -1508,8 +1525,37 @@ impl App {
         self.loading_more = false;
         self.search_index_complete = true;
         self.search_content_complete = true;
-        self.selected_messages.clear();
+        self.clear_bulk_selection();
         self.list_selected = 0;
+    }
+
+    fn clear_bulk_selection(&mut self) {
+        self.bulk_selection_request += 1;
+        if let Some(task) = self.bulk_selection_task.take() {
+            task.abort();
+        }
+        self.selected_messages.clear();
+    }
+
+    fn refresh_visible_bulk_selection(&mut self, items: &[MessageSummary]) {
+        let visible: HashMap<_, _> = items.iter().map(|mail| (mail.id, mail.inbox_class)).collect();
+        for mail in &self.messages {
+            if let std::collections::hash_map::Entry::Occupied(mut selected) =
+                self.selected_messages.entry(mail.id)
+            {
+                if let Some(&class) = visible.get(&mail.id) {
+                    selected.insert(class);
+                } else {
+                    selected.remove();
+                }
+            }
+        }
+    }
+
+    fn has_spam_selection(&self) -> bool {
+        self.selected_messages
+            .values()
+            .any(|class| *class == InboxClass::Spam)
     }
 }
 
@@ -1544,11 +1590,11 @@ enum UiMessage {
     SelectMode(ViewMode),
     QueueLoaded(u64, Queue, usize, Result<WorkflowPage, String>),
     PeopleLoaded(u64, Queue, Result<Vec<ContactMessageGroup>, String>),
-    BlueAddressesLoaded(u64, Result<Vec<ColdAddressGroup>, String>),
+    AddressesLoaded(u64, Queue, Result<Vec<AddressMessageGroup>, String>),
     SortSenders(sender_table::Column),
     OpenPerson(ContactId),
-    OpenBlueAddress(String),
-    BlueAddressMessagesLoaded(u64, String, usize, Result<PagedMessages, String>),
+    OpenSenderAddress(String),
+    AddressMessagesLoaded(u64, Queue, String, usize, Result<PagedMessages, String>),
     PersonMessagesLoaded(
         ContactId,
         String,
@@ -1572,7 +1618,10 @@ enum UiMessage {
     ),
     ToggleBulk(MessageId),
     BulkSelectVisible,
+    BulkSelectAll,
+    BulkSelectionLoaded(u64, Result<HashMap<MessageId, InboxClass>, String>),
     BulkClear,
+    BulkRescue,
     BulkApply(BulkAction),
     BulkFinished(BulkAction, Result<String, String>),
     OpenMessage(MessageSummary),
@@ -1623,6 +1672,8 @@ enum UiMessage {
     TrashMessage(MessageId),
     ReportSpam(MessageId),
     RescueSpam(MessageId),
+    ApplySpamRescue(SpamRescueTarget),
+    SpamRescued(Result<Vec<MessageId>, String>),
     ReaderMutationFinished(Result<ReaderMutationResult, String>),
     OpenMessageTags(MessageId),
     MessageTagsLoaded(Result<(Vec<UserTag>, HashSet<TagId>), String>),
@@ -2355,6 +2406,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::ReturnToMail => {
             app.pending_link = None;
             app.move_picker = None;
+            app.rescue_prompt = None;
             app.screen = Screen::Mail;
             if let Some(id) = app.active_tab {
                 load_active_reader(app, id)
@@ -2390,8 +2442,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 }
                 ViewMode::Addresses => {
                     app.reset_to_queue();
-                    app.loading_blue_list = true;
-                    refresh_blue_list(app)
+                    app.loading_addresses = true;
+                    refresh_addresses(app)
                 }
                 ViewMode::Tasks => Task::none(),
             }
@@ -2420,6 +2472,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                                 .messages
                                 .get(app.list_selected)
                                 .map(|message| message.id);
+                            app.refresh_visible_bulk_selection(&loaded.page.items);
                             app.messages.clone_from(&loaded.page.items);
                             app.next_cursor.clone_from(&loaded.page.next_cursor);
                             if app.mode == ViewMode::Inbox {
@@ -2430,8 +2483,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     }
                     app.status = "Mail list refreshed".into();
                     if app.queue == queue {
-                        if queue == Queue::Cold {
-                            return refresh_blue_list(app);
+                        if matches!(queue, Queue::Cold | Queue::Spam) {
+                            return refresh_addresses(app);
                         }
                         if app.mode == ViewMode::People {
                             return refresh_people(app);
@@ -2477,14 +2530,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::none()
         }
-        UiMessage::BlueAddressesLoaded(request, result) => {
-            if app.queue != Queue::Cold
+        UiMessage::AddressesLoaded(request, queue, result) => {
+            if app.queue != queue
                 || app.mode != ViewMode::Addresses
-                || app.blue_list_request != request
+                || app.address_list_request != request
             {
                 return Task::none();
             }
-            app.loading_blue_list = false;
+            app.loading_addresses = false;
             match result {
                 Ok(groups) => {
                     let rows = groups
@@ -2497,8 +2550,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             last_message: group.latest_received_at,
                         })
                         .collect();
-                    app.list_selected = app.blue_addresses.replace(rows, app.list_selected);
-                    app.status = format!("{} sender addresses", app.blue_addresses.rows.len());
+                    app.list_selected = app.sender_addresses.replace(rows, app.list_selected);
+                    app.status = format!("{} sender addresses", app.sender_addresses.rows.len());
                 }
                 Err(error) => app.status = format!("Could not load sender addresses: {error}"),
             }
@@ -2507,14 +2560,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::SortSenders(column) => {
             let table = match app.mode {
                 ViewMode::People => &mut app.people,
-                ViewMode::Addresses => &mut app.blue_addresses,
+                ViewMode::Addresses => &mut app.sender_addresses,
                 _ => return Task::none(),
             };
             app.list_selected = table.select_column(column, app.list_selected);
             Task::none()
         }
-        UiMessage::OpenBlueAddress(address) => {
-            if app.queue != Queue::Cold || app.mode != ViewMode::Addresses {
+        UiMessage::OpenSenderAddress(address) => {
+            if !ViewMode::Addresses.available_in(app.queue) || app.mode != ViewMode::Addresses {
                 return Task::none();
             }
             app.reset_to_queue();
@@ -2525,35 +2578,32 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             app.messages.clear();
             app.next_cursor = None;
-            app.loading_blue_list = true;
-            refresh_blue_list(app)
+            app.loading_addresses = true;
+            refresh_addresses(app)
         }
-        UiMessage::BlueAddressMessagesLoaded(request, address, depth, result) => {
-            if app.queue != Queue::Cold
-                || app.blue_list_request != request
+        UiMessage::AddressMessagesLoaded(request, queue, address, depth, result) => {
+            if app.queue != queue
+                || app.address_list_request != request
                 || !matches!(&app.scope, ListScope::Address(active) if active == &address)
             {
                 return Task::none();
             }
-            app.loading_blue_list = false;
+            app.loading_addresses = false;
             match result {
                 Ok(page) => {
-                    if page.items.is_empty() && app.contact_for_address(&address).is_some() {
+                    if page.items.is_empty()
+                        && (queue == Queue::Spam || app.contact_for_address(&address).is_some())
+                    {
                         return Task::done(UiMessage::SelectMode(ViewMode::Addresses));
                     }
                     if app.loading_more || app.messages.len() > depth {
                         return Task::none();
                     }
+                    app.refresh_visible_bulk_selection(&page.items);
                     app.messages = page.items;
                     app.next_cursor = page.next_cursor;
                     app.loading_more = false;
                     app.list_selected = app.list_selected.min(app.messages.len().saturating_sub(1));
-                    let visible = app
-                        .messages
-                        .iter()
-                        .map(|message| message.id)
-                        .collect::<HashSet<_>>();
-                    app.selected_messages.retain(|id| visible.contains(id));
                     app.status = format!("Mail from {address}");
                 }
                 Err(error) => app.status = format!("Could not load mail from {address}: {error}"),
@@ -2596,7 +2646,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.messages = page.items;
                     app.next_cursor = page.next_cursor;
                     app.loading_more = false;
-                    app.selected_messages.clear();
+                    app.clear_bulk_selection();
                     app.list_selected = 0;
                     app.status = format!("Mail from {name}");
                 }
@@ -2634,7 +2684,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.messages = page.items;
                     app.next_cursor = page.next_cursor;
                     app.loading_more = false;
-                    app.selected_messages.clear();
+                    app.clear_bulk_selection();
                     app.list_selected = 0;
                     app.status = format!("Folder · {name}");
                 }
@@ -2673,7 +2723,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.loading_more = false;
                     app.search_index_complete = page.index_complete;
                     app.search_content_complete = page.content_complete;
-                    app.selected_messages.clear();
+                    app.clear_bulk_selection();
                     app.list_selected = 0;
                     app.status = format!("{} results for {query}", app.messages.len());
                 }
@@ -2695,12 +2745,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         .messages
                         .get(app.list_selected)
                         .map(|message| message.id);
-                    let visible = page
-                        .items
-                        .iter()
-                        .map(|message| message.id)
-                        .collect::<HashSet<_>>();
-                    app.selected_messages.retain(|id| visible.contains(id));
+                    app.refresh_visible_bulk_selection(&page.items);
                     app.messages = page.items;
                     app.next_cursor = page.next_cursor;
                     app.search_index_complete = page.index_complete;
@@ -2769,24 +2814,72 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::ToggleBulk(id) => {
-            if !app.selected_messages.remove(&id) {
-                app.selected_messages.insert(id);
+            if app.bulk_selection_task.is_none() && app.selected_messages.remove(&id).is_none() {
+                if let Some(mail) = app.messages.iter().find(|mail| mail.id == id) {
+                    app.selected_messages.insert(id, mail.inbox_class);
+                }
             }
             Task::none()
         }
         UiMessage::BulkSelectVisible => {
-            app.selected_messages = app.messages.iter().map(|message| message.id).collect();
+            app.clear_bulk_selection();
+            app.selected_messages = app
+                .messages
+                .iter()
+                .map(|mail| (mail.id, mail.inbox_class))
+                .collect();
+            Task::none()
+        }
+        UiMessage::BulkSelectAll => {
+            if app.bulk_selection_task.is_some() || app.mode != ViewMode::Inbox || app.loading_list {
+                return Task::none();
+            }
+            let Some(cursor) = app.next_cursor.clone() else {
+                return update(app, UiMessage::BulkSelectVisible);
+            };
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.clear_bulk_selection();
+            let request = app.bulk_selection_request;
+            let selected = app
+                .messages
+                .iter()
+                .map(|mail| (mail.id, mail.inbox_class))
+                .collect();
+            let (task, handle) = Task::perform(
+                collect_message_selection(backend, app.queue, app.scope.clone(), cursor, selected),
+                move |result| UiMessage::BulkSelectionLoaded(request, result),
+            )
+            .abortable();
+            app.bulk_selection_task = Some(handle);
+            task
+        }
+        UiMessage::BulkSelectionLoaded(request, result) => {
+            if request != app.bulk_selection_request {
+                return Task::none();
+            }
+            app.bulk_selection_task = None;
+            match result {
+                Ok(selected) => app.selected_messages = selected,
+                Err(error) => app.status = format!("Could not select all messages. {error}"),
+            }
             Task::none()
         }
         UiMessage::BulkClear => {
-            app.selected_messages.clear();
+            app.clear_bulk_selection();
             Task::none()
         }
+        UiMessage::BulkRescue if app.bulk_selection_task.is_none() && app.has_spam_selection() => {
+            let ids = app.selected_messages.keys().copied().collect();
+            update(app, UiMessage::ApplySpamRescue(SpamRescueTarget::Messages(ids)))
+        }
+        UiMessage::BulkRescue => Task::none(),
         UiMessage::BulkApply(action) => {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
-            let ids = app.selected_messages.iter().copied().collect::<Vec<_>>();
+            let ids = app.selected_messages.keys().copied().collect::<Vec<_>>();
             if ids.is_empty() {
                 app.status = "Select at least one message first".into();
                 return Task::none();
@@ -2797,7 +2890,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             })
         }
         UiMessage::BulkFinished(action, result) => {
-            app.selected_messages.clear();
+            app.clear_bulk_selection();
             let search = if matches!(action, BulkAction::ReportSpam) {
                 refresh_active_search(app)
             } else {
@@ -3337,13 +3430,83 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             )
         }
         UiMessage::RescueSpam(id) => {
+            let Some(mail) = app.loaded.get(&id) else {
+                return Task::none();
+            };
+            if mail.message.summary.inbox_class != InboxClass::Spam || app.rescuing_spam {
+                return Task::none();
+            }
+            let domain = mail
+                .message
+                .summary
+                .from_address
+                .as_deref()
+                .and_then(|address| address.rsplit_once('@'))
+                .map(|(_, domain)| domain)
+                .filter(|domain| !domain.is_empty());
+            if let Some(domain) = domain {
+                app.rescue_prompt = Some((id, domain.to_owned()));
+                app.screen = Screen::SpamRescue;
+                return Task::none();
+            }
+            update(
+                app,
+                UiMessage::ApplySpamRescue(SpamRescueTarget::Messages(vec![id])),
+            )
+        }
+        UiMessage::ApplySpamRescue(target) => {
+            if app.rescuing_spam {
+                return Task::none();
+            }
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
+            if app.screen == Screen::SpamRescue {
+                app.screen = Screen::Mail;
+            }
+            app.rescue_prompt = None;
+            app.rescuing_spam = true;
+            app.status = "Rescuing messages from Spam…".into();
             Task::perform(
-                classify_message(backend, id, UserClassification::NotSpam),
-                UiMessage::ReaderMutationFinished,
+                async move {
+                    let messages = backend.messages();
+                    match target {
+                        SpamRescueTarget::Messages(ids) => messages.rescue_spam(&ids).await,
+                        SpamRescueTarget::Domain(domain) => {
+                            messages.rescue_spam_from_domain(&domain).await
+                        }
+                    }
+                    .map_err(|error| error.to_string())
+                },
+                UiMessage::SpamRescued,
             )
+        }
+        UiMessage::SpamRescued(result) => {
+            app.rescuing_spam = false;
+            let ids = match result {
+                Ok(ids) if ids.is_empty() => {
+                    app.status = "No matching messages remain in Spam".into();
+                    return Task::none();
+                }
+                Ok(ids) => ids,
+                Err(error) => {
+                    app.status = format!("Could not rescue messages. {error}");
+                    return Task::none();
+                }
+            };
+            app.status = if ids.len() == 1 {
+                "Rescued one message from Spam".into()
+            } else {
+                format!("Rescued {} messages from Spam", ids.len())
+            };
+            app.workflow_revision += 1;
+            app.address_list_request += 1;
+            app.loading_more = false;
+            let reader = remove_messages_from_view(app, &ids.into_iter().collect());
+            let refresh = refresh_active_filtered_list(app);
+            let mut tasks = vec![reader, refresh];
+            tasks.extend(reload_all_queues(app));
+            Task::batch(tasks)
         }
         UiMessage::ReaderMutationFinished(result) => match result {
             Ok(result) => {
@@ -5126,7 +5289,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.loading_more = false;
                     app.search_index_complete = page.index_complete;
                     app.search_content_complete = page.content_complete;
-                    app.selected_messages.clear();
+                    app.clear_bulk_selection();
                     app.list_selected = 0;
                     app.status = format!("Saved search · {}", saved.name);
                 }
@@ -6440,6 +6603,7 @@ fn view(app: &App) -> Element<'_, UiMessage> {
         Screen::Outgoing(view) => outgoing_view(app, view),
         Screen::RawMessage => raw_message_view(app),
         Screen::MessageMove => message_move::view(app),
+        Screen::SpamRescue => spam_rescue_view(app),
         Screen::MessageTags => message_tags_view(app),
         Screen::SecurityEvidence => security_evidence_view(app),
         Screen::LinkReview => link_review_view(app),
@@ -10335,6 +10499,39 @@ fn small_button(label: &str, accent: Color, message: UiMessage) -> Element<'stat
         .into()
 }
 
+fn spam_rescue_view(app: &App) -> Element<'_, UiMessage> {
+    let Some((id, domain)) = &app.rescue_prompt else {
+        return Space::with_width(Length::Fill).into();
+    };
+    column![
+        management_header(
+            "Rescue from Spam",
+            "Rescued messages train your local spam filter.",
+        ),
+        container(
+            row![
+                small_button(
+                    "Rescue this message",
+                    SUCCESS,
+                    UiMessage::ApplySpamRescue(SpamRescueTarget::Messages(vec![*id])),
+                ),
+                small_button(
+                    &format!("Rescue all from {domain}"),
+                    SUCCESS,
+                    UiMessage::ApplySpamRescue(SpamRescueTarget::Domain(domain.clone())),
+                ),
+                small_button("Cancel", MUTED, UiMessage::ReturnToMail),
+            ]
+            .spacing(8)
+            .wrap(),
+        )
+        .padding([16, 24]),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
 fn message_list(app: &App) -> Element<'_, UiMessage> {
     let scope_title = match &app.scope {
         ListScope::Queue => app.mode.label().to_owned(),
@@ -10346,10 +10543,10 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
         ListScope::Address(address) => address.clone(),
         ListScope::Search(query) => format!("Search · {query}"),
     };
-    let modes: &[_] = if app.queue == Queue::Cold {
-        &[ViewMode::Inbox, ViewMode::Addresses]
-    } else {
-        &[ViewMode::Inbox, ViewMode::People, ViewMode::Tasks]
+    let modes: &[_] = match app.queue {
+        Queue::Cold => &[ViewMode::Inbox, ViewMode::Addresses],
+        Queue::Spam => &[ViewMode::Inbox, ViewMode::Addresses, ViewMode::Tasks],
+        _ => &[ViewMode::Inbox, ViewMode::People, ViewMode::Tasks],
     };
     let mode_tabs = modes.iter().copied().fold(row![].spacing(4), |tabs, mode| {
         let control = button(text(mode.label()).size(12))
@@ -10404,10 +10601,11 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
     if !app.mode.is_sender_table() {
         header = header.push(bulk_toolbar(app));
     }
-    let blue_view = app.mode == ViewMode::Addresses || matches!(app.scope, ListScope::Address(_));
+    let address_view =
+        app.mode == ViewMode::Addresses || matches!(app.scope, ListScope::Address(_));
     let body: Element<'_, UiMessage> = if app.loading_list
         || (app.mode == ViewMode::People && app.loading_people)
-        || (blue_view && app.loading_blue_list)
+        || (address_view && app.loading_addresses)
     {
         container(text("Loading…").size(14).color(MUTED))
             .center_x(Length::Fill)
@@ -10481,23 +10679,63 @@ fn inbox_rows(app: &App) -> Element<'_, UiMessage> {
 }
 
 fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
-    let count = app.selected_messages.len();
-    if count == 0 {
+    if app.bulk_selection_task.is_some() {
         return row![
-            button(text("Select visible").size(10))
-                .padding([4, 7])
-                .style(nav_button(false, MUTED))
-                .on_press(UiMessage::BulkSelectVisible),
-            text("Keyboard: j/k move · Enter opens · / searches · ? help")
-                .size(10)
-                .color(MUTED),
+            text("Selecting all matching messages…").size(11).color(MUTED),
+            small_button("Cancel", MUTED, UiMessage::BulkClear),
         ]
         .spacing(8)
         .align_y(alignment::Vertical::Center)
         .into();
     }
+    let count = app.selected_messages.len();
+    let can_select_all = app.queue == Queue::Spam
+        || matches!(app.scope, ListScope::Search(_) | ListScope::Person(..) | ListScope::Address(_));
+    if count == 0 {
+        let loading_sender =
+            app.loading_addresses && matches!(app.scope, ListScope::Address(_));
+        let loaded = !app.loading_list && !loading_sender && !app.messages.is_empty();
+        let label = if can_select_all && app.next_cursor.is_none() {
+            "Select all"
+        } else {
+            "Select visible"
+        };
+        let control = button(text(label).size(10))
+            .padding([4, 7])
+            .style(nav_button(false, MUTED))
+            .on_press_maybe(loaded.then_some(UiMessage::BulkSelectVisible));
+        let mut controls = row![control].spacing(8);
+        if can_select_all && app.next_cursor.is_some() {
+            controls = controls.push(
+                button(text("Select all").size(10))
+                    .padding([4, 7])
+                    .style(nav_button(false, MUTED))
+                    .on_press_maybe(loaded.then_some(UiMessage::BulkSelectAll)),
+            );
+        }
+        return controls
+            .push(
+                text("Keyboard: j/k move · Enter opens · / searches · ? help")
+                    .size(10)
+                    .color(MUTED),
+            )
+            .align_y(alignment::Vertical::Center)
+            .wrap()
+            .into();
+    }
     let blue =
         app.queue == Queue::Cold && matches!(app.scope, ListScope::Queue | ListScope::Address(_));
+    let move_or_rescue = if app.has_spam_selection() {
+        button(text("Rescue").size(10))
+            .padding([4, 6])
+            .style(nav_button(false, SUCCESS))
+            .on_press_maybe((!app.rescuing_spam).then_some(UiMessage::BulkRescue))
+    } else {
+        button(text("Move").size(10))
+            .padding([4, 6])
+            .style(nav_button(false, COLD))
+            .on_press(UiMessage::Move(message_move::Event::OpenBulk))
+    };
     row![
         text(format!("{count} selected"))
             .size(11)
@@ -10522,10 +10760,7 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
             .padding([4, 6])
             .style(nav_button(false, SPAM))
             .on_press(UiMessage::BulkApply(BulkAction::ReportSpam)),
-        button(text("Move").size(10))
-            .padding([4, 6])
-            .style(nav_button(false, COLD))
-            .on_press(UiMessage::Move(message_move::Event::OpenBulk)),
+        move_or_rescue,
         button(text("Trash").size(10))
             .padding([4, 6])
             .style(nav_button(false, DANGER))
@@ -10603,7 +10838,7 @@ fn message_row<'a>(
     .on_press(UiMessage::OpenMessage(message.clone()));
     row![
         button(
-            text(if app.selected_messages.contains(&message.id) {
+            text(if app.selected_messages.contains_key(&message.id) {
                 "☑"
             } else {
                 "☐"
@@ -10612,7 +10847,7 @@ fn message_row<'a>(
         )
         .padding([9, 5])
         .style(nav_button(
-            app.selected_messages.contains(&message.id),
+            app.selected_messages.contains_key(&message.id),
             accent
         ))
         .on_press(UiMessage::ToggleBulk(message.id)),
@@ -10634,13 +10869,14 @@ fn people_rows(app: &App) -> Element<'_, UiMessage> {
 }
 
 fn address_rows(app: &App) -> Element<'_, UiMessage> {
-    if app.blue_addresses.rows.is_empty() {
+    if app.sender_addresses.rows.is_empty() {
         return empty_state(
-            "No sender addresses in Blue",
+            "No sender addresses in this inbox",
             "Messages without a usable From address are available in Inbox.",
         );
     }
-    app.blue_addresses.view("Address", COLD, app.list_selected)
+    app.sender_addresses
+        .view("Address", app.queue.accent(), app.list_selected)
 }
 
 fn task_rows(app: &App) -> Element<'_, UiMessage> {
@@ -10781,7 +11017,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     let spam_action = if message.summary.inbox_class == InboxClass::Spam {
         reader_action(
             "Rescue",
-            "Take this message out of Spam and teach the spam filter that it belongs.",
+            "Rescue this message or all Spam from its sender domain.",
             SUCCESS,
             UiMessage::RescueSpam(message.summary.id),
         )
@@ -11906,7 +12142,7 @@ fn finish_completed_conversation(
     // Older refreshes may still contain this conversation. Invalidate them
     // before scheduling a new refresh from the committed workflow state.
     app.workflow_revision += 1;
-    app.blue_list_request += 1;
+    app.address_list_request += 1;
     app.loading_more = false;
     if removes_from_list {
         let selected = next.as_ref().map(|message| message.id).or_else(|| {
@@ -12064,6 +12300,7 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
         } else if app.screen != Screen::Mail {
             app.pending_link = None;
             app.move_picker = None;
+            app.rescue_prompt = None;
             app.screen = Screen::Mail;
         } else if let Some(id) = app.active_tab {
             return Task::done(UiMessage::CloseTab(id));
@@ -12107,7 +12344,7 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
                 let row_count = match app.mode {
                     ViewMode::Inbox => app.messages.len(),
                     ViewMode::People => app.people.rows.len(),
-                    ViewMode::Addresses => app.blue_addresses.rows.len(),
+                    ViewMode::Addresses => app.sender_addresses.rows.len(),
                     ViewMode::Tasks => app.tasks.len(),
                 };
                 app.list_selected = app
@@ -12140,7 +12377,7 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
                     .map(SenderRow::open)
                     .map_or_else(Task::none, Task::done),
                 ViewMode::Addresses => app
-                    .blue_addresses
+                    .sender_addresses
                     .rows
                     .get(app.list_selected)
                     .map(SenderRow::open)
@@ -12852,23 +13089,23 @@ fn refresh_people(app: &mut App) -> Task<UiMessage> {
     })
 }
 
-fn refresh_blue_list(app: &mut App) -> Task<UiMessage> {
+fn refresh_addresses(app: &mut App) -> Task<UiMessage> {
     let Some(backend) = app.backend.clone() else {
-        app.loading_blue_list = false;
+        app.loading_addresses = false;
         return Task::none();
     };
-    app.blue_list_request += 1;
-    let request = app.blue_list_request;
+    app.address_list_request += 1;
+    let (request, queue) = (app.address_list_request, app.queue);
     if app.mode == ViewMode::Addresses {
         return Task::perform(
             async move {
                 backend
                     .messages()
-                    .cold_address_groups()
+                    .address_message_groups(queue.workflow())
                     .await
                     .map_err(|error| error.to_string())
             },
-            move |result| UiMessage::BlueAddressesLoaded(request, result),
+            move |result| UiMessage::AddressesLoaded(request, queue, result),
         );
     }
     if let ListScope::Address(address) = &app.scope {
@@ -12876,9 +13113,9 @@ fn refresh_blue_list(app: &mut App) -> Task<UiMessage> {
         let scope = app.scope.clone();
         let depth = app.messages.len().max(MESSAGE_PAGE_SIZE);
         return Task::perform(
-            reload_sender_messages(backend, Queue::Cold, scope, vec![address.clone()], depth),
+            reload_sender_messages(backend, queue, scope, vec![address.clone()], depth),
             move |result| {
-                UiMessage::BlueAddressMessagesLoaded(request, address.clone(), depth, result)
+                UiMessage::AddressMessagesLoaded(request, queue, address.clone(), depth, result)
             },
         );
     }
@@ -12949,6 +13186,7 @@ fn begin_search(app: &mut App, query: String) -> Task<UiMessage> {
     let Some(backend) = app.backend.clone() else {
         return Task::none();
     };
+    app.clear_bulk_selection();
     app.search_request += 1;
     let (request, revision, queue) = (app.search_request, app.workflow_revision, app.queue);
     app.loading_list = true;
@@ -12973,7 +13211,7 @@ async fn load_search_page(
     };
     let search = backend.search();
     let page = if queue == Queue::Spam {
-        search.search(request).await
+        search.search_spam(request).await
     } else {
         search.search_inbox(request).await
     }
@@ -13071,11 +13309,38 @@ async fn load_more(
             load_sender_messages(backend, queue, addresses, Some(cursor), page_size).await
         }
         ListScope::Address(address) => {
-            load_sender_messages(backend, Queue::Cold, vec![address], Some(cursor), page_size).await
+            load_sender_messages(backend, queue, vec![address], Some(cursor), page_size).await
         }
         ListScope::Search(query) => {
             load_search_page(backend, queue, query, Some(cursor), page_size).await
         }
+    }
+}
+
+async fn collect_message_selection(
+    backend: Backend,
+    queue: Queue,
+    scope: ListScope,
+    mut cursor: String,
+    mut selected: HashMap<MessageId, InboxClass>,
+) -> Result<HashMap<MessageId, InboxClass>, String> {
+    loop {
+        let page = load_more(
+            backend.clone(),
+            queue,
+            scope.clone(),
+            cursor.clone(),
+            MESSAGE_PAGE_SIZE,
+        )
+        .await?;
+        selected.extend(page.items.into_iter().map(|mail| (mail.id, mail.inbox_class)));
+        let Some(next) = page.next_cursor else {
+            return Ok(selected);
+        };
+        if next == cursor {
+            return Err("Message pagination did not advance".into());
+        }
+        cursor = next;
     }
 }
 
@@ -13540,16 +13805,23 @@ async fn apply_bulk_action(
 }
 
 fn remove_message_from_view(app: &mut App, id: MessageId) -> Task<UiMessage> {
-    app.cancel_reader_work(id);
-    app.messages.retain(|message| message.id != id);
-    for loaded in app.queue_cache.values_mut() {
-        loaded.page.items.retain(|message| message.id != id);
+    remove_messages_from_view(app, &HashSet::from([id]))
+}
+
+fn remove_messages_from_view(app: &mut App, ids: &HashSet<MessageId>) -> Task<UiMessage> {
+    for &id in ids {
+        app.cancel_reader_work(id);
+        app.selected_messages.remove(&id);
+        app.loaded.remove(&id);
+        app.rendered.remove(&id);
+        app.restricted_overrides.remove(&id);
     }
-    app.tabs.retain(|tab| tab.id != id);
-    app.loaded.remove(&id);
-    app.rendered.remove(&id);
-    app.restricted_overrides.remove(&id);
-    if app.active_tab == Some(id) {
+    app.messages.retain(|message| !ids.contains(&message.id));
+    for loaded in app.queue_cache.values_mut() {
+        loaded.page.items.retain(|message| !ids.contains(&message.id));
+    }
+    app.tabs.retain(|tab| !ids.contains(&tab.id));
+    if app.active_tab.is_some_and(|id| ids.contains(&id)) {
         app.active_tab = app.tabs.last().map(|tab| tab.id);
         if let Some(active) = app.active_tab {
             return load_active_reader(app, active);
