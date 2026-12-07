@@ -5769,7 +5769,9 @@ impl Sync {
             .commit_prepared_batch_for_import(prepared, pending.then_some(account_id))
             .await?;
         drop(blob_guard);
-        self.0.evaluate_automation(&message_ids).await?;
+        if !pending {
+            self.0.evaluate_automation(&message_ids).await?;
+        }
         Ok(SyncBatchResult { message_ids })
     }
 
@@ -6205,6 +6207,8 @@ pub(crate) async fn retain_dkim_evidence_on(connection: &Connection, id: Message
 }
 
 pub(crate) const SPAM_PREDICATE: &str = "(COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam'))))";
+pub(crate) const PUBLISHED_MAIL_PREDICATE: &str =
+    "NOT EXISTS (SELECT 1 FROM imap_import_pending p WHERE p.message_id = m.id)";
 pub(crate) const SUMMARY_COLUMNS: &str = "m.id, m.subject, m.from_address, m.from_name, m.preview, m.sent_at, m.received_at, m.size_bytes, m.has_attachment, m.is_read, m.is_starred, m.snoozed_until, m.muted, m.priority, CASE WHEN (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) THEN 'spam' WHEN m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE) THEN 'warm' ELSE 'cold' END, m.content_state, m.thread_id, m.content_availability, (SELECT p.pinned_at FROM thread_inbox_pins p WHERE p.message_id = m.id) AS inbox_pinned_at";
 const SUMMARY_COLUMN_COUNT: usize = 19;
 const INBOX_PIN: &str =
@@ -6223,8 +6227,7 @@ fn push_message_scope(
     list_ids: &[String],
     exclude_meta_mailing_lists: bool,
 ) -> Result<()> {
-    clauses
-        .push("NOT EXISTS (SELECT 1 FROM imap_import_pending p WHERE p.message_id = m.id)".into());
+    clauses.push(PUBLISHED_MAIL_PREDICATE.into());
     if let Some(account_id) = account_id {
         clauses.push("EXISTS (SELECT 1 FROM message_instances mi WHERE mi.message_id = m.id AND mi.account_id = ?)".into());
         parameters.push(Value::Text(account_id.to_string()));

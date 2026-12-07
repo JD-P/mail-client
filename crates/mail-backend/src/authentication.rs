@@ -394,6 +394,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn key_cache_respects_dns_ttl_and_caps_long_entries() {
+        let cache = DkimKeyCache::default();
+        let now = Instant::now();
+        cache.insert("expired._domainkey.example.test.".into(), TxtRecord::Error(Error::Parse), now);
+        assert!(cache.get("expired._domainkey.example.test.").is_none());
+        let name = "mail._domainkey.example.test.";
+        let ttl = now + Duration::from_secs(60);
+        cache.insert(name.into(), TxtRecord::Error(Error::Parse), ttl);
+        assert_eq!(cache.records.lock().unwrap()[name].1, ttl);
+        cache.insert(name.into(), TxtRecord::Error(Error::Parse), now + MAX_KEY_CACHE_AGE * 2);
+        assert!(cache.records.lock().unwrap()[name].1 <= Instant::now() + MAX_KEY_CACHE_AGE);
+    }
+
+    #[test]
     fn relaxed_alignment_uses_registrable_domains() {
         assert!(domains_align("mail.example.com", "example.com"));
         assert!(!domains_align("example.com", "example.net"));

@@ -450,3 +450,37 @@ pub(super) fn view(app: &App) -> Element<'_, UiMessage> {
     .height(Length::Fill)
     .into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_headers_open_contact_review_and_queue_body_download() {
+        let (mut app, _) = App::new(PathBuf::new());
+        app.screen = Screen::Accounts;
+        let id = AccountId::new();
+        app.syncing_accounts.insert(id);
+        let since = Utc::now().date_naive() - chrono::Days::new(30);
+        let _ = super::super::update(
+            &mut app,
+            UiMessage::AccountSynced(
+                id,
+                Ok(SyncOutput::Import {
+                    step: InitialImportStep::RecentHeaders { since },
+                    report: InitialImportReport {
+                        headers: 3,
+                        history_before: Some(since),
+                        ..Default::default()
+                    },
+                    continuing: true,
+                    offer_contacts: true,
+                }),
+            ),
+        );
+        assert_eq!(app.screen, Screen::InitialContacts);
+        assert_eq!(app.initial_contacts.as_ref().unwrap().account, id);
+        assert!(!app.syncing_accounts.contains(&id));
+        assert!(app.status.contains("Downloading bodies"));
+    }
+}
