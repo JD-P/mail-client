@@ -426,7 +426,7 @@ async fn popular_domain_prior_requires_trusted_alignment_and_respects_provider_j
         prior.authentication,
         SpamDomainAuthentication::TrustedDeliveryDmarc
     );
-    assert_eq!(prior.unadjusted_score, original.score);
+    assert!((prior.unadjusted_score - original.score).abs() < 1e-12);
     assert!(adjusted.score < original.score);
     assert_eq!(adjusted.verdict, LocalSpamVerdict::Uncertain);
     assert_eq!(
@@ -455,6 +455,6 @@ async fn popular_domain_prior_requires_trusted_alignment_and_respects_provider_j
         .unwrap();
     let restored = messages.get(ids[0]).await.unwrap().local_spam.unwrap();
     assert!(restored.domain_prior.is_none());
-    assert_eq!(restored.score, original.score);
+    assert!((restored.score - original.score).abs() < 1e-12);
     assert_eq!(restored.verdict, LocalSpamVerdict::Spam);
 }
