@@ -32,7 +32,7 @@ struct RevealRow {
     target: Option<operation_scroll::AbsoluteOffset>,
 }
 
-impl Operation<UiMessage> for RevealRow {
+impl<Message: 'static> Operation<Message> for RevealRow {
     fn scrollable(
         &mut self,
         _: &mut dyn Scrollable,
@@ -50,7 +50,7 @@ impl Operation<UiMessage> for RevealRow {
         &mut self,
         id: Option<&Id>,
         row: Rectangle,
-        children: &mut dyn FnMut(&mut dyn Operation<UiMessage>),
+        children: &mut dyn FnMut(&mut dyn Operation<Message>),
     ) {
         if id != Some(&self.row) {
             children(self);
@@ -68,7 +68,7 @@ impl Operation<UiMessage> for RevealRow {
         }
     }
 
-    fn finish(&self) -> Outcome<UiMessage> {
+    fn finish(&self) -> Outcome<Message> {
         match self.target {
             Some(offset) => Outcome::Chain(Box::new(operation_scroll::scroll_to(
                 self.list.clone(),
@@ -113,13 +113,13 @@ mod tests {
         };
 
         widget.operate(&mut tree, Layout::new(&node), &renderer, &mut reveal);
-        let Outcome::Chain(mut scroll) = reveal.finish() else {
+        let Outcome::<()>::Chain(mut scroll) = reveal.finish() else {
             panic!("expected the message below the viewport to scroll into view");
         };
         widget.operate(&mut tree, Layout::new(&node), &renderer, scroll.as_mut());
         reveal.target = None;
         widget.operate(&mut tree, Layout::new(&node), &renderer, &mut reveal);
         assert_eq!(reveal.viewport.unwrap().1, 70.0);
-        assert!(matches!(reveal.finish(), Outcome::None));
+        assert!(matches!(reveal.finish(), Outcome::<()>::None));
     }
 }
