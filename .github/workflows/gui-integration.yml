@@ -25,3 +25,5 @@ jobs:
         run: |
           cargo test --locked -p lizard-mail-backend --test workflows onboarding -- --nocapture
           cargo test --locked -p lizard-mail-backend --lib authentication::tests -- --nocapture
+      - name: Verify retained DNS keys against DKIM signature vectors
+        run: cargo test --locked -p mail-auth --no-default-features --features dns-hickory,dns-tls-ring,rust-crypto --lib dkim_verify -- --nocapture
