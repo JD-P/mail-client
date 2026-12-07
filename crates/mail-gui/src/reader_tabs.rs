@@ -487,39 +487,41 @@ mod tests {
     }
 
     #[test]
-    fn active_tab_uses_its_messages_inbox_color() {
-        let viewport = Viewport::with_physical_size(Size::new(240, 120), 1.0);
+    fn open_tabs_keep_their_inbox_colors_when_selection_changes() {
+        // The inactive tab's half-point stroke is one pixel at 2×.
+        let viewport = Viewport::with_physical_size(Size::new(800, 140), 2.0);
         let mut renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(
             iced::Font::DEFAULT,
             iced::Pixels(16.0),
         ));
-        for (inbox_class, accent) in [
-            (InboxClass::Warm, ACTION),
-            (InboxClass::Cold, COLD),
-            (InboxClass::Spam, SPAM),
-        ] {
-            let tabs = [ReaderTab {
+        let tabs =
+            [InboxClass::Warm, InboxClass::Cold, InboxClass::Spam].map(|inbox_class| ReaderTab {
                 id: MessageId::new(),
                 thread_id: ThreadId::new(),
                 inbox_class,
-                subject: "Message in the reader".into(),
-            }];
+                subject: format!("{inbox_class:?} message"),
+            });
+        for selected in &tabs {
             let mut ui = UserInterface::build(
-                view(&tabs, Some(tabs[0].id)),
+                view(&tabs, Some(selected.id)),
                 viewport.logical_size(),
                 Cache::default(),
                 &mut renderer,
             );
             let frame = render_strip(&mut ui, &mut renderer, Cursor::Unavailable, &viewport);
-            let [red, green, blue, alpha] = accent.into_rgba8();
-            // Iced's software compositor stores pixels in BGRA order.
-            assert!(
-                frame
-                    .data()
-                    .chunks_exact(4)
-                    .any(|pixel| pixel == [blue, green, red, alpha]),
-                "the active {inbox_class:?} tab should use its inbox color"
-            );
+            for (tab, accent) in tabs.iter().zip([ACTION, COLD, SPAM]) {
+                let [red, green, blue, alpha] = accent.into_rgba8();
+                // Iced's software compositor stores pixels in BGRA order.
+                assert!(
+                    frame
+                        .data()
+                        .chunks_exact(4)
+                        .any(|pixel| pixel == [blue, green, red, alpha]),
+                    "the {:?} tab should keep its color when {:?} is selected",
+                    tab.inbox_class,
+                    selected.inbox_class,
+                );
+            }
         }
     }
 

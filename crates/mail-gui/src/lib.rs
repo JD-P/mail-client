@@ -16597,7 +16597,7 @@ fn tab_button(active: bool, accent: Color) -> impl Fn(&Theme, button::Status) ->
         })),
         text_color: if active { Color::WHITE } else { MUTED },
         border: Border {
-            color: if active { accent } else { LINE },
+            color: accent,
             width: if active { 1.0 } else { 0.5 },
             radius: border::Radius::from(0.0).top(5.0),
         },
