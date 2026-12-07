@@ -60,6 +60,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod delayed_tooltip;
 mod keyboard_row_outline;
+mod message_list_scroll;
 mod message_move;
 mod reader_copy_menu;
 mod reader_fonts;
@@ -1193,6 +1194,7 @@ struct App {
     rescue_prompt: Option<(MessageId, String)>,
     rescuing_spam: bool,
     list_selected: usize,
+    message_cursor: Option<usize>,
     people: SenderTable,
     sender_addresses: SenderTable,
     people_list_request: u64,
@@ -1329,6 +1331,7 @@ impl App {
             rescue_prompt: None,
             rescuing_spam: false,
             list_selected: 0,
+            message_cursor: None,
             people: SenderTable::default(),
             sender_addresses: SenderTable::default(),
             people_list_request: 0,
@@ -1451,7 +1454,7 @@ impl App {
             "{event} queue={:?} rows={} keyboard_row={:?} active_tab={:?} message_loaded={} loading={}",
             self.queue,
             self.messages.len(),
-            self.messages.get(self.list_selected).map(|row| row.id),
+            self.message_cursor_id(),
             self.active_tab,
             self.active_message().is_some(),
             self.loading_reader,
@@ -1487,6 +1490,28 @@ impl App {
     fn active_reader_tab(&self) -> Option<&ReaderTab> {
         let id = self.active_tab?;
         self.tabs.iter().find(|tab| tab.id == id)
+    }
+
+    fn message_cursor_id(&self) -> Option<MessageId> {
+        self.message_cursor
+            .and_then(|index| self.messages.get(index))
+            .map(|message| message.id)
+    }
+
+    fn remember_message_position(&mut self, id: MessageId) {
+        if let Some(index) = self.messages.iter().position(|message| message.id == id) {
+            self.message_cursor = Some(index);
+        }
+    }
+
+    fn close_reader_tab(&mut self, id: MessageId) -> Option<usize> {
+        self.cancel_reader_work(id);
+        self.loaded.remove(&id);
+        self.rendered.remove(&id);
+        self.restricted_overrides.remove(&id);
+        let position = self.tabs.iter().position(|tab| tab.id == id)?;
+        self.tabs.remove(position);
+        Some(position)
     }
 
     fn cancel_reader_work(&mut self, id: MessageId) {
@@ -1528,6 +1553,7 @@ impl App {
         self.search_content_complete = true;
         self.clear_bulk_selection();
         self.list_selected = 0;
+        self.message_cursor = None;
     }
 
     fn clear_bulk_selection(&mut self) {
@@ -2469,16 +2495,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         cached.count = loaded.count;
                     } else {
                         if visible {
-                            let selected = app
-                                .messages
-                                .get(app.list_selected)
-                                .map(|message| message.id);
+                            let selected = app.message_cursor_id();
                             app.refresh_visible_bulk_selection(&loaded.page.items);
                             app.messages.clone_from(&loaded.page.items);
                             app.next_cursor.clone_from(&loaded.page.next_cursor);
-                            if app.mode == ViewMode::Inbox {
-                                preserve_message_selection(app, selected);
-                            }
+                            preserve_message_cursor(app, selected);
                         }
                         app.queue_cache.insert(queue, loaded);
                     }
@@ -2600,11 +2621,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     if app.loading_more || app.messages.len() > depth {
                         return Task::none();
                     }
+                    let selected = app.message_cursor_id();
                     app.refresh_visible_bulk_selection(&page.items);
                     app.messages = page.items;
                     app.next_cursor = page.next_cursor;
                     app.loading_more = false;
-                    app.list_selected = app.list_selected.min(app.messages.len().saturating_sub(1));
+                    preserve_message_cursor(app, selected);
                     app.status = format!("Mail from {address}");
                 }
                 Err(error) => app.status = format!("Could not load mail from {address}: {error}"),
@@ -2648,7 +2670,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.next_cursor = page.next_cursor;
                     app.loading_more = false;
                     app.clear_bulk_selection();
-                    app.list_selected = 0;
+                    app.message_cursor = None;
                     app.status = format!("Mail from {name}");
                 }
                 Err(error) => app.status = format!("Could not load contact mail: {error}"),
@@ -2686,7 +2708,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.next_cursor = page.next_cursor;
                     app.loading_more = false;
                     app.clear_bulk_selection();
-                    app.list_selected = 0;
+                    app.message_cursor = None;
                     app.status = format!("Folder · {name}");
                 }
                 Err(error) => app.status = format!("Could not load folder: {error}"),
@@ -2725,7 +2747,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.search_index_complete = page.index_complete;
                     app.search_content_complete = page.content_complete;
                     app.clear_bulk_selection();
-                    app.list_selected = 0;
+                    app.message_cursor = None;
                     app.status = format!("{} results for {query}", app.messages.len());
                 }
                 Err(error) => app.status = format!("Search failed: {error}"),
@@ -2742,16 +2764,13 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             match result {
                 Ok(page) => {
-                    let selected = app
-                        .messages
-                        .get(app.list_selected)
-                        .map(|message| message.id);
+                    let selected = app.message_cursor_id();
                     app.refresh_visible_bulk_selection(&page.items);
                     app.messages = page.items;
                     app.next_cursor = page.next_cursor;
                     app.search_index_complete = page.index_complete;
                     app.search_content_complete = page.content_complete;
-                    preserve_message_selection(app, selected);
+                    preserve_message_cursor(app, selected);
                 }
                 Err(error) => app.status = format!("Message list refresh failed. {error}"),
             }
@@ -2802,7 +2821,6 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             .or_else(|| app.messages.last())
                             .cloned()
                         {
-                            preserve_message_selection(app, Some(next.id));
                             return update(app, UiMessage::OpenMessage(next));
                         }
                         if let Some(tab) = app.tabs.last() {
@@ -2899,50 +2917,21 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             };
             Task::batch([search, finish_mutation(app, result)])
         }
-        UiMessage::OpenMessage(summary) => {
-            let id = summary.id;
-            if let Some(position) = app.tabs.iter().position(|tab| tab.id == id) {
-                let tab = app.tabs.remove(position);
-                app.tabs.push(tab);
-            } else {
-                if app.tabs.len() == MAX_OPEN_TABS {
-                    let removed = app.tabs.remove(0);
-                    app.cancel_reader_work(removed.id);
-                    app.loaded.remove(&removed.id);
-                    app.rendered.remove(&removed.id);
-                    app.restricted_overrides.remove(&removed.id);
-                }
-                app.tabs.push(ReaderTab {
-                    id,
-                    thread_id: summary.thread_id,
-                    inbox_class: summary.inbox_class,
-                    subject: summary
-                        .subject
-                        .clone()
-                        .unwrap_or_else(|| "(no subject)".into()),
-                });
-            }
-            app.active_tab = Some(id);
-            app.trace_reader_state("message-open");
-            load_active_reader(app, id)
-        }
+        UiMessage::OpenMessage(summary) => open_reader_message(app, summary, None),
         UiMessage::SelectTab(id) => {
             if !app.tabs.iter().any(|tab| tab.id == id) {
                 return Task::none();
             }
             app.active_tab = Some(id);
+            app.remember_message_position(id);
             app.trace_reader_state("tab-selected");
-            load_active_reader(app, id)
+            reveal_and_load_reader(app, id)
         }
         UiMessage::CloseTab(id) => {
-            let position = app.tabs.iter().position(|tab| tab.id == id);
             let was_active = app.active_tab == Some(id);
-            app.cancel_reader_work(id);
-            app.tabs.retain(|tab| tab.id != id);
-            app.loaded.remove(&id);
-            app.rendered.remove(&id);
-            app.restricted_overrides.remove(&id);
+            let position = app.close_reader_tab(id);
             if was_active {
+                app.remember_message_position(id);
                 app.active_tab = position
                     .and_then(|index| {
                         app.tabs
@@ -2950,17 +2939,24 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             .or_else(|| app.tabs.last())
                     })
                     .map(|tab| tab.id);
+                if let Some(active) = app.active_tab {
+                    app.remember_message_position(active);
+                }
             }
             app.trace_reader_state("tab-closed");
             if was_active {
                 if let Some(id) = app.active_tab {
-                    return load_active_reader(app, id);
+                    return reveal_and_load_reader(app, id);
                 }
                 app.loading_reader = false;
+                return reveal_message_cursor(app);
             }
             Task::none()
         }
         UiMessage::CloseAllTabs => {
+            if let Some(id) = app.active_tab {
+                app.remember_message_position(id);
+            }
             app.reader_work = None;
             app.loading_reader = false;
             app.tabs.clear();
@@ -2970,7 +2966,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.restricted_overrides.clear();
             app.status = "Closed all reader tabs".into();
             app.trace_reader_state("tabs-closed");
-            Task::none()
+            reveal_message_cursor(app)
         }
         UiMessage::MessageLoaded(id, request, result) => {
             if !app.finish_reader_work(id, request) {
@@ -3321,7 +3317,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 };
                 return Task::none();
             };
-            update(app, UiMessage::OpenMessage(summary))
+            let position = app.close_reader_tab(active);
+            open_reader_message(app, summary, position)
         }
         UiMessage::OpenLink(id, destination) if app.screen == Screen::Mail => {
             follow_reader_link(app, id, destination, false)
@@ -3639,14 +3636,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         if app.loading_more || app.messages.len() > depth {
                             return Task::none();
                         }
-                        let selected = app
-                            .messages
-                            .get(app.list_selected)
-                            .map(|message| message.id);
+                        let selected = app.message_cursor_id();
                         app.messages = page.items;
                         app.next_cursor = page.next_cursor;
                         app.loading_more = false;
-                        preserve_message_selection(app, selected);
+                        preserve_message_cursor(app, selected);
                     }
                     Err(error) => app.status = format!("Could not refresh contact mail: {error}"),
                 }
@@ -5291,7 +5285,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.search_index_complete = page.index_complete;
                     app.search_content_complete = page.content_complete;
                     app.clear_bulk_selection();
-                    app.list_selected = 0;
+                    app.message_cursor = None;
                     app.status = format!("Saved search · {}", saved.name);
                 }
                 Err(error) => app.status = format!("Saved search failed: {error}"),
@@ -10483,7 +10477,7 @@ fn help_view(_app: &App) -> Element<'_, UiMessage> {
             container(
                 column![
                     section_title("Keyboard"),
-                    text("1 / 2 / 3 / 4   Action / FYI / Cold / Spam\n5 / 6 / 7 / 8 / 9 / 0   Open an assigned folder\n/               Focus search\n↑ ↓ or k j       Select previous/next; while reading, open previous/next\nEnter           Open the selected message, person, or task\nSpace / a       Toggle one / select all visible messages\nPage Down       Load the next page\nn               New message\nr / f           Reply / forward while reading\nd               Mark the open conversation done\nEsc             Close reader or return to Mail\n?               Open this help")
+                    text("1 / 2 / 3 / 4   Action / FYI / Cold / Spam\n5 / 6 / 7 / 8 / 9 / 0   Open an assigned folder\n/               Focus search\n↑ ↓ or k j       Move the list cursor; while reading, replace the current tab with the previous/next message\nEnter           Open the selected message, person, or task\nSpace / a       Toggle one / select all visible messages\nPage Down       Load the next page\nn               New message\nr / f           Reply / forward while reading\nd               Mark the open conversation done\nEsc             Close reader or return to Mail\n?               Open this help")
                         .size(12)
                         .color(Color::WHITE),
                     section_title("Search operators"),
@@ -10660,7 +10654,14 @@ fn inbox_rows(app: &App) -> Element<'_, UiMessage> {
     }
     let mut rows = column![].spacing(5);
     for (index, message) in app.messages.iter().enumerate() {
-        rows = rows.push(message_row(app, message, index));
+        let row = container(message_row(app, message, index));
+        rows = rows.push(if app.active_tab == Some(message.id)
+            || (app.active_tab.is_none() && app.message_cursor == Some(index))
+        {
+            row.id(message_list_scroll::row_id(message.id))
+        } else {
+            row
+        });
     }
     if let Some(_cursor) = &app.next_cursor {
         rows = rows.push(
@@ -10691,7 +10692,11 @@ fn inbox_rows(app: &App) -> Element<'_, UiMessage> {
             .color(FYI),
         );
     }
-    scrollable(rows).spacing(4).height(Length::Fill).into()
+    scrollable(rows)
+        .id(message_list_scroll::list_id())
+        .spacing(4)
+        .height(Length::Fill)
+        .into()
 }
 
 fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
@@ -10853,15 +10858,16 @@ fn message_row<'a>(
     .width(Length::Fill)
     .style(message_button(reading, accent))
     .on_press(UiMessage::OpenMessage(message.clone()));
-    let message_button: Element<'_, UiMessage> = if !reading && app.list_selected == index {
-        stack![
-            message_button,
-            Element::new(keyboard_row_outline::KeyboardRowOutline)
-        ]
-        .into()
-    } else {
-        message_button.into()
-    };
+    let message_button: Element<'_, UiMessage> =
+        if app.active_tab.is_none() && app.message_cursor == Some(index) {
+            stack![
+                message_button,
+                Element::new(keyboard_row_outline::KeyboardRowOutline)
+            ]
+            .into()
+        } else {
+            message_button.into()
+        };
     row![
         button(
             text(if app.selected_messages.contains_key(&message.id) {
@@ -12022,6 +12028,54 @@ fn dkim_summary(message: &Message) -> String {
     }
 }
 
+fn open_reader_message(
+    app: &mut App,
+    summary: MessageSummary,
+    replacement: Option<usize>,
+) -> Task<UiMessage> {
+    let id = summary.id;
+    if let Some(position) = app.tabs.iter().position(|tab| tab.id == id) {
+        if replacement.is_none() {
+            let tab = app.tabs.remove(position);
+            app.tabs.push(tab);
+        }
+    } else {
+        if app.tabs.len() == MAX_OPEN_TABS {
+            let _ = app.close_reader_tab(app.tabs[0].id);
+        }
+        app.tabs.insert(
+            replacement.unwrap_or(app.tabs.len()),
+            ReaderTab {
+                id,
+                thread_id: summary.thread_id,
+                inbox_class: summary.inbox_class,
+                subject: summary.subject.unwrap_or_else(|| "(no subject)".into()),
+            },
+        );
+    }
+    app.active_tab = Some(id);
+    app.remember_message_position(id);
+    app.trace_reader_state("message-open");
+    reveal_and_load_reader(app, id)
+}
+
+fn reveal_message_cursor(app: &App) -> Task<UiMessage> {
+    if app.mode != ViewMode::Inbox {
+        return Task::none();
+    }
+    app.message_cursor_id()
+        .map_or_else(Task::none, message_list_scroll::reveal)
+}
+
+fn reveal_and_load_reader(app: &mut App, id: MessageId) -> Task<UiMessage> {
+    let scroll = if app.message_cursor_id() == Some(id) {
+        reveal_message_cursor(app)
+    } else {
+        Task::none()
+    };
+    Task::batch([scroll, load_active_reader(app, id)])
+}
+
 fn load_active_reader(app: &mut App, id: MessageId) -> Task<UiMessage> {
     if app.reader_work.as_ref().is_some_and(|work| work.id == id) {
         return Task::none();
@@ -12120,10 +12174,14 @@ fn check_reader_fonts() -> Task<UiMessage> {
     )
 }
 
-fn preserve_message_selection(app: &mut App, selected: Option<MessageId>) {
-    app.list_selected = selected
-        .and_then(|id| app.messages.iter().position(|message| message.id == id))
-        .unwrap_or_else(|| app.list_selected.min(app.messages.len().saturating_sub(1)));
+fn preserve_message_cursor(app: &mut App, selected: Option<MessageId>) {
+    app.message_cursor = if app.messages.is_empty() {
+        None
+    } else {
+        selected
+            .and_then(|id| app.messages.iter().position(|message| message.id == id))
+            .or_else(|| app.message_cursor.map(|index| index.min(app.messages.len() - 1)))
+    };
 }
 
 fn finish_completed_conversation(
@@ -12171,11 +12229,10 @@ fn finish_completed_conversation(
     app.address_list_request += 1;
     app.loading_more = false;
     if removes_from_list {
-        let selected = next.as_ref().map(|message| message.id).or_else(|| {
-            app.messages
-                .get(app.list_selected)
-                .map(|message| message.id)
-        });
+        let selected = next
+            .as_ref()
+            .map(|message| message.id)
+            .or_else(|| app.message_cursor_id());
         app.messages.retain(|message| {
             if message.thread_id == thread {
                 app.selected_messages.remove(&message.id);
@@ -12184,9 +12241,7 @@ fn finish_completed_conversation(
                 true
             }
         });
-        if app.mode == ViewMode::Inbox {
-            preserve_message_selection(app, selected);
-        }
+        preserve_message_cursor(app, selected);
     }
     for (queue, loaded) in &mut app.queue_cache {
         if *queue != Queue::Done {
@@ -12218,7 +12273,6 @@ fn finish_completed_conversation(
     let reader = if open_next_page {
         request_more_messages(app, true)
     } else if let Some(summary) = next {
-        preserve_message_selection(app, Some(summary.id));
         update(app, UiMessage::OpenMessage(summary))
     } else if closed_active {
         app.tabs
@@ -12226,7 +12280,7 @@ fn finish_completed_conversation(
             .map(|tab| tab.id)
             .map_or_else(Task::none, |id| update(app, UiMessage::SelectTab(id)))
     } else {
-        Task::none()
+        reveal_message_cursor(app)
     };
     // Open from the in-memory list before competing with workflow queries.
     reader.chain(Task::batch(reload_all_queues(app)))
@@ -12293,6 +12347,29 @@ fn reader_width_for_window(window_width: f32) -> u32 {
     (window_width.round().max(0.0) as u32)
         .saturating_sub(MAIL_SIDEBAR_WIDTH + MESSAGE_LIST_WIDTH)
         .clamp(320, 4096)
+}
+
+fn move_mail_selection(app: &mut App, delta: i8) -> Task<UiMessage> {
+    if app.active_tab.is_some() && !app.mode.is_sender_table() {
+        return update(app, UiMessage::NavigateMessage(delta));
+    }
+    let step = |index: usize| index.saturating_add_signed(isize::from(delta));
+    let row_count = match app.mode {
+        ViewMode::Inbox => {
+            if app.messages.is_empty() {
+                return Task::none();
+            }
+            app.message_cursor = Some(
+                app.message_cursor.map_or(0, step).min(app.messages.len() - 1),
+            );
+            return reveal_message_cursor(app);
+        }
+        ViewMode::People => app.people.rows.len(),
+        ViewMode::Addresses => app.sender_addresses.rows.len(),
+        ViewMode::Tasks => app.tasks.len(),
+    };
+    app.list_selected = step(app.list_selected).min(row_count.saturating_sub(1));
+    Task::none()
 }
 
 fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
@@ -12363,36 +12440,13 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
         Key::Character("d") if matches!(modified_key.as_ref(), Key::Character("d")) => app
             .active_tab
             .map_or_else(Task::none, |id| update(app, UiMessage::DoneFromTab(id))),
-        Key::Named(Named::ArrowDown) | Key::Character("j") => {
-            if app.active_tab.is_some() && !app.mode.is_sender_table() {
-                Task::done(UiMessage::NavigateMessage(1))
-            } else {
-                let row_count = match app.mode {
-                    ViewMode::Inbox => app.messages.len(),
-                    ViewMode::People => app.people.rows.len(),
-                    ViewMode::Addresses => app.sender_addresses.rows.len(),
-                    ViewMode::Tasks => app.tasks.len(),
-                };
-                app.list_selected = app
-                    .list_selected
-                    .saturating_add(1)
-                    .min(row_count.saturating_sub(1));
-                Task::none()
-            }
-        }
-        Key::Named(Named::ArrowUp) | Key::Character("k") => {
-            if app.active_tab.is_some() && !app.mode.is_sender_table() {
-                Task::done(UiMessage::NavigateMessage(-1))
-            } else {
-                app.list_selected = app.list_selected.saturating_sub(1);
-                Task::none()
-            }
-        }
+        Key::Named(Named::ArrowDown) | Key::Character("j") => move_mail_selection(app, 1),
+        Key::Named(Named::ArrowUp) | Key::Character("k") => move_mail_selection(app, -1),
         Key::Named(Named::Enter) if app.active_tab.is_none() || app.mode.is_sender_table() => {
             match app.mode {
                 ViewMode::Inbox => app
                     .messages
-                    .get(app.list_selected)
+                    .get(app.message_cursor.unwrap_or(0))
                     .cloned()
                     .map(UiMessage::OpenMessage)
                     .map_or_else(Task::none, Task::done),
@@ -12417,7 +12471,7 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
         }
         Key::Character(" ") if app.active_tab.is_none() && app.mode == ViewMode::Inbox => app
             .messages
-            .get(app.list_selected)
+            .get(app.message_cursor.unwrap_or(0))
             .map(|message| UiMessage::ToggleBulk(message.id))
             .map_or_else(Task::none, Task::done),
         Key::Character("a") if app.active_tab.is_none() && app.mode == ViewMode::Inbox => {
@@ -13835,6 +13889,7 @@ fn remove_message_from_view(app: &mut App, id: MessageId) -> Task<UiMessage> {
 }
 
 fn remove_messages_from_view(app: &mut App, ids: &HashSet<MessageId>) -> Task<UiMessage> {
+    let selected = app.message_cursor_id();
     for &id in ids {
         app.cancel_reader_work(id);
         app.selected_messages.remove(&id);
@@ -13843,6 +13898,7 @@ fn remove_messages_from_view(app: &mut App, ids: &HashSet<MessageId>) -> Task<Ui
         app.restricted_overrides.remove(&id);
     }
     app.messages.retain(|message| !ids.contains(&message.id));
+    preserve_message_cursor(app, selected);
     for loaded in app.queue_cache.values_mut() {
         loaded.page.items.retain(|message| !ids.contains(&message.id));
     }
@@ -13850,8 +13906,10 @@ fn remove_messages_from_view(app: &mut App, ids: &HashSet<MessageId>) -> Task<Ui
     if app.active_tab.is_some_and(|id| ids.contains(&id)) {
         app.active_tab = app.tabs.last().map(|tab| tab.id);
         if let Some(active) = app.active_tab {
-            return load_active_reader(app, active);
+            app.remember_message_position(active);
+            return reveal_and_load_reader(app, active);
         }
+        return reveal_message_cursor(app);
     }
     Task::none()
 }
