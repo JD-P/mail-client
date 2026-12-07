@@ -1950,6 +1950,14 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS messages_complete_blob
                 ON messages(blob_hash, received_at, id)
                 WHERE content_availability = 'complete';
+            CREATE INDEX IF NOT EXISTS messages_parent
+                ON messages(parent_message_id) WHERE parent_message_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS imap_mutations_message
+                ON imap_mutations(message_id);
+            CREATE INDEX IF NOT EXISTS filter_rule_applications_message
+                ON filter_rule_applications(message_id);
+            CREATE INDEX IF NOT EXISTS calendar_events_source_message
+                ON calendar_events(source_message_id) WHERE source_message_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS account_storage_reservations_message
                 ON account_storage_reservations(message_id, account_id);
             CREATE INDEX IF NOT EXISTS openpgp_bindings_address
