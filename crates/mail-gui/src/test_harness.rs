@@ -424,6 +424,105 @@ mod tests {
     use sender_table::Column;
 
     #[tokio::test]
+    async fn reader_controls_load_workflow_and_tags_and_open_raw_from_security() {
+        use lizard_mail_backend::RemoteMessageIdentity;
+
+        let profile = tempfile::tempdir().unwrap();
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        gui.press(TestKey::Escape).await.unwrap();
+        let backend = gui.backend().unwrap();
+        let account = backend
+            .accounts()
+            .add(NewAccount {
+                name: "Fixture".into(),
+                kind: AccountKind::Imap,
+                credential_ref: None,
+                imap: Some(ImapSettings {
+                    host: "127.0.0.1".into(),
+                    port: 9,
+                    username: "reader@example.test".into(),
+                    security: ImapSecurity::ImplicitTls,
+                }),
+            })
+            .await
+            .unwrap();
+        let folder = backend
+            .folders()
+            .add(NewFolder {
+                account_id: Some(account.id),
+                name: "Inbox".into(),
+                kind: FolderKind::Remote,
+                remote_name: Some("INBOX".into()),
+            })
+            .await
+            .unwrap();
+        let id = backend.messages().ingest(IngestMessage {
+            raw: b"From: sam@example.test\r\nTo: reader@example.test\r\nSubject: Invitation quote\r\n\r\nHello.".to_vec(),
+            remote: Some(RemoteMessageIdentity {
+                account_id: account.id,
+                folder_id: folder.id,
+                uid_validity: 1,
+                uid: 1,
+                mod_sequence: None,
+                flags: Vec::new(),
+            }),
+            received_at: None,
+            user_classification: Some(UserClassification::NotSpam),
+        }).await.unwrap();
+        let summary = backend.messages().get(id).await.unwrap().summary;
+        gui.dispatch(UiMessage::OpenMessage(summary.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            gui.app.loaded[&id].toolbar.workflow,
+            Some(WorkflowView::ColdReview)
+        );
+        assert!(gui.app.loaded[&id].toolbar.tags.is_empty());
+
+        gui.dispatch(UiMessage::OpenMessageTags(id)).await.unwrap();
+        assert_eq!(gui.app.screen, Screen::MessageTags);
+        gui.dispatch(UiMessage::TagNameChanged("Quote".into()))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::CreateMessageTag).await.unwrap();
+        let tag = &gui.app.loaded[&id].toolbar.tags[0];
+        assert_eq!(tag.name, "Quote");
+        let tag_id = tag.id;
+        gui.dispatch(UiMessage::ToggleMessageTag(tag_id))
+            .await
+            .unwrap();
+        assert!(gui.app.loaded[&id].toolbar.tags.is_empty());
+        gui.dispatch(UiMessage::ReturnToMail).await.unwrap();
+
+        gui.dispatch(UiMessage::OpenSecurityEvidence(id))
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::OpenRawMessage(id)).await.unwrap();
+        assert_eq!(gui.app.screen, Screen::RawMessage);
+        assert!(gui
+            .app
+            .raw_message
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("Subject: Invitation quote"));
+        gui.press(TestKey::Escape).await.unwrap();
+        assert_eq!(gui.app.screen, Screen::SecurityEvidence);
+        gui.press(TestKey::Escape).await.unwrap();
+
+        backend
+            .threads()
+            .set_work_state(summary.thread_id, ThreadWorkStatus::Done, None)
+            .await
+            .unwrap();
+        gui.dispatch(UiMessage::SelectTab(id)).await.unwrap();
+        assert_eq!(
+            gui.app.loaded[&id].toolbar.workflow,
+            Some(WorkflowView::Done)
+        );
+    }
+
+    #[tokio::test]
     async fn keyboard_browsing_replaces_the_active_tab_and_resumes_at_the_current_row() {
         let profile = tempfile::tempdir().unwrap();
         let backend = Backend::open(BackendConfig::new(profile.path()))

@@ -4226,6 +4226,32 @@ impl Messages {
             .await
     }
 
+    /// Report the current workflow for an individual message, even when the
+    /// reader was opened from a folder, search result, or a different queue.
+    pub async fn workflow_for_message(&self, id: MessageId) -> Result<Option<WorkflowView>> {
+        let views = [
+            WorkflowView::Done,
+            WorkflowView::Deferred,
+            WorkflowView::SpamQuarantine,
+            WorkflowView::WarmAction,
+            WorkflowView::WarmFyi,
+            WorkflowView::ColdReview,
+        ];
+        let mut sql = String::from("SELECT CASE");
+        for (index, view) in views.iter().copied().enumerate() {
+            sql.push_str(&format!(
+                " WHEN {} THEN {index}",
+                crate::thread::workflow_predicate(view)
+            ));
+        }
+        sql.push_str(" END FROM messages m WHERE m.id = ?1");
+        let connection = self.0.inner.connection.lock().await;
+        let mut rows = connection.query(sql, (id.to_string(),)).await?;
+        let row = rows.next().await?.ok_or_else(|| not_found("message", id))?;
+        let index = row.get::<Option<i64>>(0)?;
+        Ok(index.and_then(|index| views.get(index as usize).copied()))
+    }
+
     /// Load a first workflow page with optional filtering of completed
     /// conversations. The filter applies before the page limit.
     pub async fn workflow_page_filtered(

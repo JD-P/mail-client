@@ -65,9 +65,11 @@ mod message_move;
 mod reader_copy_menu;
 mod reader_fonts;
 mod reader_links;
+mod reader_menu;
 mod reader_remote;
 mod reader_security;
 mod reader_tabs;
+mod reader_toolbar;
 mod selectable_image;
 mod sender_table;
 mod waiting;
@@ -591,6 +593,8 @@ struct LoadedMail {
     fallback_text: OnceCell<text_editor::Content>,
     remote: reader_remote::RemoteImages,
     links: Vec<Arc<reader_links::Details>>,
+    toolbar: reader_toolbar::Metadata,
+    toolbar_request: u64,
 }
 
 impl LoadedMail {
@@ -1204,6 +1208,7 @@ struct App {
     active_tab: Option<MessageId>,
     loaded: HashMap<MessageId, LoadedMail>,
     rendered: HashMap<MessageId, RenderedMail>,
+    toolbar_request: u64,
     remote_request: u64,
     restricted_overrides: HashSet<MessageId>,
     raw_message: Option<RawMessageView>,
@@ -1341,6 +1346,7 @@ impl App {
             active_tab: None,
             loaded: HashMap::new(),
             rendered: HashMap::new(),
+            toolbar_request: 0,
             remote_request: 0,
             restricted_overrides: HashSet::new(),
             raw_message: None,
@@ -1660,6 +1666,7 @@ enum UiMessage {
         u64,
         Result<(Box<Message>, bool, RemoteImagePreference), String>,
     ),
+    ReaderToolbarLoaded(MessageId, u64, Result<reader_toolbar::Metadata, String>),
     ReviewBlueMessage(MessageId, BlueDecision),
     BlueMessageReviewed(ReaderPosition, ThreadId, BlueDecision, Result<(), String>),
     MessageRendered(MessageId, u64, bool, Result<RenderedPixels, String>),
@@ -1691,7 +1698,7 @@ enum UiMessage {
     },
     LinkOpened(Result<String, String>),
     OpenRawMessage(MessageId),
-    RawMessageLoaded(Result<RawMessageView, String>),
+    RawMessageLoaded(MessageId, Result<RawMessageView, String>),
     BeginAttachmentExport(MessageId, String),
     BeginRawExport(MessageId),
     Exported(Result<Option<String>, String>),
@@ -1703,12 +1710,12 @@ enum UiMessage {
     SpamRescued(Result<Vec<MessageId>, String>),
     ReaderMutationFinished(Result<ReaderMutationResult, String>),
     OpenMessageTags(MessageId),
-    MessageTagsLoaded(Result<(Vec<UserTag>, HashSet<TagId>), String>),
+    MessageTagsLoaded(MessageId, Result<(Vec<UserTag>, HashSet<TagId>), String>),
     ToggleMessageTag(TagId),
-    MessageTagChanged(TagId, bool, Result<(), String>),
+    MessageTagChanged(MessageId, TagId, bool, Result<(), String>),
     TagNameChanged(String),
     CreateMessageTag,
-    MessageTagCreated(Result<UserTag, String>),
+    MessageTagCreated(MessageId, Result<UserTag, String>),
     OpenSecurityEvidence(MessageId),
     Waiting(waiting::Event),
     WaitsChecked(Result<usize, String>),
@@ -2993,10 +3000,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             actionable_once,
                             fallback_text: OnceCell::new(),
                             remote: reader_remote::RemoteImages::new(preference),
+                            toolbar: reader_toolbar::Metadata::default(),
+                            toolbar_request: 0,
                         },
                     );
                     if app.active_tab == Some(id) {
-                        maybe_render_active(app, id)
+                        Task::batch([maybe_render_active(app, id), refresh_reader_toolbar(app, id)])
                     } else {
                         Task::none()
                     }
@@ -3006,6 +3015,18 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     Task::none()
                 }
             }
+        }
+        UiMessage::ReaderToolbarLoaded(id, request, result) => {
+            if let Some(mail) = app.loaded.get_mut(&id).filter(|mail| mail.toolbar_request == request) {
+                match result {
+                    Ok(toolbar) => mail.toolbar = toolbar,
+                    Err(error) if app.active_tab == Some(id) => {
+                        app.status = format!("Could not refresh message controls. {error}");
+                    }
+                    Err(_) => {}
+                }
+            }
+            Task::none()
         }
         UiMessage::ReviewBlueMessage(id, decision) => {
             let (Some(backend), Some(mail)) = (app.backend.clone(), app.loaded.get(&id)) else {
@@ -3356,9 +3377,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             };
             app.status = "Loading the exact RFC 5322 message…".into();
-            Task::perform(load_raw_message(backend, id), UiMessage::RawMessageLoaded)
+            Task::perform(load_raw_message(backend, id), move |result| UiMessage::RawMessageLoaded(id, result))
         }
-        UiMessage::RawMessageLoaded(result) => {
+        UiMessage::RawMessageLoaded(id, result) => {
+            if app.screen != Screen::SecurityEvidence || app.security_message_id != Some(id) {
+                return Task::none();
+            }
             match result {
                 Ok(view) => {
                     app.raw_message = Some(view);
@@ -3529,9 +3553,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             };
             app.tag_message_id = Some(id);
-            Task::perform(load_message_tags(backend, id), UiMessage::MessageTagsLoaded)
+            Task::perform(load_message_tags(backend, id), move |result| UiMessage::MessageTagsLoaded(id, result))
         }
-        UiMessage::MessageTagsLoaded(result) => {
+        UiMessage::MessageTagsLoaded(id, result) => {
+            if app.screen != Screen::Mail || app.active_tab != Some(id) || app.tag_message_id != Some(id) {
+                return Task::none();
+            }
             match result {
                 Ok((tags, selected)) => {
                     app.tags = tags;
@@ -3551,16 +3578,18 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             let present = !app.message_tags.contains(&tag_id);
             Task::perform(
                 set_message_tag(backend, message_id, tag_id, present),
-                move |result| UiMessage::MessageTagChanged(tag_id, present, result),
+                move |result| UiMessage::MessageTagChanged(message_id, tag_id, present, result),
             )
         }
-        UiMessage::MessageTagChanged(tag_id, present, result) => {
+        UiMessage::MessageTagChanged(message_id, tag_id, present, result) => {
             match result {
                 Ok(()) => {
-                    if present {
-                        app.message_tags.insert(tag_id);
-                    } else {
-                        app.message_tags.remove(&tag_id);
+                    if app.screen == Screen::MessageTags && app.tag_message_id == Some(message_id) {
+                        if present {
+                            app.message_tags.insert(tag_id);
+                        } else {
+                            app.message_tags.remove(&tag_id);
+                        }
                     }
                     app.status = if present {
                         "Tag applied"
@@ -3568,6 +3597,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         "Tag removed"
                     }
                     .into();
+                    return refresh_reader_toolbar(app, message_id);
                 }
                 Err(error) => app.status = format!("Could not change tag: {error}"),
             }
@@ -3589,17 +3619,20 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::perform(
                 create_message_tag(backend, message_id, name),
-                UiMessage::MessageTagCreated,
+                move |result| UiMessage::MessageTagCreated(message_id, result),
             )
         }
-        UiMessage::MessageTagCreated(result) => {
+        UiMessage::MessageTagCreated(message_id, result) => {
             match result {
                 Ok(tag) => {
-                    app.message_tags.insert(tag.id);
-                    app.tags.push(tag);
-                    app.tags.sort_by(|left, right| left.name.cmp(&right.name));
-                    app.tag_name.clear();
+                    if app.screen == Screen::MessageTags && app.tag_message_id == Some(message_id) {
+                        app.message_tags.insert(tag.id);
+                        app.tags.push(tag);
+                        app.tags.sort_by(|left, right| left.name.cmp(&right.name));
+                        app.tag_name.clear();
+                    }
                     app.status = "Tag created and applied".into();
+                    return refresh_reader_toolbar(app, message_id);
                 }
                 Err(error) => app.status = format!("Could not create tag: {error}"),
             }
@@ -6507,6 +6540,19 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }) {
                 tasks.extend(reload_all_queues(app));
             }
+            if kinds.iter().any(|kind| {
+                kind.starts_with("thread_")
+                    || kind.starts_with("user_tag_")
+                    || matches!(*kind,
+                        "message_user_tag_changed"
+                            | "contact_relationship_changed"
+                            | "meta_contact_added"
+                            | "meta_contact_removed"
+                            | "meta_contact_updated"
+                    )
+            }) {
+                tasks.push(refresh_active_reader_toolbar(app));
+            }
             if !reconciled.is_empty() || kinds.iter().any(|kind| kind.starts_with("mail_task_")) {
                 tasks.push(Task::perform(
                     load_tasks(backend.clone()),
@@ -7799,10 +7845,10 @@ fn raw_message_view(app: &App) -> Element<'_, UiMessage> {
             }
         ),
         container(row![
-            button(text("← Message").size(12))
+            button(text("← Security").size(12))
                 .padding([8, 12])
                 .style(nav_button(false, MUTED))
-                .on_press(UiMessage::ReturnToMail),
+                .on_press(UiMessage::OpenSecurityEvidence(raw.message_id)),
             Space::with_width(Length::Fill),
             button(text("Export .eml…").size(12))
                 .padding([8, 12])
@@ -7901,13 +7947,19 @@ fn security_evidence_view(app: &App) -> Element<'_, UiMessage> {
             "Security evidence",
             "Cryptographic facts, provider observations, spam evidence, and heuristic findings are kept distinct."
         ),
-        container(
+        container(row![
             button(text("← Message").size(12))
                 .padding([8, 12])
                 .style(nav_button(false, MUTED))
-                .on_press(UiMessage::ReturnToMail)
-        )
-        .padding([10, 24]),
+                .on_press(UiMessage::ReturnToMail),
+            Space::with_width(Length::Fill),
+            button(text("View raw message").size(12))
+                .padding([8, 12])
+                .style(nav_button(false, COLD))
+                .on_press(UiMessage::OpenRawMessage(message.summary.id)),
+        ])
+        .padding([10, 24])
+        .width(Length::Fill),
         scrollable(
             container(text(security_evidence_text(message)).size(12).color(Color::WHITE))
                 .padding(22)
@@ -11046,21 +11098,6 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         DkimAuthenticationStatus::Unsigned | DkimAuthenticationStatus::TemporaryFailure => FYI,
         DkimAuthenticationStatus::NotEvaluated => MUTED,
     };
-    let spam_action = if message.summary.inbox_class == InboxClass::Spam {
-        reader_action(
-            "Rescue",
-            "Rescue this message or all Spam from its sender domain.",
-            SUCCESS,
-            UiMessage::RescueSpam(message.summary.id),
-        )
-    } else {
-        reader_action(
-            "Report spam",
-            "Move this message to Spam and use it to train your local spam filter.",
-            SPAM,
-            UiMessage::ReportSpam(message.summary.id),
-        )
-    };
     let header = container(
         column![
             row![
@@ -11075,12 +11112,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                 ]
                 .spacing(4)
                 .width(Length::Fill),
-                text(format_local_datetime(
-                    message.summary.received_at,
-                    "%a, %b %-d, %Y · %-I:%M %p",
-                ))
-                .size(11)
-                .color(Color::from_rgb(0.39, 0.40, 0.43)),
+                reader_toolbar::date(mail),
             ]
             .spacing(12)
             .align_y(alignment::Vertical::Top),
@@ -11097,56 +11129,9 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                 Space::with_width(Length::Fill),
             ]
             .align_y(alignment::Vertical::Center),
-            if blue {
-                blue_sender_actions(app, message, blocked)
-            } else {
-                column![
-                    reader_reply_actions(message.summary.id),
-                    reader_work_actions(app, message)
-                ]
-                .spacing(12)
-                .into()
-            },
-            row![
-                reader_action(
-                    "Raw",
-                    "View the original email source and headers, or save an .eml copy.",
-                    MUTED,
-                    UiMessage::OpenRawMessage(message.summary.id),
-                ),
-                reader_action(
-                    "Move",
-                    "Choose a folder for this message.",
-                    COLD,
-                    UiMessage::Move(message_move::Event::Open(message.summary.id)),
-                ),
-                reader_action(
-                    "Tags",
-                    "Add or remove labels to organize this message.",
-                    FYI,
-                    UiMessage::OpenMessageTags(message.summary.id),
-                ),
-                reader_action(
-                    "Security",
-                    "See signature checks and the evidence behind this email’s security findings.",
-                    dkim_color,
-                    UiMessage::OpenSecurityEvidence(message.summary.id),
-                ),
-                Space::with_width(Length::Fill),
-                spam_action,
-                reader_action(
-                    "Trash",
-                    if message.instances.is_empty() {
-                        "Permanently delete this local-only message."
-                    } else {
-                        "Move this message’s server copies to Trash."
-                    },
-                    DANGER,
-                    UiMessage::TrashMessage(message.summary.id),
-                ),
-            ]
-            .spacing(6)
-            .align_y(alignment::Vertical::Center),
+            reader_toolbar::commands(mail),
+            reader_toolbar::workflow(app, mail, blocked),
+            reader_toolbar::tags(mail),
         ]
         .spacing(12),
     )
@@ -11154,8 +11139,8 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     .width(Length::Fill)
     .style(panel(PAPER, accent));
     let reply_footer = || -> Element<'_, UiMessage> {
-        if blue {
-            container(reader_reply_actions(message.summary.id))
+        if blue || message.summary.inbox_class == InboxClass::Spam {
+            container(reader_toolbar::reply(message.summary.id))
                 .padding([12, 16])
                 .width(Length::Fill)
                 .style(panel(PAPER, LINE))
@@ -11226,7 +11211,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         .into()
     };
     let mut reader = column![header];
-    if !blue {
+    if !blue && message.summary.inbox_class != InboxClass::Spam {
         reader = reader.push(reader_task_input(app, message.summary.id));
     }
     reader = reader.push(body);
@@ -11257,97 +11242,6 @@ fn reader_contact_button(id: MessageId, accent: Color) -> Element<'static, UiMes
     )
 }
 
-fn reader_reply_actions(id: MessageId) -> Element<'static, UiMessage> {
-    row![
-        reader_action(
-            "Reply",
-            "Start a reply and review its recipient. Reply-To can differ from the sender’s address.",
-            ACTION,
-            UiMessage::Reply(id, ReplyAudience::Sender),
-        ),
-        reader_action(
-            "Reply all",
-            "Draft a reply that also includes the other To and Cc recipients.",
-            ACTION,
-            UiMessage::Reply(id, ReplyAudience::All),
-        ),
-        reader_action(
-            "Forward",
-            "Start a draft with the original email attached. You choose who receives it.",
-            FYI,
-            UiMessage::Forward(id),
-        ),
-    ]
-    .spacing(6)
-    .align_y(alignment::Vertical::Center)
-    .into()
-}
-
-fn reader_work_actions<'a>(app: &'a App, message: &'a Message) -> Element<'a, UiMessage> {
-    let route_action: Element<'_, UiMessage> = match app.queue {
-        Queue::Action => reader_action(
-            "Move to FYI",
-            "Move this conversation to FYI for reference.",
-            FYI,
-            UiMessage::RouteThread(message.summary.thread_id, WarmRoute::Fyi),
-        ),
-        Queue::Fyi => reader_action(
-            "Move to Action",
-            "Move this conversation to Action for follow-up.",
-            ACTION,
-            UiMessage::RouteThread(message.summary.thread_id, WarmRoute::Action),
-        ),
-        _ => Space::with_width(Length::Shrink).into(),
-    };
-    let active_action: Element<'_, UiMessage> = if matches!(app.queue, Queue::Waiting | Queue::Done)
-    {
-        reader_action(
-            "Return active",
-            "Reopen this conversation in its active queue.",
-            ACTION,
-            UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Active),
-        )
-    } else {
-        Space::with_width(Length::Shrink).into()
-    };
-    row![
-        reader_action(
-            "Done",
-            "Complete this conversation and open the next message in the list. Press d while reading.",
-            SUCCESS,
-            UiMessage::SetWork(message.summary.thread_id, ThreadWorkStatus::Done),
-        ),
-        reader_action(
-            "Waiting",
-            "Set this conversation to return when a reply arrives, at a chosen time, or whichever happens first.",
-            FYI,
-            UiMessage::Waiting(waiting::Event::Open(message.summary.id)),
-        ),
-        reader_action(
-            "Calendar",
-            "Draft a calendar event from this email. Requires a writable calendar.",
-            COLD,
-            UiMessage::CalendarEventFromMessage(message.summary.id),
-        ),
-        active_action,
-        route_action,
-        if message.summary.inbox_pinned_at.is_some() {
-            reader_action(
-                "Unpin",
-                "Return this conversation to its usual position in the inbox.",
-                FYI,
-                UiMessage::UnpinThread(message.summary.thread_id),
-            )
-        } else {
-            Space::with_width(Length::Shrink).into()
-        },
-        Space::with_width(Length::Fill),
-    ]
-    .spacing(6)
-    .align_y(alignment::Vertical::Center)
-    .into()
-}
-
 fn reader_task_input(app: &App, id: MessageId) -> Element<'_, UiMessage> {
     row![
         text_input("Add a one-line next action…", &app.task_input)
@@ -11367,7 +11261,13 @@ fn reader_task_input(app: &App, id: MessageId) -> Element<'_, UiMessage> {
     .into()
 }
 
-fn blue_sender_actions(app: &App, message: &Message, blocked: bool) -> Element<'static, UiMessage> {
+fn blue_sender_actions(
+    app: &App,
+    message: &Message,
+    blocked: bool,
+    done: bool,
+) -> [Element<'static, UiMessage>; 3] {
+    use reader_toolbar::{action, Style, PRIMARY_BLUE};
     let id = message.summary.id;
     let from_address = message.summary.from_address.as_deref();
     let new_address =
@@ -11386,38 +11286,35 @@ fn blue_sender_actions(app: &App, message: &Message, blocked: bool) -> Element<'
     } else {
         "Review the From address and choose how to handle future mail. New contacts from Blue start in FYI."
     };
-    row![
-        reader_action(
+    [
+        action(
             "Trust Once",
             trust_help,
-            COLD,
+            Style::Filled(PRIMARY_BLUE),
             (!blocked).then_some(UiMessage::ReviewBlueMessage(id, BlueDecision::TrustOnce)),
         ),
-        reader_action(
+        action(
             "Add Contact",
             contact_help,
-            SUCCESS,
+            Style::Quiet,
             (!blocked && new_address).then_some(UiMessage::AddSenderContact(id)),
         ),
-        if app.queue == Queue::Done {
-            reader_action(
+        if done {
+            action(
                 "Restore to Blue",
                 "Return this conversation to Blue so you can review it again.",
-                MUTED,
+                Style::Quiet,
                 UiMessage::ReviewBlueMessage(id, BlueDecision::Restore),
             )
         } else {
-            reader_action(
+            action(
                 "Move to Done",
                 "Move this whole conversation out of Blue. You can find it in Done and choose Restore to Blue. Press d while reading.",
-                MUTED,
+                Style::Quiet,
                 UiMessage::ReviewBlueMessage(id, BlueDecision::Dismiss),
             )
         },
     ]
-    .spacing(6)
-    .align_y(alignment::Vertical::Center)
-    .into()
 }
 
 fn reader_text_fallback(mail: &LoadedMail) -> Element<'_, UiMessage> {
@@ -12076,6 +11973,23 @@ fn reveal_and_load_reader(app: &mut App, id: MessageId) -> Task<UiMessage> {
     Task::batch([scroll, load_active_reader(app, id)])
 }
 
+fn refresh_reader_toolbar(app: &mut App, id: MessageId) -> Task<UiMessage> {
+    let (Some(backend), Some(mail)) = (app.backend.clone(), app.loaded.get_mut(&id)) else {
+        return Task::none();
+    };
+    app.toolbar_request += 1;
+    let request = app.toolbar_request;
+    mail.toolbar_request = request;
+    Task::perform(reader_toolbar::load(backend, id), move |result| {
+        UiMessage::ReaderToolbarLoaded(id, request, result)
+    })
+}
+
+fn refresh_active_reader_toolbar(app: &mut App) -> Task<UiMessage> {
+    app.active_tab
+        .map_or_else(Task::none, |id| refresh_reader_toolbar(app, id))
+}
+
 fn load_active_reader(app: &mut App, id: MessageId) -> Task<UiMessage> {
     if app.reader_work.as_ref().is_some_and(|work| work.id == id) {
         return Task::none();
@@ -12089,7 +12003,7 @@ fn load_active_reader(app: &mut App, id: MessageId) -> Task<UiMessage> {
         return Task::none();
     }
     if app.loaded.contains_key(&id) {
-        return maybe_render_active(app, id);
+        return Task::batch([maybe_render_active(app, id), refresh_reader_toolbar(app, id)]);
     }
     let Some(backend) = app.backend.clone() else {
         return Task::none();
@@ -12303,7 +12217,9 @@ fn finish_mutation_with_contact_refresh(
         }
     }
     app.loading_list = true;
-    Task::batch(reload_queues(app, empty_scope))
+    let mut tasks = reload_queues(app, empty_scope);
+    tasks.push(refresh_active_reader_toolbar(app));
+    Task::batch(tasks)
 }
 
 fn subscription(_: &App) -> Subscription<UiMessage> {
@@ -12400,6 +12316,10 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
     if matches!(key.as_ref(), Key::Named(Named::Escape)) {
         if app.screen == Screen::Waiting {
             return waiting::update(app, waiting::Event::Dismiss);
+        } else if app.screen == Screen::RawMessage {
+            if let Some(raw) = &app.raw_message {
+                return Task::done(UiMessage::OpenSecurityEvidence(raw.message_id));
+            }
         } else if app.screen != Screen::Mail {
             app.pending_link = None;
             app.move_picker = None;
@@ -16830,6 +16750,8 @@ mod tests {
                     actionable_once,
                     fallback_text: OnceCell::new(),
                     remote: reader_remote::RemoteImages::new(preference),
+                    toolbar: reader_toolbar::Metadata::default(),
+                    toolbar_request: 0,
                 },
             );
             app.active_tab = Some(id);
@@ -16946,6 +16868,8 @@ mod tests {
                     policy: RemoteContentPolicy::Ask,
                     manual_override: false,
                 }),
+                toolbar: reader_toolbar::Metadata::default(),
+                toolbar_request: 0,
             },
         );
 
