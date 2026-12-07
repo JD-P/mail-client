@@ -2472,6 +2472,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                                 .messages
                                 .get(app.list_selected)
                                 .map(|message| message.id);
+                            app.refresh_visible_bulk_selection(&loaded.page.items);
                             app.messages.clone_from(&loaded.page.items);
                             app.next_cursor.clone_from(&loaded.page.next_cursor);
                             if app.mode == ViewMode::Inbox {
@@ -10503,7 +10504,10 @@ fn spam_rescue_view(app: &App) -> Element<'_, UiMessage> {
         return Space::with_width(Length::Fill).into();
     };
     column![
-        management_header("Rescue from Spam", "Choose which messages to restore."),
+        management_header(
+            "Rescue from Spam",
+            "Rescued messages train your local spam filter.",
+        ),
         container(
             row![
                 small_button(
@@ -10689,14 +10693,15 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
         || matches!(app.scope, ListScope::Search(_) | ListScope::Person(..) | ListScope::Address(_));
     if count == 0 {
         let loaded = !app.loading_list && !app.loading_addresses && !app.messages.is_empty();
-        let control = button(text(if can_select_all && app.next_cursor.is_none() {
+        let label = if can_select_all && app.next_cursor.is_none() {
             "Select all"
         } else {
             "Select visible"
-        }).size(10))
-                .padding([4, 7])
-                .style(nav_button(false, MUTED))
-                .on_press_maybe(loaded.then_some(UiMessage::BulkSelectVisible));
+        };
+        let control = button(text(label).size(10))
+            .padding([4, 7])
+            .style(nav_button(false, MUTED))
+            .on_press_maybe(loaded.then_some(UiMessage::BulkSelectVisible));
         let mut controls = row![control].spacing(8);
         if can_select_all && app.next_cursor.is_some() {
             controls = controls.push(
@@ -10706,14 +10711,15 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
                     .on_press_maybe(loaded.then_some(UiMessage::BulkSelectAll)),
             );
         }
-        return controls.push(
-            text("Keyboard: j/k move · Enter opens · / searches · ? help")
-                .size(10)
-                .color(MUTED),
-        )
-        .align_y(alignment::Vertical::Center)
-        .wrap()
-        .into();
+        return controls
+            .push(
+                text("Keyboard: j/k move · Enter opens · / searches · ? help")
+                    .size(10)
+                    .color(MUTED),
+            )
+            .align_y(alignment::Vertical::Center)
+            .wrap()
+            .into();
     }
     let blue =
         app.queue == Queue::Cold && matches!(app.scope, ListScope::Queue | ListScope::Address(_));

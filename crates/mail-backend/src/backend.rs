@@ -4400,12 +4400,12 @@ impl Messages {
             .await
     }
 
-    /// Rescue current Spam from the exact From domain, including every page.
+    /// Rescue existing Spam from the exact From domain, including every page.
     pub async fn rescue_spam_from_domain(&self, domain: &str) -> Result<Vec<MessageId>> {
-        let workflow = crate::thread::workflow_predicate(crate::WorkflowView::SpamQuarantine);
+        let not_trashed = crate::thread::NOT_TRASHED;
         let sql = format!(
-            "SELECT m.id FROM messages m WHERE {workflow} AND {PUBLISHED_MAIL_PREDICATE}
-                AND substr(m.from_address, -length(?1)) = ?1 COLLATE NOCASE"
+            "SELECT m.id FROM messages m WHERE {SPAM_PREDICATE} AND {PUBLISHED_MAIL_PREDICATE}
+                AND ({not_trashed}) AND substr(m.from_address, -length(?1)) = ?1 COLLATE NOCASE"
         );
         let ids = {
             let connection = self.0.inner.connection.lock().await;

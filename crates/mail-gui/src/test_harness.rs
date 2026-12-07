@@ -575,6 +575,12 @@ mod tests {
             )
             .await
             .unwrap();
+        let hidden = backend.messages().get(ids[many + 1]).await.unwrap();
+        backend
+            .threads()
+            .set_work_state(hidden.summary.thread_id, ThreadWorkStatus::Done, None)
+            .await
+            .unwrap();
         drop(backend);
 
         let mut gui = GuiHarness::open(profile.path()).await.unwrap();
