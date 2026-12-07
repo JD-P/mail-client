@@ -1,6 +1,41 @@
 use crate::{BackendError, ImapFetchedHeaders, ImapFetchedMessage, Result};
 use async_imap::imap_proto::{BodyContentCommon, BodyStructure};
-use async_imap::types::{Fetch, Flag};
+use async_imap::types::{Capabilities, Fetch, Flag};
+
+#[derive(Clone, Copy)]
+pub(crate) enum ImapObjectIdKind {
+    Gmail,
+    EmailId,
+}
+
+impl ImapObjectIdKind {
+    pub(crate) fn from_capabilities(capabilities: &Capabilities) -> Option<Self> {
+        if capabilities.has_str("X-GM-EXT-1") {
+            Some(Self::Gmail)
+        } else if capabilities.has_str("OBJECTID") {
+            Some(Self::EmailId)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn attribute(self) -> &'static str {
+        match self {
+            Self::Gmail => "X-GM-MSGID",
+            Self::EmailId => "EMAILID",
+        }
+    }
+
+    pub(crate) fn extract(self, fetch: &Fetch) -> Option<String> {
+        match self {
+            Self::Gmail => fetch.gmail_msg_id().map(|id| format!("gmail:{id}")),
+            Self::EmailId => fetch
+                .email_id()
+                .filter(|id| !id.is_empty() && id.len() <= 255)
+                .map(|id| format!("object:{id}")),
+        }
+    }
+}
 
 pub(crate) struct ImapFetchMetadata {
     pub uid: u32,

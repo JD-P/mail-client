@@ -1,7 +1,7 @@
 use crate::authentication::DkimVerifier;
 use crate::blob::BlobStore;
 use crate::event::{ChangeCursor, EventSubscription};
-use crate::imap::imap_fetch_headers;
+use crate::imap::{imap_fetch_headers, ImapObjectIdKind};
 use crate::mime;
 use crate::query::parse_query;
 use crate::schema;
@@ -60,6 +60,7 @@ struct PreparedIngest {
     id: MessageId,
     remote: Option<RemoteMessageIdentity>,
     remote_flags_json: Option<String>,
+    server_object_id: Option<String>,
     attachments: Vec<PreparedAttachment>,
     resources: Vec<PreparedResource>,
     mime_parts: Vec<crate::MimePart>,
@@ -1554,6 +1555,7 @@ impl Backend {
             id,
             remote,
             remote_flags_json,
+            server_object_id: None,
             attachments,
             resources,
             mime_parts: parsed.mime_parts,
@@ -1569,6 +1571,7 @@ impl Backend {
         folder_id: FolderId,
         uid_validity: u32,
         message: ImapFetchedHeaders,
+        server_object_id: Option<String>,
     ) -> Result<PreparedIngest> {
         if message.headers.len() > self.inner.config.limits.max_header_bytes {
             return Err(BackendError::MessageTooLarge {
@@ -1669,6 +1672,7 @@ impl Backend {
             id,
             remote: Some(remote),
             remote_flags_json: Some(remote_flags_json),
+            server_object_id,
             attachments: Vec::new(),
             resources: Vec::new(),
             mime_parts: Vec::new(),
@@ -2138,6 +2142,8 @@ impl Backend {
         let transaction = connection.transaction().await?;
         let mut existing_ids = vec![None; prepared.len()];
         let mut reconciled_sent = vec![false; prepared.len()];
+        let mut linked_by_object = vec![false; prepared.len()];
+        let mut linked_folders = HashSet::new();
         for (position, message) in prepared.iter().enumerate() {
             if let Some(remote) = &message.remote {
                 existing_ids[position] = lookup_remote_on(
@@ -2158,6 +2164,25 @@ impl Backend {
                         )
                         .await?;
                         reconciled_sent[position] = existing_ids[position].is_some();
+                    }
+                }
+                if existing_ids[position].is_none() {
+                    if let (Some(object_id), Some(stage)) =
+                        (message.server_object_id.as_deref(), &message.stage)
+                    {
+                        if let Some(id) = lookup_server_object_on(
+                            &transaction,
+                            remote,
+                            object_id,
+                            stage.size_bytes,
+                        )
+                        .await?
+                        {
+                            if linked_folders.insert((id, remote.folder_id)) {
+                                existing_ids[position] = Some(id);
+                                linked_by_object[position] = true;
+                            }
+                        }
                     }
                 }
             }
@@ -2344,14 +2369,14 @@ impl Backend {
         let mut events = Vec::with_capacity(prepared.len());
         for (position, message) in prepared.iter().enumerate() {
             if let Some(existing) = existing_ids[position] {
-                if reconciled_sent[position] {
+                if reconciled_sent[position] || linked_by_object[position] {
                     let remote = message
                         .remote
                         .as_ref()
-                        .expect("sent reconciliation has remote identity");
+                        .expect("linked message has remote identity");
                     transaction
                         .execute(
-                            "INSERT INTO message_instances(message_id, account_id, folder_id, uid_validity, imap_uid, mod_sequence, flags_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            "INSERT INTO message_instances(message_id, account_id, folder_id, uid_validity, imap_uid, mod_sequence, flags_json, server_object_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                             turso::params![
                                 existing.to_string(),
                                 remote.account_id.to_string(),
@@ -2360,27 +2385,29 @@ impl Backend {
                                 i64::from(remote.uid),
                                 remote.mod_sequence.map(|value| value as i64),
                                 message.remote_flags_json.clone().expect("remote flags"),
+                                message.server_object_id.as_deref(),
                             ],
                         )
                         .await?;
                     refresh_provider_spam_evidence_in_transaction(&transaction, existing, remote)
                         .await?;
                     enqueue_search_on(&transaction, existing).await?;
-                    let is_read = remote
-                        .flags
-                        .iter()
-                        .any(|flag| flag.eq_ignore_ascii_case("\\Seen"));
-                    let is_starred = remote
-                        .flags
-                        .iter()
-                        .any(|flag| flag.eq_ignore_ascii_case("\\Flagged"));
-                    transaction
-                        .execute(
-                            "UPDATE messages SET is_read = ?1, is_starred = ?2 WHERE id = ?3",
-                            (is_read, is_starred, existing.to_string()),
-                        )
-                        .await?;
-                    transaction
+                    if reconciled_sent[position] {
+                        let is_read = remote
+                            .flags
+                            .iter()
+                            .any(|flag| flag.eq_ignore_ascii_case("\\Seen"));
+                        let is_starred = remote
+                            .flags
+                            .iter()
+                            .any(|flag| flag.eq_ignore_ascii_case("\\Flagged"));
+                        transaction
+                            .execute(
+                                "UPDATE messages SET is_read = ?1, is_starred = ?2 WHERE id = ?3",
+                                (is_read, is_starred, existing.to_string()),
+                            )
+                            .await?;
+                        transaction
                         .execute(
                             "UPDATE sent_reconciliation SET reconciled_at = ?1 WHERE message_id = ?2 AND account_id = ?3",
                             (
@@ -2390,11 +2417,28 @@ impl Backend {
                             ),
                         )
                         .await?;
+                    }
+                    if linked_by_object[position] {
+                        if let Some(event) = crate::portable_state::reconcile_ingested_on(
+                            &transaction,
+                            existing,
+                            remote.folder_id,
+                            Utc::now().timestamp(),
+                        )
+                        .await?
+                        {
+                            events.push(event);
+                        }
+                    }
                     events.push(
                         insert_event(
                             &transaction,
                             Utc::now().timestamp(),
-                            "sent_message_reconciled",
+                            if reconciled_sent[position] {
+                                "sent_message_reconciled"
+                            } else {
+                                "message_remote_state_changed"
+                            },
                             existing.to_string(),
                             json!({"message_id": existing, "folder_id": remote.folder_id, "uid": remote.uid}),
                         )
@@ -2402,6 +2446,18 @@ impl Backend {
                     );
                     message_ids.push(existing);
                     continue;
+                }
+                if let (Some(remote), Some(object_id)) =
+                    (&message.remote, message.server_object_id.as_deref())
+                {
+                    store_server_object_on(
+                        &transaction,
+                        remote.folder_id,
+                        remote.uid_validity,
+                        remote.uid,
+                        object_id,
+                    )
+                    .await?;
                 }
                 if let Some(event) = refresh_remote_in_transaction(
                     &transaction,
@@ -2518,8 +2574,8 @@ impl Backend {
                     .execute(
                         r#"INSERT INTO message_instances (
                             message_id, account_id, folder_id, uid_validity, imap_uid,
-                            mod_sequence, flags_json
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"#,
+                            mod_sequence, flags_json, server_object_id
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
                         turso::params![
                             message.id.to_string(),
                             remote.account_id.to_string(),
@@ -2531,6 +2587,7 @@ impl Backend {
                                 .remote_flags_json
                                 .clone()
                                 .expect("remote message has serialized flags"),
+                            message.server_object_id.as_deref(),
                         ],
                     )
                     .await?;
@@ -4098,6 +4155,11 @@ impl Messages {
             clauses.push("m.priority = ?".into());
             parameters.push(Value::Text(message_priority_text(priority).into()));
         }
+        if filter.folder_id.is_none() {
+            if let Some(dedup) = filter.workflow.and_then(inbox_duplicate_predicate) {
+                clauses.push(dedup);
+            }
+        }
         apply_cursor(
             &mut clauses,
             &mut parameters,
@@ -4134,7 +4196,14 @@ impl Messages {
         page_size: usize,
         exclude_done: bool,
     ) -> Result<(Page<MessageSummary>, u64)> {
-        let predicate = crate::thread::workflow_predicate(workflow);
+        let mut predicate = format!(
+            "{} AND {PUBLISHED_MAIL_PREDICATE}",
+            crate::thread::workflow_predicate(workflow)
+        );
+        if let Some(dedup) = inbox_duplicate_predicate(workflow) {
+            predicate.push_str(" AND ");
+            predicate.push_str(&dedup);
+        }
         let mut count_sql = format!("SELECT count(*) FROM messages m WHERE {predicate}");
         if exclude_done || matches!(workflow, WorkflowView::WarmAction | WorkflowView::WarmFyi) {
             count_sql.push_str(" AND ");
@@ -4274,6 +4343,9 @@ impl Messages {
         &self,
         workflow: crate::WorkflowView,
     ) -> Result<Vec<AddressMessageGroup>> {
+        let dedup = inbox_duplicate_predicate(workflow)
+            .map(|predicate| format!(" AND {predicate}"))
+            .unwrap_or_default();
         let workflow = crate::thread::workflow_predicate(workflow);
         let sql = format!(
             "SELECT lower(m.from_address), max(m.received_at), count(*),
@@ -4281,6 +4353,7 @@ impl Messages {
             FROM messages m
             WHERE {workflow} AND {PUBLISHED_MAIL_PREDICATE}
                 AND m.from_address IS NOT NULL AND trim(m.from_address) != ''
+                {dedup}
             GROUP BY lower(m.from_address)
             ORDER BY max(m.received_at) DESC, lower(m.from_address)"
         );
@@ -5681,7 +5754,9 @@ impl Sync {
     where
         T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
     {
-        self.pull_imap_folder_range(session, account_id, folder_id, None)
+        let capabilities = session.capabilities().await.map_err(imap_error)?;
+        let object_id_kind = ImapObjectIdKind::from_capabilities(&capabilities);
+        self.pull_imap_folder_range(session, account_id, folder_id, None, object_id_kind)
             .await
             .map(|(result, _)| result)
     }
@@ -5692,6 +5767,7 @@ impl Sync {
         account_id: AccountId,
         folder_id: FolderId,
         range: Option<(chrono::NaiveDate, Option<chrono::NaiveDate>)>,
+        object_id_kind: Option<ImapObjectIdKind>,
     ) -> Result<(SyncBatchResult, bool)>
     where
         T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
@@ -5706,6 +5782,10 @@ impl Sync {
         })?;
 
         let same_epoch = target.uid_validity == Some(uid_validity);
+        if let Some(kind) = object_id_kind.filter(|_| same_epoch && range.is_none()) {
+            self.backfill_imap_object_ids(session, folder_id, uid_validity, kind)
+                .await?;
+        }
         let first_uid = if same_epoch && range.is_none() {
             target.uid_next.unwrap_or(1)
         } else {
@@ -5733,6 +5813,12 @@ impl Sync {
         let mut message_ids = Vec::with_capacity(uids.len());
         let mut pending = Vec::new();
         let mut pending_bytes = 0usize;
+        let object_attribute = object_id_kind
+            .map(|kind| format!(" {}", kind.attribute()))
+            .unwrap_or_default();
+        let fetch_fields = format!(
+            "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE{object_attribute} BODY.PEEK[HEADER.FIELDS (DATE FROM SENDER TO CC BCC REPLY-TO DELIVERED-TO LIST-ID MESSAGE-ID IN-REPLY-TO REFERENCES SUBJECT CONTENT-TYPE MIME-VERSION AUTHENTICATION-RESULTS ARC-AUTHENTICATION-RESULTS)])"
+        );
 
         for uid_chunk in uids.chunks(MAX_IMAP_METADATA_UIDS) {
             let uid_set = uid_chunk
@@ -5741,10 +5827,7 @@ impl Sync {
                 .collect::<Vec<_>>()
                 .join(",");
             let fetches = session
-                .uid_fetch(
-                    uid_set,
-                    "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (DATE FROM SENDER TO CC BCC REPLY-TO DELIVERED-TO LIST-ID MESSAGE-ID IN-REPLY-TO REFERENCES SUBJECT CONTENT-TYPE MIME-VERSION AUTHENTICATION-RESULTS ARC-AUTHENTICATION-RESULTS)])",
-                )
+                .uid_fetch(uid_set, &fetch_fields)
                 .await
                 .map_err(imap_error)?;
             let requested: HashSet<u32> = uid_chunk.iter().copied().collect();
@@ -5754,12 +5837,12 @@ impl Sync {
             let mut metadata = Vec::with_capacity(uid_chunk.len());
             for fetch in fetches {
                 let item = imap_fetch_headers(&fetch)?;
-                metadata.push(item);
+                metadata.push((item, object_id_kind.and_then(|kind| kind.extract(&fetch))));
             }
-            metadata.sort_unstable_by_key(|item| item.uid);
-            metadata.dedup_by_key(|item| item.uid);
+            metadata.sort_unstable_by_key(|(item, _)| item.uid);
+            metadata.dedup_by_key(|(item, _)| item.uid);
 
-            for item in metadata {
+            for (item, object_id) in metadata {
                 if !pending.is_empty()
                     && (pending.len() >= MAX_INGEST_BATCH_MESSAGES
                         || pending_bytes.saturating_add(item.headers.len())
@@ -5779,7 +5862,7 @@ impl Sync {
                 }
 
                 pending_bytes = pending_bytes.saturating_add(item.headers.len());
-                pending.push(item);
+                pending.push((item, object_id));
             }
         }
 
@@ -5829,8 +5912,14 @@ impl Sync {
         uid_validity: u32,
         fetched: Vec<ImapFetchedHeaders>,
     ) -> Result<SyncBatchResult> {
-        self.ingest_imap_header_batch_inner(account_id, folder_id, uid_validity, fetched, false)
-            .await
+        self.ingest_imap_header_batch_inner(
+            account_id,
+            folder_id,
+            uid_validity,
+            fetched.into_iter().map(|message| (message, None)).collect(),
+            false,
+        )
+        .await
     }
 
     async fn ingest_imap_header_batch_inner(
@@ -5838,12 +5927,12 @@ impl Sync {
         account_id: AccountId,
         folder_id: FolderId,
         uid_validity: u32,
-        fetched: Vec<ImapFetchedHeaders>,
+        fetched: Vec<(ImapFetchedHeaders, Option<String>)>,
         pending: bool,
     ) -> Result<SyncBatchResult> {
         let blob_guard = self.0.inner.blob_references.read().await;
         let mut prepared = Vec::with_capacity(fetched.len());
-        for message in fetched {
+        for (message, object_id) in fetched {
             if message.uid == 0 {
                 return Err(BackendError::InvalidInput(
                     "IMAP UIDs must be non-zero".into(),
@@ -5851,7 +5940,7 @@ impl Sync {
             }
             prepared.push(
                 self.0
-                    .prepare_imap_headers(account_id, folder_id, uid_validity, message)
+                    .prepare_imap_headers(account_id, folder_id, uid_validity, message, object_id)
                     .await?,
             );
         }
@@ -5864,6 +5953,70 @@ impl Sync {
             self.0.evaluate_automation(&message_ids).await?;
         }
         Ok(SyncBatchResult { message_ids })
+    }
+
+    /// Give older instances a cross-folder identifier with a bounded metadata
+    /// fetch. NULL means the worker has yet to ask the server for an identifier.
+    async fn backfill_imap_object_ids<T>(
+        &self,
+        session: &mut async_imap::Session<T>,
+        folder_id: FolderId,
+        uid_validity: u32,
+        kind: ImapObjectIdKind,
+    ) -> Result<()>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+    {
+        let folder = folder_id.to_string();
+        let uids = {
+            let connection = self.0.inner.connection.lock().await;
+            let mut rows = connection
+                .query(
+                    "SELECT imap_uid FROM message_instances
+                 WHERE folder_id = ?1 AND uid_validity = ?2 AND server_object_id IS NULL
+                 ORDER BY imap_uid DESC LIMIT ?3",
+                    (
+                        folder,
+                        i64::from(uid_validity),
+                        (MAX_IMAP_METADATA_UIDS * 4) as i64,
+                    ),
+                )
+                .await?;
+            let mut uids = Vec::new();
+            while let Some(row) = rows.next().await? {
+                uids.push(u32::try_from(row.get::<i64>(0)?).map_err(|_| {
+                    BackendError::InvalidInput("stored IMAP UID is out of range".into())
+                })?);
+            }
+            uids
+        };
+        let fields = format!("(UID {})", kind.attribute());
+        for chunk in uids.chunks(MAX_IMAP_METADATA_UIDS) {
+            let uid_set = chunk
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let requested: HashSet<_> = chunk.iter().copied().collect();
+            let fetches = session
+                .uid_fetch(uid_set, &fields)
+                .await
+                .map_err(imap_error)?;
+            let fetches = crate::imap_engine::collect_requested_fetches(fetches, &requested)
+                .await
+                .map_err(imap_error)?;
+            let mut connection = self.0.inner.connection.lock().await;
+            let transaction = connection.transaction().await?;
+            for fetch in fetches {
+                let Some(uid) = fetch.uid else { continue };
+                // An empty ID records that this server omitted the requested value.
+                let object_id = kind.extract(&fetch).unwrap_or_default();
+                store_server_object_on(&transaction, folder_id, uid_validity, uid, &object_id)
+                    .await?;
+            }
+            transaction.commit().await?;
+        }
+        Ok(())
     }
 
     /// Download and materialize one header-only message. A durable partial
@@ -6300,6 +6453,67 @@ pub(crate) async fn retain_dkim_evidence_on(connection: &Connection, id: Message
 pub(crate) const SPAM_PREDICATE: &str = "(COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam'))))";
 pub(crate) const PUBLISHED_MAIL_PREDICATE: &str =
     "NOT EXISTS (SELECT 1 FROM imap_import_pending p WHERE p.message_id = m.id)";
+
+/// Select the newest eligible record in a group before applying pagination.
+/// A peer must come through the account/object index or the complete-blob
+/// index. In particular, header projections never participate in hash grouping.
+fn inbox_duplicate_predicate(workflow: WorkflowView) -> Option<String> {
+    if !matches!(
+        workflow,
+        WorkflowView::ColdReview | WorkflowView::SpamQuarantine
+    ) {
+        return None;
+    }
+    let eligible = crate::thread::workflow_predicate(workflow);
+    let visible_peer = format!(
+        "peer.received_at >= m.received_at
+         AND (peer.received_at > m.received_at OR peer.id > m.id)
+         AND peer.from_address IS m.from_address COLLATE NOCASE
+         AND EXISTS (
+             SELECT 1 FROM messages m WHERE m.id = peer.id
+               AND {PUBLISHED_MAIL_PREDICATE} AND {eligible}
+         )"
+    );
+    let has_server_id = |id| {
+        format!(
+            "EXISTS (SELECT 1 FROM message_instances known
+                WHERE known.message_id = {id} AND known.server_object_id <> '')"
+        )
+    };
+    let current_has_server_id = has_server_id("m.id");
+    let peer_has_server_id = has_server_id("peer.id");
+    Some(format!(
+        "NOT EXISTS (
+             SELECT 1
+             FROM message_instances own
+             JOIN message_instances alias
+               ON alias.account_id = own.account_id
+              AND alias.server_object_id = own.server_object_id
+              AND alias.folder_id <> own.folder_id
+             JOIN messages peer ON peer.id = alias.message_id
+             WHERE own.message_id = m.id AND own.server_object_id <> ''
+               AND alias.message_id <> m.id AND {visible_peer}
+         )
+         AND (
+             m.content_availability <> 'complete' OR {current_has_server_id} OR NOT EXISTS (
+                 SELECT 1 FROM messages peer
+                 WHERE peer.blob_hash = m.blob_hash AND peer.content_availability = 'complete'
+                   AND {visible_peer} AND NOT {peer_has_server_id}
+                   AND EXISTS (
+                       SELECT 1 FROM message_instances own
+                       JOIN message_instances alias ON alias.account_id = own.account_id
+                       WHERE own.message_id = m.id AND alias.message_id = peer.id
+                         AND alias.folder_id <> own.folder_id
+                         AND NOT EXISTS (
+                             SELECT 1 FROM message_instances other
+                             WHERE other.message_id IN (m.id, peer.id)
+                               AND other.account_id <> own.account_id
+                         )
+                   )
+             )
+         )"
+    ))
+}
 pub(crate) const SUMMARY_COLUMNS: &str = "m.id, m.subject, m.from_address, m.from_name, m.preview, m.sent_at, m.received_at, m.size_bytes, m.has_attachment, m.is_read, m.is_starred, m.snoozed_until, m.muted, m.priority, CASE WHEN (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) THEN 'spam' WHEN m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE) THEN 'warm' ELSE 'cold' END, m.content_state, m.thread_id, m.content_availability, (SELECT p.pinned_at FROM thread_inbox_pins p WHERE p.message_id = m.id) AS inbox_pinned_at";
 const SUMMARY_COLUMN_COUNT: usize = 19;
 const INBOX_PIN: &str =
@@ -6859,6 +7073,58 @@ async fn lookup_remote_on(
         .await?
         .map(|row| parse_id(row.get::<String>(0)?, "message"))
         .transpose()
+}
+
+async fn lookup_server_object_on(
+    connection: &Connection,
+    remote: &RemoteMessageIdentity,
+    object_id: &str,
+    size_bytes: i64,
+) -> Result<Option<MessageId>> {
+    let mut rows = connection
+        .query(
+            "SELECT m.id FROM message_instances mi JOIN messages m ON m.id = mi.message_id
+         WHERE mi.account_id = ?1 AND mi.server_object_id = ?2 AND m.size_bytes = ?4
+           AND NOT EXISTS (
+               SELECT 1 FROM message_instances already
+               WHERE already.message_id = m.id AND already.folder_id = ?3
+           )
+         ORDER BY (m.content_availability = 'complete') DESC, m.created_at, m.id LIMIT 1",
+            (
+                remote.account_id.to_string(),
+                object_id,
+                remote.folder_id.to_string(),
+                size_bytes,
+            ),
+        )
+        .await?;
+    rows.next()
+        .await?
+        .map(|row| parse_id(row.get::<String>(0)?, "message"))
+        .transpose()
+}
+
+async fn store_server_object_on(
+    connection: &Connection,
+    folder_id: FolderId,
+    uid_validity: u32,
+    uid: u32,
+    object_id: &str,
+) -> Result<()> {
+    connection
+        .execute(
+            "UPDATE message_instances SET server_object_id = ?1
+         WHERE folder_id = ?2 AND uid_validity = ?3 AND imap_uid = ?4
+           AND server_object_id IS NOT ?1",
+            (
+                object_id,
+                folder_id.to_string(),
+                i64::from(uid_validity),
+                i64::from(uid),
+            ),
+        )
+        .await?;
+    Ok(())
 }
 
 pub(crate) async fn load_messages_on(

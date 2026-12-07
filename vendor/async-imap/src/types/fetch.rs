@@ -264,4 +264,15 @@ impl Fetch {
             unreachable!()
         }
     }
+
+    /// Extract the RFC 8474 `EMAILID` of a `FETCH` response.
+    pub fn email_id(&self) -> Option<&str> {
+        let Response::Fetch(_, attributes) = self.response.parsed() else {
+            return None;
+        };
+        attributes.iter().find_map(|attribute| match attribute {
+            AttributeValue::EmailId(id) => Some(id.as_ref()),
+            _ => None,
+        })
+    }
 }

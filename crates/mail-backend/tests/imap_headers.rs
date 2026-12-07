@@ -397,3 +397,196 @@ async fn dropping_an_inflight_download_marks_it_resumable() {
     .await
     .unwrap();
 }
+
+async fn object_id_account(backend: &Backend, name: &str) -> lizard_mail_backend::AccountId {
+    backend
+        .accounts()
+        .add(NewAccount {
+            name: name.into(),
+            kind: AccountKind::Imap,
+            credential_ref: Some(format!("test:{name}")),
+            imap: Some(ImapSettings {
+                host: "mail.example.test".into(),
+                port: 993,
+                username: format!("{name}@example.test"),
+                security: ImapSecurity::ImplicitTls,
+            }),
+        })
+        .await
+        .unwrap()
+        .id
+}
+
+async fn object_id_folder(
+    backend: &Backend,
+    account: lizard_mail_backend::AccountId,
+    name: &str,
+) -> lizard_mail_backend::FolderId {
+    backend
+        .folders()
+        .add(NewFolder {
+            account_id: Some(account),
+            name: name.into(),
+            kind: FolderKind::Remote,
+            remote_name: Some(name.into()),
+        })
+        .await
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn server_object_ids_link_cross_folder_headers_and_preserve_uid_and_flags() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    for (capability, attribute, object_ids) in [
+        ("X-GM-EXT-1", "X-GM-MSGID", ["18446744073709551614", "2"]),
+        ("OBJECTID", "EMAILID", ["(opaque-A)", "(opaque-B)"]),
+    ] {
+        let profile = tempfile::tempdir().unwrap();
+        let backend = Backend::open(BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let account = object_id_account(&backend, "reader").await;
+        let mut folders = Vec::new();
+        for name in ["INBOX", "All Mail", "Other"] {
+            folders.push(object_id_folder(&backend, account, name).await);
+        }
+        let (client, server) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move {
+            let mut server = BufReader::new(server);
+            let mut examined = 0;
+            let headers = "From: Report <report@example.test>\r\nTo: reader@example.test\r\nSubject: Team update\r\n\r\n";
+            loop {
+                let mut line = String::new();
+                if server.read_line(&mut line).await.unwrap() == 0 {
+                    return;
+                }
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                let mut response = match command {
+                    "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 {capability}\r\n"),
+                    value if value.starts_with("LOGIN ") => String::new(),
+                    value if value.starts_with("EXAMINE ") => {
+                        examined += 1;
+                        "* FLAGS (\\Seen \\Flagged)\r\n* 1 EXISTS\r\n* OK [UIDVALIDITY 42] Valid\r\n".into()
+                    }
+                    value if value.starts_with("UID SEARCH ") => {
+                        format!("* SEARCH {examined}\r\n")
+                    }
+                    value if value.starts_with("UID FETCH ") => {
+                        assert!(value.contains(&format!(" {attribute} ")), "{value}");
+                        let identity = object_ids[usize::from(examined == 3)];
+                        let flags = if examined == 2 { "\\Flagged" } else { "" };
+                        format!(
+                            "* 1 FETCH (UID {examined} FLAGS ({flags}) RFC822.SIZE 256 {attribute} {identity} BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 16 1) BODY[HEADER.FIELDS (SUBJECT)] {{{}}}\r\n{headers})\r\n",
+                            headers.len()
+                        )
+                    }
+                    "LOGOUT" => "* BYE Closing\r\n".into(),
+                    _ => panic!("unexpected command {command}"),
+                };
+                response.push_str(&format!("{tag} OK done\r\n"));
+                server.write_all(response.as_bytes()).await.unwrap();
+                if command == "LOGOUT" {
+                    return;
+                }
+            }
+        });
+        let mut session = async_imap::Client::new(client)
+            .login("reader", "password")
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for &folder in &folders {
+            let report = backend
+                .sync()
+                .pull_imap_folder(&mut session, account, folder)
+                .await
+                .unwrap();
+            ids.push(report.message_ids[0]);
+        }
+        session.logout().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(ids[0], ids[1]);
+        assert_ne!(ids[0], ids[2], "distinct object IDs can share header bytes");
+        let message = backend.messages().get(ids[0]).await.unwrap();
+        assert_eq!(message.instances.len(), 2);
+        assert!(message
+            .instances
+            .iter()
+            .any(|copy| copy.folder_id == folders[0] && copy.uid == 1));
+        assert!(message.instances.iter().any(|copy| {
+            copy.folder_id == folders[1] && copy.uid == 2 && copy.flags == ["\\Flagged"]
+        }));
+    }
+}
+
+#[tokio::test]
+async fn blue_groups_existing_exact_copies_across_folders_and_before_pagination() {
+    use lizard_mail_backend::{
+        IngestMessage, RemoteMessageIdentity, UserClassification, WorkflowView,
+    };
+
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let primary = object_id_account(&backend, "primary").await;
+    let separate = object_id_account(&backend, "separate").await;
+    let mut folders = Vec::new();
+    let mut ids = Vec::new();
+    for (position, (account, name)) in [
+        (primary, "INBOX"),
+        (primary, "Archive"),
+        (separate, "INBOX"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let folder_id = object_id_folder(&backend, account, name).await;
+        folders.push(folder_id);
+        ids.push(backend.ingest(IngestMessage {
+            raw: b"From: alias@example.test\r\nSubject: Neighborhood meeting\r\n\r\nSee you on Sunday.\r\n".to_vec(),
+            remote: Some(RemoteMessageIdentity {
+                account_id: account,
+                folder_id,
+                uid_validity: 42,
+                uid: 1,
+                mod_sequence: None,
+                flags: Vec::new(),
+            }),
+            received_at: Some(1_795_000_000 + position as i64),
+            user_classification: Some(UserClassification::NotSpam),
+        }).await.unwrap());
+    }
+    let messages = backend.messages();
+    let (page, count) = messages
+        .workflow_page(WorkflowView::ColdReview, 1)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(page.items[0].id, ids[2]);
+    let page = messages
+        .list(MessageFilter {
+            workflow: Some(WorkflowView::ColdReview),
+            cursor: page.next_cursor,
+            page_size: 1,
+            ..MessageFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.items[0].id, ids[1]);
+    assert!(page.next_cursor.is_none());
+    let addresses = messages.cold_address_groups().await.unwrap();
+    assert_eq!(addresses[0].message_count, 2);
+    for (folder, id) in folders.into_iter().zip(ids) {
+        let page = messages
+            .list(MessageFilter {
+                folder_id: Some(folder),
+                ..MessageFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.items[0].id, id);
+    }
+}
