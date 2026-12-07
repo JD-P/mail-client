@@ -446,6 +446,7 @@ mod tests {
         }
         drop(backend);
         let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        gui.press(TestKey::Escape).await.unwrap();
         for key in [
             TestKey::ArrowDown,
             TestKey::ArrowUp,
@@ -453,6 +454,7 @@ mod tests {
             TestKey::Character('k'),
         ] {
             gui.press(TestKey::Character('3')).await.unwrap();
+            assert_eq!(gui.app.messages.len(), 4);
             assert_eq!(gui.app.message_cursor, None);
             assert_eq!(gui.app.active_tab, None);
             gui.press(key).await.unwrap();
@@ -461,7 +463,6 @@ mod tests {
         }
 
         let rows = gui.app.messages.clone();
-        assert_eq!(rows.len(), 4);
         gui.press(TestKey::ArrowDown).await.unwrap();
         gui.press(TestKey::Enter).await.unwrap();
         assert_eq!(gui.app.active_tab, Some(rows[1].id));
