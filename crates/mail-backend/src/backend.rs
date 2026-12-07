@@ -6458,17 +6458,14 @@ pub(crate) const PUBLISHED_MAIL_PREDICATE: &str =
 /// A peer must come through the account/object index or the complete-blob
 /// index. In particular, header projections never participate in hash grouping.
 fn inbox_duplicate_predicate(workflow: WorkflowView) -> Option<String> {
-    if !matches!(
-        workflow,
-        WorkflowView::ColdReview | WorkflowView::SpamQuarantine
-    ) {
+    if workflow != WorkflowView::ColdReview {
         return None;
     }
     let eligible = crate::thread::workflow_predicate(workflow);
+    let newer_peer = "peer.received_at >= m.received_at
+        AND (peer.received_at > m.received_at OR peer.id > m.id)";
     let visible_peer = format!(
-        "peer.received_at >= m.received_at
-         AND (peer.received_at > m.received_at OR peer.id > m.id)
-         AND peer.from_address IS m.from_address COLLATE NOCASE
+        "peer.from_address IS m.from_address COLLATE NOCASE
          AND EXISTS (
              SELECT 1 FROM messages m WHERE m.id = peer.id
                AND {PUBLISHED_MAIL_PREDICATE} AND {eligible}
@@ -6492,13 +6489,15 @@ fn inbox_duplicate_predicate(workflow: WorkflowView) -> Option<String> {
               AND alias.folder_id <> own.folder_id
              JOIN messages peer ON peer.id = alias.message_id
              WHERE own.message_id = m.id AND own.server_object_id <> ''
-               AND alias.message_id <> m.id AND {visible_peer}
+               AND alias.message_id <> m.id AND {newer_peer} AND {visible_peer}
          )
          AND (
-             m.content_availability <> 'complete' OR {current_has_server_id} OR NOT EXISTS (
+             m.content_availability <> 'complete' OR NOT EXISTS (
                  SELECT 1 FROM messages peer
                  WHERE peer.blob_hash = m.blob_hash AND peer.content_availability = 'complete'
-                   AND {visible_peer} AND NOT {peer_has_server_id}
+                   AND peer.id <> m.id AND {visible_peer}
+                   AND NOT {current_has_server_id}
+                   AND ({peer_has_server_id} OR ({newer_peer}))
                    AND EXISTS (
                        SELECT 1 FROM message_instances own
                        JOIN message_instances alias ON alias.account_id = own.account_id
