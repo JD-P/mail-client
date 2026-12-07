@@ -4196,14 +4196,12 @@ impl Messages {
         page_size: usize,
         exclude_done: bool,
     ) -> Result<(Page<MessageSummary>, u64)> {
-        let mut predicate = format!(
+        let predicate = format!(
             "{} AND {PUBLISHED_MAIL_PREDICATE}",
             crate::thread::workflow_predicate(workflow)
         );
-        if let Some(dedup) = inbox_duplicate_predicate(workflow) {
-            predicate.push_str(" AND ");
-            predicate.push_str(&dedup);
-        }
+        // Keep the ordinary stored-record count. Duplicate lookup belongs only
+        // to the limited page query, where it stops once the page is filled.
         let mut count_sql = format!("SELECT count(*) FROM messages m WHERE {predicate}");
         if exclude_done || matches!(workflow, WorkflowView::WarmAction | WorkflowView::WarmFyi) {
             count_sql.push_str(" AND ");
@@ -4212,6 +4210,9 @@ impl Messages {
         let mut clauses = vec![predicate];
         if exclude_done {
             clauses.push(UNFINISHED_THREAD_PREDICATE.into());
+        }
+        if let Some(dedup) = inbox_duplicate_predicate(workflow) {
+            clauses.push(dedup);
         }
 
         let mut connection = self.0.inner.connection.lock().await;
@@ -4343,9 +4344,6 @@ impl Messages {
         &self,
         workflow: crate::WorkflowView,
     ) -> Result<Vec<AddressMessageGroup>> {
-        let dedup = inbox_duplicate_predicate(workflow)
-            .map(|predicate| format!(" AND {predicate}"))
-            .unwrap_or_default();
         let workflow = crate::thread::workflow_predicate(workflow);
         let sql = format!(
             "SELECT lower(m.from_address), max(m.received_at), count(*),
@@ -4353,7 +4351,6 @@ impl Messages {
             FROM messages m
             WHERE {workflow} AND {PUBLISHED_MAIL_PREDICATE}
                 AND m.from_address IS NOT NULL AND trim(m.from_address) != ''
-                {dedup}
             GROUP BY lower(m.from_address)
             ORDER BY max(m.received_at) DESC, lower(m.from_address)"
         );

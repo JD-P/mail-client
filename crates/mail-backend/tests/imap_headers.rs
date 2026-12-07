@@ -523,9 +523,7 @@ async fn server_object_ids_link_cross_folder_headers_and_preserve_uid_and_flags(
 
 #[tokio::test]
 async fn blue_groups_existing_exact_copies_across_folders_and_before_pagination() {
-    use lizard_mail_backend::{
-        IngestMessage, RemoteMessageIdentity, UserClassification, WorkflowView,
-    };
+    use lizard_mail_backend::{IngestMessage, RemoteMessageIdentity, WorkflowView};
 
     let profile = tempfile::tempdir().unwrap();
     let backend = Backend::open(BackendConfig::new(profile.path()))
@@ -546,7 +544,7 @@ async fn blue_groups_existing_exact_copies_across_folders_and_before_pagination(
         let folder_id = object_id_folder(&backend, account, name).await;
         folders.push(folder_id);
         ids.push(backend.ingest(IngestMessage {
-            raw: b"From: alias@example.test\r\nSubject: Neighborhood meeting\r\n\r\nSee you on Sunday.\r\n".to_vec(),
+            raw: b"From: alias@example.test\r\nDate: Sun, 15 Nov 2026 12:30:00 +0000\r\nSubject: Neighborhood meeting\r\n\r\nSee you on Sunday.\r\n".to_vec(),
             remote: Some(RemoteMessageIdentity {
                 account_id: account,
                 folder_id,
@@ -556,7 +554,7 @@ async fn blue_groups_existing_exact_copies_across_folders_and_before_pagination(
                 flags: Vec::new(),
             }),
             received_at: Some(1_795_000_000 + position as i64),
-            user_classification: Some(UserClassification::NotSpam),
+            user_classification: None,
         }).await.unwrap());
     }
     let messages = backend.messages();
@@ -564,7 +562,7 @@ async fn blue_groups_existing_exact_copies_across_folders_and_before_pagination(
         .workflow_page(WorkflowView::ColdReview, 1)
         .await
         .unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count, 3, "counting stored messages requires no deduplication");
     assert_eq!(page.items[0].id, ids[2]);
     let page = messages
         .list(MessageFilter {
@@ -578,7 +576,13 @@ async fn blue_groups_existing_exact_copies_across_folders_and_before_pagination(
     assert_eq!(page.items[0].id, ids[1]);
     assert!(page.next_cursor.is_none());
     let addresses = messages.cold_address_groups().await.unwrap();
-    assert_eq!(addresses[0].message_count, 2);
+    assert_eq!(addresses[0].message_count, 3);
+    let (spam, spam_count) = messages.workflow_page(WorkflowView::SpamQuarantine, 1).await.unwrap();
+    assert!(spam.items.is_empty());
+    assert_eq!(spam_count, 0);
+    let training = backend.spam_classifier().status().await.unwrap();
+    assert_eq!(training.user_spam_messages, 0);
+    assert_eq!(training.user_ham_messages, 0);
     for (folder, id) in folders.into_iter().zip(ids) {
         let page = messages
             .list(MessageFilter {
@@ -672,7 +676,7 @@ async fn existing_folder_copies_acquire_server_ids_without_redownloading_headers
         .workflow_page(WorkflowView::ColdReview, 20)
         .await
         .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, 2);
     assert_eq!(page.items.len(), 1);
     assert_eq!(
         page.items[0].content_availability,
