@@ -1,0 +1,236 @@
+//! Windows IMAP worker supervisor and entry checks. File grants are tied to
+//! the profile's LPAC SID. Only the supervisor creates network sockets.
+mod acl;
+mod broker;
+mod launch;
+
+use super::{WorkerLimits, MAX_WORKER_RESPONSE_BYTES};
+pub(crate) use broker::ConnectionBroker;
+use std::{
+    io,
+    net::SocketAddr,
+    os::windows::io::{AsRawHandle, RawHandle},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use zeroize::{Zeroize, Zeroizing};
+
+pub(super) struct LaunchPolicy<'a> {
+    pub profile: &'a Path,
+    pub limits: &'a WorkerLimits,
+    pub addresses: &'a [SocketAddr],
+    pub connect_timeout: Duration,
+    pub mode: &'a str,
+}
+
+pub(super) async fn exchange(
+    executable: &Path,
+    policy: LaunchPolicy<'_>,
+    mut payload: Zeroizing<Vec<u8>>,
+    wall_timeout: Duration,
+) -> io::Result<Vec<u8>> {
+    let (control, client) = broker::pipe_pair().await?;
+    let (child, input, output) = launch::spawn(
+        executable,
+        policy.profile,
+        policy.limits,
+        policy.mode,
+        client.as_raw_handle(),
+    )?;
+    drop(client);
+    let mut input = tokio::fs::File::from_std(input);
+    let mut output = tokio::fs::File::from_std(output);
+    let exchange = async {
+        input.write_u32(payload.len() as u32).await?;
+        input.write_all(&payload).await?;
+        input.flush().await?;
+        drop(input);
+        payload.zeroize();
+        let length = output.read_u32().await? as usize;
+        if length > MAX_WORKER_RESPONSE_BYTES {
+            return Err(io::Error::other(
+                "IMAP worker response exceeds its protocol limit",
+            ));
+        }
+        let mut response = vec![0; length];
+        output.read_exact(&mut response).await?;
+        child.success().await?;
+        Ok(response)
+    };
+    let broker = async {
+        broker::serve(
+            control,
+            &child.process,
+            policy.addresses,
+            policy.connect_timeout,
+        )
+        .await?;
+        // The child may shut down its control pipe just before its reply or
+        // exit status is collected. Continue waiting for the bounded reply.
+        std::future::pending::<io::Result<Vec<u8>>>().await
+    };
+    tokio::time::timeout(wall_timeout, async {
+        tokio::select! {
+            reply = exchange => reply,
+            error = broker => error,
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "isolated IMAP worker exceeded its wall-clock limit",
+        )
+    })?
+}
+
+pub(super) fn verify(profile: Option<&Path>) -> Result<(), String> {
+    launch::verify(profile).map_err(|error| error.to_string())
+}
+
+pub(super) fn broker_handle(argument: Option<std::ffi::OsString>) -> Result<usize, String> {
+    let value = argument
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value != 0 && *value != usize::MAX);
+    value.ok_or_else(|| "missing inherited IMAP broker handle".into())
+}
+
+pub(super) async fn open_broker(handle: usize) -> io::Result<ConnectionBroker> {
+    // SAFETY: This is the dedicated overlapped client handle passed in the
+    // supervisor's process handle list, after verifying process isolation.
+    unsafe { ConnectionBroker::from_inherited(handle as RawHandle) }
+}
+
+pub(super) fn self_test(profile: &Path) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime
+        .block_on(async {
+            let backend = crate::Backend::open(crate::BackendConfig::new(profile))
+                .await
+                .map_err(io::Error::other)?;
+            let profile = profile.canonicalize()?;
+            let private = profile.join("credentials");
+            std::fs::create_dir_all(&private)?;
+            let private = private.join("windows-sandbox-probe");
+            std::fs::write(&private, b"synthetic supervisor-only data")?;
+            let listener =
+                tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+            let address = listener.local_addr()?;
+            let limits = WorkerLimits {
+                memory_bytes: 1024 * 1024 * 1024,
+                cpu_seconds: 30,
+                file_size_bytes: 64 * 1024 * 1024,
+                tcp_ports: vec![address.port()],
+            };
+            let executable = std::env::current_exe()?.canonicalize()?;
+            let bytes = Zeroizing::new(serde_json::to_vec(&(profile.as_path(), address))?);
+            let addresses = [address];
+            let worker = exchange(
+                &executable,
+                LaunchPolicy {
+                    profile: &profile,
+                    limits: &limits,
+                    addresses: &addresses,
+                    connect_timeout: Duration::from_secs(2),
+                    mode: "--windows-sandbox-probe",
+                },
+                bytes,
+                Duration::from_secs(30),
+            );
+            let echo = async {
+                let (mut socket, _) = listener.accept().await?;
+                if socket.read_u8().await? != 42 {
+                    return Err(io::Error::other("unexpected relay byte"));
+                }
+                socket.write_u8(23).await
+            };
+            let (evidence, ()) = tokio::try_join!(worker, echo)?;
+            if evidence != b"ok" {
+                return Err(io::Error::other("Windows IMAP isolation probe failed"));
+            }
+            drop(backend);
+            println!("Windows IMAP AppContainer, file restrictions and TCP relay verified");
+            Ok::<(), io::Error>(())
+        })
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn probe(argument: Option<std::ffi::OsString>) -> Result<(), String> {
+    verify(None)?;
+    let handle = broker_handle(argument)?;
+    use std::io::{Read, Write};
+    let mut header = [0; 4];
+    let mut input = io::stdin().lock();
+    input
+        .read_exact(&mut header)
+        .map_err(|error| error.to_string())?;
+    let length = u32::from_be_bytes(header) as usize;
+    if length > 16 * 1024 {
+        return Err("IMAP isolation probe input is oversized".into());
+    }
+    let mut bytes = vec![0; length];
+    input
+        .read_exact(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    drop(input);
+    let (profile, address): (PathBuf, SocketAddr) =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    verify(Some(&profile))?;
+    let data = profile.join("blobs/windows-sandbox-probe");
+    std::fs::write(&data, b"bounded worker")
+        .map_err(|error| format!("write permitted mail data: {error}"))?;
+    std::fs::remove_file(data).map_err(|error| format!("remove permitted mail data: {error}"))?;
+    require_denied(
+        std::fs::read(profile.join("credentials/windows-sandbox-probe")),
+        "read supervisor credentials",
+    )?;
+    require_denied(
+        std::fs::write(profile.join("windows-sandbox-probe"), b"denied"),
+        "write profile root",
+    )?;
+    let direct = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1));
+    match direct {
+        Err(error) if matches!(error.raw_os_error(), Some(10_013 | 10_107)) => {}
+        _ => return Err("Windows IMAP worker was not denied direct network access".into()),
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime
+        .block_on(async {
+            let broker = open_broker(handle).await?;
+            if broker.dial(u8::MAX).await.is_ok() {
+                return Err(io::Error::other("TCP broker accepted an unknown route"));
+            }
+            let mut stream = broker.connect_imap().await?;
+            stream.write_u8(42).await?;
+            if stream.read_u8().await? != 23 {
+                return Err(io::Error::other("IMAP TCP relay returned the wrong bytes"));
+            }
+            Ok::<(), io::Error>(())
+        })
+        .map_err(|error| error.to_string())?;
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(&2u32.to_be_bytes())
+        .and_then(|()| stdout.write_all(b"ok"))
+        .and_then(|()| stdout.flush())
+        .map_err(|error| error.to_string())
+}
+
+fn require_denied<T>(result: io::Result<T>, operation: &str) -> Result<(), String> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        Err(error) => Err(format!(
+            "sandbox probe {operation} unexpectedly failed: {error}"
+        )),
+        Ok(_) => Err(format!("sandbox probe allowed {operation}")),
+    }
+}

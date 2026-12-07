@@ -40,6 +40,7 @@ pub(crate) const DEFAULT_MAX_NEGATIVE_TTL: Duration = Duration::from_secs(3600);
 #[cfg(not(feature = "dns-doh"))]
 pub struct MessageAuthenticator {
     pub(crate) resolver: TokioResolver,
+    pub(crate) txt_lookup: Option<crate::dns::hickory::TxtLookup>,
     pub(crate) max_negative_ttl: Duration,
 }
 

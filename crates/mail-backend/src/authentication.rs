@@ -51,6 +51,21 @@ impl DkimVerifier {
         })
     }
 
+    #[cfg(windows)]
+    pub(crate) fn with_broker(broker: crate::imap_worker::windows::ConnectionBroker) -> Result<Self, String> {
+        let authenticator = MessageAuthenticator::new_quad9_tls_with_txt_runtime(
+            broker,
+            DKIM_DNS_ATTEMPT_TIMEOUT,
+            1,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Self {
+            authenticator,
+            keys: DkimKeyCache::default(),
+            dns_retry_at: Mutex::new(None),
+        })
+    }
+
     pub(crate) async fn verify(&self, raw: &[u8], evaluated_at: i64) -> DkimAuthentication {
         let message =
             match AuthenticatedMessage::parse_with_limits(raw, AuthenticationLimits::default()) {

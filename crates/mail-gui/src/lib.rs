@@ -13,13 +13,16 @@ use lizard::runtime::{
     render_gui_isolated_cancellable, EncodedRemoteImage, ReaderLink, RenderCancellation, RenderJob,
     SelectionFragment,
 };
+use lizard_mail_backend::http_api::MailClient as Backend;
+#[cfg(test)]
+use lizard_mail_backend::BackendConfig;
 use lizard_mail_backend::remote_images::{RemoteImagePreference, RemoteImagePromptAnswer};
 use lizard_mail_backend::security_explanations::{
     finding_summary, OPENPGP_KEY_GENERATION_HINT, OPENPGP_KEY_GENERATION_INPUT_LIMIT,
 };
 use lizard_mail_backend::{
     parse_query, restore_profile_backup, Account, AccountBodyPolicy, AccountId, AccountKind,
-    Attachment, AutomationEvaluationStatus, Backend, BackendConfig, BackendEvent,
+    Attachment, AutomationEvaluationStatus, BackendEvent,
     BodyRetentionPolicy, CalDavEngineConfig, CalendarAccount, CalendarAccountId, CalendarAttendee,
     CalendarCollection, CalendarEvent, CalendarEventDraft, CalendarEventFilter, CalendarEventId,
     CalendarId, CalendarMoment, AddressMessageGroup, Contact, ContactAddress,
@@ -2011,7 +2014,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
     match message {
         UiMessage::Tick => {
             let mut tasks = vec![initial_setup::refresh(app)];
-            if let Some(backend) = app.backend.clone().filter(|_| !app.checking_waits) {
+            if let Some(backend) = app.backend.clone().filter(|backend| !app.checking_waits && !backend.is_remote()) {
                 app.checking_waits = true;
                 tasks.push(Task::perform(
                     async move {
@@ -2033,7 +2036,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     tasks.push(Task::done(UiMessage::BackendEvents(events)));
                 }
             }
-            if app.last_auto_sync.elapsed() >= Duration::from_secs(5 * 60) {
+            if app.last_auto_sync.elapsed() >= Duration::from_secs(5 * 60)
+                && app.backend.as_ref().is_some_and(|backend| !backend.is_remote())
+            {
                 app.last_auto_sync = Instant::now();
                 let ids = app
                     .accounts
@@ -2102,8 +2107,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             .iter()
                             .map(|account| account.id)
                             .collect::<Vec<_>>();
-                        for id in ids {
-                            queue_account_sync(app, id);
+                        if app.backend.as_ref().is_some_and(|backend| !backend.is_remote()) {
+                            for id in ids {
+                                queue_account_sync(app, id);
+                            }
                         }
                         begin_sync = true;
                         format!("Ready · {} messages need action", app.messages.len())
@@ -12643,14 +12650,10 @@ async fn load_account_editor(
     smtp: Option<SmtpAccount>,
 ) -> Result<AccountEditor, String> {
     let authentication = match account.credential_ref.as_deref() {
-        Some(reference) => match backend
-            .credentials()
-            .resolve(reference)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            ImapCredential::Password(_) => AccountAuthentication::Password,
-            ImapCredential::OAuth2 { .. } => AccountAuthentication::OAuthAccessToken,
+        Some(reference) => if backend.credential_uses_oauth(reference).await.map_err(|error| error.to_string())? {
+            AccountAuthentication::OAuthAccessToken
+        } else {
+            AccountAuthentication::Password
         },
         None => AccountAuthentication::Password,
     };
@@ -12870,10 +12873,12 @@ async fn load_outgoing(backend: Backend) -> Result<OutgoingData, String> {
 }
 
 async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
-    let backend = Backend::open(BackendConfig::new(profile))
-        .await
-        .map_err(|error| error.to_string())?;
-    while backend
+    let backend = Backend::connect_profile(&profile).await.map_err(|error| error.to_string())?;
+    bootstrap_backend(backend).await
+}
+
+async fn bootstrap_backend(backend: Backend) -> Result<Bootstrap, String> {
+    while !backend.is_remote() && backend
         .threads()
         .finish_due_waits()
         .await
@@ -13441,25 +13446,7 @@ async fn load_message(
     backend: Backend,
     id: MessageId,
 ) -> Result<(Box<Message>, bool, RemoteImagePreference), String> {
-    let message = backend
-        .messages()
-        .get(id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let actionable_once = if message.summary.inbox_class == InboxClass::Cold {
-        backend
-            .threads()
-            .work_state(message.summary.thread_id)
-            .await
-            .map_err(|error| error.to_string())?
-            .actionable_once
-    } else {
-        false
-    };
-    let preference = backend
-        .remote_image_preference(id)
-        .await
-        .map_err(|error| error.to_string())?;
+    let (message, actionable_once, preference) = backend.load_reader(id).await.map_err(|error| error.to_string())?;
     Ok((Box::new(message), actionable_once, preference))
 }
 
@@ -17103,7 +17090,10 @@ mod tests {
         let profile = tempfile::tempdir().expect("temporary profile");
         let runtime = tokio::runtime::Runtime::new().expect("test runtime");
         let data = runtime
-            .block_on(bootstrap(profile.path().to_owned()))
+            .block_on(async {
+                let backend = Backend::open(BackendConfig::new(profile.path())).await.unwrap();
+                bootstrap_backend(backend).await
+            })
             .expect("empty profile should open");
         assert!(data.accounts.is_empty());
         assert!(data.folders.is_empty());

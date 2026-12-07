@@ -269,21 +269,41 @@ impl Drop for SearchPublicationGuard<'_> {
     }
 }
 
+/// All processes that open a profile must use the same shared-WAL VFS.
+pub(crate) fn profile_database_builder(database_path: &str) -> turso::Builder {
+    let builder = turso::Builder::new_local(database_path)
+        .experimental_index_method(true)
+        .experimental_multiprocess_wal(true);
+    #[cfg(windows)]
+    let builder = builder.with_io(turso::IoBackend::IOCP);
+    builder
+}
+
 impl Backend {
     pub async fn open(config: BackendConfig) -> Result<Self> {
-        Self::open_internal(config, None).await
+        Self::open_internal(config, None, #[cfg(windows)] None).await
     }
 
     pub(crate) async fn open_sync_worker(
         config: BackendConfig,
         observed_storage: crate::StorageUsage,
     ) -> Result<Self> {
-        Self::open_internal(config, Some(observed_storage)).await
+        Self::open_internal(config, Some(observed_storage), #[cfg(windows)] None).await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn open_windows_imap_worker(
+        config: BackendConfig,
+        observed_storage: crate::StorageUsage,
+        broker: crate::imap_worker::windows::ConnectionBroker,
+    ) -> Result<Self> {
+        Self::open_internal(config, Some(observed_storage), Some(broker)).await
     }
 
     async fn open_internal(
         config: BackendConfig,
         worker_storage: Option<crate::StorageUsage>,
+        #[cfg(windows)] broker: Option<crate::imap_worker::windows::ConnectionBroker>,
     ) -> Result<Self> {
         let sync_worker = worker_storage.is_some();
         if !sync_worker {
@@ -313,15 +333,7 @@ impl Backend {
         let database_path = database_path
             .to_str()
             .ok_or_else(|| BackendError::InvalidInput("profile path is not UTF-8".into()))?;
-        let database = turso::Builder::new_local(database_path)
-            .experimental_index_method(true)
-            // The supervisor and disposable workers open the same profile from
-            // separate processes. Turso otherwise takes an exclusive lock on
-            // mail.db and the worker fails with "File is locked by another
-            // process"; shared WAL coordination is the documented contract.
-            .experimental_multiprocess_wal(true)
-            .build()
-            .await?;
+        let database = profile_database_builder(database_path).build().await?;
         let mut connection = database.connect()?;
         connection.busy_timeout(DATABASE_BUSY_TIMEOUT)?;
         if !sync_worker {
@@ -368,7 +380,14 @@ impl Backend {
             &config.profile_dir,
             config.credential_storage,
         );
-        let dkim_verifier = DkimVerifier::new(config.dkim_dns).map_err(|error| {
+        #[cfg(not(windows))]
+        let dkim_verifier = DkimVerifier::new(config.dkim_dns);
+        #[cfg(windows)]
+        let dkim_verifier = match broker {
+            Some(broker) => DkimVerifier::with_broker(broker),
+            None => DkimVerifier::new(config.dkim_dns),
+        };
+        let dkim_verifier = dkim_verifier.map_err(|error| {
             BackendError::InvalidInput(format!("could not initialize DKIM resolver: {error}"))
         })?;
         let (events, _) = broadcast::channel(config.event_buffer.max(1));

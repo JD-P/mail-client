@@ -5398,7 +5398,12 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hex",
+ "hickory-resolver",
+ "hmac 0.12.1",
  "html5ever",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "icalendar",
  "keyring",
  "landlock",
@@ -5409,14 +5414,17 @@ dependencies = [
  "mail-parser",
  "pgp",
  "psl",
+ "qrcode",
  "rand 0.8.8",
  "rcgen",
  "reqwest",
  "roxmltree 0.21.1",
+ "rpassword",
  "rustpython-parser",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "tantivy",
  "tempfile",
  "thiserror 2.0.21",
@@ -5428,6 +5436,7 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots",
+ "windows-sys 0.61.2",
  "zeroize",
  "zip",
 ]
@@ -7566,6 +7575,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8230,6 +8245,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpassword"
+version = "7.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rsa"
 version = "0.9.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8268,6 +8294,16 @@ dependencies = [
  "signature 3.0.0",
  "spki 0.8.1",
  "zeroize",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

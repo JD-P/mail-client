@@ -1,3 +1,4 @@
+use lizard_mail_backend::http_api::MailClient as Backend;
 use super::{
     empty_state, load_folder_management, management_header, nav_button,
     refresh_active_filtered_list, reload_all_queues, start_next_account_sync, App, ListScope,
@@ -9,7 +10,7 @@ use iced::{
     Color, Element, Length, Task,
 };
 use lizard_mail_backend::{
-    Account, AccountId, Backend, Folder, FolderId, FolderKind, Message, MessageId,
+    Account, AccountId, Folder, FolderId, FolderKind, Message, MessageId,
 };
 use std::collections::HashSet;
 

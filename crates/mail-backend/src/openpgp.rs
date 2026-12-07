@@ -52,7 +52,7 @@ const OPENPGP_INLINE_PLAINTEXT: usize = 1024 * 1024;
 #[derive(Clone)]
 pub struct OpenPgp(Backend);
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum OpenPgpSigningProfile {
     #[default]
     SlhDsaShake256s,

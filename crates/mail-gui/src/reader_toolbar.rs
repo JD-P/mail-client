@@ -1,3 +1,4 @@
+use lizard_mail_backend::http_api::MailClient as Backend;
 use super::{
     blue_sender_actions, delayed_tooltip, format_local_datetime, message_move, reader_menu,
     safe_single_line, shorten, waiting, App, LoadedMail, Queue, UiMessage, FYI, INK, PAPER,
@@ -5,7 +6,7 @@ use super::{
 use iced::widget::{button, column, container, horizontal_rule, row, text, Space};
 use iced::{alignment, border, Color, Element, Length};
 use lizard_mail_backend::{
-    Backend, InboxClass, MessageId, ReplyAudience, ThreadWorkStatus, UserTag, WarmRoute,
+    InboxClass, MessageId, ReplyAudience, ThreadWorkStatus, UserTag, WarmRoute,
     WorkflowView,
 };
 
@@ -22,16 +23,7 @@ pub(super) struct Metadata {
 }
 
 pub(super) async fn load(backend: Backend, id: MessageId) -> Result<Metadata, String> {
-    let workflow = backend
-        .messages()
-        .workflow_for_message(id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let tags = backend
-        .tags()
-        .for_message(id)
-        .await
-        .map_err(|error| error.to_string())?;
+    let (workflow, tags) = backend.reader_metadata(id).await.map_err(|error| error.to_string())?;
     Ok(Metadata { workflow, tags })
 }
 

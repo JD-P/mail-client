@@ -14,6 +14,10 @@ futures-util = "0.3"
 fs2 = "0.4"
 getrandom = "0.4"
 hex = "0.4"
+hmac = "0.12"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 html5ever = "=0.40.1"
 icalendar = "=0.17.17"
 linkify = "0.10"
@@ -24,12 +28,15 @@ mail-auth = { path = "../../vendor/mail-auth", default-features = false, feature
 pgp = { version = "=0.21.1", default-features = false, features = ["pqc"] }
 psl = "2"
 rand = "0.8.5"
+qrcode = { version = "0.14", default-features = false }
+rpassword = "7"
 reqwest = { version = "=0.13.1", default-features = false, features = ["rustls-no-provider", "http2", "stream"] }
 roxmltree = "=0.21.1"
 rustpython-parser = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+subtle = "2"
 tantivy = "=0.26.2"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
@@ -60,6 +67,18 @@ path = "src/bin/lizard-mail-caldav-worker.rs"
 [[bin]]
 name = "lizard-mail-archive-worker"
 path = "src/bin/lizard-mail-archive-worker.rs"
+
+[[bin]]
+name = "lizard-mail-server"
+path = "src/bin/lizard-mail-server.rs"
+
+[target.'cfg(windows)'.dependencies]
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_JobObjects",
+    "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_WindowsProgramming",
+] }
 
 [dev-dependencies]
 rcgen = "0.14"

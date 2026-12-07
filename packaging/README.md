@@ -135,7 +135,7 @@ in the output.
 & '.\target\Lizard Mail\lizard-mail-gui.exe'
 ```
 
-Keep the two executables together. The packaging script grants the renderer's
+Keep the GUI, renderer and IMAP worker executables together. The packaging script grants the renderer's
 specific AppContainer SID read/execute access to just the worker executable.
 After extracting a desktop artifact from a `windows-gui-renderer` run, run the
 bundled `initialize-windows-renderer.ps1` in PowerShell to restore the grant.
@@ -159,5 +159,9 @@ The GUI validates each reply and falls back to plaintext if isolation or
 rendering fails. Native CI checks two renders, private file and network
 denials, cancellation, and termination of a stalled worker.
 
-This package supports GUI rendering of local mail. IMAP, CalDAV, and archive
-workers require their Linux sandboxes.
+The package includes a separate IMAP worker. The supervisor grants its
+per-profile AppContainer access to the mail database and downloaded-message
+files and relays only the configured IMAP connection and Quad9 DNS-over-TLS
+traffic. Keep the profile on a local volume that supports Windows ACLs and
+shared-WAL locking. Native CI checks the packaged worker and synchronizes a
+TLS fixture. CalDAV and archive workers require their existing Linux sandboxes.
