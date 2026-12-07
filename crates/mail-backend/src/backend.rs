@@ -10,14 +10,13 @@ use crate::{
     Account, AccountId, AccountKind, Attachment, BackendConfig, BackendError, BackendEvent,
     AddressMessageGroup, ColdAddressGroup, Contact, ContactAddress, ContactId, ContactMessageGroup,
     ContactMessageGroupFilter, ContentState, Folder, FolderId, FolderKind, FolderShortcut,
-    ImapFetchedHeaders, ImapFetchedMessage, ImapSettings, InboxClass, IngestMessage,
-    LocalSpamAssessment, Message, MessageContentAvailability, MessageContentStatus,
-    MessageDirection, MessageFilter, MessageId, MessageInstance, MessageLink, MessageLinkSource,
-    MessageSort, MessageSummary, MetaContactMessageGroup, MetaContactMessageGroupFilter,
-    NewAccount, NewContact, NewFolder, Page, ProviderSpamAssessment, ProviderSpamEvidence,
-    ProviderSpamEvidenceSource, ProviderSpamVerdict, RemoteMessageIdentity, Result, SearchPage,
-    SearchRequest, SpamEvidenceVerdict, SyncBatchResult, ThreadMembership, UserClassification,
-    WorkflowView,
+    ImapFetchedHeaders, ImapFetchedMessage, ImapSettings, InboxClass, IngestMessage, Message,
+    MessageContentAvailability, MessageContentStatus, MessageDirection, MessageFilter, MessageId,
+    MessageInstance, MessageLink, MessageLinkSource, MessageSort, MessageSummary,
+    MetaContactMessageGroup, MetaContactMessageGroupFilter, NewAccount, NewContact, NewFolder,
+    Page, ProviderSpamAssessment, ProviderSpamEvidence, ProviderSpamEvidenceSource,
+    ProviderSpamVerdict, RemoteMessageIdentity, Result, SearchPage, SearchRequest,
+    SpamEvidenceVerdict, SyncBatchResult, ThreadMembership, UserClassification, WorkflowView,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
@@ -413,7 +412,13 @@ impl Backend {
         if security_remaining {
             backend.schedule_security_backfill();
         }
-        if backend.spam_classifier().status().await?.pending_messages > 0 {
+        let domain_policy_needs_update = {
+            let connection = backend.inner.connection.lock().await;
+            crate::spam::domain_policy_needs_update_on(&connection).await?
+        };
+        if domain_policy_needs_update
+            || backend.spam_classifier().status().await?.pending_messages > 0
+        {
             backend.schedule_startup_spam_reclassification();
         }
         if backend.automation_backfill_required().await? {
@@ -677,6 +682,8 @@ impl Backend {
         if verified.is_empty() {
             return Ok(0);
         }
+        let _search_guard = self.inner.search_sync.write().await;
+        let now = Utc::now().timestamp();
         let mut changed_ids = Vec::with_capacity(verified.len());
         let mut connection = self.inner.connection.lock().await;
         let transaction = connection.transaction().await?;
@@ -690,11 +697,14 @@ impl Backend {
                 > 0
             {
                 retain_dkim_evidence_on(&transaction, message_id).await?;
+                crate::spam::classify_message_on(&transaction, message_id, now).await?;
                 changed_ids.push(message_id);
             }
         }
         transaction.commit().await?;
         drop(connection);
+        self.flush_search_projection().await?;
+        drop(_search_guard);
         self.evaluate_automation(&changed_ids).await?;
         Ok(changed_ids.len())
     }
@@ -745,6 +755,15 @@ impl Backend {
                 return;
             };
             let backend = Backend { inner };
+            {
+                let mut connection = backend.inner.connection.lock().await;
+                if crate::spam::queue_domain_policy_update(&mut connection)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
             loop {
                 let Ok(batch) = backend.spam_classifier().reclassify_pending(128).await else {
                     break;
@@ -3314,6 +3333,7 @@ impl Accounts {
             json!({"account_id": id, "removed_message_count": removed_messages.len()}),
         )
         .await?;
+        crate::spam::queue_receiving_policy_update_on(&transaction, id, now).await?;
         transaction.commit().await?;
         drop(connection);
         self.0.drain_credential_cleanup(16).await?;
@@ -3322,6 +3342,7 @@ impl Accounts {
         }
         self.0.flush_search_projection().await?;
         let _ = self.0.inner.events.send(event);
+        self.0.schedule_spam_reclassification();
         Ok(())
     }
 
@@ -3332,12 +3353,16 @@ impl Accounts {
         id: AccountId,
         values: Vec<String>,
     ) -> Result<Account> {
-        if self.get(id).await?.kind != AccountKind::Imap {
+        let account = self.get(id).await?;
+        if account.kind != AccountKind::Imap {
             return Err(BackendError::InvalidInput(
                 "trusted authserv-ids may only be configured for receiving IMAP accounts".into(),
             ));
         }
         let values = crate::delivery_auth::normalize_trusted_authserv_ids(values)?;
+        if values == account.trusted_authserv_ids {
+            return Ok(account);
+        }
         let now = Utc::now().timestamp();
         let mut connection = self.0.inner.connection.lock().await;
         let transaction = connection.transaction().await?;
@@ -3352,6 +3377,7 @@ impl Accounts {
             transaction.rollback().await?;
             return Err(not_found("account", id));
         }
+        crate::spam::queue_receiving_policy_update_on(&transaction, id, now).await?;
         let event = insert_event(
             &transaction,
             now,
@@ -3364,6 +3390,7 @@ impl Accounts {
         drop(connection);
         let _ = self.0.inner.events.send(event);
         self.0.schedule_heuristic_reevaluation();
+        self.0.schedule_spam_reclassification();
         self.get(id).await
     }
 }
@@ -7048,7 +7075,7 @@ pub(crate) fn summary_from_row_at(row: &turso::Row, offset: usize) -> Result<Mes
     })
 }
 
-async fn refresh_delivery_auth_trust_on(
+pub(crate) async fn refresh_delivery_auth_trust_on(
     connection: &Connection,
     evidence: &mut crate::DeliveryAuthentication,
 ) -> Result<()> {
@@ -7428,15 +7455,8 @@ pub(crate) async fn load_messages_on(
         .await?;
     while let Some(row) = rows.next().await? {
         let message_id = parse_id(row.get::<String>(0)?, "message")?;
-        message_mut(&mut by_id, message_id)?.local_spam = Some(LocalSpamAssessment {
-            verdict: crate::spam::parse_local_verdict(&row.get::<String>(1)?)?,
-            score: row.get(2)?,
-            model_version: u64::try_from(row.get::<i64>(3)?).map_err(|_| {
-                BackendError::InvalidInput("database contains invalid spam model version".into())
-            })?,
-            evidence: serde_json::from_str(&row.get::<String>(4)?)?,
-            evaluated_at: row.get(5)?,
-        });
+        message_mut(&mut by_id, message_id)?.local_spam =
+            Some(crate::spam::assessment_from_row_at(&row, 1)?);
     }
     drop(rows);
 

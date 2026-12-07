@@ -974,6 +974,14 @@ features and returns a numeric score, model version and the strongest token
 probabilities. Scores at or above 0.90 enter Spam, scores at or below 0.10 are
 local not-spam evidence, and the middle remains explicitly uncertain.
 
+For a sender on the bundled Tranco Top 10K list, aligned locally verified
+DKIM or an aligned DMARC pass from an explicitly trusted receiving service
+sets a 5% prior for the local spam score. The prior weighs the content score
+and retains both the original score and its authentication source in the
+evidence view. User classifications and provider junk evidence keep their
+usual precedence. Existing eligible mail is rescored from stored evidence
+through the background queue on upgrade.
+
 Every new profile installs an original, literally authored synthetic CC0 corpus
 of 1,000 static messages. Its 20 categories contain exactly 50 messages each:
 500 spam examples covering credential and payment phishing, advance-fee fraud,
