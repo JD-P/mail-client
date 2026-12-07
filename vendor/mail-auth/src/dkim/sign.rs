@@ -676,6 +676,7 @@ pub(crate) mod test {
                 header_value: None,
                 key_bits: d.key_bits,
                 key_testing: d.key_testing,
+                key_record: d.key_record,
             })
             .collect()
     }
