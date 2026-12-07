@@ -6475,6 +6475,22 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 .map(|event| event.kind.as_str())
                 .collect::<HashSet<_>>();
             let mut tasks = Vec::new();
+            let reconciled = events
+                .iter()
+                .filter(|event| event.kind == "message_copies_reconciled")
+                .filter_map(|event| {
+                    event
+                        .payload
+                        .get("removed_message_id")?
+                        .as_str()?
+                        .parse()
+                        .ok()
+                })
+                .collect::<HashSet<MessageId>>();
+            if !reconciled.is_empty() {
+                tasks.push(remove_messages_from_view(app, &reconciled));
+                tasks.push(refresh_active_filtered_list(app));
+            }
             if kinds.iter().any(|kind| {
                 kind.starts_with("message_")
                     || kind.starts_with("thread_")
@@ -6493,7 +6509,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }) {
                 tasks.extend(reload_all_queues(app));
             }
-            if kinds.iter().any(|kind| kind.starts_with("mail_task_")) {
+            if !reconciled.is_empty() || kinds.iter().any(|kind| kind.starts_with("mail_task_")) {
                 tasks.push(Task::perform(
                     load_tasks(backend.clone()),
                     UiMessage::TasksReloaded,

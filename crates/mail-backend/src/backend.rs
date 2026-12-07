@@ -6002,16 +6002,37 @@ impl Sync {
             let fetches = crate::imap_engine::collect_requested_fetches(fetches, &requested)
                 .await
                 .map_err(imap_error)?;
+            let _search_guard = self.0.inner.search_sync.write().await;
             let mut connection = self.0.inner.connection.lock().await;
             let transaction = connection.transaction().await?;
+            let mut events = Vec::new();
             for fetch in fetches {
                 let Some(uid) = fetch.uid else { continue };
                 // An empty ID records that this server omitted the requested value.
                 let object_id = kind.extract(&fetch).unwrap_or_default();
                 store_server_object_on(&transaction, folder_id, uid_validity, uid, &object_id)
                     .await?;
+                if !object_id.is_empty() {
+                    if let Some(event) = crate::imap_copy_repair::repair_on(
+                        &transaction,
+                        folder_id,
+                        uid_validity,
+                        uid,
+                    )
+                    .await?
+                    {
+                        events.push(event);
+                    }
+                }
             }
             transaction.commit().await?;
+            drop(connection);
+            if !events.is_empty() {
+                self.0.flush_search_projection().await?;
+                for event in events {
+                    let _ = self.0.inner.events.send(event);
+                }
+            }
         }
         Ok(())
     }

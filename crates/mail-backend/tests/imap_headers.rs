@@ -523,7 +523,9 @@ async fn server_object_ids_link_cross_folder_headers_and_preserve_uid_and_flags(
 
 #[tokio::test]
 async fn blue_groups_existing_exact_copies_across_folders_and_before_pagination() {
-    use lizard_mail_backend::{IngestMessage, RemoteMessageIdentity, WorkflowView};
+    use lizard_mail_backend::{
+        IngestMessage, RemoteMessageIdentity, ThreadWorkStatus, WorkflowView,
+    };
 
     let profile = tempfile::tempdir().unwrap();
     let backend = Backend::open(BackendConfig::new(profile.path()))
@@ -544,7 +546,7 @@ async fn blue_groups_existing_exact_copies_across_folders_and_before_pagination(
         let folder_id = object_id_folder(&backend, account, name).await;
         folders.push(folder_id);
         ids.push(backend.ingest(IngestMessage {
-            raw: b"From: alias@example.test\r\nDate: Sun, 15 Nov 2026 12:30:00 +0000\r\nSubject: Neighborhood meeting\r\n\r\nSee you on Sunday.\r\n".to_vec(),
+            raw: b"From: alias@example.test\r\nDate: Sun, 15 Nov 2026 12:30:00 +0000\r\nMessage-ID: <neighborhood@example.test>\r\nSubject: Neighborhood meeting\r\n\r\nSee you on Sunday.\r\n".to_vec(),
             remote: Some(RemoteMessageIdentity {
                 account_id: account,
                 folder_id,
@@ -583,6 +585,26 @@ async fn blue_groups_existing_exact_copies_across_folders_and_before_pagination(
     let training = backend.spam_classifier().status().await.unwrap();
     assert_eq!(training.user_spam_messages, 0);
     assert_eq!(training.user_ham_messages, 0);
+    let thread = messages.get(ids[1]).await.unwrap().summary.thread_id;
+    assert_eq!(
+        messages.get(ids[0]).await.unwrap().summary.thread_id,
+        thread
+    );
+    backend
+        .threads()
+        .set_work_state(thread, ThreadWorkStatus::Done, None)
+        .await
+        .unwrap();
+    assert!(messages
+        .list(MessageFilter {
+            workflow: Some(WorkflowView::ColdReview),
+            account_id: Some(primary),
+            ..MessageFilter::default()
+        })
+        .await
+        .unwrap()
+        .items
+        .is_empty());
     for (folder, id) in folders.into_iter().zip(ids) {
         let page = messages
             .list(MessageFilter {
@@ -596,8 +618,8 @@ async fn blue_groups_existing_exact_copies_across_folders_and_before_pagination(
 }
 
 #[tokio::test]
-async fn existing_folder_copies_acquire_server_ids_without_redownloading_headers() {
-    use lizard_mail_backend::WorkflowView;
+async fn repairs_legacy_copies_locally_without_redownloading_headers() {
+    use lizard_mail_backend::{NewMailTask, ThreadWorkStatus, WorkflowView};
 
     let profile = tempfile::tempdir().unwrap();
     let backend = Backend::open(BackendConfig::new(profile.path()))
@@ -608,7 +630,8 @@ async fn existing_folder_copies_acquire_server_ids_without_redownloading_headers
         object_id_folder(&backend, account, "INBOX").await,
         object_id_folder(&backend, account, "Archive").await,
     ];
-    let headers = "From: report@example.test\r\nSubject: Neighborhood meeting\r\n\r\n";
+    let headers = "From: report@example.test\r\nMessage-ID: <meeting@example.test>\r\nSubject: Neighborhood meeting\r\n\r\n";
+    let mut original = Vec::new();
     for folder in folders {
         let responses = format!(
             "A0001 OK authenticated\r\n\
@@ -625,16 +648,12 @@ async fn existing_folder_copies_acquire_server_ids_without_redownloading_headers
         .login("reader", "password")
         .await
         .unwrap();
-        assert_eq!(
-            backend
-                .sync()
-                .pull_imap_folder(&mut session, account, folder)
-                .await
-                .unwrap()
-                .message_ids
-                .len(),
-            1
-        );
+        let report = backend
+            .sync()
+            .pull_imap_folder(&mut session, account, folder)
+            .await
+            .unwrap();
+        original.extend(report.message_ids);
     }
     let messages = backend.messages();
     assert_eq!(
@@ -645,6 +664,26 @@ async fn existing_folder_copies_acquire_server_ids_without_redownloading_headers
             .1,
         2
     );
+    assert_eq!(original.len(), 2);
+    let thread = messages.get(original[0]).await.unwrap().summary.thread_id;
+    assert_eq!(
+        messages.get(original[1]).await.unwrap().summary.thread_id,
+        thread
+    );
+    let task = backend
+        .mail_tasks()
+        .upsert(NewMailTask {
+            message_id: original[1],
+            description: "Bring the meeting notes".into(),
+        })
+        .await
+        .unwrap();
+    backend
+        .threads()
+        .set_work_state(thread, ThreadWorkStatus::Done, None)
+        .await
+        .unwrap();
+    let pending_before = backend.imap_mutations().list(Some(account)).await.unwrap();
 
     for folder in folders {
         let responses = concat!(
@@ -673,13 +712,36 @@ async fn existing_folder_copies_acquire_server_ids_without_redownloading_headers
         assert!(result.message_ids.is_empty());
     }
     let (page, count) = messages
-        .workflow_page(WorkflowView::ColdReview, 20)
+        .workflow_page(WorkflowView::Done, 20)
         .await
         .unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count, 1);
     assert_eq!(page.items.len(), 1);
     assert_eq!(
         page.items[0].content_availability,
         MessageContentAvailability::HeadersOnly
+    );
+    let merged = messages.get(page.items[0].id).await.unwrap();
+    assert_eq!(merged.summary.thread_id, thread);
+    let surviving = merged
+        .instances
+        .iter()
+        .map(|instance| instance.folder_id)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(surviving, std::collections::HashSet::from(folders));
+    assert!(merged.instances.iter().all(|instance| instance.uid == 1));
+    assert_eq!(
+        backend
+            .mail_tasks()
+            .for_message(merged.summary.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        task.id
+    );
+    assert_eq!(
+        backend.imap_mutations().list(Some(account)).await.unwrap(),
+        pending_before
     );
 }
