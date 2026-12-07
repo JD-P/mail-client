@@ -1,13 +1,16 @@
-use crate::backend::{enqueue_search_on, insert_event};
+use crate::backend::{enqueue_search_on, insert_event, refresh_delivery_auth_trust_on};
 use crate::{
-    Backend, BackendError, LocalSpamAssessment, LocalSpamVerdict, MessageId, Result,
-    SpamClassifierStatus, SpamReclassificationResult, SpamTokenEvidence, UserClassification,
+    AccountId, AuthenticationMethodKind, AuthenticationMethodResult, AuthenticationResultsTrust,
+    Backend, BackendError, DeliveryAuthentication, DkimAuthentication, DkimSignatureEvidence,
+    DkimSignatureStatus, LocalSpamAssessment, LocalSpamVerdict, MessageId, Result,
+    SpamClassifierStatus, SpamDomainAuthentication, SpamDomainPrior, SpamReclassificationResult,
+    SpamTokenEvidence, UserClassification,
 };
 use chrono::Utc;
 use linkify::{LinkFinder, LinkKind};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
-use std::str::FromStr;
+use std::{str::FromStr, sync::OnceLock};
 use turso::{params_from_iter, Connection, Value};
 use url::Url;
 
@@ -26,6 +29,8 @@ const SPAM_THRESHOLD: f64 = 0.90;
 const HAM_THRESHOLD: f64 = 0.10;
 const MAX_RECLASSIFICATION_BATCH: usize = 1_000;
 const SQL_TOKEN_CHUNK: usize = 200;
+const AUTHENTICATED_POPULAR_SPAM_PRIOR: f64 = 0.05;
+const DOMAIN_POLICY_KEY: &str = "spam.authenticated_domain_prior";
 
 struct SeedCorpus {
     license: String,
@@ -51,9 +56,10 @@ struct MessageFeatures {
     link_domains: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
-struct ScoredMessage {
-    assessment: LocalSpamAssessment,
+struct AuthenticatedPopularSender {
+    domain: String,
+    authentication: SpamDomainAuthentication,
+    receiving_account: Option<AccountId>,
 }
 
 #[derive(Clone)]
@@ -246,7 +252,94 @@ pub(crate) async fn initialize(connection: &mut Connection) -> Result<()> {
             (now,),
         )
         .await?;
+    record_domain_policy_on(&transaction, now).await?;
     transaction.commit().await?;
+    Ok(())
+}
+
+fn domain_policy_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        let domains_hash = hex::encode(Sha256::digest(include_bytes!("popular_domains.txt")));
+        format!("\"v1:{AUTHENTICATED_POPULAR_SPAM_PRIOR}:{domains_hash}\"")
+    })
+}
+
+pub(crate) async fn domain_policy_needs_update_on(connection: &Connection) -> Result<bool> {
+    let mut rows = connection
+        .query(
+            "SELECT value_json FROM client_preferences WHERE key = ?1",
+            (DOMAIN_POLICY_KEY,),
+        )
+        .await?;
+    let saved = rows
+        .next()
+        .await?
+        .map(|row| row.get::<String>(0))
+        .transpose()?;
+    Ok(saved.as_deref() != Some(domain_policy_version()))
+}
+
+async fn record_domain_policy_on(connection: &Connection, now: i64) -> Result<()> {
+    connection.execute(
+        "INSERT INTO client_preferences(key, value_json, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        (DOMAIN_POLICY_KEY, domain_policy_version(), now),
+    ).await?;
+    Ok(())
+}
+
+/// Queue a metadata-only rescore on upgrade. No message downloads or DNS
+/// requests are required to reuse the authentication evidence already stored.
+pub(crate) async fn queue_domain_policy_update(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction().await?;
+    if domain_policy_needs_update_on(&transaction).await? {
+        let now = Utc::now().timestamp();
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO spam_classification_queue(message_id, reason, queued_at)
+             SELECT m.id, 'domain_prior_changed', ?1
+             FROM messages m
+             WHERE m.content_availability = 'complete' AND (
+                 json_extract(m.dkim_json, '$.status') = 'pass' OR EXISTS (
+                     SELECT 1 FROM message_instances mi JOIN accounts a ON a.id = mi.account_id
+                     WHERE mi.message_id = m.id AND a.trusted_authserv_ids_json <> '[]'
+                 )
+             )",
+                (now,),
+            )
+            .await?;
+        record_domain_policy_on(&transaction, now).await?;
+        transaction
+            .execute(
+                "UPDATE spam_model_meta SET model_version = model_version + 1, updated_at = ?1
+             WHERE singleton = 1",
+                (now,),
+            )
+            .await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn queue_receiving_policy_update_on(
+    connection: &Connection,
+    account: AccountId,
+    now: i64,
+) -> Result<()> {
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO spam_classification_queue(message_id, reason, queued_at)
+         SELECT mi.message_id, 'receiving_authentication_policy_changed', ?2
+         FROM message_instances mi JOIN messages m ON m.id = mi.message_id
+         WHERE mi.account_id = ?1 AND m.content_availability = 'complete'
+         UNION ALL
+         SELECT s.message_id, 'receiving_authentication_policy_changed', ?2
+         FROM local_spam_domain_priors s
+         WHERE s.receiving_account_id = ?1",
+            (account.to_string(), now),
+        )
+        .await?;
     Ok(())
 }
 
@@ -256,20 +349,26 @@ pub(crate) async fn classify_message_on(
     now: i64,
 ) -> Result<bool> {
     let features = load_message_features_on(connection, message_id).await?;
-    let scored = score_tokens_on(connection, &tokenize(&features), now).await?;
+    let authenticated_sender =
+        authenticated_popular_sender_on(connection, message_id, features.from.as_deref()).await?;
+    let assessment =
+        score_tokens_on(connection, &tokenize(&features), authenticated_sender, now).await?;
     let mut rows = connection
         .query(
-            "SELECT verdict FROM local_spam_assessments WHERE message_id = ?1",
+            "SELECT s.verdict, p.message_id IS NOT NULL
+             FROM local_spam_assessments s
+             LEFT JOIN local_spam_domain_priors p ON p.message_id = s.message_id
+             WHERE s.message_id = ?1",
             (message_id.to_string(),),
         )
         .await?;
     let previous = rows
         .next()
         .await?
-        .map(|row| row.get::<String>(0))
+        .map(|row| Ok::<_, BackendError>((row.get::<String>(0)?, row.get::<bool>(1)?)))
         .transpose()?;
     drop(rows);
-    let verdict = local_verdict_text(scored.assessment.verdict);
+    let verdict = local_verdict_text(assessment.verdict);
     connection
         .execute(
             r#"INSERT INTO local_spam_assessments(
@@ -285,20 +384,39 @@ pub(crate) async fn classify_message_on(
             turso::params![
                 message_id.to_string(),
                 verdict,
-                scored.assessment.score,
-                i64::try_from(scored.assessment.model_version).unwrap_or(i64::MAX),
-                serde_json::to_string(&scored.assessment.evidence)?,
-                scored.assessment.evaluated_at,
+                assessment.score,
+                i64::try_from(assessment.model_version).unwrap_or(i64::MAX),
+                serde_json::to_string(&assessment.evidence)?,
+                assessment.evaluated_at,
             ],
         )
         .await?;
+    if let Some(prior) = assessment.domain_prior {
+        connection.execute(
+            "INSERT INTO local_spam_domain_priors(message_id, receiving_account_id, evidence_json)
+             VALUES (?1, ?2, ?3) ON CONFLICT(message_id) DO UPDATE
+             SET receiving_account_id = excluded.receiving_account_id, evidence_json = excluded.evidence_json",
+            (
+                message_id.to_string(),
+                prior.receiving_account.map(|id| id.to_string()),
+                serde_json::to_string(&prior)?,
+            ),
+        ).await?;
+    } else if previous.as_ref().is_some_and(|(_, had_prior)| *had_prior) {
+        connection
+            .execute(
+                "DELETE FROM local_spam_domain_priors WHERE message_id = ?1",
+                (message_id.to_string(),),
+            )
+            .await?;
+    }
     connection
         .execute(
             "DELETE FROM spam_classification_queue WHERE message_id = ?1",
             (message_id.to_string(),),
         )
         .await?;
-    let changed = previous.as_deref() != Some(verdict);
+    let changed = previous.as_ref().map(|(verdict, _)| verdict.as_str()) != Some(verdict);
     if changed {
         enqueue_search_on(connection, message_id).await?;
     }
@@ -467,26 +585,34 @@ pub(crate) async fn load_assessment_on(
 ) -> Result<Option<LocalSpamAssessment>> {
     let mut rows = connection
         .query(
-            "SELECT verdict, score, model_version, evidence_json, evaluated_at FROM local_spam_assessments WHERE message_id = ?1",
+            "SELECT s.verdict, s.score, s.model_version, s.evidence_json, s.evaluated_at, p.evidence_json
+             FROM local_spam_assessments s
+             LEFT JOIN local_spam_domain_priors p ON p.message_id = s.message_id
+             WHERE s.message_id = ?1",
             (message_id.to_string(),),
         )
         .await?;
     rows.next()
         .await?
-        .map(|row| {
-            Ok(LocalSpamAssessment {
-                verdict: parse_local_verdict(&row.get::<String>(0)?)?,
-                score: row.get(1)?,
-                model_version: u64::try_from(row.get::<i64>(2)?).map_err(|_| {
-                    BackendError::InvalidInput(
-                        "database contains invalid spam model version".into(),
-                    )
-                })?,
-                evidence: serde_json::from_str(&row.get::<String>(3)?)?,
-                evaluated_at: row.get(4)?,
-            })
-        })
+        .map(|row| assessment_from_row_at(&row, 0))
         .transpose()
+}
+
+pub(crate) fn assessment_from_row_at(
+    row: &turso::Row,
+    offset: usize,
+) -> Result<LocalSpamAssessment> {
+    Ok(LocalSpamAssessment {
+        verdict: parse_local_verdict(&row.get::<String>(offset)?)?,
+        score: row.get(offset + 1)?,
+        model_version: database_u64(row.get(offset + 2)?, "spam model version")?,
+        evidence: serde_json::from_str(&row.get::<String>(offset + 3)?)?,
+        domain_prior: row
+            .get::<Option<String>>(offset + 5)?
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?,
+        evaluated_at: row.get(offset + 4)?,
+    })
 }
 
 async fn status_on(connection: &Connection) -> Result<SpamClassifierStatus> {
@@ -554,11 +680,23 @@ async fn load_message_features_on(
 async fn score_tokens_on(
     connection: &Connection,
     tokens: &[String],
+    authenticated_sender: Option<AuthenticatedPopularSender>,
     now: i64,
-) -> Result<ScoredMessage> {
-    let status = status_on(connection).await?;
-    let spam_total = status.seed_spam_messages + status.user_spam_messages;
-    let ham_total = status.seed_ham_messages + status.user_ham_messages;
+) -> Result<LocalSpamAssessment> {
+    // Scoring runs once per message. Read the model totals without counting
+    // the remaining reclassification queue on each evaluation.
+    let mut model = connection.query(
+        "SELECT seed_spam_messages + user_spam_messages, seed_ham_messages + user_ham_messages,
+                model_version FROM spam_model_meta WHERE singleton = 1",
+        (),
+    ).await?;
+    let row = model.next().await?.ok_or_else(|| {
+        BackendError::InvalidInput("local spam model is not initialized".into())
+    })?;
+    let spam_total = database_u64(row.get(0)?, "model spam messages")?;
+    let ham_total = database_u64(row.get(1)?, "model legitimate messages")?;
+    let model_version = database_u64(row.get(2)?, "spam model version")?;
+    drop(model);
     if spam_total == 0 || ham_total == 0 {
         return Err(BackendError::InvalidInput(
             "local spam model requires both spam and legitimate examples".into(),
@@ -592,7 +730,17 @@ async fn score_tokens_on(
             .then_with(|| left.0.cmp(&right.0))
     });
     probabilities.truncate(MAX_MODEL_TOKENS);
-    let score = fisher_score(&probabilities);
+    let unadjusted_score = fisher_score(&probabilities);
+    let domain_prior = authenticated_sender.map(|sender| SpamDomainPrior {
+        domain: sender.domain,
+        authentication: sender.authentication,
+        receiving_account: sender.receiving_account,
+        prior: AUTHENTICATED_POPULAR_SPAM_PRIOR,
+        unadjusted_score,
+    });
+    let score = domain_prior.as_ref().map_or(unadjusted_score, |prior| {
+        apply_prior(unadjusted_score, prior.prior)
+    });
     let verdict = if score >= SPAM_THRESHOLD {
         LocalSpamVerdict::Spam
     } else if score <= HAM_THRESHOLD {
@@ -608,15 +756,111 @@ async fn score_tokens_on(
             probability: *probability,
         })
         .collect();
-    Ok(ScoredMessage {
-        assessment: LocalSpamAssessment {
-            verdict,
-            score,
-            model_version: status.model_version,
-            evidence,
-            evaluated_at: now,
-        },
+    Ok(LocalSpamAssessment {
+        verdict,
+        score,
+        model_version,
+        evidence,
+        domain_prior,
+        evaluated_at: now,
     })
+}
+
+fn apply_prior(score: f64, prior: f64) -> f64 {
+    // Fisher starts from even odds. Reweight those odds by the sender prior.
+    let weighted_spam = score * prior;
+    weighted_spam / (weighted_spam + (1.0 - score) * (1.0 - prior))
+}
+
+fn registrable_domain(value: &str) -> Option<String> {
+    psl::domain_str(&value.trim().trim_end_matches('.').to_ascii_lowercase()).map(str::to_owned)
+}
+
+fn aligned_signing_domain(signature: &DkimSignatureEvidence) -> Option<String> {
+    if signature.status == DkimSignatureStatus::Pass
+        && signature.from_domain_aligned == Some(true)
+        && !signature.key_testing
+    {
+        signature
+            .signing_domain
+            .as_deref()
+            .and_then(registrable_domain)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn has_popular_aligned_dkim(dkim: &DkimAuthentication) -> bool {
+    dkim.signatures
+        .iter()
+        .filter_map(aligned_signing_domain)
+        .any(|domain| crate::security::popular_domains().contains(domain.as_str()))
+}
+
+async fn authenticated_popular_sender_on(
+    connection: &Connection,
+    message_id: MessageId,
+    from: Option<&str>,
+) -> Result<Option<AuthenticatedPopularSender>> {
+    let Some(domain) = from
+        .and_then(|address| address.rsplit_once('@'))
+        .and_then(|(_, domain)| registrable_domain(domain))
+        .filter(|domain| crate::security::popular_domains().contains(domain.as_str()))
+    else {
+        return Ok(None);
+    };
+    let mut rows = connection.query(
+        "SELECT dkim_json, delivery_auth_json FROM messages WHERE id = ?1 AND content_availability = 'complete'",
+        (message_id.to_string(),),
+    ).await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    let dkim: DkimAuthentication = serde_json::from_str(&row.get::<String>(0)?)?;
+    let delivery_json: Option<String> = row.get(1)?;
+    drop(rows);
+    if dkim
+        .signatures
+        .iter()
+        .filter_map(aligned_signing_domain)
+        .any(|signed| signed == domain)
+    {
+        return Ok(Some(AuthenticatedPopularSender {
+            domain,
+            authentication: SpamDomainAuthentication::LocalDkim,
+            receiving_account: None,
+        }));
+    }
+    let Some(delivery_json) = delivery_json else {
+        return Ok(None);
+    };
+    let mut delivery: DeliveryAuthentication = serde_json::from_str(&delivery_json)?;
+    refresh_delivery_auth_trust_on(connection, &mut delivery).await?;
+    let account = delivery.observations.iter().find_map(|observation| {
+        observation
+            .headers
+            .iter()
+            .any(|header| {
+                header.trust == AuthenticationResultsTrust::Trusted
+                    && header.methods.iter().any(|method| {
+                        method.kind == AuthenticationMethodKind::Dmarc
+                            && method.result == AuthenticationMethodResult::Pass
+                            && method.properties.iter().any(|property| {
+                                property.namespace.as_deref() == Some("header")
+                                    && property.name == "from"
+                                    && registrable_domain(&property.value).as_deref()
+                                        == Some(domain.as_str())
+                            })
+                    })
+            })
+            .then_some(observation.account_id)
+            .flatten()
+    });
+    Ok(account.map(|account| AuthenticatedPopularSender {
+        domain,
+        authentication: SpamDomainAuthentication::TrustedDeliveryDmarc,
+        receiving_account: Some(account),
+    }))
 }
 
 async fn load_token_counts_on(
@@ -1103,5 +1347,112 @@ mod tests {
         assert!(fisher_score(&spam) > 0.9);
         assert!(fisher_score(&ham) < 0.1);
         assert_eq!(fisher_score(&[]), 0.5);
+    }
+
+    #[test]
+    fn domain_prior_requires_stronger_spam_evidence_without_exempting_the_domain() {
+        assert_eq!(apply_prior(0.5, AUTHENTICATED_POPULAR_SPAM_PRIOR), 0.05);
+        assert!(apply_prior(0.96, AUTHENTICATED_POPULAR_SPAM_PRIOR) < SPAM_THRESHOLD);
+        assert!(apply_prior(0.999, AUTHENTICATED_POPULAR_SPAM_PRIOR) >= SPAM_THRESHOLD);
+    }
+
+    #[tokio::test]
+    async fn upgrade_rescores_existing_mail_with_aligned_dkim() {
+        use crate::{
+            BackendConfig, DkimAuthenticationStatus, DkimSignatureEvidence, IngestMessage,
+        };
+
+        let profile = tempfile::tempdir().unwrap();
+        let backend = Backend::open(BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let id = backend.ingest(IngestMessage::local(
+            b"From: alerts@mailer.duolingo.com\r\nSubject: Account update\r\n\r\nThank you for using our service.\r\n".to_vec()
+        )).await.unwrap();
+        let messages = backend.messages();
+        assert!(messages
+            .get(id)
+            .await
+            .unwrap()
+            .local_spam
+            .unwrap()
+            .domain_prior
+            .is_none());
+
+        let mut dkim = DkimAuthentication {
+            status: DkimAuthenticationStatus::Pass,
+            signatures: vec![DkimSignatureEvidence {
+                header_index: Some(0),
+                status: DkimSignatureStatus::Pass,
+                reason_code: None,
+                reason: None,
+                signing_domain: Some("duolingo.com".into()),
+                selector: Some("mail".into()),
+                identity: None,
+                algorithm: Some("rsa-sha256".into()),
+                signed_headers: vec!["from".into()],
+                from_domain_aligned: Some(true),
+                key_bits: Some(2048),
+                key_testing: false,
+                dns_key_record: None,
+                raw_header_value: None,
+            }],
+            evaluated_at: Utc::now().timestamp(),
+            detail: None,
+        };
+        {
+            // The fixture supplies the successful output of the existing DKIM verifier.
+            let mut connection = backend.inner.connection.lock().await;
+            connection
+                .execute(
+                    "UPDATE messages SET dkim_json = ?1 WHERE id = ?2",
+                    (serde_json::to_string(&dkim).unwrap(), id.to_string()),
+                )
+                .await
+                .unwrap();
+            connection
+                .execute(
+                    "DELETE FROM client_preferences WHERE key = ?1",
+                    (DOMAIN_POLICY_KEY,),
+                )
+                .await
+                .unwrap();
+            queue_domain_policy_update(&mut connection).await.unwrap();
+        }
+        assert_eq!(
+            backend
+                .spam_classifier()
+                .reclassify_pending(10)
+                .await
+                .unwrap()
+                .processed,
+            1
+        );
+        let assessment = messages.get(id).await.unwrap().local_spam.unwrap();
+        let prior = assessment.domain_prior.unwrap();
+        assert_eq!(prior.domain, "duolingo.com");
+        assert_eq!(prior.authentication, SpamDomainAuthentication::LocalDkim);
+        assert!(
+            (assessment.score - apply_prior(prior.unadjusted_score, prior.prior)).abs() < 1e-12
+        );
+
+        dkim.signatures[0].key_testing = true;
+        let connection = backend.inner.connection.lock().await;
+        connection
+            .execute(
+                "UPDATE messages SET dkim_json = ?1 WHERE id = ?2",
+                (serde_json::to_string(&dkim).unwrap(), id.to_string()),
+            )
+            .await
+            .unwrap();
+        assert!(authenticated_popular_sender_on(
+            &connection,
+            id,
+            Some("alerts@mailer.duolingo.com")
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert!(!domain_policy_needs_update_on(&connection).await.unwrap());
     }
 }

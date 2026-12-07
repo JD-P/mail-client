@@ -6490,6 +6490,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             if !reconciled.is_empty() {
                 tasks.push(remove_messages_from_view(app, &reconciled));
                 tasks.push(refresh_active_filtered_list(app));
+            } else if kinds.contains("local_spam_batch_reclassified") {
+                tasks.push(refresh_active_search(app));
             }
             if kinds.iter().any(|kind| {
                 kind.starts_with("message_")
@@ -6505,6 +6507,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             | "meta_contact_added"
                             | "meta_contact_updated"
                             | "meta_contact_removed"
+                            | "local_spam_batch_reclassified"
                     )
             }) {
                 tasks.extend(reload_all_queues(app));
@@ -14669,7 +14672,7 @@ fn security_evidence_text(message: &Message) -> String {
         message.local_spam.as_ref().map_or_else(
             || "pending or unavailable".into(),
             |assessment| format!(
-                "{:?} · score {:.4} · model {} · influential tokens: {}",
+                "{:?} · score {:.4} · model {} · influential tokens: {}{}",
                 assessment.verdict,
                 assessment.score,
                 assessment.model_version,
@@ -14678,7 +14681,12 @@ fn security_evidence_text(message: &Message) -> String {
                     .iter()
                     .map(|evidence| format!("{} ({:.3})", evidence.token, evidence.probability))
                     .collect::<Vec<_>>()
-                    .join(", ")
+                    .join(", "),
+                assessment.domain_prior.as_ref().map(|prior| format!(
+                    "\nAuthenticated popular domain {} · {} · {:.0}% spam prior · score before prior {:.4}",
+                    safe_single_line(&prior.domain), prior.authentication.label(),
+                    prior.prior * 100.0, prior.unadjusted_score,
+                )).unwrap_or_default(),
             )
         ),
     ));

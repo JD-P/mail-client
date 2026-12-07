@@ -1266,7 +1266,7 @@ fn registrable(value: &str) -> Option<String> {
     psl::domain_str(value.trim_end_matches('.')).map(str::to_owned)
 }
 
-fn popular_domains() -> &'static HashSet<&'static str> {
+pub(crate) fn popular_domains() -> &'static HashSet<&'static str> {
     static DOMAINS: OnceLock<HashSet<&'static str>> = OnceLock::new();
     DOMAINS.get_or_init(|| {
         include_str!("popular_domains.txt")

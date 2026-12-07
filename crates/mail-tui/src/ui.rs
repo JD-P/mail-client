@@ -1957,6 +1957,13 @@ fn draw_spam_explanation(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             "Verdict: {verdict} · score {:.3} · model version {}",
             local.score, local.model_version
         )));
+        if let Some(prior) = &local.domain_prior {
+            lines.push(Line::raw(format!(
+                "Authenticated popular domain {} · {} · {:.0}% spam prior · score before prior {:.3}",
+                safe_single_line_text(&prior.domain), prior.authentication.label(),
+                prior.prior * 100.0, prior.unadjusted_score,
+            )));
+        }
         lines.push(Line::styled(
             "The score is classifier evidence, not a probability that the sender is malicious.",
             Style::default().fg(Color::DarkGray),

@@ -324,6 +324,15 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 evaluated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS local_spam_domain_priors (
+                message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                receiving_account_id TEXT,
+                evidence_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS local_spam_prior_receiving_account
+                ON local_spam_domain_priors(receiving_account_id)
+                WHERE receiving_account_id IS NOT NULL;
+
             CREATE TABLE IF NOT EXISTS spam_classification_queue (
                 message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
                 reason TEXT NOT NULL,

@@ -648,12 +648,40 @@ pub struct SpamTokenEvidence {
     pub probability: f64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpamDomainAuthentication {
+    LocalDkim,
+    TrustedDeliveryDmarc,
+}
+
+impl SpamDomainAuthentication {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LocalDkim => "aligned DKIM",
+            Self::TrustedDeliveryDmarc => "trusted delivery-time DMARC",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpamDomainPrior {
+    pub domain: String,
+    pub authentication: SpamDomainAuthentication,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiving_account: Option<AccountId>,
+    pub prior: f64,
+    pub unadjusted_score: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LocalSpamAssessment {
     pub verdict: LocalSpamVerdict,
     pub score: f64,
     pub model_version: u64,
     pub evidence: Vec<SpamTokenEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_prior: Option<SpamDomainPrior>,
     pub evaluated_at: i64,
 }
 

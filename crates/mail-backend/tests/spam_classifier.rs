@@ -338,3 +338,123 @@ async fn provider_junk_is_evidence_but_never_training_data() {
         .unwrap();
     assert_pristine_seed(&backend.spam_classifier().status().await.unwrap());
 }
+
+#[tokio::test]
+async fn popular_domain_prior_requires_trusted_alignment_and_respects_provider_junk() {
+    use lizard_mail_backend::SpamDomainAuthentication;
+
+    let (_profile, backend) = open().await;
+    let account = backend
+        .accounts()
+        .add(NewAccount {
+            name: "Receiving provider".into(),
+            kind: AccountKind::Imap,
+            credential_ref: None,
+            imap: Some(ImapSettings {
+                host: "imap.receiver.example".into(),
+                port: 993,
+                username: "reader@example.test".into(),
+                security: ImapSecurity::ImplicitTls,
+            }),
+        })
+        .await
+        .unwrap();
+    let folder = backend
+        .folders()
+        .add(NewFolder {
+            account_id: Some(account.id),
+            name: "Inbox".into(),
+            kind: FolderKind::Remote,
+            remote_name: Some("INBOX".into()),
+        })
+        .await
+        .unwrap();
+
+    let fetched = [
+        ("mx.receiver.example", "duolingo.com", false),
+        ("mx.receiver.example", "duolingo.com", true),
+        ("forged.example", "duolingo.com", false),
+        ("mx.receiver.example", "unrelated.example", false),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (service, domain, junk))| {
+        let mut raw =
+            format!("Authentication-Results: {service}; dmarc=pass header.from={domain}\r\n")
+                .into_bytes();
+        raw.extend(email(
+            "notices@mailer.duolingo.com",
+            "Update your payment information",
+            "Your card is about to expire. Please update your payment method to continue using your subscription.",
+            300 + index,
+        ));
+        ImapFetchedMessage {
+            uid: (index + 1) as u32,
+            mod_sequence: None,
+            flags: junk.then(|| "$Junk".into()).into_iter().collect(),
+            internal_date: Some(1_800_000_000),
+            raw,
+        }
+    })
+    .collect();
+    let ids = backend
+        .sync()
+        .ingest_imap_batch(account.id, folder.id, 1, fetched)
+        .await
+        .unwrap()
+        .message_ids;
+    let messages = backend.messages();
+    let original = messages.get(ids[0]).await.unwrap().local_spam.unwrap();
+    assert!(original.domain_prior.is_none());
+    assert_eq!(original.verdict, LocalSpamVerdict::Spam);
+
+    backend
+        .accounts()
+        .set_trusted_authserv_ids(account.id, vec!["mx.receiver.example".into()])
+        .await
+        .unwrap();
+    backend
+        .spam_classifier()
+        .reclassify_pending(100)
+        .await
+        .unwrap();
+    let adjusted = messages.get(ids[0]).await.unwrap().local_spam.unwrap();
+    let prior = adjusted.domain_prior.as_ref().unwrap();
+    assert_eq!(prior.domain, "duolingo.com");
+    assert_eq!(prior.receiving_account, Some(account.id));
+    assert_eq!(
+        prior.authentication,
+        SpamDomainAuthentication::TrustedDeliveryDmarc
+    );
+    assert!((prior.unadjusted_score - original.score).abs() < 1e-12);
+    assert!(adjusted.score < original.score);
+    assert_eq!(adjusted.verdict, LocalSpamVerdict::Uncertain);
+    assert_eq!(
+        messages.get(ids[0]).await.unwrap().summary.inbox_class,
+        InboxClass::Cold
+    );
+
+    let junk = messages.get(ids[1]).await.unwrap();
+    assert!(junk.local_spam.unwrap().domain_prior.is_some());
+    assert_eq!(junk.summary.inbox_class, InboxClass::Spam);
+    for id in &ids[2..] {
+        let spoofed = messages.get(*id).await.unwrap().local_spam.unwrap();
+        assert!(spoofed.domain_prior.is_none());
+        assert_eq!(spoofed.verdict, LocalSpamVerdict::Spam);
+    }
+
+    backend
+        .accounts()
+        .set_trusted_authserv_ids(account.id, vec![])
+        .await
+        .unwrap();
+    backend
+        .spam_classifier()
+        .reclassify_pending(100)
+        .await
+        .unwrap();
+    let restored = messages.get(ids[0]).await.unwrap().local_spam.unwrap();
+    assert!(restored.domain_prior.is_none());
+    assert!((restored.score - original.score).abs() < 1e-12);
+    assert_eq!(restored.verdict, LocalSpamVerdict::Spam);
+}
