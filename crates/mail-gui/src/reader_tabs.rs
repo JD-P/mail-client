@@ -1,6 +1,6 @@
 use super::{
-    panel, shorten_subject, styled_help_tooltip, subject_text, tab_button, ReaderTab, UiMessage,
-    LINE, MUTED,
+    inbox_accent, panel, shorten_subject, styled_help_tooltip, subject_text, tab_button, ReaderTab,
+    UiMessage, LINE, MUTED,
 };
 use iced::advanced::{
     layout, mouse, overlay, renderer,
@@ -30,16 +30,17 @@ pub(super) fn view(tabs: &[ReaderTab], active: Option<MessageId>) -> Element<'_,
         let mut strip = row![].spacing(2);
         for tab in tabs {
             let selected = active == Some(tab.id);
+            let accent = inbox_accent(tab.inbox_class);
             strip = strip.push(row![
                 button(subject_text(shorten_subject(&tab.subject, 24)).size(11))
                     .padding([6, 10])
                     .height(Length::Fixed(28.0))
-                    .style(tab_button(selected))
+                    .style(tab_button(selected, accent))
                     .on_press(UiMessage::SelectTab(tab.id)),
                 button(text("×").size(12))
                     .padding([6, 6])
                     .height(Length::Fixed(28.0))
-                    .style(tab_button(selected))
+                    .style(tab_button(selected, accent))
                     .on_press(UiMessage::CloseTab(tab.id)),
             ]);
         }
@@ -448,6 +449,7 @@ impl Widget<UiMessage, Theme, Renderer> for TabStrip<'_> {
 #[cfg(all(test, feature = "test-harness"))]
 mod tests {
     use super::*;
+    use crate::{ACTION, COLD, SPAM};
     use iced::advanced::{clipboard, graphics::Viewport};
     use iced_runtime::user_interface::{Cache, UserInterface};
     use lizard_mail_backend::{InboxClass, ThreadId};
@@ -482,6 +484,43 @@ mod tests {
             &[],
         );
         pixmap
+    }
+
+    #[test]
+    fn active_tab_uses_its_messages_inbox_color() {
+        let viewport = Viewport::with_physical_size(Size::new(240, 120), 1.0);
+        let mut renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+        ));
+        for (inbox_class, accent) in [
+            (InboxClass::Warm, ACTION),
+            (InboxClass::Cold, COLD),
+            (InboxClass::Spam, SPAM),
+        ] {
+            let tabs = [ReaderTab {
+                id: MessageId::new(),
+                thread_id: ThreadId::new(),
+                inbox_class,
+                subject: "Message in the reader".into(),
+            }];
+            let mut ui = UserInterface::build(
+                view(&tabs, Some(tabs[0].id)),
+                viewport.logical_size(),
+                Cache::default(),
+                &mut renderer,
+            );
+            let frame = render_strip(&mut ui, &mut renderer, Cursor::Unavailable, &viewport);
+            let [red, green, blue, alpha] = accent.into_rgba8();
+            // Iced's software compositor stores pixels in BGRA order.
+            assert!(
+                frame
+                    .data()
+                    .chunks_exact(4)
+                    .any(|pixel| pixel == [blue, green, red, alpha]),
+                "the active {inbox_class:?} tab should use its inbox color"
+            );
+        }
     }
 
     #[test]

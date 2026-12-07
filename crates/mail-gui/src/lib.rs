@@ -16586,7 +16586,7 @@ fn message_button(
     }
 }
 
-fn tab_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+fn tab_button(active: bool, accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| button::Style {
         background: Some(Background::Color(if active {
             LIST_BG
@@ -16597,7 +16597,7 @@ fn tab_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style 
         })),
         text_color: if active { Color::WHITE } else { MUTED },
         border: Border {
-            color: if active { ACTION } else { LINE },
+            color: if active { accent } else { LINE },
             width: if active { 1.0 } else { 0.5 },
             radius: border::Radius::from(0.0).top(5.0),
         },
