@@ -315,7 +315,7 @@ async fn keyboard_interstitial_and_bulk_actions_use_the_real_gui_loop() {
         .iter()
         .position(|subject| subject == "Security interstitial fixture")
         .unwrap();
-    for _ in 0..position {
+    for _ in 0..=position {
         gui.press(TestKey::ArrowDown).await.unwrap();
     }
     gui.press(TestKey::Enter).await.unwrap();
@@ -569,7 +569,7 @@ async fn repeated_done_keeps_advancing_past_the_first_page() {
     let mut gui = GuiHarness::open(profile.path()).await.unwrap();
     gui.press(TestKey::Escape).await.unwrap();
     assert_eq!(gui.snapshot().subjects.len(), 100);
-    for _ in 0..99 {
+    for _ in 0..100 {
         gui.press(TestKey::ArrowDown).await.unwrap();
     }
     gui.press(TestKey::Enter).await.unwrap();
