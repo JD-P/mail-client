@@ -383,6 +383,7 @@ fn screen_name(screen: Screen) -> &'static str {
         Screen::Outgoing(OutgoingView::Sent) => "sent",
         Screen::RawMessage => "raw_message",
         Screen::MessageMove => "move",
+        Screen::SpamRescue => "spam_rescue",
         Screen::MessageTags => "tags",
         Screen::SecurityEvidence => "security_evidence",
         Screen::LinkReview => "link_review",
@@ -539,7 +540,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blue_addresses_group_the_full_queue_and_page_by_exact_from_address() {
+    async fn spam_rescue_uses_exact_sender_scopes_and_reaches_unloaded_search_results() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut config = BackendConfig::new(profile.path());
+        config.credential_storage = CredentialStoragePolicy::ProfileOnly;
+        let backend = Backend::open(config).await.unwrap();
+        let spam = UserClassification::Spam;
+        let ham = UserClassification::NotSpam;
+        let many = MESSAGE_PAGE_SIZE + 1;
+        let fixture = std::iter::repeat_n(("sender@review.example.test", "Quartz review", spam), many)
+            .chain([
+                ("alerts@domain.example.test", "Domain first", spam),
+                ("post@domain.example.test", "Domain second", spam),
+                ("alerts@sub.domain.example.test", "Subdomain", spam),
+                ("alerts@otherdomain.example.test", "Similar domain", spam),
+                ("sender@review.example.test", "Quartz legitimate", ham),
+            ]);
+        let ids = backend
+            .messages()
+            .ingest_batch(
+                fixture
+                    .enumerate()
+                    .map(|(index, (address, subject, classification))| IngestMessage {
+                        raw: format!(
+                            "From: Claimed Name <{address}>\r\nTo: reader@example.test\r\n\
+                             Subject: {subject} {index}\r\nMessage-ID: <rescue-{index}@example.test>\r\n\r\nHello.\r\n"
+                        )
+                        .into_bytes(),
+                        remote: None,
+                        received_at: Some(1_790_000_000 + index as i64),
+                        user_classification: Some(classification),
+                    })
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        drop(backend);
+
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        gui.press(TestKey::Escape).await.unwrap();
+        gui.dispatch(UiMessage::SelectQueue(Queue::Spam)).await.unwrap();
+        gui.dispatch(UiMessage::SelectMode(ViewMode::Addresses)).await.unwrap();
+        assert!(gui.app.sender_addresses.rows.iter().any(|row| {
+            row.name == "sender@review.example.test" && row.total == many as u64
+        }));
+        gui.dispatch(UiMessage::OpenSenderAddress("sender@review.example.test".into()))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.messages.len(), MESSAGE_PAGE_SIZE);
+        gui.dispatch(UiMessage::BulkSelectAll).await.unwrap();
+        assert_eq!(gui.app.selected_messages.len(), many);
+        gui.dispatch(UiMessage::BulkClear).await.unwrap();
+
+        gui.dispatch(UiMessage::SelectMode(ViewMode::Addresses)).await.unwrap();
+        gui.dispatch(UiMessage::OpenSenderAddress("alerts@domain.example.test".into()))
+            .await
+            .unwrap();
+        let message = gui.app.messages[0].clone();
+        gui.dispatch(UiMessage::OpenMessage(message.clone())).await.unwrap();
+        gui.dispatch(UiMessage::RescueSpam(message.id)).await.unwrap();
+        assert_eq!(gui.app.screen, Screen::SpamRescue);
+        let (_, domain) = gui.app.rescue_prompt.clone().unwrap();
+        assert_eq!(domain, "domain.example.test");
+        gui.dispatch(UiMessage::ApplySpamRescue(SpamRescueTarget::Domain(domain)))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.mode, ViewMode::Addresses);
+        let backend = gui.backend().unwrap();
+        for (id, expected) in ids[many..many + 4].iter().zip([ham, ham, spam, spam]) {
+            assert_eq!(
+                backend.messages().get(*id).await.unwrap().user_classification,
+                Some(expected)
+            );
+        }
+
+        gui.search("subject:quartz").await.unwrap();
+        assert!(gui.app.messages.iter().all(|mail| mail.inbox_class == InboxClass::Spam));
+        gui.dispatch(UiMessage::SelectQueue(Queue::Action)).await.unwrap();
+        gui.search("(subject:quartz is:spam) OR subject:\"Quartz legitimate\"")
+            .await
+            .unwrap();
+        assert_eq!(gui.app.messages.len(), MESSAGE_PAGE_SIZE);
+        assert!(gui.app.next_cursor.is_some());
+        gui.dispatch(UiMessage::BulkSelectAll).await.unwrap();
+        assert_eq!(gui.app.selected_messages.len(), many + 1);
+        assert_eq!(gui.app.selected_messages.get(ids.last().unwrap()), Some(&InboxClass::Cold));
+        gui.dispatch(UiMessage::Move(message_move::Event::OpenBulk))
+            .await
+            .unwrap();
+        assert_eq!(gui.app.screen, Screen::Mail);
+        gui.dispatch(UiMessage::BulkRescue).await.unwrap();
+        assert_eq!(gui.app.messages.iter().map(|mail| mail.id).collect::<Vec<_>>(), [*ids.last().unwrap()]);
+        assert_eq!(gui.app.queue_count(Queue::Spam), 2);
+        for id in &ids[..many] {
+            assert_eq!(
+                backend.messages().get(*id).await.unwrap().user_classification,
+                Some(ham)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sender_addresses_group_the_full_queue_and_page_by_exact_from_address() {
         let profile = tempfile::tempdir().unwrap();
         let mut config = BackendConfig::new(profile.path());
         config.credential_storage = CredentialStoragePolicy::ProfileOnly;
@@ -589,7 +691,7 @@ mod tests {
             .unwrap();
         let groups = gui
             .app
-            .blue_addresses
+            .sender_addresses
             .rows
             .iter()
             .map(|group| (group.name.as_str(), group.unread, group.total))
@@ -656,7 +758,7 @@ mod tests {
         assert_eq!(gui.app.scope, ListScope::Queue);
         assert_eq!(
             gui.app
-                .blue_addresses
+                .sender_addresses
                 .rows
                 .iter()
                 .map(|group| group.name.as_str())
@@ -675,7 +777,7 @@ mod tests {
             (Column::LastMessage, "older@example.test"),
         ] {
             gui.dispatch(UiMessage::SortSenders(column)).await.unwrap();
-            let rows = &gui.app.blue_addresses.rows;
+            let rows = &gui.app.sender_addresses.rows;
             assert_eq!(rows[0].name, first);
             assert_eq!(rows[gui.app.list_selected].name, "sender@example.test");
         }

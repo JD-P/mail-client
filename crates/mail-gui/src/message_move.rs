@@ -41,8 +41,9 @@ pub(super) struct MoveOutcome {
 pub(super) fn update_move(app: &mut App, event: Event) -> Task<UiMessage> {
     match event {
         Event::Open(id) => open_picker(app, vec![id], false),
+        Event::OpenBulk if app.has_spam_selection() => Task::none(),
         Event::OpenBulk => {
-            let mut messages = app.selected_messages.iter().copied().collect::<Vec<_>>();
+            let mut messages = app.selected_messages.keys().copied().collect::<Vec<_>>();
             messages.sort_unstable();
             open_picker(app, messages, true)
         }

@@ -311,6 +311,19 @@ pub(crate) async fn sync_user_training_on(
     classification: Option<UserClassification>,
     now: i64,
 ) -> Result<bool> {
+    let changed = update_user_training_on(connection, message_id, classification, now).await?;
+    if changed {
+        enqueue_model_reclassification_on(connection, now).await?;
+    }
+    Ok(changed)
+}
+
+pub(crate) async fn update_user_training_on(
+    connection: &Connection,
+    message_id: MessageId,
+    classification: Option<UserClassification>,
+    now: i64,
+) -> Result<bool> {
     let mut rows = connection
         .query(
             "SELECT classification, tokens_json FROM spam_user_training WHERE message_id = ?1",
@@ -403,6 +416,13 @@ pub(crate) async fn sync_user_training_on(
             "local spam model is not initialized".into(),
         ));
     }
+    Ok(true)
+}
+
+pub(crate) async fn enqueue_model_reclassification_on(
+    connection: &Connection,
+    now: i64,
+) -> Result<()> {
     connection
         .execute(
             r#"INSERT INTO spam_classification_queue(message_id, reason, queued_at)
@@ -412,7 +432,7 @@ pub(crate) async fn sync_user_training_on(
             (now,),
         )
         .await?;
-    Ok(true)
+    Ok(())
 }
 
 pub(crate) async fn refresh_training_and_classification_on(

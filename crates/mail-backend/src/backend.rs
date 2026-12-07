@@ -8,7 +8,7 @@ use crate::schema;
 use crate::search_index::{QueuedSearchDocument, SearchDocument, SearchIndex};
 use crate::{
     Account, AccountId, AccountKind, Attachment, BackendConfig, BackendError, BackendEvent,
-    ColdAddressGroup, Contact, ContactAddress, ContactId, ContactMessageGroup,
+    AddressMessageGroup, ColdAddressGroup, Contact, ContactAddress, ContactId, ContactMessageGroup,
     ContactMessageGroupFilter, ContentState, Folder, FolderId, FolderKind, FolderShortcut,
     ImapFetchedHeaders, ImapFetchedMessage, ImapSettings, InboxClass, IngestMessage,
     LocalSpamAssessment, Message, MessageContentAvailability, MessageContentStatus,
@@ -4267,12 +4267,20 @@ impl Messages {
 
     /// Group Blue mail by From address across the entire queue.
     pub async fn cold_address_groups(&self) -> Result<Vec<ColdAddressGroup>> {
-        let workflow = crate::thread::workflow_predicate(crate::WorkflowView::ColdReview);
+        self.address_message_groups(crate::WorkflowView::ColdReview).await
+    }
+
+    pub async fn address_message_groups(
+        &self,
+        workflow: crate::WorkflowView,
+    ) -> Result<Vec<AddressMessageGroup>> {
+        let workflow = crate::thread::workflow_predicate(workflow);
         let sql = format!(
             "SELECT lower(m.from_address), max(m.received_at), count(*),
                 sum(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END)
             FROM messages m
-            WHERE {workflow} AND m.from_address IS NOT NULL AND trim(m.from_address) != ''
+            WHERE {workflow} AND {PUBLISHED_MAIL_PREDICATE}
+                AND m.from_address IS NOT NULL AND trim(m.from_address) != ''
             GROUP BY lower(m.from_address)
             ORDER BY max(m.received_at) DESC, lower(m.from_address)"
         );
@@ -4280,7 +4288,7 @@ impl Messages {
         let mut rows = connection.query(sql, ()).await?;
         let mut groups = Vec::new();
         while let Some(row) = rows.next().await? {
-            groups.push(ColdAddressGroup {
+            groups.push(AddressMessageGroup {
                 from_address: row.get(0)?,
                 latest_received_at: row.get(1)?,
                 message_count: u64::try_from(row.get::<i64>(2)?).map_err(|_| {
@@ -4383,36 +4391,94 @@ impl Messages {
         id: MessageId,
         classification: Option<UserClassification>,
     ) -> Result<()> {
+        self.classify_messages(&[id], classification, false).await?;
+        Ok(())
+    }
+
+    pub async fn rescue_spam(&self, ids: &[MessageId]) -> Result<Vec<MessageId>> {
+        self.classify_messages(ids, Some(UserClassification::NotSpam), true)
+            .await
+    }
+
+    /// Rescue current Spam from the exact From domain, including every page.
+    pub async fn rescue_spam_from_domain(&self, domain: &str) -> Result<Vec<MessageId>> {
+        let workflow = crate::thread::workflow_predicate(crate::WorkflowView::SpamQuarantine);
+        let sql = format!(
+            "SELECT m.id FROM messages m WHERE {workflow} AND {PUBLISHED_MAIL_PREDICATE}
+                AND substr(m.from_address, -length(?1)) = ?1 COLLATE NOCASE"
+        );
+        let ids = {
+            let connection = self.0.inner.connection.lock().await;
+            let mut rows = connection.query(sql, (format!("@{domain}"),)).await?;
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next().await? {
+                ids.push(parse_id::<MessageId>(row.get(0)?, "message")?);
+            }
+            ids
+        };
+        self.rescue_spam(&ids).await
+    }
+
+    async fn classify_messages(
+        &self,
+        ids: &[MessageId],
+        classification: Option<UserClassification>,
+        only_spam: bool,
+    ) -> Result<Vec<MessageId>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sql = "UPDATE messages AS m SET user_classification = ?1 WHERE m.id = ?2".to_owned();
+        if only_spam {
+            sql.push_str(&format!(" AND {SPAM_PREDICATE} AND {PUBLISHED_MAIL_PREDICATE}"));
+        }
         let _search_guard = self.0.inner.search_sync.write().await;
         let now = Utc::now().timestamp();
         let mut connection = self.0.inner.connection.lock().await;
         let transaction = connection.transaction().await?;
-        let changed = transaction
-            .execute(
-                "UPDATE messages SET user_classification = ?1 WHERE id = ?2",
+        let mut changed_ids = Vec::new();
+        let mut model_changed = false;
+        for &id in ids {
+            let changed = transaction.execute(
+                &sql,
                 (classification.map(classification_text), id.to_string()),
             )
             .await?;
-        if changed == 0 {
-            transaction.rollback().await?;
-            return Err(not_found("message", id));
+            if changed == 0 {
+                if only_spam {
+                    continue;
+                }
+                transaction.rollback().await?;
+                return Err(not_found("message", id));
+            }
+            model_changed |=
+                crate::spam::update_user_training_on(&transaction, id, classification, now).await?;
+            changed_ids.push(id);
         }
-        let model_changed =
-            crate::spam::sync_user_training_on(&transaction, id, classification, now).await?;
-        crate::spam::classify_message_on(&transaction, id, now).await?;
-        let event = insert_event(
-            &transaction,
-            now,
-            "message_classified",
-            id.to_string(),
-            json!({"message_id": id, "classification": classification}),
-        )
-        .await?;
-        enqueue_search_on(&transaction, id).await?;
+        if model_changed {
+            crate::spam::enqueue_model_reclassification_on(&transaction, now).await?;
+        }
+        let mut events = Vec::with_capacity(changed_ids.len());
+        for &id in &changed_ids {
+            crate::spam::classify_message_on(&transaction, id, now).await?;
+            events.push(insert_event(
+                &transaction,
+                now,
+                "message_classified",
+                id.to_string(),
+                json!({"message_id": id, "classification": classification}),
+            )
+            .await?);
+            enqueue_search_on(&transaction, id).await?;
+        }
         transaction.commit().await?;
         drop(connection);
-        self.0.flush_search_projection().await?;
-        let _ = self.0.inner.events.send(event);
+        if !changed_ids.is_empty() {
+            self.0.flush_search_projection().await?;
+        }
+        for event in events {
+            let _ = self.0.inner.events.send(event);
+        }
         drop(_search_guard);
         if model_changed {
             // Keep feedback latency bounded while making immediate progress on
@@ -4421,8 +4487,10 @@ impl Messages {
             self.0.spam_classifier().reclassify_pending(64).await?;
             self.0.schedule_spam_reclassification();
         }
-        self.0.heuristics().evaluate_message(id).await?;
-        Ok(())
+        for &id in &changed_ids {
+            self.0.heuristics().evaluate_message(id).await?;
+        }
+        Ok(changed_ids)
     }
 
     pub async fn set_snoozed_until(&self, id: MessageId, until: Option<i64>) -> Result<()> {
@@ -4661,25 +4729,43 @@ impl Messages {
 #[derive(Clone)]
 pub struct Search(Backend);
 
+enum SearchSpamScope {
+    All,
+    ExcludeUnlessRequested,
+    SpamOnly,
+}
+
 impl Search {
     pub async fn search(&self, request: SearchRequest) -> Result<SearchPage> {
-        self.search_with_spam_default(request, true).await
+        self.search_scoped(request, SearchSpamScope::All).await
     }
 
     /// Search outside Spam. Quarantined messages require an explicit `is:spam` selector.
     pub async fn search_inbox(&self, request: SearchRequest) -> Result<SearchPage> {
-        self.search_with_spam_default(request, false).await
+        self.search_scoped(request, SearchSpamScope::ExcludeUnlessRequested)
+            .await
     }
 
-    async fn search_with_spam_default(
+    pub async fn search_spam(&self, request: SearchRequest) -> Result<SearchPage> {
+        self.search_scoped(request, SearchSpamScope::SpamOnly).await
+    }
+
+    async fn search_scoped(
         &self,
         request: SearchRequest,
-        include_spam: bool,
+        spam_scope: SearchSpamScope,
     ) -> Result<SearchPage> {
         use crate::{QueryExpr, QueryTerm};
         let mut expression = parse_query(&request.query)?;
         let requires_complete_content = query_requires_complete_content(&expression);
-        if !include_spam && !expression.requests_spam(false) {
+        let spam_filter = match spam_scope {
+            SearchSpamScope::SpamOnly => Some(true),
+            SearchSpamScope::ExcludeUnlessRequested if !expression.requests_spam(false) => {
+                Some(false)
+            }
+            _ => None,
+        };
+        if let Some(include_spam) = spam_filter {
             let spam = QueryExpr::Term(QueryTerm {
                 field: Some("is".into()),
                 value: "spam".into(),
@@ -4687,7 +4773,12 @@ impl Search {
                 start: 0,
                 end: 0,
             });
-            expression = QueryExpr::And(vec![expression, QueryExpr::Not(Box::new(spam))]);
+            let filter = if include_spam {
+                spam
+            } else {
+                QueryExpr::Not(Box::new(spam))
+            };
+            expression = QueryExpr::And(vec![expression, filter]);
         }
         let _search_guard = self.0.inner.search_sync.read().await;
         let publication_was_active = self
