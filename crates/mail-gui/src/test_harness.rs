@@ -374,6 +374,7 @@ fn screen_name(screen: Screen) -> &'static str {
         Screen::Mail => "mail",
         Screen::Accounts => "accounts",
         Screen::AccountEdit => "account_edit",
+        Screen::InitialContacts => "initial_contacts",
         Screen::ComposeAccount => "compose_account",
         Screen::Compose => "compose",
         Screen::ComposeReview => "compose_review",
