@@ -63,6 +63,7 @@ pub struct DkimOutput<'x> {
     pub(crate) header_value: Option<&'x [u8]>,
     pub(crate) key_bits: Option<usize>,
     pub(crate) key_testing: bool,
+    pub(crate) key_record: Option<std::sync::Arc<[u8]>>,
 }
 
 impl<'x> DkimOutput<'x> {
@@ -77,6 +78,7 @@ impl<'x> DkimOutput<'x> {
             header_value: None,
             key_bits: None,
             key_testing: false,
+            key_record: None,
         }
     }
 
@@ -91,6 +93,7 @@ impl<'x> DkimOutput<'x> {
             header_value: None,
             key_bits: None,
             key_testing: false,
+            key_record: None,
         }
     }
 
@@ -105,6 +108,7 @@ impl<'x> DkimOutput<'x> {
             header_value: None,
             key_bits: None,
             key_testing: false,
+            key_record: None,
         }
     }
 
@@ -119,6 +123,7 @@ impl<'x> DkimOutput<'x> {
             header_value: None,
             key_bits: None,
             key_testing: false,
+            key_record: None,
         }
     }
 
@@ -133,6 +138,7 @@ impl<'x> DkimOutput<'x> {
             header_value: None,
             key_bits: None,
             key_testing: false,
+            key_record: None,
         }
     }
 
@@ -169,6 +175,16 @@ impl<'x> DkimOutput<'x> {
         self.key_bits = (bits != usize::MAX).then_some(bits);
         self.key_testing = testing;
         self
+    }
+
+    pub(crate) fn with_key_record(mut self, record: std::sync::Arc<[u8]>) -> Self {
+        self.key_record = Some(record);
+        self
+    }
+
+    /// Exact DNS TXT record used by a successful verification.
+    pub fn key_record(&self) -> Option<&[u8]> {
+        self.key_record.as_deref()
     }
 
     /// Returns the verification result.
@@ -232,6 +248,7 @@ impl From<DkimResult> for DkimOutput<'_> {
             header_value: None,
             key_bits: None,
             key_testing: false,
+            key_record: None,
         }
     }
 }

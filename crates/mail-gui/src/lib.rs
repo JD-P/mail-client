@@ -1,4 +1,5 @@
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+mod initial_setup;
 use iced::{
     alignment, border, event, font, keyboard, time,
     widget::{
@@ -236,6 +237,7 @@ enum Screen {
     Mail,
     Accounts,
     AccountEdit,
+    InitialContacts,
     ComposeAccount,
     Compose,
     ComposeReview,
@@ -1134,6 +1136,7 @@ struct Bootstrap {
     smtp_worker: Arc<BackgroundWorker>,
     event_worker: Arc<BackgroundWorker>,
     live_events: Arc<StdMutex<VecDeque<BackendEvent>>>,
+    initial_review_account: Option<AccountId>,
 }
 
 struct App {
@@ -1144,6 +1147,7 @@ struct App {
     smtp_accounts: HashMap<AccountId, SmtpAccount>,
     account_states: HashMap<AccountId, ImapAccountSyncState>,
     account_sync_errors: HashMap<AccountId, String>,
+    initial_contacts: Option<initial_setup::Review>,
     syncing_accounts: HashSet<AccountId>,
     sync_queue: VecDeque<AccountId>,
     last_auto_sync: Instant,
@@ -1275,6 +1279,7 @@ impl App {
             smtp_accounts: HashMap::new(),
             account_states: HashMap::new(),
             account_sync_errors: HashMap::new(),
+            initial_contacts: None,
             syncing_accounts: HashSet::new(),
             sync_queue: VecDeque::new(),
             last_auto_sync: Instant::now(),
@@ -1524,7 +1529,8 @@ enum UiMessage {
     AccountSave,
     AccountSaved(Result<AccountSaveOutput, String>),
     AccountSync(AccountId),
-    AccountSynced(AccountId, Result<ImapAccountSyncReport, String>),
+    AccountSynced(AccountId, Result<initial_setup::SyncOutput, String>),
+    InitialContacts(initial_setup::Message),
     AccountStatesLoaded(Result<HashMap<AccountId, ImapAccountSyncState>, String>),
     FoldersReloaded(Result<Vec<Folder>, String>),
     AccountDelete(AccountId),
@@ -1919,7 +1925,7 @@ impl fmt::Debug for UiMessage {
 fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
     match message {
         UiMessage::Tick => {
-            let mut tasks = Vec::new();
+            let mut tasks = vec![initial_setup::refresh(app)];
             if let Some(backend) = app.backend.clone().filter(|_| !app.checking_waits) {
                 app.checking_waits = true;
                 tasks.push(Task::perform(
@@ -1980,6 +1986,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::Bootstrapped(result) => {
             app.loading_list = false;
             let mut begin_sync = false;
+            let mut review = Task::none();
             match result {
                 Ok(data) => {
                     app.accounts = data.accounts;
@@ -2016,11 +2023,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         begin_sync = true;
                         format!("Ready · {} messages need action", app.messages.len())
                     };
+                    if let Some(account) = data.initial_review_account {
+                        review = initial_setup::begin(app, account);
+                    }
                 }
                 Err(error) => app.status = format!("Could not open profile: {error}"),
             }
             if begin_sync {
-                start_next_account_sync(app)
+                Task::batch([review, start_next_account_sync(app)])
             } else {
                 Task::none()
             }
@@ -2192,17 +2202,49 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         }
         UiMessage::AccountSynced(id, result) => {
             app.syncing_accounts.remove(&id);
-            let refresh_filtered = result
-                .as_ref()
-                .is_ok_and(|report| report.mutations.applied > 0);
+            let mut refresh_filtered = false;
+            let mut reload = true;
+            let mut review = Task::none();
             match result {
-                Ok(report) => {
+                Ok(initial_setup::SyncOutput::Regular(report)) => {
+                    refresh_filtered = report.mutations.applied > 0;
                     app.account_sync_errors.remove(&id);
                     app.status = format!(
                         "Synchronization complete · {} folders · {} full messages downloaded",
                         report.folders.len(),
                         report.offline_downloaded_messages
                     )
+                }
+                Ok(initial_setup::SyncOutput::Import {
+                    step,
+                    report,
+                    continuing,
+                    offer_contacts,
+                }) => {
+                    use lizard_mail_backend::InitialImportStep;
+                    app.account_sync_errors.remove(&id);
+                    reload = !matches!(step, InitialImportStep::RecentHeaders { .. });
+                    refresh_filtered = reload;
+                    app.status = match step {
+                        InitialImportStep::RecentHeaders { .. } => format!(
+                            "{} recent headers downloaded · Downloading bodies",
+                            report.headers
+                        ),
+                        InitialImportStep::RecentBodies => format!(
+                            "Recent mail ready · {} full messages · {} pending retry",
+                            report.bodies, report.body_failures
+                        ),
+                        InitialImportStep::History { .. } => format!(
+                            "Older mail imported · {} full messages · {} pending retry",
+                            report.bodies, report.body_failures
+                        ),
+                    };
+                    if continuing {
+                        queue_account_sync(app, id);
+                    }
+                    if offer_contacts {
+                        review = initial_setup::begin(app, id);
+                    }
                 }
                 Err(error) => {
                     app.status = format!("Synchronization failed: {error}");
@@ -2220,13 +2262,17 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 ),
                 Task::perform(load_folders(backend.clone()), UiMessage::FoldersReloaded),
                 start_next_account_sync(app),
+                review,
             ];
             if refresh_filtered {
                 tasks.push(refresh_active_filtered_list(app));
             }
-            tasks.extend(reload_workflow_pages(app, &backend));
+            if reload {
+                tasks.extend(reload_workflow_pages(app, &backend));
+            }
             Task::batch(tasks)
         }
+        UiMessage::InitialContacts(message) => initial_setup::update(app, message),
         UiMessage::AccountStatesLoaded(result) => {
             match result {
                 Ok(states) => app.account_states = states,
@@ -6387,6 +6433,7 @@ fn view(app: &App) -> Element<'_, UiMessage> {
             .into(),
         Screen::Accounts => accounts_view(app),
         Screen::AccountEdit => account_editor_view(app),
+        Screen::InitialContacts => initial_setup::view(app),
         Screen::ComposeAccount => compose_account_view(app),
         Screen::Compose => compose_view(app),
         Screen::ComposeReview => compose_review_view(app),
@@ -6878,17 +6925,28 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
             .style(panel(LIST_BG, LINE)),
         );
     }
-    let controls = row![
+    let mut controls = row![
         button(text("← Mail").size(12))
             .padding([8, 12])
             .style(nav_button(false, MUTED))
             .on_press(UiMessage::SelectQueue(app.queue)),
         Space::with_width(Length::Fill),
+    ]
+    .spacing(8);
+    if app.initial_contacts.is_some() {
+        controls = controls.push(
+            button(text("Review starting contacts").size(12))
+                .padding([8, 12])
+                .style(nav_button(false, MUTED))
+                .on_press(UiMessage::InitialContacts(initial_setup::Message::Open)),
+        );
+    }
+    let controls = controls.push(
         button(text("+ Add account").size(12))
             .padding([9, 14])
             .style(nav_button(true, SUCCESS))
             .on_press(UiMessage::AccountNew),
-    ];
+    );
     column![
         management_header("Accounts", "Credentials are stored in the OS keychain when available; synchronization runs in an isolated worker."),
         container(controls).padding([12, 24]).width(Length::Fill),
@@ -12132,7 +12190,7 @@ fn start_next_account_sync(app: &mut App) -> Task<UiMessage> {
         return Task::none();
     };
     app.syncing_accounts.insert(id);
-    Task::perform(sync_account(backend, id), move |result| {
+    Task::perform(initial_setup::sync_account(backend, id), move |result| {
         UiMessage::AccountSynced(id, result)
     })
 }
@@ -12361,18 +12419,6 @@ async fn load_account_editor(
     };
     AccountEditor::from_account(&account, authentication, smtp.as_ref())
         .ok_or_else(|| "account is missing IMAP settings".into())
-}
-
-async fn sync_account(
-    backend: Backend,
-    account_id: AccountId,
-) -> Result<ImapAccountSyncReport, String> {
-    backend
-        .managed_imap_account_engine(ImapAccountEngineConfig::default())
-        .map_err(|error| error.to_string())?
-        .sync_once(account_id)
-        .await
-        .map_err(|error| error.to_string())
 }
 
 async fn load_account_states(
@@ -12732,6 +12778,7 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
     });
     let event_worker = Arc::new(BackgroundWorker(event_task.abort_handle()));
     drop(event_task);
+    let initial_review_account = initial_setup::pending_review(&backend, &accounts).await?;
     Ok(Bootstrap {
         backend,
         accounts,
@@ -12759,6 +12806,7 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
         smtp_worker,
         event_worker,
         live_events,
+        initial_review_account,
     })
 }
 
@@ -16337,7 +16385,7 @@ mod tests {
             &mut app,
             UiMessage::AccountSynced(
                 id,
-                Ok(ImapAccountSyncReport {
+                Ok(initial_setup::SyncOutput::Regular(ImapAccountSyncReport {
                     account_id: id,
                     capabilities: vec![],
                     mutations: Default::default(),
@@ -16346,7 +16394,7 @@ mod tests {
                     offline_download_failures: 0,
                     offline_copy_complete: true,
                     evicted_cached_bodies: 0,
-                }),
+                })),
             ),
         );
         assert_eq!(account_sync_label(&app, id), "Not synchronized yet");

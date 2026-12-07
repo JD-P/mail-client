@@ -18,6 +18,7 @@ use crate::crypto::{Algorithm, HashAlgorithm, VerifyingKey};
 /// type `k=`) and the `t=` flags.
 pub struct DomainKey {
     pub(crate) p: Box<dyn VerifyingKey + Send + Sync>,
+    pub(crate) raw_record: std::sync::Arc<[u8]>,
     pub(crate) f: u64,
     pub(crate) hash_present: bool,
     pub(crate) service_present: bool,

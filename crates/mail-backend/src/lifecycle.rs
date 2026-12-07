@@ -171,6 +171,16 @@ impl DataLifecycle {
         account_id: AccountId,
         limit: usize,
     ) -> Result<Vec<MessageId>> {
+        self.offline_download_candidates_scoped(account_id, limit, false)
+            .await
+    }
+
+    pub(crate) async fn offline_download_candidates_scoped(
+        &self,
+        account_id: AccountId,
+        limit: usize,
+        initial: bool,
+    ) -> Result<Vec<MessageId>> {
         if limit == 0 || limit > MAX_OFFLINE_BATCH {
             return Err(BackendError::InvalidInput(format!(
                 "offline download batch must contain 1 to {MAX_OFFLINE_BATCH} messages"
@@ -181,6 +191,9 @@ impl DataLifecycle {
             return Ok(Vec::new());
         }
         let (mut clauses, mut parameters) = offline_policy_scope(account_id, &policy);
+        if initial {
+            clauses.push("EXISTS (SELECT 1 FROM imap_import_pending p WHERE p.message_id = m.id AND p.account_id = mi.account_id)".into());
+        }
         clauses.push("m.content_availability != 'complete'".to_owned());
         parameters.push(Value::Integer(limit as i64));
         let connection = self.0.inner.connection.lock().await;
@@ -194,6 +207,33 @@ impl DataLifecycle {
             output.push(parse_message_id(row.get(0)?)?);
         }
         Ok(output)
+    }
+
+    pub(crate) async fn release_imported_bodies(&self, account_id: AccountId) -> Result<()> {
+        let policy = self.body_policy(account_id).await?;
+        let connection = self.0.inner.connection.lock().await;
+        if policy.offline == OfflineDownloadPolicy::OnDemand {
+            connection
+                .execute(
+                    "DELETE FROM imap_import_pending WHERE account_id = ?1",
+                    (account_id.to_string(),),
+                )
+                .await?;
+        } else {
+            let (clauses, mut parameters) = offline_policy_scope(account_id, &policy);
+            parameters.insert(0, Value::Text(account_id.to_string()));
+            let sql = format!(
+                "DELETE FROM imap_import_pending WHERE account_id = ? \
+                 AND NOT EXISTS (SELECT 1 FROM messages m JOIN message_instances mi ON mi.message_id = m.id \
+                     JOIN folders f ON f.id = mi.folder_id LEFT JOIN imap_mailbox_state ims ON ims.folder_id = f.id \
+                     WHERE m.id = imap_import_pending.message_id AND m.content_availability != 'complete' AND {})",
+                clauses.join(" AND ")
+            );
+            connection
+                .execute(&sql, params_from_iter(parameters))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Snapshot the account's verified local-mirror progress. The sync engine
@@ -362,6 +402,7 @@ impl DataLifecycle {
                 removable.push(row.get::<String>(0)?);
             }
         }
+        crate::backend::retain_dkim_evidence_on(&transaction, message_id).await?;
         let changed = transaction
             .execute(
                 r#"UPDATE messages SET blob_hash = ?1, body_text = '', body_html = NULL,

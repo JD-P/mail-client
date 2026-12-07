@@ -14,6 +14,67 @@ fn message(from_name: &str, from: &str, id: &str, subject: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn onboarding_balances_recent_senders_and_replies_to_older_correspondents() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let account = backend
+        .accounts()
+        .add(NewAccount {
+            name: "Suggestion fixture".into(),
+            kind: AccountKind::Imap,
+            credential_ref: None,
+            imap: Some(ImapSettings {
+                host: "localhost".into(),
+                port: 993,
+                username: "reader@example.test".into(),
+                security: ImapSecurity::ImplicitTls,
+            }),
+        })
+        .await
+        .unwrap();
+    let folder = backend
+        .folders()
+        .add(NewFolder {
+            account_id: Some(account.id),
+            name: "Inbox".into(),
+            kind: FolderKind::Remote,
+            remote_name: Some("INBOX".into()),
+        })
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let old = now - 120 * 86_400;
+    for (uid, received_at, raw) in [
+        (1, old, message("Maya", "maya@example.test", "maya-parent@example.test", "Older conversation")),
+        (2, now, message("Updates", "updates@example.test", "update-1@example.test", "News")),
+        (3, now, message("Updates", "updates@example.test", "update-2@example.test", "More news")),
+        (4, now, b"From: Reader <reader@example.test>\r\nTo: Maya <maya@example.test>\r\nMessage-ID: <reader-reply@example.test>\r\nIn-Reply-To: <maya-parent@example.test>\r\nSubject: Re: Older conversation\r\n\r\nThanks Maya.\r\n".to_vec()),
+    ] {
+        let mut request = IngestMessage::local(raw);
+        request.received_at = Some(received_at);
+        request.remote = Some(RemoteMessageIdentity {
+            account_id: account.id, folder_id: folder.id, uid_validity: 1, uid,
+            mod_sequence: None, flags: Vec::new(),
+        });
+        backend.ingest(request).await.unwrap();
+    }
+    let suggestions = backend
+        .onboarding()
+        .contact_suggestions(account.id, now - 183 * 86_400, 20)
+        .await
+        .unwrap();
+    assert_eq!(suggestions.len(), 2);
+    assert_eq!(suggestions[0].address, "maya@example.test");
+    assert!(suggestions[0]
+        .suggestion_reasons
+        .iter()
+        .any(|reason| reason.contains("replies")));
+    assert_eq!(suggestions[1].address, "updates@example.test");
+}
+
+#[tokio::test]
 async fn onboarding_seeds_relationships_and_workflow_views_remain_independent() {
     let profile = tempfile::tempdir().unwrap();
     let backend = Backend::open(BackendConfig::new(profile.path()))

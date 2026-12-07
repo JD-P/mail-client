@@ -11,8 +11,8 @@ use crate::{
     backend::DownloadAttemptGuard, AccountId, Backend, BackendConfig, BackendError,
     CredentialProvider, DkimDnsResolver, Folder, FolderId, ImapAccountEngine,
     ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState, ImapAccountSyncStatus,
-    ImapCredential, ImapMailboxSyncState, MessageContentStatus, MessageId, Result, SecretValue,
-    StorageUsage,
+    ImapCredential, ImapMailboxSyncState, InitialImportReport, InitialImportStep,
+    MessageContentStatus, MessageId, Result, SecretValue, StorageUsage,
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -215,6 +215,10 @@ impl IsolatedImapAccountEngine {
     pub async fn sync_once(&self, account_id: AccountId) -> Result<ImapAccountSyncReport> {
         let cursor = self.backend.current_change_cursor().await?;
         let outcome = self.execute(account_id, WorkerOperation::SyncOnce).await;
+        self.backend
+            .data_lifecycle()
+            .release_imported_bodies(account_id)
+            .await?;
         let publish = self.backend.publish_worker_changes(cursor).await;
         match (outcome, publish) {
             (Ok(WorkerResult::Sync(report)), Ok(())) => Ok(report),
@@ -229,6 +233,39 @@ impl IsolatedImapAccountEngine {
                 Err(error.into_backend_error())
             }
             (_, Err(error)) => Err(error),
+        }
+    }
+
+    pub async fn initial_import(
+        &self,
+        account_id: AccountId,
+        step: InitialImportStep,
+    ) -> Result<InitialImportReport> {
+        let cursor = self.backend.current_change_cursor().await?;
+        match self
+            .execute(account_id, WorkerOperation::InitialImport(step))
+            .await
+        {
+            Ok(WorkerResult::InitialImport(report)) => {
+                if !matches!(step, InitialImportStep::RecentHeaders { .. }) {
+                    self.backend
+                        .data_lifecycle()
+                        .release_imported_bodies(account_id)
+                        .await?;
+                    self.backend.publish_worker_changes(cursor).await?;
+                }
+                Ok(report)
+            }
+            Ok(_) => Err(BackendError::Imap(
+                "isolated IMAP worker returned the wrong import result".into(),
+            )),
+            Err(error) => {
+                if error.infrastructure {
+                    self.record_infrastructure_failure(account_id, &error.detail)
+                        .await?;
+                }
+                Err(error.into_backend_error())
+            }
         }
     }
 
@@ -682,6 +719,7 @@ pub(crate) struct WorkerLimits {
 #[derive(Serialize, Deserialize)]
 enum WorkerOperation {
     SyncOnce,
+    InitialImport(InitialImportStep),
     FetchMessageContent {
         message_id: MessageId,
     },
@@ -705,6 +743,7 @@ enum WorkerOperation {
 #[derive(Serialize, Deserialize)]
 enum WorkerResult {
     Sync(ImapAccountSyncReport),
+    InitialImport(InitialImportReport),
     Content(MessageContentStatus),
     Folder(Folder),
     Done,
@@ -1023,6 +1062,10 @@ async fn run_worker_request(mut request: WorkerRequest) -> Result<WorkerResult> 
             .sync_once(request.account_id)
             .await
             .map(WorkerResult::Sync),
+        WorkerOperation::InitialImport(step) => engine
+            .initial_import(request.account_id, step)
+            .await
+            .map(WorkerResult::InitialImport),
         WorkerOperation::FetchMessageContent { message_id } => engine
             .fetch_message_content(message_id)
             .await

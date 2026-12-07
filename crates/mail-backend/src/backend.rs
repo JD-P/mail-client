@@ -80,6 +80,26 @@ struct PreparedResource {
     decoded_size: u64,
 }
 
+pub(crate) enum PendingImapBody {
+    Complete(MessageContentStatus),
+    Downloaded {
+        message_id: MessageId,
+        path: std::path::PathBuf,
+        expected_bytes: u64,
+        attempt: DownloadAttemptGuard,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    },
+}
+
+impl PendingImapBody {
+    pub(crate) fn pending_bytes(&self) -> u64 {
+        match self {
+            Self::Complete(_) => 0,
+            Self::Downloaded { expected_bytes, .. } => *expected_bytes,
+        }
+    }
+}
+
 pub(crate) struct DownloadAttemptGuard {
     backend: Backend,
     message_id: MessageId,
@@ -651,7 +671,7 @@ impl Backend {
             if evidence.status == crate::DkimAuthenticationStatus::TemporaryFailure {
                 break;
             }
-            verified.push((message_id, serde_json::to_string(&evidence)?));
+            verified.push((message_id, blob_hash, serde_json::to_string(&evidence)?));
         }
         if verified.is_empty() {
             return Ok(0);
@@ -659,15 +679,16 @@ impl Backend {
         let mut changed_ids = Vec::with_capacity(verified.len());
         let mut connection = self.inner.connection.lock().await;
         let transaction = connection.transaction().await?;
-        for (message_id, evidence) in verified {
+        for (message_id, hash, evidence) in verified {
             if transaction
                 .execute(
-                    "UPDATE messages SET dkim_json = ?1 WHERE id = ?2 AND json_extract(dkim_json, '$.status') = 'temporary_failure'",
-                    (evidence, message_id.to_string()),
+                    "UPDATE messages SET dkim_json = ?1 WHERE id = ?2 AND blob_hash = ?3 AND json_extract(dkim_json, '$.status') = 'temporary_failure'",
+                    (evidence, message_id.to_string(), hash),
                 )
                 .await?
                 > 0
             {
+                retain_dkim_evidence_on(&transaction, message_id).await?;
                 changed_ids.push(message_id);
             }
         }
@@ -1362,6 +1383,14 @@ impl Backend {
     }
 
     async fn prepare_ingest(&self, request: IngestMessage) -> Result<PreparedIngest> {
+        self.prepare_ingest_with_history(request, None).await
+    }
+
+    async fn prepare_ingest_with_history(
+        &self,
+        request: IngestMessage,
+        prior_message: Option<MessageId>,
+    ) -> Result<PreparedIngest> {
         let size_bytes = request.raw.len() as i64;
         let parsed = mime::parse(&request.raw, &self.inner.config.limits)?;
         let source_accounts = request
@@ -1377,8 +1406,35 @@ impl Backend {
         let blob_hash = self.inner.blobs.put(&request.raw).await?;
         let id = MessageId::new();
         let now = Utc::now().timestamp();
-        let dkim_json =
-            serde_json::to_string(&self.inner.dkim_verifier.verify(&request.raw, now).await)?;
+        let recorded = if let Some(message_id) = prior_message {
+            let connection = self.inner.connection.lock().await;
+            let mut rows = connection.query(
+                "SELECT evidence_json FROM dkim_verified_bodies WHERE message_id = ?1 AND blob_hash = ?2",
+                (message_id.to_string(), blob_hash.clone()),
+            ).await?;
+            rows.next()
+                .await?
+                .map(|row| row.get::<String>(0))
+                .transpose()?
+        } else {
+            None
+        };
+        let dkim_json = match recorded {
+            Some(recorded) => recorded,
+            None => {
+                let inner = Arc::clone(&self.inner);
+                let runtime = tokio::runtime::Handle::current();
+                let raw = request.raw;
+                let verified = tokio::task::spawn_blocking(move || {
+                    runtime.block_on(inner.dkim_verifier.verify(&raw, now))
+                })
+                .await
+                .map_err(|error| {
+                    BackendError::InvalidInput(format!("DKIM verification task failed: {error}"))
+                })?;
+                serde_json::to_string(&verified)?
+            }
+        };
         let received_at = request.received_at.or(parsed.sent_at).unwrap_or(now);
         let threading = crate::thread::ThreadInput::new(
             parsed.rfc_message_id.as_deref(),
@@ -1817,12 +1873,15 @@ impl Backend {
             serde_json::to_string(&self.delivery_authentication_for(&raw, &account_ids).await?)?;
         let blob_guard = self.inner.blob_references.read().await;
         let mut prepared = self
-            .prepare_ingest(IngestMessage {
-                raw,
-                remote: None,
-                received_at: Some(received_at),
-                user_classification: None,
-            })
+            .prepare_ingest_with_history(
+                IngestMessage {
+                    raw,
+                    remote: None,
+                    received_at: Some(received_at),
+                    user_classification: None,
+                },
+                Some(message_id),
+            )
             .await?;
         let stage = prepared
             .stage
@@ -1902,6 +1961,7 @@ impl Backend {
                 "message changed while downloaded content was being materialized".into(),
             ));
         }
+        retain_dkim_evidence_on(&transaction, message_id).await?;
         transaction
             .execute(
                 "DELETE FROM account_storage_reservations WHERE message_id = ?1",
@@ -2063,9 +2123,14 @@ impl Backend {
         load_content_status_on(&connection, message_id).await
     }
 
-    async fn commit_prepared_batch(
+    async fn commit_prepared_batch(&self, prepared: Vec<PreparedIngest>) -> Result<Vec<MessageId>> {
+        self.commit_prepared_batch_for_import(prepared, None).await
+    }
+
+    async fn commit_prepared_batch_for_import(
         &self,
         mut prepared: Vec<PreparedIngest>,
+        pending_account: Option<AccountId>,
     ) -> Result<Vec<MessageId>> {
         let _search_guard = self.inner.search_sync.write().await;
         let batch_id = Uuid::new_v4().to_string();
@@ -2255,6 +2320,18 @@ impl Backend {
                     (batch_id.clone(),),
                 )
                 .await?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO dkim_verified_bodies(message_id, blob_hash, evidence_json) SELECT id, blob_hash, dkim_json FROM ingest_message_stage WHERE batch_id = ?1 AND json_extract(dkim_json, '$.status') = 'pass'",
+                (batch_id.clone(),),
+            ).await?;
+            if let Some(account_id) = pending_account {
+                transaction
+                    .execute(
+                        "INSERT INTO imap_import_pending(message_id, account_id) SELECT id, ?2 FROM ingest_message_stage WHERE batch_id = ?1",
+                        (batch_id.clone(), account_id.to_string()),
+                    )
+                    .await?;
+            }
             transaction
                 .execute(
                     "DELETE FROM ingest_message_stage WHERE batch_id = ?1",
@@ -5513,6 +5590,21 @@ impl Sync {
     where
         T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
     {
+        self.pull_imap_folder_range(session, account_id, folder_id, None)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    pub(crate) async fn pull_imap_folder_range<T>(
+        &self,
+        session: &mut async_imap::Session<T>,
+        account_id: AccountId,
+        folder_id: FolderId,
+        range: Option<(chrono::NaiveDate, Option<chrono::NaiveDate>)>,
+    ) -> Result<(SyncBatchResult, bool)>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+    {
         let target = self.imap_sync_target(account_id, folder_id).await?;
         let mailbox = session
             .examine(&target.remote_name)
@@ -5523,13 +5615,23 @@ impl Sync {
         })?;
 
         let same_epoch = target.uid_validity == Some(uid_validity);
-        let first_uid = if same_epoch {
+        let first_uid = if same_epoch && range.is_none() {
             target.uid_next.unwrap_or(1)
         } else {
             1
         };
+        let query = match range {
+            Some((since, before)) => {
+                let mut query = format!("SINCE {}", since.format("%d-%b-%Y"));
+                if let Some(before) = before {
+                    query.push_str(&format!(" BEFORE {}", before.format("%d-%b-%Y")));
+                }
+                query
+            }
+            None => format!("UID {first_uid}:{}", u32::MAX),
+        };
         let mut uids: Vec<u32> = session
-            .uid_search(format!("UID {first_uid}:{}", u32::MAX))
+            .uid_search(query)
             .await
             .map_err(imap_error)?
             .into_iter()
@@ -5573,11 +5675,12 @@ impl Sync {
                             > MAX_INGEST_BATCH_BYTES)
                 {
                     let ingested = self
-                        .ingest_imap_header_batch(
+                        .ingest_imap_header_batch_inner(
                             account_id,
                             folder_id,
                             uid_validity,
                             mem::take(&mut pending),
+                            range.is_some(),
                         )
                         .await?;
                     message_ids.extend(ingested.message_ids);
@@ -5591,11 +5694,32 @@ impl Sync {
 
         if !pending.is_empty() {
             let ingested = self
-                .ingest_imap_header_batch(account_id, folder_id, uid_validity, pending)
+                .ingest_imap_header_batch_inner(
+                    account_id,
+                    folder_id,
+                    uid_validity,
+                    pending,
+                    range.is_some(),
+                )
                 .await?;
             message_ids.extend(ingested.message_ids);
         }
 
+        if let Some((since, _)) = range {
+            // A date window is a subset of UIDs and must not move the regular
+            // IMAP cursor past mail that has not yet been imported.
+            if !same_epoch {
+                self.store_imap_cursor(account_id, folder_id, uid_validity, None)
+                    .await?;
+            }
+            let more = !uids.is_empty()
+                || !session
+                    .uid_search(format!("BEFORE {}", since.format("%d-%b-%Y")))
+                    .await
+                    .map_err(imap_error)?
+                    .is_empty();
+            return Ok((SyncBatchResult { message_ids }, more));
+        }
         let observed_uid_next = uids.last().and_then(|uid| uid.checked_add(1));
         let mut uid_next = mailbox.uid_next.into_iter().chain(observed_uid_next).max();
         if same_epoch {
@@ -5604,7 +5728,7 @@ impl Sync {
         self.store_imap_cursor(account_id, folder_id, uid_validity, uid_next)
             .await?;
 
-        Ok(SyncBatchResult { message_ids })
+        Ok((SyncBatchResult { message_ids }, false))
     }
 
     pub async fn ingest_imap_header_batch(
@@ -5613,6 +5737,18 @@ impl Sync {
         folder_id: FolderId,
         uid_validity: u32,
         fetched: Vec<ImapFetchedHeaders>,
+    ) -> Result<SyncBatchResult> {
+        self.ingest_imap_header_batch_inner(account_id, folder_id, uid_validity, fetched, false)
+            .await
+    }
+
+    async fn ingest_imap_header_batch_inner(
+        &self,
+        account_id: AccountId,
+        folder_id: FolderId,
+        uid_validity: u32,
+        fetched: Vec<ImapFetchedHeaders>,
+        pending: bool,
     ) -> Result<SyncBatchResult> {
         let blob_guard = self.0.inner.blob_references.read().await;
         let mut prepared = Vec::with_capacity(fetched.len());
@@ -5628,9 +5764,14 @@ impl Sync {
                     .await?,
             );
         }
-        let message_ids = self.0.commit_prepared_batch(prepared).await?;
+        let message_ids = self
+            .0
+            .commit_prepared_batch_for_import(prepared, pending.then_some(account_id))
+            .await?;
         drop(blob_guard);
-        self.0.evaluate_automation(&message_ids).await?;
+        if !pending {
+            self.0.evaluate_automation(&message_ids).await?;
+        }
         Ok(SyncBatchResult { message_ids })
     }
 
@@ -5647,11 +5788,31 @@ impl Sync {
     where
         T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
     {
+        let pending = self
+            .download_imap_body(session, account_id, message_id)
+            .await?;
+        self.finish_imap_body(pending).await
+    }
+
+    pub(crate) async fn download_imap_body<T>(
+        &self,
+        session: &mut async_imap::Session<T>,
+        account_id: AccountId,
+        message_id: MessageId,
+    ) -> Result<PendingImapBody>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+    {
         let lock = self.0.download_lock(message_id).await;
-        let _guard = lock.lock().await;
+        let guard = lock.lock_owned().await;
         let target = self.download_target(account_id, message_id).await?;
         if target.availability == MessageContentAvailability::Complete {
-            return self.0.messages().content_status(message_id).await;
+            return self
+                .0
+                .messages()
+                .content_status(message_id)
+                .await
+                .map(PendingImapBody::Complete);
         }
         let path = self.0.partial_download_path(message_id);
         let downloaded = match tokio::fs::metadata(&path).await {
@@ -5708,7 +5869,7 @@ impl Sync {
         self.0
             .store_download_started(message_id, downloaded)
             .await?;
-        let mut attempt = DownloadAttemptGuard::new(self.0.clone(), message_id);
+        let attempt = DownloadAttemptGuard::new(self.0.clone(), message_id);
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -5781,11 +5942,34 @@ impl Sync {
         }
         drop(file);
         drop(storage_reservation);
+        Ok(PendingImapBody::Downloaded {
+            message_id,
+            path,
+            expected_bytes: target.expected_bytes,
+            attempt,
+            guard,
+        })
+    }
+
+    pub(crate) async fn finish_imap_body(
+        &self,
+        pending: PendingImapBody,
+    ) -> Result<MessageContentStatus> {
+        let (message_id, path, expected_bytes, mut attempt, _guard) = match pending {
+            PendingImapBody::Complete(status) => return Ok(status),
+            PendingImapBody::Downloaded {
+                message_id,
+                path,
+                expected_bytes,
+                attempt,
+                guard,
+            } => (message_id, path, expected_bytes, attempt, guard),
+        };
         let mut busy_retries = 0;
         let result = loop {
             let result = self
                 .0
-                .hydrate_downloaded_message(message_id, &path, target.expected_bytes)
+                .hydrate_downloaded_message(message_id, &path, expected_bytes)
                 .await;
             if result.as_ref().is_err_and(BackendError::is_database_busy)
                 && busy_retries < HYDRATION_BUSY_RETRIES
@@ -5812,7 +5996,7 @@ impl Sync {
                 let current = tokio::fs::metadata(&path)
                     .await
                     .map(|value| value.len())
-                    .unwrap_or(target.expected_bytes);
+                    .unwrap_or(expected_bytes);
                 self.0
                     .store_download_failure(message_id, current, &error.to_string())
                     .await?;
@@ -6014,7 +6198,17 @@ fn optional_database_u32(value: Option<i64>, field: &str) -> Result<Option<u32>>
 
 pub(crate) const WARM_PREDICATE: &str = "NOT (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) AND m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE)";
 pub(crate) const COLD_PREDICATE: &str = "NOT (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) AND (m.from_address IS NULL OR NOT EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE))";
+pub(crate) async fn retain_dkim_evidence_on(connection: &Connection, id: MessageId) -> Result<()> {
+    connection.execute(
+        "INSERT OR IGNORE INTO dkim_verified_bodies(message_id, blob_hash, evidence_json) SELECT id, blob_hash, dkim_json FROM messages WHERE id = ?1 AND json_extract(dkim_json, '$.status') = 'pass'",
+        (id.to_string(),),
+    ).await?;
+    Ok(())
+}
+
 pub(crate) const SPAM_PREDICATE: &str = "(COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam'))))";
+pub(crate) const PUBLISHED_MAIL_PREDICATE: &str =
+    "NOT EXISTS (SELECT 1 FROM imap_import_pending p WHERE p.message_id = m.id)";
 pub(crate) const SUMMARY_COLUMNS: &str = "m.id, m.subject, m.from_address, m.from_name, m.preview, m.sent_at, m.received_at, m.size_bytes, m.has_attachment, m.is_read, m.is_starred, m.snoozed_until, m.muted, m.priority, CASE WHEN (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) THEN 'spam' WHEN m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE) THEN 'warm' ELSE 'cold' END, m.content_state, m.thread_id, m.content_availability, (SELECT p.pinned_at FROM thread_inbox_pins p WHERE p.message_id = m.id) AS inbox_pinned_at";
 const SUMMARY_COLUMN_COUNT: usize = 19;
 const INBOX_PIN: &str =
@@ -6033,6 +6227,7 @@ fn push_message_scope(
     list_ids: &[String],
     exclude_meta_mailing_lists: bool,
 ) -> Result<()> {
+    clauses.push(PUBLISHED_MAIL_PREDICATE.into());
     if let Some(account_id) = account_id {
         clauses.push("EXISTS (SELECT 1 FROM message_instances mi WHERE mi.message_id = m.id AND mi.account_id = ?)".into());
         parameters.push(Value::Text(account_id.to_string()));
@@ -6286,7 +6481,7 @@ async fn prepare_search_index(
 async fn search_projection_pending_on(connection: &Connection) -> Result<bool> {
     let mut rows = connection
         .query(
-            "SELECT EXISTS(SELECT 1 FROM search_index_queue) OR EXISTS(SELECT 1 FROM search_index_delete_queue)",
+            "SELECT EXISTS(SELECT 1 FROM search_index_queue q WHERE NOT EXISTS (SELECT 1 FROM imap_import_pending p WHERE p.message_id = q.message_id)) OR EXISTS(SELECT 1 FROM search_index_delete_queue)",
             (),
         )
         .await?;
@@ -6339,6 +6534,7 @@ async fn load_queued_search_documents(
             FROM search_index_queue q
             JOIN messages m ON m.id = q.message_id
             LEFT JOIN openpgp_decrypted_messages d ON d.message_id = m.id
+            WHERE NOT EXISTS (SELECT 1 FROM imap_import_pending p WHERE p.message_id = m.id)
             ORDER BY q.message_id
             LIMIT ?1"#,
             (limit as i64,),

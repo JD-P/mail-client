@@ -110,7 +110,7 @@ impl HeapSize for DmarcRecord {
 
 impl HeapSize for DomainKey {
     fn heap_size(&self) -> usize {
-        size_of_val(self.p.as_ref()) + self.p.heap_size()
+        size_of_val(self.p.as_ref()) + self.p.heap_size() + self.raw_record.len()
     }
 }
 

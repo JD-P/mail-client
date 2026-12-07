@@ -1,6 +1,6 @@
 mod waiting;
 
-use crate::backend::{insert_event, COLD_PREDICATE, SPAM_PREDICATE, WARM_PREDICATE};
+use crate::backend::{insert_event, COLD_PREDICATE, PUBLISHED_MAIL_PREDICATE, SPAM_PREDICATE, WARM_PREDICATE};
 use crate::{
     Backend, BackendError, CompositionKind, InboxClass, MessageComposition, MessageId,
     MessagePriority, MessageSort, Page, ReplyAudience, Result, RouteOverrideSource,
@@ -83,13 +83,19 @@ impl Threads {
         Self(backend)
     }
 
+    fn visibility_predicate(&self) -> &'static str {
+        // Workers can classify an imported body before its publication.
+        if self.0.inner.search_deferred { "1" } else { PUBLISHED_MAIL_PREDICATE }
+    }
+
     pub async fn get(&self, id: ThreadId) -> Result<Thread> {
+        let visibility = self.visibility_predicate();
         let (summary, message_ids) = {
             let connection = self.0.inner.connection.lock().await;
-            let summary = load_summary_on(&connection, id).await?;
+            let summary = load_summary_on(&connection, id, visibility).await?;
             let mut rows = connection
                 .query(
-                    "SELECT id FROM messages WHERE thread_id = ?1 ORDER BY received_at, id",
+                    format!("SELECT m.id FROM messages m WHERE m.thread_id = ?1 AND {visibility} ORDER BY m.received_at, m.id"),
                     (id.to_string(),),
                 )
                 .await?;
@@ -113,7 +119,7 @@ impl Threads {
     pub async fn get_latest(&self, id: ThreadId) -> Result<Thread> {
         let mut connection = self.0.inner.interactive_connection.lock().await;
         let transaction = connection.transaction().await?;
-        let summary = load_summary_on(&transaction, id).await?;
+        let summary = load_summary_on(&transaction, id, self.visibility_predicate()).await?;
         let latest_message_id = summary.latest_message_id;
         let mut messages =
             crate::backend::load_messages_on(&transaction, &[latest_message_id]).await?;
@@ -132,7 +138,8 @@ impl Threads {
         let cursor = filter.cursor.as_deref().map(decode_cursor).transpose()?;
         self.finish_due_waits().await?;
         let connection = self.0.inner.connection.lock().await;
-        let mut clauses = vec!["m.thread_id IS NOT NULL".to_owned()];
+        let visibility = self.visibility_predicate();
+        let mut clauses = vec!["m.thread_id IS NOT NULL".to_owned(), visibility.to_owned()];
         let mut parameters = Vec::new();
         if let Some(account_id) = filter.account_id {
             clauses.push("EXISTS (SELECT 1 FROM message_instances mi WHERE mi.message_id = m.id AND mi.account_id = ?)".into());
@@ -207,7 +214,7 @@ impl Threads {
             .iter()
             .map(|(id, latest, _)| (*id, *latest))
             .collect::<Vec<_>>();
-        let items = load_summaries_on(&connection, &summary_ids).await?;
+        let items = load_summaries_on(&connection, &summary_ids, visibility).await?;
         let next_cursor = if has_more {
             ids.last()
                 .map(|(id, latest, done_tier)| encode_cursor(*id, *latest, *done_tier))
@@ -801,8 +808,8 @@ async fn own_addresses_on(connection: &Connection) -> Result<HashSet<String>> {
     Ok(addresses)
 }
 
-async fn load_summary_on(connection: &Connection, id: ThreadId) -> Result<ThreadSummary> {
-    load_summaries_on(connection, &[(id, 0)])
+async fn load_summary_on(connection: &Connection, id: ThreadId, visibility: &str) -> Result<ThreadSummary> {
+    load_summaries_on(connection, &[(id, 0)], visibility)
         .await?
         .pop()
         .ok_or_else(|| BackendError::NotFound {
@@ -818,6 +825,7 @@ async fn load_summary_on(connection: &Connection, id: ThreadId) -> Result<Thread
 async fn load_summaries_on(
     connection: &Connection,
     ids: &[(ThreadId, i64)],
+    visibility: &str,
 ) -> Result<Vec<ThreadSummary>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -842,6 +850,7 @@ async fn load_summaries_on(
                 ) AS newest
             FROM messages m
             JOIN selected s ON s.thread_id = m.thread_id
+            WHERE {visibility}
         )
         SELECT s.thread_id, t.subject, t.normalized_subject, t.sender_trust,
             mr.message_count, mr.unread_count, mr.starred_count, mr.earliest_received_at,

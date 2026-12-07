@@ -1621,6 +1621,9 @@ pub struct DkimSignatureEvidence {
     pub from_domain_aligned: Option<bool>,
     pub key_bits: Option<u32>,
     pub key_testing: bool,
+    /// Base64 of the DNS TXT record used for a successful verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_key_record: Option<String>,
     /// Exact unfolded header value retained for diagnostics. It remains
     /// untrusted text and must never be rendered as markup.
     pub raw_header_value: Option<String>,

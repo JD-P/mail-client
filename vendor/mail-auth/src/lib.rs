@@ -56,7 +56,7 @@ pub use dkim2::{Dkim2Output, Dkim2Result};
 pub use dmarc::{DmarcOutput, DmarcResult};
 pub use dns::{
     DnsCache, DnssecStatus, IpLookupStrategy, Mx, Negative, NoCache, Parameters, RecordSet,
-    ResolverCache, TxtRecord,
+    ResolverCache, TxtLookupLock, TxtRecord,
 };
 pub use error::{DnsError, Error, Result};
 pub use iprev::{IprevOutput, IprevResult};
