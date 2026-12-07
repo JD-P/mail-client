@@ -1,16 +1,13 @@
-/workspace/mail-client/crates/mail-backend/src/spam.rs:
-
 use crate::backend::{enqueue_search_on, insert_event, refresh_delivery_auth_trust_on};
 use crate::{
     AccountId, AuthenticationMethodKind, AuthenticationMethodResult, AuthenticationResultsTrust,
-    Backend, BackendError, DeliveryAuthentication, DkimAuthentication, DkimSignatureStatus,
-    LocalSpamAssessment, LocalSpamVerdict, MessageId, Result, SpamClassifierStatus,
-    SpamDomainAuthentication, SpamDomainPrior, SpamReclassificationResult, SpamTokenEvidence,
-    UserClassification,
+    Backend, BackendError, DeliveryAuthentication, DkimAuthentication, DkimSignatureEvidence,
+    DkimSignatureStatus, LocalSpamAssessment, LocalSpamVerdict, MessageId, Result,
+    SpamClassifierStatus, SpamDomainAuthentication, SpamDomainPrior, SpamReclassificationResult,
+    SpamTokenEvidence, UserClassification,
 };
 use chrono::Utc;
 use linkify::{LinkFinder, LinkKind};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::{str::FromStr, sync::OnceLock};
@@ -57,16 +54,6 @@ struct MessageFeatures {
     html: Option<String>,
     attachment_names: String,
     link_domains: Vec<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(untagged)]
-enum StoredEvidence {
-    Tokens(Vec<SpamTokenEvidence>),
-    WithPrior {
-        tokens: Vec<SpamTokenEvidence>,
-        domain_prior: SpamDomainPrior,
-    },
 }
 
 struct AuthenticatedPopularSender {
@@ -348,8 +335,8 @@ pub(crate) async fn queue_receiving_policy_update_on(
          WHERE mi.account_id = ?1 AND m.content_availability = 'complete'
          UNION ALL
          SELECT s.message_id, 'receiving_authentication_policy_changed', ?2
-         FROM local_spam_assessments s
-         WHERE json_extract(s.evidence_json, '$.domain_prior.receiving_account') = ?1",
+         FROM local_spam_domain_priors s
+         WHERE s.receiving_account_id = ?1",
             (account.to_string(), now),
         )
         .await?;
@@ -368,24 +355,20 @@ pub(crate) async fn classify_message_on(
         score_tokens_on(connection, &tokenize(&features), authenticated_sender, now).await?;
     let mut rows = connection
         .query(
-            "SELECT verdict FROM local_spam_assessments WHERE message_id = ?1",
+            "SELECT s.verdict, p.message_id IS NOT NULL
+             FROM local_spam_assessments s
+             LEFT JOIN local_spam_domain_priors p ON p.message_id = s.message_id
+             WHERE s.message_id = ?1",
             (message_id.to_string(),),
         )
         .await?;
     let previous = rows
         .next()
         .await?
-        .map(|row| row.get::<String>(0))
+        .map(|row| Ok::<_, BackendError>((row.get::<String>(0)?, row.get::<bool>(1)?)))
         .transpose()?;
     drop(rows);
     let verdict = local_verdict_text(assessment.verdict);
-    let evidence = match assessment.domain_prior {
-        Some(domain_prior) => StoredEvidence::WithPrior {
-            tokens: assessment.evidence,
-            domain_prior,
-        },
-        None => StoredEvidence::Tokens(assessment.evidence),
-    };
     connection
         .execute(
             r#"INSERT INTO local_spam_assessments(
@@ -403,18 +386,37 @@ pub(crate) async fn classify_message_on(
                 verdict,
                 assessment.score,
                 i64::try_from(assessment.model_version).unwrap_or(i64::MAX),
-                serde_json::to_string(&evidence)?,
+                serde_json::to_string(&assessment.evidence)?,
                 assessment.evaluated_at,
             ],
         )
         .await?;
+    if let Some(prior) = assessment.domain_prior {
+        connection.execute(
+            "INSERT INTO local_spam_domain_priors(message_id, receiving_account_id, evidence_json)
+             VALUES (?1, ?2, ?3) ON CONFLICT(message_id) DO UPDATE
+             SET receiving_account_id = excluded.receiving_account_id, evidence_json = excluded.evidence_json",
+            (
+                message_id.to_string(),
+                prior.receiving_account.map(|id| id.to_string()),
+                serde_json::to_string(&prior)?,
+            ),
+        ).await?;
+    } else if previous.as_ref().is_some_and(|(_, had_prior)| *had_prior) {
+        connection
+            .execute(
+                "DELETE FROM local_spam_domain_priors WHERE message_id = ?1",
+                (message_id.to_string(),),
+            )
+            .await?;
+    }
     connection
         .execute(
             "DELETE FROM spam_classification_queue WHERE message_id = ?1",
             (message_id.to_string(),),
         )
         .await?;
-    let changed = previous.as_deref() != Some(verdict);
+    let changed = previous.as_ref().map(|(verdict, _)| verdict.as_str()) != Some(verdict);
     if changed {
         enqueue_search_on(connection, message_id).await?;
     }
@@ -583,7 +585,10 @@ pub(crate) async fn load_assessment_on(
 ) -> Result<Option<LocalSpamAssessment>> {
     let mut rows = connection
         .query(
-            "SELECT verdict, score, model_version, evidence_json, evaluated_at FROM local_spam_assessments WHERE message_id = ?1",
+            "SELECT s.verdict, s.score, s.model_version, s.evidence_json, s.evaluated_at, p.evidence_json
+             FROM local_spam_assessments s
+             LEFT JOIN local_spam_domain_priors p ON p.message_id = s.message_id
+             WHERE s.message_id = ?1",
             (message_id.to_string(),),
         )
         .await?;
@@ -597,20 +602,15 @@ pub(crate) fn assessment_from_row_at(
     row: &turso::Row,
     offset: usize,
 ) -> Result<LocalSpamAssessment> {
-    let (evidence, domain_prior) =
-        match serde_json::from_str::<StoredEvidence>(&row.get::<String>(offset + 3)?)? {
-            StoredEvidence::Tokens(tokens) => (tokens, None),
-            StoredEvidence::WithPrior {
-                tokens,
-                domain_prior,
-            } => (tokens, Some(domain_prior)),
-        };
     Ok(LocalSpamAssessment {
         verdict: parse_local_verdict(&row.get::<String>(offset)?)?,
         score: row.get(offset + 1)?,
         model_version: database_u64(row.get(offset + 2)?, "spam model version")?,
-        evidence,
-        domain_prior,
+        evidence: serde_json::from_str(&row.get::<String>(offset + 3)?)?,
+        domain_prior: row
+            .get::<Option<String>>(offset + 5)?
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?,
         evaluated_at: row.get(offset + 4)?,
     })
 }
@@ -765,6 +765,27 @@ fn registrable_domain(value: &str) -> Option<String> {
     psl::domain_str(&value.trim().trim_end_matches('.').to_ascii_lowercase()).map(str::to_owned)
 }
 
+fn aligned_signing_domain(signature: &DkimSignatureEvidence) -> Option<String> {
+    if signature.status == DkimSignatureStatus::Pass
+        && signature.from_domain_aligned == Some(true)
+        && !signature.key_testing
+    {
+        signature
+            .signing_domain
+            .as_deref()
+            .and_then(registrable_domain)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn has_popular_aligned_dkim(dkim: &DkimAuthentication) -> bool {
+    dkim.signatures
+        .iter()
+        .filter_map(aligned_signing_domain)
+        .any(|domain| crate::security::popular_domains().contains(domain.as_str()))
+}
+
 async fn authenticated_popular_sender_on(
     connection: &Connection,
     message_id: MessageId,
@@ -787,17 +808,12 @@ async fn authenticated_popular_sender_on(
     let dkim: DkimAuthentication = serde_json::from_str(&row.get::<String>(0)?)?;
     let delivery_json: Option<String> = row.get(1)?;
     drop(rows);
-    if dkim.signatures.iter().any(|signature| {
-        signature.status == DkimSignatureStatus::Pass
-            && signature.from_domain_aligned == Some(true)
-            && !signature.key_testing
-            && signature
-                .signing_domain
-                .as_deref()
-                .and_then(registrable_domain)
-                .as_deref()
-                == Some(domain.as_str())
-    }) {
+    if dkim
+        .signatures
+        .iter()
+        .filter_map(aligned_signing_domain)
+        .any(|signed| signed == domain)
+    {
         return Ok(Some(AuthenticatedPopularSender {
             domain,
             authentication: SpamDomainAuthentication::LocalDkim,

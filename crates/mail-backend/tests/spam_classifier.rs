@@ -384,8 +384,8 @@ async fn popular_domain_prior_requires_trusted_alignment_and_respects_provider_j
                 .into_bytes();
         raw.extend(email(
             "notices@mailer.duolingo.com",
-            "Account billing reminder",
-            "The credit card you use for your subscription is expiring soon.",
+            "Update your payment information",
+            "Your card is about to expire. Please update your payment method to continue using your subscription.",
             300 + index,
         ));
         ImapFetchedMessage {
@@ -406,6 +406,7 @@ async fn popular_domain_prior_requires_trusted_alignment_and_respects_provider_j
     let messages = backend.messages();
     let original = messages.get(ids[0]).await.unwrap().local_spam.unwrap();
     assert!(original.domain_prior.is_none());
+    assert_eq!(original.verdict, LocalSpamVerdict::Spam);
 
     backend
         .accounts()
@@ -427,19 +428,19 @@ async fn popular_domain_prior_requires_trusted_alignment_and_respects_provider_j
     );
     assert_eq!(prior.unadjusted_score, original.score);
     assert!(adjusted.score < original.score);
+    assert_eq!(adjusted.verdict, LocalSpamVerdict::Uncertain);
+    assert_eq!(
+        messages.get(ids[0]).await.unwrap().summary.inbox_class,
+        InboxClass::Cold
+    );
 
     let junk = messages.get(ids[1]).await.unwrap();
     assert!(junk.local_spam.unwrap().domain_prior.is_some());
     assert_eq!(junk.summary.inbox_class, InboxClass::Spam);
     for id in &ids[2..] {
-        assert!(messages
-            .get(*id)
-            .await
-            .unwrap()
-            .local_spam
-            .unwrap()
-            .domain_prior
-            .is_none());
+        let spoofed = messages.get(*id).await.unwrap().local_spam.unwrap();
+        assert!(spoofed.domain_prior.is_none());
+        assert_eq!(spoofed.verdict, LocalSpamVerdict::Spam);
     }
 
     backend
@@ -455,4 +456,5 @@ async fn popular_domain_prior_requires_trusted_alignment_and_respects_provider_j
     let restored = messages.get(ids[0]).await.unwrap().local_spam.unwrap();
     assert!(restored.domain_prior.is_none());
     assert_eq!(restored.score, original.score);
+    assert_eq!(restored.verdict, LocalSpamVerdict::Spam);
 }

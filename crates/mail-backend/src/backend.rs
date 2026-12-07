@@ -677,7 +677,12 @@ impl Backend {
             if evidence.status == crate::DkimAuthenticationStatus::TemporaryFailure {
                 break;
             }
-            verified.push((message_id, blob_hash, serde_json::to_string(&evidence)?));
+            verified.push((
+                message_id,
+                blob_hash,
+                serde_json::to_string(&evidence)?,
+                crate::spam::has_popular_aligned_dkim(&evidence),
+            ));
         }
         if verified.is_empty() {
             return Ok(0);
@@ -685,9 +690,10 @@ impl Backend {
         let _search_guard = self.inner.search_sync.write().await;
         let now = Utc::now().timestamp();
         let mut changed_ids = Vec::with_capacity(verified.len());
+        let mut spam_verdict_changed = false;
         let mut connection = self.inner.connection.lock().await;
         let transaction = connection.transaction().await?;
-        for (message_id, hash, evidence) in verified {
+        for (message_id, hash, evidence, rescore_spam) in verified {
             if transaction
                 .execute(
                     "UPDATE messages SET dkim_json = ?1 WHERE id = ?2 AND blob_hash = ?3 AND json_extract(dkim_json, '$.status') = 'temporary_failure'",
@@ -697,13 +703,18 @@ impl Backend {
                 > 0
             {
                 retain_dkim_evidence_on(&transaction, message_id).await?;
-                crate::spam::classify_message_on(&transaction, message_id, now).await?;
+                if rescore_spam {
+                    spam_verdict_changed |=
+                        crate::spam::classify_message_on(&transaction, message_id, now).await?;
+                }
                 changed_ids.push(message_id);
             }
         }
         transaction.commit().await?;
         drop(connection);
-        self.flush_search_projection().await?;
+        if spam_verdict_changed {
+            self.flush_search_projection().await?;
+        }
         drop(_search_guard);
         self.evaluate_automation(&changed_ids).await?;
         Ok(changed_ids.len())
@@ -7448,7 +7459,9 @@ pub(crate) async fn load_messages_on(
     let mut rows = connection
         .query(
             format!(
-                "SELECT message_id, verdict, score, model_version, evidence_json, evaluated_at FROM local_spam_assessments WHERE message_id IN ({placeholders})"
+                "SELECT s.message_id, s.verdict, s.score, s.model_version, s.evidence_json, s.evaluated_at, p.evidence_json
+                 FROM local_spam_assessments s LEFT JOIN local_spam_domain_priors p ON p.message_id = s.message_id
+                 WHERE s.message_id IN ({placeholders})"
             ),
             params_from_iter(message_id_parameters(ids)),
         )
