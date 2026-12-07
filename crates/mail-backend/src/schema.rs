@@ -1941,6 +1941,9 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS instances_server_object
                 ON message_instances(account_id, server_object_id, message_id)
                 WHERE server_object_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS instances_message_server_object
+                ON message_instances(message_id, server_object_id, account_id, folder_id)
+                WHERE server_object_id <> '';
             CREATE INDEX IF NOT EXISTS instances_missing_server_object
                 ON message_instances(folder_id, uid_validity, imap_uid)
                 WHERE server_object_id IS NULL;

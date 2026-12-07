@@ -590,3 +590,92 @@ async fn blue_groups_existing_exact_copies_across_folders_and_before_pagination(
         assert_eq!(page.items[0].id, id);
     }
 }
+
+#[tokio::test]
+async fn existing_folder_copies_acquire_server_ids_without_redownloading_headers() {
+    use lizard_mail_backend::WorkflowView;
+
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let account = object_id_account(&backend, "reader").await;
+    let folders = [
+        object_id_folder(&backend, account, "INBOX").await,
+        object_id_folder(&backend, account, "Archive").await,
+    ];
+    let headers = "From: report@example.test\r\nSubject: Neighborhood meeting\r\n\r\n";
+    for folder in folders {
+        let responses = format!(
+            "A0001 OK authenticated\r\n\
+             * CAPABILITY IMAP4rev1\r\nA0002 OK capabilities\r\n\
+             * 1 EXISTS\r\n* OK [UIDVALIDITY 42] Stable\r\nA0003 OK examined\r\n\
+             * SEARCH 1\r\nA0004 OK found\r\n\
+             * 1 FETCH (UID 1 FLAGS () RFC822.SIZE 256 BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 16 1) BODY[HEADER.FIELDS (SUBJECT)] {{{}}}\r\n{headers})\r\nA0005 OK fetched\r\n",
+            headers.len()
+        );
+        let mut session = async_imap::Client::new(StallingImap {
+            input: responses.into_bytes(),
+            offset: 0,
+        })
+        .login("reader", "password")
+        .await
+        .unwrap();
+        assert_eq!(
+            backend
+                .sync()
+                .pull_imap_folder(&mut session, account, folder)
+                .await
+                .unwrap()
+                .message_ids
+                .len(),
+            1
+        );
+    }
+    let messages = backend.messages();
+    assert_eq!(
+        messages
+            .workflow_page(WorkflowView::ColdReview, 20)
+            .await
+            .unwrap()
+            .1,
+        2
+    );
+
+    for folder in folders {
+        let responses = concat!(
+            "A0001 OK authenticated\r\n",
+            "* CAPABILITY IMAP4rev1 X-GM-EXT-1\r\nA0002 OK capabilities\r\n",
+            "* 1 EXISTS\r\n* OK [UIDVALIDITY 42] Stable\r\nA0003 OK examined\r\n",
+            "* 1 FETCH (UID 1 X-GM-MSGID 1234)\r\nA0004 OK identity\r\n",
+            "* SEARCH\r\nA0005 OK current\r\n",
+        );
+        let mut session = async_imap::Client::new(StallingImap {
+            input: responses.as_bytes().to_vec(),
+            offset: 0,
+        })
+        .login("reader", "password")
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            backend
+                .sync()
+                .pull_imap_folder(&mut session, account, folder),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.message_ids.is_empty());
+    }
+    let (page, count) = messages
+        .workflow_page(WorkflowView::ColdReview, 20)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(
+        page.items[0].content_availability,
+        MessageContentAvailability::HeadersOnly
+    );
+}
