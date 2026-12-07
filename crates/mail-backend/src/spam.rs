@@ -683,9 +683,20 @@ async fn score_tokens_on(
     authenticated_sender: Option<AuthenticatedPopularSender>,
     now: i64,
 ) -> Result<LocalSpamAssessment> {
-    let status = status_on(connection).await?;
-    let spam_total = status.seed_spam_messages + status.user_spam_messages;
-    let ham_total = status.seed_ham_messages + status.user_ham_messages;
+    // Scoring runs once per message. Read the model totals without counting
+    // the remaining reclassification queue on each evaluation.
+    let mut model = connection.query(
+        "SELECT seed_spam_messages + user_spam_messages, seed_ham_messages + user_ham_messages,
+                model_version FROM spam_model_meta WHERE singleton = 1",
+        (),
+    ).await?;
+    let row = model.next().await?.ok_or_else(|| {
+        BackendError::InvalidInput("local spam model is not initialized".into())
+    })?;
+    let spam_total = database_u64(row.get(0)?, "model spam messages")?;
+    let ham_total = database_u64(row.get(1)?, "model legitimate messages")?;
+    let model_version = database_u64(row.get(2)?, "spam model version")?;
+    drop(model);
     if spam_total == 0 || ham_total == 0 {
         return Err(BackendError::InvalidInput(
             "local spam model requires both spam and legitimate examples".into(),
@@ -748,7 +759,7 @@ async fn score_tokens_on(
     Ok(LocalSpamAssessment {
         verdict,
         score,
-        model_version: status.model_version,
+        model_version,
         evidence,
         domain_prior,
         evaluated_at: now,
