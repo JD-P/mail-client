@@ -59,6 +59,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use zeroize::{Zeroize, Zeroizing};
 
 mod delayed_tooltip;
+mod keyboard_row_outline;
 mod message_move;
 mod reader_copy_menu;
 mod reader_fonts;
@@ -10659,11 +10660,7 @@ fn inbox_rows(app: &App) -> Element<'_, UiMessage> {
     }
     let mut rows = column![].spacing(5);
     for (index, message) in app.messages.iter().enumerate() {
-        rows = rows.push(message_row(
-            app,
-            message,
-            app.active_tab == Some(message.id) || app.list_selected == index,
-        ));
+        rows = rows.push(message_row(app, message, index));
     }
     if let Some(_cursor) = &app.next_cursor {
         rows = rows.push(
@@ -10798,8 +10795,9 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
 fn message_row<'a>(
     app: &'a App,
     message: &'a MessageSummary,
-    selected: bool,
+    index: usize,
 ) -> Element<'a, UiMessage> {
+    let reading = app.active_tab == Some(message.id);
     let from_address = message.from_address.as_deref().unwrap_or("Unknown sender");
     let sender = if message.inbox_class == InboxClass::Warm {
         app.contact_for_address(from_address)
@@ -10853,8 +10851,17 @@ fn message_row<'a>(
     )
     .padding([9, 8])
     .width(Length::Fill)
-    .style(message_button(selected, accent))
+    .style(message_button(reading, accent))
     .on_press(UiMessage::OpenMessage(message.clone()));
+    let message_button: Element<'_, UiMessage> = if !reading && app.list_selected == index {
+        stack![
+            message_button,
+            Element::new(keyboard_row_outline::KeyboardRowOutline)
+        ]
+        .into()
+    } else {
+        message_button.into()
+    };
     row![
         button(
             text(if app.selected_messages.contains_key(&message.id) {
