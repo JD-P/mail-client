@@ -22,6 +22,7 @@ mod heuristic;
 mod id;
 mod identity;
 mod imap;
+mod imap_copy_repair;
 mod imap_engine;
 mod imap_mutation;
 mod imap_worker;

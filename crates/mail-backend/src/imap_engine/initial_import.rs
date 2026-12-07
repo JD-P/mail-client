@@ -117,6 +117,7 @@ impl ImapAccountEngine {
         )
         .await?;
         let (mut session, capabilities) = self.connect_and_authenticate(&account).await?;
+        let object_id_kind = crate::imap::ImapObjectIdKind::from_capabilities(&capabilities);
         let names = capability_names(&capabilities);
         self.store_account_state(
             account_id,
@@ -179,6 +180,7 @@ impl ImapAccountEngine {
                             account_id,
                             mailbox.folder_id,
                             Some((since, before)),
+                            object_id_kind,
                         ),
                     )
                     .await

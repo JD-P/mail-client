@@ -11,7 +11,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 version INTEGER NOT NULL
             );
             INSERT INTO schema_meta(version)
-                SELECT 31 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
+                SELECT 32 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
 
             CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY,
@@ -266,6 +266,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 imap_uid INTEGER NOT NULL,
                 mod_sequence INTEGER,
                 flags_json TEXT NOT NULL,
+                server_object_id TEXT,
                 PRIMARY KEY(folder_id, uid_validity, imap_uid)
             );
 
@@ -1887,7 +1888,29 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             .await?;
         version = 31;
     }
-    if version != 31 {
+    if version == 31 {
+        let mut columns = connection
+            .query("PRAGMA table_info(message_instances)", ())
+            .await?;
+        let mut has_object_id = false;
+        while let Some(row) = columns.next().await? {
+            has_object_id |= row.get::<String>(1)? == "server_object_id";
+        }
+        drop(columns);
+        if !has_object_id {
+            connection
+                .execute(
+                    "ALTER TABLE message_instances ADD COLUMN server_object_id TEXT",
+                    (),
+                )
+                .await?;
+        }
+        connection
+            .execute("UPDATE schema_meta SET version = 32", ())
+            .await?;
+        version = 32;
+    }
+    if version != 32 {
         return Err(crate::BackendError::InvalidInput(format!(
             "unsupported database schema version {version}"
         )));
@@ -1915,6 +1938,26 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 WHERE list_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS instances_account_message
                 ON message_instances(account_id, message_id);
+            CREATE INDEX IF NOT EXISTS instances_server_object
+                ON message_instances(account_id, server_object_id, message_id)
+                WHERE server_object_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS instances_message_server_object
+                ON message_instances(message_id, server_object_id, account_id, folder_id)
+                WHERE server_object_id <> '';
+            CREATE INDEX IF NOT EXISTS instances_missing_server_object
+                ON message_instances(folder_id, uid_validity, imap_uid)
+                WHERE server_object_id IS NULL;
+            CREATE INDEX IF NOT EXISTS messages_complete_blob
+                ON messages(blob_hash, received_at, id)
+                WHERE content_availability = 'complete';
+            CREATE INDEX IF NOT EXISTS messages_parent
+                ON messages(parent_message_id) WHERE parent_message_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS imap_mutations_message
+                ON imap_mutations(message_id);
+            CREATE INDEX IF NOT EXISTS filter_rule_applications_message
+                ON filter_rule_applications(message_id);
+            CREATE INDEX IF NOT EXISTS calendar_events_source_message
+                ON calendar_events(source_message_id) WHERE source_message_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS account_storage_reservations_message
                 ON account_storage_reservations(message_id, account_id);
             CREATE INDEX IF NOT EXISTS openpgp_bindings_address
@@ -2248,7 +2291,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 31);
+        assert_eq!(row.get::<i64>(0).unwrap(), 32);
         assert_eq!(row.get::<String>(1).unwrap(), r#"{"received_at":123}"#);
         drop(rows);
 
@@ -2291,7 +2334,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            31
+            32
         );
         drop(rows);
 
@@ -2428,7 +2471,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 31);
+        assert_eq!(row.get::<i64>(0).unwrap(), 32);
         assert_eq!(row.get::<String>(1).unwrap(), "CaseSensitive@example.test");
         assert!(row.get::<bool>(2).unwrap());
         assert!(row.get::<bool>(3).unwrap());
@@ -2477,7 +2520,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 31);
+        assert_eq!(row.get::<i64>(0).unwrap(), 32);
         assert_eq!(row.get::<String>(1).unwrap(), "action");
         assert_eq!(row.get::<String>(2).unwrap(), "manual");
         assert_eq!(row.get::<Option<String>>(3).unwrap(), None);
@@ -2533,7 +2576,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            31
+            32
         );
         drop(rows);
         let mut rows = connection
@@ -2595,7 +2638,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 31);
+        assert_eq!(row.get::<i64>(0).unwrap(), 32);
         assert_eq!(row.get::<String>(1).unwrap(), "folder-one");
     }
 
@@ -2653,7 +2696,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 31);
+        assert_eq!(row.get::<i64>(0).unwrap(), 32);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
     }
 
@@ -2707,7 +2750,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            31
+            32
         );
     }
 
@@ -2888,7 +2931,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            31
+            32
         );
     }
 }

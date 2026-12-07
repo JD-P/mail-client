@@ -2,7 +2,7 @@ use crate::backend::{
     enqueue_search_on, insert_event, refresh_junk_mailbox_evidence_in_transaction,
     refresh_remote_in_transaction,
 };
-use crate::imap::imap_fetch_state;
+use crate::imap::{imap_fetch_state, ImapObjectIdKind};
 use crate::imap_mutation::normalize_mutable_flags;
 use crate::{
     Account, AccountId, AccountKind, Backend, BackendError, Folder, FolderId, ImapMutation,
@@ -1959,10 +1959,10 @@ impl ImapAccountEngine {
         // Complete bodies are a separate bounded hydration phase, allowing
         // header projections to become useful before the local mirror catches
         // up.
-        let pulled = self
-            .backend
-            .sync()
-            .pull_imap_folder(session, account_id, mailbox.folder_id)
+        let sync = self.backend.sync();
+        let object_id_kind = ImapObjectIdKind::from_capabilities(capabilities);
+        let (pulled, _) = sync
+            .pull_imap_folder_range(session, account_id, mailbox.folder_id, None, object_id_kind)
             .await?;
         let keyword_capability_changed = self
             .store_mailbox_success(
