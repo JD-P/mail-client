@@ -7847,10 +7847,7 @@ fn raw_message_view(app: &App) -> Element<'_, UiMessage> {
             }
         ),
         container(row![
-            button(text("← Security").size(12))
-                .padding([8, 12])
-                .style(nav_button(false, MUTED))
-                .on_press(UiMessage::OpenSecurityEvidence(raw.message_id)),
+            reader_back_button("Security", UiMessage::OpenSecurityEvidence(raw.message_id)),
             Space::with_width(Length::Fill),
             button(text("Export .eml…").size(12))
                 .padding([8, 12])
@@ -7909,10 +7906,7 @@ fn message_tags_view(app: &App) -> Element<'_, UiMessage> {
         ),
         container(
             row![
-                button(text("← Message").size(12))
-                    .padding([8, 12])
-                    .style(nav_button(false, MUTED))
-                    .on_press(UiMessage::ReturnToMail),
+                reader_back_button("Message", UiMessage::ReturnToMail),
                 text_input("New tag name", &app.tag_name)
                     .on_input(UiMessage::TagNameChanged)
                     .on_submit(UiMessage::CreateMessageTag)
@@ -7950,10 +7944,7 @@ fn security_evidence_view(app: &App) -> Element<'_, UiMessage> {
             "Cryptographic facts, provider observations, spam evidence, and heuristic findings are kept distinct."
         ),
         container(row![
-            button(text("← Message").size(12))
-                .padding([8, 12])
-                .style(nav_button(false, MUTED))
-                .on_press(UiMessage::ReturnToMail),
+            reader_back_button("Message", UiMessage::ReturnToMail),
             Space::with_width(Length::Fill),
             button(text("View raw message").size(12))
                 .padding([8, 12])
@@ -7972,6 +7963,19 @@ fn security_evidence_view(app: &App) -> Element<'_, UiMessage> {
     ]
     .width(Length::Fill)
     .height(Length::Fill)
+    .into()
+}
+
+fn reader_back_button(label: &'static str, message: UiMessage) -> Element<'static, UiMessage> {
+    button(
+        text(format!("‹  {label}"))
+            .font(reader_toolbar::SEMIBOLD)
+            .size(13)
+            .line_height(iced::Pixels(20.0)),
+    )
+    .padding([8, 12])
+    .style(nav_button(false, MUTED))
+    .on_press(message)
     .into()
 }
 
@@ -10856,6 +10860,8 @@ fn message_row<'a>(
     message: &'a MessageSummary,
     index: usize,
 ) -> Element<'a, UiMessage> {
+    use iced::advanced::text::Renderer as _;
+
     let reading = app.active_tab == Some(message.id);
     let from_address = message.from_address.as_deref().unwrap_or("Unknown sender");
     let sender = if message.inbox_class == InboxClass::Warm {
@@ -10872,7 +10878,12 @@ fn message_row<'a>(
     } else {
         Color::WHITE
     };
-    let dot = if message.is_read { "·" } else { "●" };
+    let dot_size: u16 = if message.is_read { 3 } else { 8 };
+    let dot = container(container(Space::new(dot_size, dot_size)).style(move |_| {
+        container::background(accent).border(border::rounded(f32::from(dot_size) / 2.0))
+    }))
+    .center_x(8)
+    .center_y(16);
     let attachment = if message.has_attachment {
         "  +file"
     } else {
@@ -10886,7 +10897,7 @@ fn message_row<'a>(
     };
     let message_button = button(
         row![
-            text(dot).size(10).color(accent),
+            dot,
             column![
                 row![
                     text(shorten(sender, 29))
@@ -10922,21 +10933,31 @@ fn message_row<'a>(
         } else {
             message_button.into()
         };
+    let selected = app.selected_messages.contains_key(&message.id);
+    let check = if selected {
+        iced::Renderer::CHECKMARK_ICON.to_string()
+    } else {
+        String::new()
+    };
+    let box_icon = container(
+        text(check)
+            .font(iced::Renderer::ICON_FONT)
+            .size(10)
+            .line_height(iced::Pixels(12.0)),
+    )
+    .center_x(14)
+    .center_y(14)
+    .style(move |_| container::Style {
+        border: border::rounded(3)
+            .width(1)
+            .color(if selected { accent } else { MUTED }),
+        ..container::Style::default()
+    });
     row![
-        button(
-            text(if app.selected_messages.contains_key(&message.id) {
-                "☑"
-            } else {
-                "☐"
-            })
-            .size(13)
-        )
-        .padding([9, 5])
-        .style(nav_button(
-            app.selected_messages.contains_key(&message.id),
-            accent
-        ))
-        .on_press(UiMessage::ToggleBulk(message.id)),
+        button(box_icon)
+            .padding([9, 5])
+            .style(nav_button(selected, accent))
+            .on_press(UiMessage::ToggleBulk(message.id)),
         message_button,
     ]
     .spacing(4)
