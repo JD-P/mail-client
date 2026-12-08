@@ -47,7 +47,14 @@ pub(super) async fn exchange(
         input.flush().await?;
         drop(input);
         payload.zeroize();
-        let length = output.read_u32().await? as usize;
+        let length = match output.read_u32().await {
+            Ok(length) => length as usize,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                child.success().await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         if length > MAX_WORKER_RESPONSE_BYTES {
             return Err(io::Error::other(
                 "IMAP worker response exceeds its protocol limit",
@@ -131,18 +138,28 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
             let executable = std::env::current_exe()?.canonicalize()?;
             let bytes = Zeroizing::new(serde_json::to_vec(&(profile.as_path(), address))?);
             let addresses = [address];
-            let worker = exchange(
-                &executable,
-                LaunchPolicy {
-                    profile: &profile,
-                    limits: &limits,
-                    addresses: &addresses,
-                    connect_timeout: Duration::from_secs(2),
-                    mode: "--windows-sandbox-probe",
-                },
-                bytes,
-                Duration::from_secs(30),
-            );
+            let worker = async {
+                let evidence = exchange(
+                    &executable,
+                    LaunchPolicy {
+                        profile: &profile,
+                        limits: &limits,
+                        addresses: &addresses,
+                        connect_timeout: Duration::from_secs(2),
+                        mode: "--windows-sandbox-probe",
+                    },
+                    bytes,
+                    Duration::from_secs(30),
+                )
+                .await?;
+                if evidence != b"ok" {
+                    return Err(io::Error::other(format!(
+                        "Windows IMAP isolation probe failed: {}",
+                        String::from_utf8_lossy(&evidence)
+                    )));
+                }
+                Ok(())
+            };
             let echo = async {
                 let (mut socket, _) = listener.accept().await?;
                 if socket.read_u8().await? != 42 {
@@ -150,10 +167,7 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
                 }
                 socket.write_u8(23).await
             };
-            let (evidence, ()) = tokio::try_join!(worker, echo)?;
-            if evidence != b"ok" {
-                return Err(io::Error::other("Windows IMAP isolation probe failed"));
-            }
+            tokio::try_join!(worker, echo)?;
             drop(backend);
             println!("Windows IMAP AppContainer, file restrictions and TCP relay verified");
             Ok::<(), io::Error>(())
@@ -162,9 +176,23 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
 }
 
 pub(super) fn probe(argument: Option<std::ffi::OsString>) -> Result<(), String> {
+    use std::io::Write;
+    // This mode receives only synthetic probe data. Report which check failed
+    // through its reply instead of relying on the discarded worker stderr.
+    let result = probe_access(argument);
+    let evidence = result.as_ref().err().map_or("ok", String::as_str);
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(&(evidence.len() as u32).to_be_bytes())
+        .and_then(|()| stdout.write_all(evidence.as_bytes()))
+        .and_then(|()| stdout.flush())
+        .map_err(|error| error.to_string())
+}
+
+fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
     verify(None)?;
     let handle = broker_handle(argument)?;
-    use std::io::{Read, Write};
+    use std::io::Read;
     let mut header = [0; 4];
     let mut input = io::stdin().lock();
     input
@@ -197,7 +225,7 @@ pub(super) fn probe(argument: Option<std::ffi::OsString>) -> Result<(), String> 
     let direct = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1));
     match direct {
         Err(error) if matches!(error.raw_os_error(), Some(10_013 | 10_107)) => {}
-        _ => return Err("Windows IMAP worker was not denied direct network access".into()),
+        _ => return Err(format!("expected a Winsock access denial, got {direct:?}")),
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -216,12 +244,6 @@ pub(super) fn probe(argument: Option<std::ffi::OsString>) -> Result<(), String> 
             }
             Ok::<(), io::Error>(())
         })
-        .map_err(|error| error.to_string())?;
-    let mut stdout = io::stdout().lock();
-    stdout
-        .write_all(&2u32.to_be_bytes())
-        .and_then(|()| stdout.write_all(b"ok"))
-        .and_then(|()| stdout.flush())
         .map_err(|error| error.to_string())
 }
 
