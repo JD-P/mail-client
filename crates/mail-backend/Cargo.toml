@@ -73,6 +73,7 @@ name = "lizard-mail-server"
 path = "src/bin/lizard-mail-server.rs"
 
 [target.'cfg(windows)'.dependencies]
+dunce = "1.0.5"
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization",

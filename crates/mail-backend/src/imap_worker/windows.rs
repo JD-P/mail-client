@@ -192,7 +192,9 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
             };
             tokio::try_join!(worker, echo)?;
             drop(backend);
-            println!("Windows IMAP AppContainer, file restrictions and TCP relay verified");
+            println!(
+                "Windows IMAP AppContainer, file restrictions, shared WAL and TCP relay verified"
+            );
             Ok::<(), io::Error>(())
         })
         .map_err(|error| error.to_string())
@@ -265,6 +267,17 @@ fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
             if stream.read_u8().await? != 23 {
                 return Err(io::Error::other("IMAP TCP relay returned the wrong bytes"));
             }
+            eprintln!("IMAP probe: open the shared WAL database");
+            let database_path = profile.join("mail.db");
+            let database = crate::backend::profile_database_builder(
+                database_path
+                    .to_str()
+                    .ok_or_else(|| io::Error::other("non-UTF-8 database path"))?,
+            )
+            .build()
+            .await
+            .map_err(io::Error::other)?;
+            database.connect().map_err(io::Error::other)?;
             Ok::<(), io::Error>(())
         })
         .map_err(|error| error.to_string())

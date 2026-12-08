@@ -271,6 +271,13 @@ impl Drop for SearchPublicationGuard<'_> {
 
 /// All processes that open a profile must use the same shared-WAL VFS.
 pub(crate) fn profile_database_builder(database_path: &str) -> turso::Builder {
+    // Turso queries the drive type of the root returned for this path. A
+    // normal drive-letter path lets an AppContainer resolve that root without
+    // granting its token access to the root directory itself.
+    #[cfg(windows)]
+    let database_path = dunce::simplified(std::path::Path::new(database_path))
+        .to_str()
+        .unwrap_or(database_path);
     let builder = turso::Builder::new_local(database_path)
         .experimental_index_method(true)
         .experimental_multiprocess_wal(true);
