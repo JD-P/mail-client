@@ -18,6 +18,25 @@ const DEFAULT_MINIMUM_FREE_BYTES: u64 = 64 * 1024 * 1024;
 const BUDGET_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_AUDIT_ISSUES: usize = 100_000;
 
+#[cfg(not(windows))]
+use fs2::available_space;
+
+#[cfg(windows)]
+fn available_space(path: &Path) -> std::io::Result<u64> {
+    use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    // Query the profile directory directly. fs2 queries the volume root,
+    // which is outside the Windows IMAP worker's filesystem access.
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: The directory path is NUL terminated and the output is a valid u64.
+    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, null_mut(), null_mut()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StorageLimits {
     /// Maximum bytes occupied by the complete profile. `None` leaves profile
@@ -1048,12 +1067,12 @@ impl StorageBudget {
             total_bytes,
             blob_bytes: state.observed_blob_bytes,
             other_bytes: state.observed_non_blob_bytes,
-            available_filesystem_bytes: fs2::available_space(&self.profile_dir).map_err(
-                |source| BackendError::Io {
+            available_filesystem_bytes: available_space(&self.profile_dir).map_err(|source| {
+                BackendError::Io {
                     path: self.profile_dir.clone(),
                     source,
-                },
-            )?,
+                }
+            })?,
             profile_quota_bytes: self.limits.max_profile_bytes,
             minimum_free_bytes: self.limits.minimum_free_bytes,
             ..StorageUsage::default()
@@ -1189,7 +1208,7 @@ impl StorageReservation {
         }
         let unmaterialized = sum_unmaterialized(state.reservations.values().copied())?;
         let available =
-            fs2::available_space(&self.budget.profile_dir).map_err(|source| BackendError::Io {
+            available_space(&self.budget.profile_dir).map_err(|source| BackendError::Io {
                 path: self.budget.profile_dir.clone(),
                 source,
             })?;
@@ -1318,7 +1337,7 @@ async fn measure_non_blob_profile(profile_dir: PathBuf) -> Result<u64> {
 async fn measure_profile(profile_dir: PathBuf, limits: StorageLimits) -> Result<StorageUsage> {
     tokio::task::spawn_blocking(move || {
         let mut usage = StorageUsage {
-            available_filesystem_bytes: fs2::available_space(&profile_dir).map_err(|source| {
+            available_filesystem_bytes: available_space(&profile_dir).map_err(|source| {
                 BackendError::Io {
                     path: profile_dir.clone(),
                     source,

@@ -278,6 +278,14 @@ fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
             .await
             .map_err(io::Error::other)?;
             database.connect().map_err(io::Error::other)?;
+            eprintln!("IMAP probe: reserve space for a message");
+            let budget = crate::storage::StorageBudget::from_observed(
+                profile,
+                crate::StorageLimits::default(),
+                crate::StorageUsage::default(),
+            );
+            let mut reservation = budget.start_reservation().await.map_err(io::Error::other)?;
+            reservation.grow(1).map_err(io::Error::other)?;
             Ok::<(), io::Error>(())
         })
         .map_err(|error| error.to_string())
