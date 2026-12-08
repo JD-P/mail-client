@@ -74,6 +74,8 @@ jobs:
       - name: Build the GUI and configure the worker ACL
         run: |
           ./packaging/build-windows-app.ps1 (Join-Path $env:RUNNER_TEMP 'Lizard Mail') (Join-Path $env:RUNNER_TEMP 'dejavu-fonts-ttf-2.37')
+      - name: Check authenticated backend startup in the packaged app
+        run: python packaging/smoke-http-backend.py (Join-Path $env:RUNNER_TEMP 'Lizard Mail/lizard-mail-gui.exe')
       - name: Check isolated rendering and access denials
         run: |
           $app = Join-Path $env:RUNNER_TEMP 'Lizard Mail'
@@ -93,6 +95,18 @@ jobs:
           & (Join-Path $standalone 'lizard-mail-gui.exe') --renderer-self-test $privateFile
           if ($LASTEXITCODE -eq 0) { throw 'The standalone GUI rendered without the packaged worker.' }
           exit 0
+      - name: Check the packaged IMAP sandbox
+        run: |
+          $app = Join-Path $env:RUNNER_TEMP 'Lizard Mail'
+          $worker = Join-Path $app 'lizard-mail-sync-worker.exe'
+          $profile = Join-Path $env:RUNNER_TEMP 'Lizard IMAP sandbox probe'
+          & $worker --sandbox-self-test $profile
+          if ($LASTEXITCODE -ne 0) { throw 'Windows IMAP sandbox self-test failed.' }
+      - name: Synchronize TLS fixtures through the packaged IMAP worker
+        run: |
+          $env:LIZARD_TEST_IMAP_WORKER = Join-Path $env:RUNNER_TEMP 'Lizard Mail/lizard-mail-sync-worker.exe'
+          cargo test --locked --release -p lizard-mail-backend --test desktop_imap -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Windows IMAP synchronization test failed.' }
       - name: Upload Windows desktop artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

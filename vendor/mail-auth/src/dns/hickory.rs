@@ -26,6 +26,12 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) type TxtLookup = Arc<
+    dyn Fn(Name) -> std::pin::Pin<Box<dyn std::future::Future<Output = QueryResult<Vec<Vec<u8>>>> + Send>>
+        + Send
+        + Sync,
+>;
+
 impl MessageAuthenticator {
     /// Creates an authenticator that queries Cloudflare's public resolvers
     /// over DNS-over-TLS (RFC 7858). Requires `aws-lc-rs` or
@@ -127,34 +133,41 @@ impl MessageAuthenticator {
             resolver: TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
                 .with_options(options)
                 .build()?,
+            txt_lookup: None,
             max_negative_ttl: DEFAULT_MAX_NEGATIVE_TTL,
         })
     }
 
+    /// Route DKIM TXT queries through a caller-supplied socket provider while
+    /// retaining the Quad9 TLS configuration and local DNSSEC validation.
+    #[cfg(any(feature = "aws-lc-rs", feature = "dns-tls-ring"))]
+    pub fn new_quad9_tls_with_txt_runtime(
+        runtime: impl hickory_resolver::net::runtime::RuntimeProvider,
+        timeout: std::time::Duration,
+        attempts: usize,
+    ) -> Result<Self, NetError> {
+        let mut authenticator = Self::new_quad9_tls_bounded(timeout, attempts)?;
+        let mut options = dnssec_resolver_options();
+        options.timeout = timeout;
+        options.attempts = attempts.max(1);
+        let resolver = Arc::new(
+            hickory_resolver::Resolver::builder_with_config(ResolverConfig::tls(&QUAD9), runtime)
+                .with_options(options)
+                .build()?,
+        );
+        authenticator.txt_lookup = Some(Arc::new(move |name| {
+            let resolver = resolver.clone();
+            Box::pin(async move { txt_entry(resolver.txt_lookup(name).await?) })
+        }));
+        Ok(authenticator)
+    }
+
     pub(crate) async fn query_txt(&self, key: &str) -> QueryResult<Vec<Vec<u8>>> {
-        let lookup = self
-            .resolver
-            .txt_lookup(Name::from_str_relaxed::<&str>(key)?)
-            .await?;
-        let expires = lookup.valid_until();
-        let mut entry: Vec<Vec<u8>> = Vec::new();
-        for record in lookup.answers() {
-            let RData::TXT(txt) = &record.data else {
-                continue;
-            };
-            match txt.txt_data.len() {
-                0 => {}
-                1 => entry.push(txt.txt_data[0].to_vec()),
-                _ => {
-                    let mut data = Vec::with_capacity(255 * txt.txt_data.len());
-                    for chunk in txt.txt_data.iter() {
-                        data.extend_from_slice(chunk);
-                    }
-                    entry.push(data);
-                }
-            }
+        let name = Name::from_str_relaxed::<&str>(key)?;
+        match &self.txt_lookup {
+            Some(query) => query(name).await,
+            None => txt_entry(self.resolver.txt_lookup(name).await?),
         }
-        Ok(DnsEntry { entry, expires })
     }
 
     pub(crate) async fn query_mx(&self, key: &str) -> QueryResult<Vec<(u16, Box<str>)>> {
@@ -307,4 +320,25 @@ mod test {
         let err = Name::from_str_relaxed(format!("{}.example.org", "a".repeat(64))).unwrap_err();
         assert_eq!(Error::from(err), Error::Parse);
     }
+}
+
+fn txt_entry(lookup: hickory_resolver::lookup::Lookup) -> QueryResult<Vec<Vec<u8>>> {
+    let expires = lookup.valid_until();
+    let mut entry = Vec::new();
+    for record in lookup.answers() {
+        if let RData::TXT(txt) = &record.data {
+            match txt.txt_data.len() {
+                0 => continue,
+                1 => entry.push(txt.txt_data[0].to_vec()),
+                _ => {
+                    let mut data = Vec::with_capacity(255 * txt.txt_data.len());
+                    for chunk in txt.txt_data.iter() {
+                        data.extend_from_slice(chunk);
+                    }
+                    entry.push(data);
+                }
+            }
+        }
+    }
+    Ok(DnsEntry { entry, expires })
 }

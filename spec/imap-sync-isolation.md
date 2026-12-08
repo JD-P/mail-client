@@ -1,8 +1,8 @@
 # IMAP synchronization isolation
 
-Status: implemented for Linux x86-64 hosts with Landlock ABI 6 or newer.
-Unsupported kernels and platforms fail closed; they do not silently run the
-isolated API without a sandbox.
+The managed engine requires Linux x86-64 with Landlock ABI 6 or newer,
+macOS with Seatbelt, or Windows with LPAC and shared-WAL support. Sandbox
+setup failure is reported as an account error.
 
 ## Threat model
 
@@ -93,6 +93,40 @@ calls. The filter therefore kills any syscall number carrying
 x32-enabled kernel could bypass an exact-number denylist. A subprocess test
 issues an x32-numbered syscall and requires termination by `SIGSYS`, including
 on kernels where x32 itself is disabled.
+
+## Windows sandbox
+
+The supervisor starts `lizard-mail-sync-worker.exe` in a capability-free Less
+Privileged AppContainer. Each mail profile has its own AppContainer SID. The
+process is born inside a kill-on-close Job Object with a single-process limit,
+CPU and memory budgets, a child-process restriction, and Win32k lockdown. The
+worker verifies its token and mitigations before reading the request.
+
+The profile root only needs listing and traversal rights. The supervisor
+adds ACLs for the three database files and the `blobs` and `downloads` trees.
+Only permitted write targets receive a low-integrity label. The supervisor
+refuses to propagate these ACLs through reparse points. The portable worker
+executable must be accessible to the launching user so it can authorize the
+profile's AppContainer to execute that file. Windows uses Turso's IOCP VFS so
+the worker, supervisor and device administration can share WAL locks.
+
+The process has zero network capabilities. The supervisor relays TCP over
+inherited or duplicated, connected Windows pipe handles. Its routing table
+contains the account's resolved IMAP addresses and Quad9's fixed DNS-over-TLS
+addresses. The worker runs IMAP TLS, DNS TLS and DNSSEC validation. The broker
+accepts a fixed route id, limits the number of open connections, and cancels
+its relays when the worker exits. This supports loopback and private IMAP
+servers without adding Windows firewall exemptions.
+
+Windows enforces the wall-clock, CPU and memory limits. The existing backend
+storage limits still apply. Windows Job Objects have no equivalent of the
+Unix per-file size limit. The packaged sandbox probe checks mail-data write
+access, credential and unrelated-file denials, direct TCP denial, and the
+allowlisted TCP relay. A separate native fixture exercises IMAP over TLS and
+publishes a synchronized message through the parent backend.
+
+A compromised worker can still send bytes to an allowed endpoint or change
+its writable mail data.
 
 ## Explicit compatibility escape hatch
 

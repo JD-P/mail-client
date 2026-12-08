@@ -1,4 +1,4 @@
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", windows))]
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{Datelike, Days, Months, NaiveDate, Utc};
@@ -21,12 +21,20 @@ use tokio_rustls::{
     TlsAcceptor,
 };
 
+fn profile_prefix() -> &'static str {
+    if cfg!(windows) {
+        "Lizard IMAP "
+    } else {
+        "Lizard \"IMAP\" "
+    }
+}
+
 const USER: &str = "reader@example.test";
 const HEADERS: &str = concat!(
     "From: Sender <sender@example.test>\r\n",
     "To: Reader <reader@example.test>\r\n",
-    "Subject: macOS IMAP fixture\r\n",
-    "Message-ID: <macos-imap@example.test>\r\n",
+    "Subject: Native IMAP fixture\r\n",
+    "Message-ID: <native-imap@example.test>\r\n",
     "Date: Mon, 16 Nov 2026 10:00:00 +0000\r\n",
     "Content-Type: text/plain; charset=utf-8\r\n\r\n"
 );
@@ -40,7 +48,7 @@ impl CredentialProvider for OAuthCredential {
         reference: &'a str,
     ) -> BoxFuture<'a, lizard_mail_backend::Result<ImapCredential>> {
         Box::pin(async move {
-            assert_eq!(reference, "test-only:macos");
+            assert_eq!(reference, "test-only:desktop-imap");
             Ok(ImapCredential::OAuth2 {
                 access_token: SecretValue::new("synthetic-oauth-token"),
             })
@@ -71,10 +79,10 @@ async fn bundled_worker_syncs_a_message_over_tls_with_xoauth2() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(serve_mail(listener, TlsAcceptor::from(Arc::new(tls))));
-    // A quoted path exercises the same Seatbelt literal escaping needed by
-    // real profile paths while the parent and worker share the database.
+    // A path with spaces exercises native profile handling while the parent
+    // and worker share the database. macOS also checks Seatbelt quote escaping.
     let profile = tempfile::Builder::new()
-        .prefix("Lizard \"IMAP\" ")
+        .prefix(profile_prefix())
         .tempdir()
         .unwrap();
     let mut config = BackendConfig::new(profile.path());
@@ -83,9 +91,9 @@ async fn bundled_worker_syncs_a_message_over_tls_with_xoauth2() {
     let account = backend
         .accounts()
         .add(NewAccount {
-            name: "Mac TLS fixture".into(),
+            name: "Native TLS fixture".into(),
             kind: AccountKind::Imap,
-            credential_ref: Some("test-only:macos".into()),
+            credential_ref: Some("test-only:desktop-imap".into()),
             imap: Some(ImapSettings {
                 host: "localhost".into(),
                 port,
@@ -114,7 +122,7 @@ async fn bundled_worker_syncs_a_message_over_tls_with_xoauth2() {
     let report = engine
         .sync_once(account.id)
         .await
-        .expect("synchronize using the macOS sandbox");
+        .expect("synchronize using the native sandbox");
     let messages = backend
         .messages()
         .list(MessageFilter::default())
@@ -245,7 +253,7 @@ async fn first_import_publishes_recent_mail_before_six_month_history_groups() {
         .add(NewAccount {
             name: "Staged import fixture".into(),
             kind: AccountKind::Imap,
-            credential_ref: Some("test-only:macos".into()),
+            credential_ref: Some("test-only:desktop-imap".into()),
             imap: Some(ImapSettings {
                 host: "localhost".into(),
                 port,

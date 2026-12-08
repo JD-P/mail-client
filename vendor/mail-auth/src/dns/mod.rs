@@ -49,7 +49,7 @@ pub mod cache;
 #[cfg(feature = "dns-doh")]
 mod doh;
 #[cfg(not(feature = "dns-doh"))]
-mod hickory;
+pub(crate) mod hickory;
 mod lookup;
 mod query;
 mod txt;

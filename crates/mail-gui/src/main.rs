@@ -22,6 +22,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", lizard::runtime::renderer_package_sid()?);
             return Ok(());
         }
+        Some("--backend") => {
+            tokio::runtime::Builder::new_multi_thread().enable_all().build()?
+                .block_on(lizard_mail_backend::http_api::run_command(std::env::args_os().skip(2)))
+                .map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+        Some("--backend-local") => {
+            let profile = std::env::args_os().nth(2).ok_or("Missing backend profile")?;
+            tokio::runtime::Builder::new_multi_thread().enable_all().build()?
+                .block_on(lizard_mail_backend::http_api::run_local(profile.into()))
+                .map_err(|error| error.to_string())?;
+            return Ok(());
+        }
         Some("worker-stdio") => return lizard::runtime::run_worker_stdio(),
         Some("--version" | "-V") => {
             println!("lizard-mail-gui {}", env!("CARGO_PKG_VERSION"));
@@ -29,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("--help" | "-h") => {
             println!(
-                "Lizard Mail desktop client\n\nUsage: lizard-mail-gui [--profile PATH]\n       lizard-mail-gui [PATH]"
+                "Lizard Mail desktop client\n\nUsage: lizard-mail-gui [--profile PATH]\n       lizard-mail-gui [PATH]\n       lizard-mail-gui --backend --help"
             );
             return Ok(());
         }

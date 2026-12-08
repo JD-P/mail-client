@@ -57,6 +57,7 @@ async fn sync_account_inner(
     id: AccountId,
 ) -> lizard_mail_backend::Result<SyncOutput> {
     let worker = backend.managed_imap_account_engine(ImapAccountEngineConfig::default())?;
+    if backend.is_remote() { return worker.sync_once(id).await.map(SyncOutput::Regular); }
     let key = format!("gui.imap.import.{id}");
     let preferences = backend.preferences();
     let progress = preferences.get::<InitialImportProgress>(&key).await?;

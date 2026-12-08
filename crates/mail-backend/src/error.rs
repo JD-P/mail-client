@@ -77,6 +77,8 @@ pub enum BackendError {
     ContentUnavailable { id: String, state: String },
     #[error("serialized state is invalid: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("{message}")]
+    Transport { code: ErrorCode, message: String },
 }
 
 impl BackendError {
@@ -100,6 +102,7 @@ impl BackendError {
             Self::CorruptBlob { .. } => ErrorCode::CorruptBlob,
             Self::ContentUnavailable { .. } => ErrorCode::ContentUnavailable,
             Self::Serialization(_) => ErrorCode::InvalidInput,
+            Self::Transport { code, .. } => *code,
         }
     }
 

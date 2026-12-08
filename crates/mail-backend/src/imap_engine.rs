@@ -268,6 +268,8 @@ pub struct ImapAccountEngine {
     /// Addresses resolved by the trusted supervisor before a sandboxed worker
     /// starts.  The ordinary in-process engine leaves this unset.
     resolved_addresses: Option<Arc<Vec<SocketAddr>>>,
+    #[cfg(windows)]
+    broker: Option<crate::imap_worker::windows::ConnectionBroker>,
 }
 
 impl ImapAccountEngine {
@@ -317,6 +319,8 @@ impl ImapAccountEngine {
             config,
             tls: TlsConnector::from(Arc::new(tls)),
             resolved_addresses: None,
+            #[cfg(windows)]
+            broker: None,
         })
     }
 
@@ -328,6 +332,12 @@ impl ImapAccountEngine {
         }
         self.resolved_addresses = Some(Arc::new(addresses));
         Ok(self)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn with_windows_broker(mut self, broker: crate::imap_worker::windows::ConnectionBroker) -> Self {
+        self.broker = Some(broker);
+        self
     }
 
     pub async fn state(&self, account_id: AccountId) -> Result<ImapAccountSyncState> {
@@ -864,27 +874,10 @@ impl ImapAccountEngine {
         .await
         .map_err(|_| BackendError::Imap("credential lookup timed out".into()))??;
 
-        let tcp = timeout(self.config.connect_timeout, async {
-            if let Some(addresses) = &self.resolved_addresses {
-                let mut last_error = None;
-                for address in addresses.iter().copied() {
-                    match TcpStream::connect(address).await {
-                        Ok(stream) => return Ok(stream),
-                        Err(error) => last_error = Some(error),
-                    }
-                }
-                Err(last_error.unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::AddrNotAvailable, "no resolved IMAP address")
-                }))
-            } else {
-                TcpStream::connect((settings.host.as_str(), settings.port)).await
-            }
-        })
-        .await
-        .map_err(|_| BackendError::Imap("TCP connection timed out".into()))?
-        .map_err(|error| BackendError::Imap(format!("TCP connection failed: {error}")))?;
-        tcp.set_nodelay(true)
-            .map_err(|error| BackendError::Imap(format!("could not configure TCP: {error}")))?;
+        let tcp = timeout(self.config.connect_timeout, self.connect_transport(settings))
+            .await
+            .map_err(|_| BackendError::Imap("TCP connection timed out".into()))?
+            .map_err(|error| BackendError::Imap(format!("TCP connection failed: {error}")))?;
 
         let mut client = match settings.security {
             ImapSecurity::ImplicitTls => {
@@ -1020,7 +1013,23 @@ impl ImapAccountEngine {
         Ok((session, capabilities))
     }
 
-    async fn upgrade_tls(&self, host: &str, stream: TcpStream) -> Result<TlsStream<TcpStream>> {
+    async fn connect_transport(&self, settings: &crate::ImapSettings) -> io::Result<ImapStream> {
+        #[cfg(windows)]
+        if let Some(broker) = &self.broker {
+            return Ok(Box::new(broker.connect_imap().await?));
+        }
+        let stream = if let Some(addresses) = &self.resolved_addresses {
+            TcpStream::connect(addresses.as_slice()).await?
+        } else {
+            TcpStream::connect((settings.host.as_str(), settings.port)).await?
+        };
+        stream.set_nodelay(true)?;
+        #[cfg(windows)]
+        let stream = Box::new(stream);
+        Ok(stream)
+    }
+
+    async fn upgrade_tls(&self, host: &str, stream: ImapStream) -> Result<TlsStream<ImapStream>> {
         let server_name = ServerName::try_from(host.to_owned()).map_err(|error| {
             BackendError::InvalidInput(format!("invalid IMAP TLS server name: {error}"))
         })?;
@@ -2744,9 +2753,19 @@ fn json_mutation_source(mutation: &ImapMutation) -> serde_json::Value {
     })
 }
 
+#[cfg(not(windows))]
+type ImapStream = TcpStream;
+
+#[cfg(windows)]
+trait ImapIo: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
+#[cfg(windows)]
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> ImapIo for T {}
+#[cfg(windows)]
+type ImapStream = Box<dyn ImapIo>;
+
 enum ImapTransport {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    Plain(ImapStream),
+    Tls(Box<TlsStream<ImapStream>>),
 }
 
 impl fmt::Debug for ImapTransport {

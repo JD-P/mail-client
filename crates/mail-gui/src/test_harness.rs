@@ -105,9 +105,11 @@ impl GuiHarness {
     /// Open a profile and run startup exactly as the native application does,
     /// including its initial background synchronization attempt.
     pub async fn open(profile: impl AsRef<Path>) -> Result<Self, String> {
-        let (app, task) = App::new(profile.as_ref().to_path_buf());
+        let (app, _) = App::new(profile.as_ref().to_path_buf());
+        let backend = Backend::open(lizard_mail_backend::BackendConfig::new(profile.as_ref())).await.map_err(|error| error.to_string())?;
         let mut harness = Self { app };
-        harness.run_task(task).await?;
+        let tasks = update(&mut harness.app, UiMessage::Bootstrapped(bootstrap_backend(backend).await));
+        harness.run_task(tasks).await?;
         Ok(harness)
     }
 
@@ -269,8 +271,11 @@ impl GuiHarness {
         self.run_task(Task::batch(tasks)).await
     }
 
-    pub fn backend(&self) -> Option<Backend> {
-        self.app.backend.clone()
+    pub fn backend(&self) -> Option<lizard_mail_backend::Backend> {
+        match &self.app.backend {
+            Some(Backend::Embedded(backend)) => Some(backend.clone()),
+            _ => None,
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -646,7 +651,7 @@ mod tests {
             .await
             .unwrap();
         gui.dispatch(UiMessage::FoldersReloaded(
-            load_folders(backend.clone()).await,
+            load_folders(backend.clone().into()).await,
         ))
         .await
         .unwrap();

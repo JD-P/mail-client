@@ -20,13 +20,13 @@ const MAX_REDIRECTS: usize = 5;
 const BATCH_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RemoteImagePreference {
     pub policy: RemoteContentPolicy,
     pub manual_override: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RemoteImagePrompt {
     pub contact_id: ContactId,
     pub sender: String,
@@ -34,7 +34,7 @@ pub struct RemoteImagePrompt {
     pub recent: i64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum RemoteImagePromptAnswer {
     Always,
     NeverAskAgain,

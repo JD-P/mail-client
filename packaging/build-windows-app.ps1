@@ -19,7 +19,7 @@ if (-not $env:CXX) { $env:CXX = 'clang-cl' }
 
 Push-Location $repo
 try {
-    cargo build --locked --release -p lizard-mail-gui --features windows-renderer --bin lizard-mail-gui --bin lizard-mail-windows-render-worker
+    cargo build --locked --release -p lizard-mail-gui -p lizard-mail-backend --features lizard-mail-gui/windows-renderer --bin lizard-mail-gui --bin lizard-mail-windows-render-worker --bin lizard-mail-sync-worker
     if ($LASTEXITCODE -ne 0) { throw 'Windows GUI build failed.' }
 
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
@@ -27,6 +27,7 @@ try {
     New-Item -ItemType Directory -Path $outputPath | Out-Null
     Copy-Item -LiteralPath (Join-Path $build 'lizard-mail-gui.exe') -Destination $outputPath
     Copy-Item -LiteralPath (Join-Path $build 'lizard-mail-windows-render-worker.exe') -Destination $outputPath
+    Copy-Item -LiteralPath (Join-Path $build 'lizard-mail-sync-worker.exe') -Destination $outputPath
     Copy-Item -LiteralPath (Join-Path $fontSource 'LICENSE') -Destination (Join-Path $outputPath 'DejaVu-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $repo 'crates/mail-gui/assets/NotoSans-OFL.txt') -Destination $outputPath
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'initialize-windows-renderer.ps1') -Destination $outputPath

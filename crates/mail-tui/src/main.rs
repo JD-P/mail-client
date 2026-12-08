@@ -7,7 +7,8 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use lizard_mail_backend::security_explanations::OPENPGP_KEY_GENERATION_INPUT_LIMIT;
-use lizard_mail_backend::{Backend, BackendConfig, WorkflowView};
+use lizard_mail_backend::http_api::MailClient;
+use lizard_mail_backend::WorkflowView;
 use lizard_mail_tui::app::{AppCommand, KeybindingPreset, MailApp, OpenPgpKeyEditorMode, Screen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -36,10 +37,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!("Without a path, Lizard uses the platform's per-user data directory.");
         return Ok(());
     }
+    if arguments.first().is_some_and(|flag| flag == "--backend") {
+        lizard_mail_backend::http_api::run_command(arguments.into_iter().skip(1)).await.map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    if let [flag, profile] = arguments.as_slice() {
+        if flag == "--backend-local" {
+            lizard_mail_backend::http_api::run_local(PathBuf::from(profile)).await.map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+    }
     let profile = profile_from_arguments(&arguments)?;
-    let backend = Backend::open(BackendConfig::new(profile)).await?;
+    let backend = MailClient::connect_profile(&profile).await?;
+    let remote = backend.is_remote();
     let mut app = MailApp::open(backend).await?;
-    app.enable_auto_sync();
+    if !remote { app.enable_auto_sync(); }
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();

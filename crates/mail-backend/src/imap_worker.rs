@@ -5,7 +5,8 @@
 //! and exits.  On Linux the worker fails closed unless Landlock, no-new-privs,
 //! resource limits, signal scoping, TCP port restrictions, and the small
 //! seccomp adapter below are all installed. On macOS it requires resource
-//! limits and a deny-by-default Seatbelt profile.
+//! limits and a deny-by-default Seatbelt profile. On Windows it requires a
+//! capability-free LPAC, a bounded Job Object and a supervisor-owned TCP relay.
 
 use crate::{
     backend::DownloadAttemptGuard, AccountId, Backend, BackendConfig, BackendError,
@@ -19,11 +20,14 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(not(windows))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::lookup_host;
+#[cfg(not(windows))]
 use tokio::process::Command;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -31,6 +35,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+pub(crate) mod windows;
 
 const WORKER_PROTOCOL_VERSION: u32 = 3;
 const MAX_WORKER_REQUEST_BYTES: usize = 2 * 1024 * 1024;
@@ -498,81 +504,35 @@ impl IsolatedImapAccountEngine {
         request: WorkerRequest,
         wall_timeout: Duration,
     ) -> std::result::Result<WorkerResult, WorkerFailure> {
-        let worker_current_dir = request.backend.profile_dir.clone();
-        let mut payload = Zeroizing::new(
-            serde_json::to_vec(&request)
-                .map_err(|error| WorkerFailure::operation_detail(error.to_string()))?,
-        );
-        drop(request);
-        if payload.len() > MAX_WORKER_REQUEST_BYTES {
-            return Err(WorkerFailure::infrastructure(
-                "isolated IMAP worker request exceeds its protocol limit",
-            ));
-        }
-        let length = u32::try_from(payload.len())
-            .map_err(|_| WorkerFailure::infrastructure("worker request length overflow"))?;
-        let mut child = Command::new(worker_path)
-            .arg("--worker-v1")
-            .env_clear()
-            .env("RUST_BACKTRACE", "0")
-            .current_dir(worker_current_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
+        #[cfg(windows)]
+        let response = {
+            let payload = encode_worker_request(&request)?;
+            let WorkerRequest {
+                backend,
+                limits,
+                engine,
+                resolved_addresses,
+                ..
+            } = request;
+            windows::exchange(
+                worker_path,
+                windows::LaunchPolicy {
+                    profile: &backend.profile_dir,
+                    limits: &limits,
+                    addresses: &resolved_addresses,
+                    connect_timeout: engine.connect_timeout,
+                    mode: "--worker-v1",
+                },
+                payload,
+                wall_timeout,
+            )
+            .await
             .map_err(|error| {
-                WorkerFailure::infrastructure(format!("could not start IMAP worker: {error}"))
-            })?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| WorkerFailure::infrastructure("IMAP worker stdin was unavailable"))?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| WorkerFailure::infrastructure("IMAP worker stdout was unavailable"))?;
-        let exchange = async {
-            stdin.write_all(&length.to_be_bytes()).await?;
-            stdin.write_all(payload.as_slice()).await?;
-            stdin.shutdown().await?;
-            payload.zeroize();
-
-            let mut response_length = [0_u8; 4];
-            stdout.read_exact(&mut response_length).await?;
-            let response_length = u32::from_be_bytes(response_length) as usize;
-            if response_length > MAX_WORKER_RESPONSE_BYTES {
-                return Err(std::io::Error::other(
-                    "IMAP worker response exceeds its protocol limit",
-                ));
-            }
-            let mut response = vec![0_u8; response_length];
-            stdout.read_exact(&mut response).await?;
-            let status = child.wait().await?;
-            if !status.success() {
-                return Err(std::io::Error::other(format!(
-                    "IMAP worker exited unsuccessfully: {status}"
-                )));
-            }
-            Ok::<_, std::io::Error>(response)
+                WorkerFailure::infrastructure(format!("Windows IMAP worker: {error}"))
+            })?
         };
-        let response = match timeout(wall_timeout, exchange).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                return Err(WorkerFailure::infrastructure(format!(
-                    "isolated IMAP worker protocol failed: {error}"
-                )));
-            }
-            Err(_) => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                return Err(WorkerFailure::infrastructure(
-                    "isolated IMAP worker exceeded its wall-clock limit",
-                ));
-            }
-        };
+        #[cfg(not(windows))]
+        let response = spawn_stdio_worker(worker_path, request, wall_timeout).await?;
         let response: WorkerResponse = serde_json::from_slice(&response).map_err(|error| {
             WorkerFailure::infrastructure(format!("invalid IMAP worker response: {error}"))
         })?;
@@ -624,6 +584,95 @@ impl IsolatedImapAccountEngine {
                 false,
             )
             .await
+    }
+}
+
+fn encode_worker_request(
+    request: &WorkerRequest,
+) -> std::result::Result<Zeroizing<Vec<u8>>, WorkerFailure> {
+    let payload = Zeroizing::new(
+        serde_json::to_vec(request)
+            .map_err(|error| WorkerFailure::operation_detail(error.to_string()))?,
+    );
+    if payload.len() > MAX_WORKER_REQUEST_BYTES {
+        return Err(WorkerFailure::infrastructure(
+            "isolated IMAP worker request exceeds its protocol limit",
+        ));
+    }
+    Ok(payload)
+}
+
+#[cfg(not(windows))]
+async fn spawn_stdio_worker(
+    worker_path: &Path,
+    request: WorkerRequest,
+    wall_timeout: Duration,
+) -> std::result::Result<Vec<u8>, WorkerFailure> {
+    let worker_current_dir = request.backend.profile_dir.clone();
+    let mut payload = encode_worker_request(&request)?;
+    drop(request);
+    let length = payload.len() as u32;
+    let mut child = Command::new(worker_path)
+        .arg("--worker-v1")
+        .env_clear()
+        .env("RUST_BACKTRACE", "0")
+        .current_dir(worker_current_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| {
+            WorkerFailure::infrastructure(format!("could not start IMAP worker: {error}"))
+        })?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| WorkerFailure::infrastructure("IMAP worker stdin was unavailable"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| WorkerFailure::infrastructure("IMAP worker stdout was unavailable"))?;
+    let exchange = async {
+        stdin.write_all(&length.to_be_bytes()).await?;
+        stdin.write_all(payload.as_slice()).await?;
+        stdin.shutdown().await?;
+        payload.zeroize();
+
+        let mut response_length = [0_u8; 4];
+        stdout.read_exact(&mut response_length).await?;
+        let response_length = u32::from_be_bytes(response_length) as usize;
+        if response_length > MAX_WORKER_RESPONSE_BYTES {
+            return Err(std::io::Error::other(
+                "IMAP worker response exceeds its protocol limit",
+            ));
+        }
+        let mut response = vec![0_u8; response_length];
+        stdout.read_exact(&mut response).await?;
+        let status = child.wait().await?;
+        if !status.success() {
+            return Err(std::io::Error::other(format!(
+                "IMAP worker exited unsuccessfully: {status}"
+            )));
+        }
+        Ok::<_, std::io::Error>(response)
+    };
+    match timeout(wall_timeout, exchange).await {
+        Ok(Ok(response)) => Ok(response),
+        Ok(Err(error)) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(WorkerFailure::infrastructure(format!(
+                "isolated IMAP worker protocol failed: {error}"
+            )));
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(WorkerFailure::infrastructure(
+                "isolated IMAP worker exceeded its wall-clock limit",
+            ));
+        }
     }
 }
 
@@ -865,9 +914,18 @@ pub(crate) fn run_worker_process() -> std::result::Result<(), String> {
     if mode.as_deref() == Some(std::ffi::OsStr::new("--seccomp-x32-self-test")) {
         return seccomp_x32_self_test();
     }
+    #[cfg(windows)]
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--windows-sandbox-probe")) {
+        return windows::probe(arguments.next());
+    }
     if mode.as_deref() != Some(std::ffi::OsStr::new("--worker-v1")) {
         return Err("this executable is an internal isolated worker".into());
     }
+    #[cfg(windows)]
+    let broker_handle = {
+        windows::verify(None)?;
+        windows::broker_handle(arguments.next())?
+    };
     let mut length = [0_u8; 4];
     std::io::stdin()
         .read_exact(&mut length)
@@ -898,7 +956,18 @@ pub(crate) fn run_worker_process() -> std::result::Result<(), String> {
         .map_err(|error| format!("creating worker runtime: {error}"))?;
     let result = match install_worker_sandbox(&request) {
         Ok(()) => runtime
-            .block_on(run_worker_request(request))
+            .block_on(async {
+                #[cfg(windows)]
+                let broker = windows::open_broker(broker_handle).await.map_err(|error| {
+                    BackendError::Imap(format!("open inherited IMAP TCP broker: {error}"))
+                })?;
+                run_worker_request(
+                    request,
+                    #[cfg(windows)]
+                    broker,
+                )
+                .await
+            })
             .map_err(|error| WireWorkerError::from_backend(&error)),
         Err(error) => Err(WireWorkerError {
             detail: bounded_error(&format!("Could not isolate the IMAP worker: {error}")),
@@ -1011,7 +1080,12 @@ fn sandbox_self_test(profile: &Path) -> std::result::Result<(), String> {
     macos::self_test(profile)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn sandbox_self_test(profile: &Path) -> std::result::Result<(), String> {
+    windows::self_test(profile)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn sandbox_self_test(_profile: &Path) -> std::result::Result<(), String> {
     Err("isolated IMAP sandbox self-test is unavailable on this platform".into())
 }
@@ -1039,13 +1113,24 @@ fn validate_worker_request(request: &WorkerRequest) -> std::result::Result<(), S
     Ok(())
 }
 
-async fn run_worker_request(mut request: WorkerRequest) -> Result<WorkerResult> {
+async fn run_worker_request(
+    mut request: WorkerRequest,
+    #[cfg(windows)] broker: windows::ConnectionBroker,
+) -> Result<WorkerResult> {
     let credential = Arc::new(WorkerCredentialProvider {
         reference: request.credential_reference.clone(),
         kind: request.credential.kind,
         secret: Zeroizing::new(std::mem::take(&mut request.credential.secret)),
     });
+    #[cfg(not(windows))]
     let backend = Backend::open_sync_worker(request.backend, request.observed_storage).await?;
+    #[cfg(windows)]
+    let backend = Backend::open_windows_imap_worker(
+        request.backend,
+        request.observed_storage,
+        broker.clone(),
+    )
+    .await?;
     let account = backend.accounts().get(request.account_id).await?;
     let current = account.imap.as_ref().ok_or_else(|| {
         BackendError::InvalidInput("isolated worker account is no longer IMAP".into())
@@ -1057,6 +1142,8 @@ async fn run_worker_request(mut request: WorkerRequest) -> Result<WorkerResult> 
     }
     let engine = ImapAccountEngine::new(backend, credential, request.engine)?
         .with_resolved_addresses(request.resolved_addresses)?;
+    #[cfg(windows)]
+    let engine = engine.with_windows_broker(broker);
     match request.operation {
         WorkerOperation::SyncOnce => engine
             .sync_once(request.account_id)
@@ -1112,7 +1199,12 @@ fn install_worker_sandbox(request: &WorkerRequest) -> std::result::Result<(), St
     macos::install(&request.backend.profile_dir, &request.limits)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn install_worker_sandbox(request: &WorkerRequest) -> std::result::Result<(), String> {
+    windows::verify(Some(&request.backend.profile_dir))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn install_worker_sandbox(_request: &WorkerRequest) -> std::result::Result<(), String> {
     Err("isolated IMAP synchronization has no fail-closed sandbox on this platform".into())
 }

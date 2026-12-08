@@ -1,7 +1,8 @@
+use lizard_mail_backend::http_api::{CalDavClient, MailClient as Backend};
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use lizard_mail_backend::{
     parse_query, Account, AccountBodyPolicy, AccountId, AccountKind, ArchiveInspection,
-    ArchiveLimits, Attachment, Backend, BackendError, BodyRetentionPolicy, CalDavEngineConfig,
+    ArchiveLimits, Attachment, BackendError, BodyRetentionPolicy, CalDavEngineConfig,
     CalDavIsolationConfig, CalendarAccount, CalendarAccountId, CalendarCollection,
     CalendarDiscoveryReport, CalendarEvent, CalendarEventDraft, CalendarEventFilter,
     CalendarEventId, CalendarId, CalendarMoment, CalendarSyncReport, Contact, ContactAddress,
@@ -1278,11 +1279,13 @@ pub struct MailApp {
     last_spam_retention: Option<Instant>,
     pending_submission: Option<SubmissionId>,
     last_submission_refresh: Option<Instant>,
+    server_events: Option<lizard_mail_backend::EventSubscription>,
     pub quit: bool,
 }
 
 impl MailApp {
-    pub async fn open(backend: Backend) -> Result<Self> {
+    pub async fn open(backend: impl Into<Backend>) -> Result<Self> {
+        let backend = backend.into();
         let accounts = backend.accounts().list().await?;
         let contacts = backend.contacts().list().await?;
         let meta_contacts = backend.meta_contacts().list().await?;
@@ -1325,7 +1328,7 @@ impl MailApp {
                 if review.accepted_contacts > 0 || review.dismissed_senders > 0 {
                     initial_onboarding_review = Some(review);
                 } else {
-                    backend.onboarding().complete(account_id, false).await?;
+                    if !backend.is_read_only() { backend.onboarding().complete(account_id, false).await?; }
                     onboarding_account = None;
                 }
             }
@@ -1365,6 +1368,7 @@ impl MailApp {
             .get::<TuiPreferences>("tui.preferences")
             .await?
             .unwrap_or_default();
+        let server_events = matches!(backend, Backend::Http(_)).then(|| backend.events().subscribe());
         let mut app = Self {
             backend,
             screen,
@@ -1485,6 +1489,7 @@ impl MailApp {
             last_spam_retention: None,
             pending_submission: None,
             last_submission_refresh: None,
+            server_events,
             quit: false,
         };
         app.rebuild_contact_names();
@@ -1505,7 +1510,7 @@ impl MailApp {
         self.caldav_isolation = isolation;
     }
 
-    fn caldav_engine(&self) -> Result<lizard_mail_backend::IsolatedCalDavEngine> {
+    fn caldav_engine(&self) -> Result<CalDavClient> {
         self.backend.managed_caldav_engine_with_isolation(
             self.caldav_config.clone(),
             self.caldav_isolation.clone(),
@@ -1956,6 +1961,17 @@ impl MailApp {
     /// Collect a finished synchronization, schedule the next automatic sync
     /// when its interval has elapsed, and start the next queued account.
     pub async fn poll_background_tasks(&mut self) -> Result<()> {
+        if let Some(events) = &mut self.server_events {
+            let mut changed = false;
+            while let Some(event) = events.try_recv() {
+                changed |= event.map_or(true, |event| {
+                    ["message_", "thread_", "draft_", "submission_", "account_", "contact_", "folder_"].iter().any(|prefix| event.kind.starts_with(prefix))
+                });
+            }
+            if changed && matches!(self.screen, Screen::Queue(_) | Screen::FolderMessages | Screen::ContactMessages | Screen::SearchResults | Screen::Accounts | Screen::OutgoingDrafts | Screen::OutgoingOutbox | Screen::OutgoingSent) {
+                self.refresh().await?;
+            }
+        }
         self.collect_finished_reader_tasks().await;
         self.collect_smtp_worker().await;
         self.refresh_pending_submission(Instant::now()).await?;
@@ -2005,6 +2021,7 @@ impl MailApp {
     fn schedule_spam_retention(&mut self, now: Instant) {
         let days = self.management.preferences.spam_retention_days;
         if days == 0
+            || self.backend.is_read_only()
             || self.spam_retention_task.is_some()
             || self
                 .last_spam_retention
@@ -6795,14 +6812,10 @@ impl MailApp {
         let Some(account) = self.calendar_accounts.get(self.selected).cloned() else {
             return Ok(());
         };
-        let authentication = match self
-            .backend
-            .credentials()
-            .resolve(&account.credential_ref)
-            .await?
-        {
-            ImapCredential::Password(_) => AccountAuthentication::Password,
-            ImapCredential::OAuth2 { .. } => AccountAuthentication::OAuthAccessToken,
+        let authentication = if self.backend.credential_uses_oauth(&account.credential_ref).await? {
+            AccountAuthentication::OAuthAccessToken
+        } else {
+            AccountAuthentication::Password
         };
         let mut editor = CalendarAccountEditor::from_account(&account);
         editor.authentication = authentication;
@@ -7304,9 +7317,10 @@ impl MailApp {
             return Ok(());
         };
         let authentication = match account.credential_ref.as_deref() {
-            Some(reference) => match self.backend.credentials().resolve(reference).await? {
-                ImapCredential::Password(_) => AccountAuthentication::Password,
-                ImapCredential::OAuth2 { .. } => AccountAuthentication::OAuthAccessToken,
+            Some(reference) => if self.backend.credential_uses_oauth(reference).await? {
+                AccountAuthentication::OAuthAccessToken
+            } else {
+                AccountAuthentication::Password
             },
             None => AccountAuthentication::Password,
         };

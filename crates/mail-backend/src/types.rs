@@ -492,7 +492,7 @@ impl WorkflowView {
 }
 
 /// A one-shot rule that returns a conversation on the first satisfied trigger.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ThreadWaitRule {
     pub on_reply: bool,
     pub until_at: Option<i64>,
@@ -1948,7 +1948,7 @@ pub struct ContactMessageGroup {
 }
 
 /// Messages in a workflow with the same From address, independent of contact identity.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AddressMessageGroup {
     pub from_address: String,
     pub latest_received_at: i64,

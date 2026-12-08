@@ -18,6 +18,14 @@ impl EventSubscription {
             broadcast::error::RecvError::Lagged(count) => EventRecvError::Lagged(count),
         })
     }
+
+    pub fn try_recv(&mut self) -> Option<Result<BackendEvent, EventRecvError>> {
+        match self.receiver.try_recv() {
+            Ok(event) => Some(Ok(event)),
+            Err(broadcast::error::TryRecvError::Lagged(count)) => Some(Err(EventRecvError::Lagged(count))),
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

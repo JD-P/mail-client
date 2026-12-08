@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/macos-gui-renderer.yml'
       - 'packaging/build-macos-app.sh'
+      - 'packaging/smoke-http-backend.py'
       - 'packaging/macos/**'
       - 'Cargo.*'
       - 'build.rs'
@@ -62,6 +63,8 @@ jobs:
         run: |
           rustup show active-toolchain
           bash packaging/build-macos-app.sh "$RUNNER_TEMP/Lizard Mail.app" "$RUNNER_TEMP/dejavu-fonts-ttf-2.37"
+      - name: Check authenticated backend startup in the signed app
+        run: python3 packaging/smoke-http-backend.py "$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-gui"
       - name: Check bundled text and image rendering and fail-closed standalone launch
         run: |
           if ! "$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-gui" --renderer-self-test; then
@@ -80,7 +83,7 @@ jobs:
           trap 'rm -rf -- "$profile"' EXIT
           if ! "$worker" --sandbox-self-test "$profile" ||
               ! LIZARD_TEST_IMAP_WORKER="$worker" \
-                cargo test --locked --release -p lizard-mail-backend --test macos_imap --test imap_worker -- --nocapture; then
+                cargo test --locked --release -p lizard-mail-backend --test desktop_imap --test imap_worker -- --nocapture; then
             sudo -n /usr/bin/log show --last 2m --style compact --info --debug \
               --predicate 'eventMessage CONTAINS "lizard-mail-syn"' || true
             exit 1

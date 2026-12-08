@@ -4,9 +4,9 @@ use super::{
 };
 use iced::widget::{button, column, container, horizontal_rule, row, text, Space};
 use iced::{alignment, border, color, font, Color, Element, Font, Length, Pixels};
+use lizard_mail_backend::http_api::MailClient as Backend;
 use lizard_mail_backend::{
-    Backend, InboxClass, MessageId, ReplyAudience, ThreadWorkStatus, UserTag, WarmRoute,
-    WorkflowView,
+    InboxClass, MessageId, ReplyAudience, ThreadWorkStatus, UserTag, WarmRoute, WorkflowView,
 };
 
 pub(super) const REGULAR: Font = Font::with_name("Noto Sans");
@@ -28,14 +28,8 @@ pub(super) struct Metadata {
 }
 
 pub(super) async fn load(backend: Backend, id: MessageId) -> Result<Metadata, String> {
-    let workflow = backend
-        .messages()
-        .workflow_for_message(id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let tags = backend
-        .tags()
-        .for_message(id)
+    let (workflow, tags) = backend
+        .reader_metadata(id)
         .await
         .map_err(|error| error.to_string())?;
     Ok(Metadata { workflow, tags })

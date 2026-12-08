@@ -19,6 +19,7 @@ mod delivery_auth;
 mod error;
 mod event;
 mod heuristic;
+pub mod http_api;
 mod id;
 mod identity;
 mod imap;

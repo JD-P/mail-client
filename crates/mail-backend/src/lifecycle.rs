@@ -1691,6 +1691,7 @@ fn collect_profile_files(root: &Path) -> Result<Vec<PathBuf>> {
 fn backup_excluded(path: &Path) -> bool {
     let first = path.components().next();
     matches!(first, Some(Component::Normal(value)) if value == "search-index" || value == "downloads")
+        || path.starts_with(Path::new("http-runtime"))
         || path == Path::new("search-index.json")
         || path == Path::new(BACKUP_MANIFEST)
         || path

@@ -17,6 +17,8 @@ let message = backend.messages().get(id).await?;
 # }
 ```
 
+See [HTTP and device pairing](HTTP.md) for local frontend startup and self-hosting.
+
 Current invariants:
 
 - complete RFC 5322 payloads are immutable, content-addressed, and hash-checked
