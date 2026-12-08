@@ -31,7 +31,7 @@ pub(super) async fn exchange(
     wall_timeout: Duration,
 ) -> io::Result<Vec<u8>> {
     let (control, client) = broker::pipe_pair().await?;
-    let (child, input, output) = launch::spawn(
+    let (child, input, output, diagnostics) = launch::spawn(
         executable,
         policy.profile,
         policy.limits,
@@ -78,9 +78,32 @@ pub(super) async fn exchange(
         std::future::pending::<io::Result<Vec<u8>>>().await
     };
     tokio::time::timeout(wall_timeout, async {
-        tokio::select! {
-            reply = exchange => reply,
-            error = broker => error,
+        let reply = async {
+            tokio::select! {
+                reply = exchange => reply,
+                error = broker => error,
+            }
+        };
+        let Some(diagnostics) = diagnostics else {
+            return reply.await;
+        };
+        let read_diagnostics = async {
+            let mut file = tokio::fs::File::from_std(diagnostics);
+            let mut retained = Vec::new();
+            let mut chunk = [0; 1024];
+            while let Ok(size @ 1..) = file.read(&mut chunk).await {
+                let keep = size.min(4096 - retained.len());
+                retained.extend_from_slice(&chunk[..keep]);
+            }
+            retained
+        };
+        let (result, diagnostics) = tokio::join!(reply, read_diagnostics);
+        match result {
+            Err(error) if !diagnostics.is_empty() => Err(io::Error::new(
+                error.kind(),
+                format!("{error}: {}", String::from_utf8_lossy(&diagnostics).trim()),
+            )),
+            result => result,
         }
     })
     .await
@@ -190,6 +213,7 @@ pub(super) fn probe(argument: Option<std::ffi::OsString>) -> Result<(), String> 
 }
 
 fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
+    eprintln!("IMAP probe: inspect sandbox token");
     verify(None)?;
     let handle = broker_handle(argument)?;
     use std::io::Read;
@@ -209,6 +233,7 @@ fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
     drop(input);
     let (profile, address): (PathBuf, SocketAddr) =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    eprintln!("IMAP probe: check profile identity and ACLs");
     verify(Some(&profile))?;
     let data = profile.join("blobs/windows-sandbox-probe");
     std::fs::write(&data, b"bounded worker")
@@ -222,11 +247,13 @@ fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
         std::fs::write(profile.join("windows-sandbox-probe"), b"denied"),
         "write profile root",
     )?;
+    eprintln!("IMAP probe: check direct Winsock denial");
     let direct = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1));
     match direct {
         Err(error) if matches!(error.raw_os_error(), Some(10_013 | 10_107)) => {}
         _ => return Err(format!("expected a Winsock access denial, got {direct:?}")),
     }
+    eprintln!("IMAP probe: check the TCP relay");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

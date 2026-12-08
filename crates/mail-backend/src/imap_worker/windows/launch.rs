@@ -276,13 +276,21 @@ pub(super) fn spawn(
     limits: &WorkerLimits,
     mode: &str,
     broker: RawHandle,
-) -> io::Result<(Child, File, File)> {
+) -> io::Result<(Child, File, File, Option<File>)> {
     let package = Package::register(profile)?;
     acl::prepare(executable, profile, package.0)?;
     let job = job(limits)?;
     let (input, to_worker) = pipe()?;
     let (from_worker, output) = pipe()?;
-    let error = std::fs::OpenOptions::new().write(true).open(r"\\.\NUL")?;
+    // Only the synthetic probe can report raw diagnostics. Ordinary worker
+    // stderr may include message input and must stay outside supervisor logs.
+    let (diagnostics, error) = if mode == "--windows-sandbox-probe" {
+        let (reader, writer) = pipe()?;
+        (Some(File::from(reader)), writer)
+    } else {
+        let sink = std::fs::OpenOptions::new().write(true).open(r"\\.\NUL")?;
+        (None, sink.into())
+    };
     let handles = [
         input.as_raw_handle(),
         output.as_raw_handle(),
@@ -379,6 +387,7 @@ pub(super) fn spawn(
         },
         File::from(to_worker),
         File::from(from_worker),
+        diagnostics,
     ))
 }
 
