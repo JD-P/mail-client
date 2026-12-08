@@ -8,7 +8,7 @@ use super::{WorkerLimits, MAX_WORKER_RESPONSE_BYTES};
 pub(crate) use broker::ConnectionBroker;
 use std::{
     io,
-    net::SocketAddr,
+    net::{SocketAddr, SocketAddrV4},
     os::windows::io::{AsRawHandle, RawHandle},
     path::{Path, PathBuf},
     time::Duration,
@@ -231,7 +231,7 @@ fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
         .read_exact(&mut bytes)
         .map_err(|error| error.to_string())?;
     drop(input);
-    let (profile, address): (PathBuf, SocketAddr) =
+    let (profile, address): (PathBuf, SocketAddrV4) =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     eprintln!("IMAP probe: check profile identity and ACLs");
     verify(Some(&profile))?;
@@ -248,11 +248,7 @@ fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
         "write profile root",
     )?;
     eprintln!("IMAP probe: check direct Winsock denial");
-    let direct = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1));
-    match direct {
-        Err(error) if matches!(error.raw_os_error(), Some(10_013 | 10_107)) => {}
-        _ => return Err(format!("expected a Winsock access denial, got {direct:?}")),
-    }
+    require_winsock_denied(address)?;
     eprintln!("IMAP probe: check the TCP relay");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -272,6 +268,62 @@ fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
             Ok::<(), io::Error>(())
         })
         .map_err(|error| error.to_string())
+}
+
+fn require_winsock_denied(address: SocketAddrV4) -> Result<(), String> {
+    use windows_sys::Win32::Networking::WinSock::{
+        closesocket, connect, socket, WSACleanup, WSAGetLastError, WSAStartup, AF_INET,
+        INVALID_SOCKET, IN_ADDR, IN_ADDR_0, IPPROTO_TCP, SOCKADDR_IN, SOCKET_ERROR, SOCK_STREAM,
+        WSADATA, WSAEACCES, WSASYSCALLFAILURE,
+    };
+
+    // A capability-free worker can be denied as early as WSAStartup. The
+    // Rust standard library asserts that startup succeeds, so check the
+    // native status here. Real sync uses the broker pipe and never needs Winsock.
+    let mut data = WSADATA::default();
+    // SAFETY: WSADATA and the IPv4 address buffer are initialized and correctly
+    // sized. Clean up each Winsock resource only after it was acquired.
+    let status = unsafe {
+        let startup = WSAStartup(0x0202, &mut data);
+        if startup != 0 {
+            startup
+        } else {
+            let socket = socket(i32::from(AF_INET), SOCK_STREAM, IPPROTO_TCP);
+            let status = if socket == INVALID_SOCKET {
+                WSAGetLastError()
+            } else {
+                let address = SOCKADDR_IN {
+                    sin_family: AF_INET,
+                    sin_port: address.port().to_be(),
+                    sin_addr: IN_ADDR {
+                        S_un: IN_ADDR_0 {
+                            S_addr: u32::from_ne_bytes(address.ip().octets()),
+                        },
+                    },
+                    ..Default::default()
+                };
+                let result = connect(
+                    socket,
+                    std::ptr::from_ref(&address).cast(),
+                    std::mem::size_of_val(&address) as i32,
+                );
+                let status = if result == SOCKET_ERROR {
+                    WSAGetLastError()
+                } else {
+                    0
+                };
+                closesocket(socket);
+                status
+            };
+            WSACleanup();
+            status
+        }
+    };
+    match status {
+        WSAEACCES | WSASYSCALLFAILURE => Ok(()),
+        0 => Err("Windows IMAP worker was allowed to connect directly".into()),
+        status => Err(format!("expected a Winsock access denial, got {status}")),
+    }
 }
 
 fn require_denied<T>(result: io::Result<T>, operation: &str) -> Result<(), String> {
