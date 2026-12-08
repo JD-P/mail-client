@@ -1649,6 +1649,10 @@ pub struct DkimSignatureEvidence {
     pub from_domain_aligned: Option<bool>,
     pub key_bits: Option<u32>,
     pub key_testing: bool,
+    /// Whether the canonicalized body matches the digest declared in the
+    /// signature. This is independent of the signature's cryptographic result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_hash_matches: Option<bool>,
     /// Base64 of the DNS TXT record used for a successful verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_key_record: Option<String>,

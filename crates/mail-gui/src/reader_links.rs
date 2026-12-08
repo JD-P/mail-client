@@ -36,6 +36,8 @@ pub(super) fn message_link_block(message: &Message) -> Option<&'static str> {
         Some("Links in the Blue inbox can be copied. Opening is disabled.")
     } else if message_is_blocked(message) {
         Some("Opening links is disabled in restricted messages.")
+    } else if message.provider_dkim_pass().is_some() {
+        Some("Your provider reported a DKIM pass. Lizard could not verify it locally. You can copy link addresses.")
     } else if message.dkim.status != DkimAuthenticationStatus::Pass {
         Some("Opening links requires a verified DKIM signature.")
     } else {

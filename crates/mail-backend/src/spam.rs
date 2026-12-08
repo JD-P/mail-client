@@ -1394,6 +1394,7 @@ mod tests {
                 from_domain_aligned: Some(true),
                 key_bits: Some(2048),
                 key_testing: false,
+                body_hash_matches: Some(true),
                 dns_key_record: None,
                 raw_header_value: None,
             }],

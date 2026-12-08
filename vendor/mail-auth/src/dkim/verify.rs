@@ -220,15 +220,7 @@ impl MessageAuthenticator {
                 continue;
             }
 
-            let ha = HashAlgorithm::from(signature.a);
-            let bh = &message
-                .body_hashes
-                .iter()
-                .find(|(c, h, l, _)| c == &signature.cb && h == &ha && l == &signature.l)
-                .unwrap()
-                .3;
-
-            if bh != &signature.bh {
+            if !message.dkim_body_hash_matches(signature) {
                 output.push(with_signature(DkimOutput::fail(Error::Dkim(
                     DkimError::BodyHashMismatch,
                 ))));

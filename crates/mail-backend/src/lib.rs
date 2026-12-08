@@ -36,6 +36,7 @@ mod openpgp;
 mod organization;
 mod portable_state;
 mod preferences;
+mod provider_dkim;
 mod query;
 pub mod remote_images;
 mod schema;
@@ -99,6 +100,7 @@ pub use tags::Tags;
 pub use tasks::{MailTasks, MAX_TASK_DESCRIPTION_BYTES};
 pub use thread::Threads;
 pub use types::*;
+pub use provider_dkim::{ProviderDkimGap, ProviderDkimPass};
 
 #[doc(hidden)]
 pub fn __run_imap_sync_worker() -> std::result::Result<(), String> {

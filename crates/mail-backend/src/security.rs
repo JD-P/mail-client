@@ -26,7 +26,7 @@ const BUILTIN_ID: Uuid = Uuid::from_u128(0x5f01da21_0f79_5f3e_b210_0d96438890ac)
 // Increment whenever native detector semantics change. Stored findings are
 // joined through this version, so a bump hides obsolete evidence immediately
 // and schedules existing messages for background re-evaluation.
-const BUILTIN_VERSION: u32 = 9;
+const BUILTIN_VERSION: u32 = 10;
 const BUILTIN_SOURCE: &str = "native:security-evidence";
 const MAX_FINDINGS: usize = 256;
 const MAX_HTML_TOKENS: usize = 100_000;
@@ -153,7 +153,13 @@ async fn evaluate_with_contact_facts(
     identity_findings(backend, message, &context, &mut collector).await?;
 
     if message.summary.content_availability == MessageContentAvailability::Complete {
-        dkim_findings(message, &mut collector);
+        let refreshed = crate::provider_dkim::refresh_legacy_body_hash(backend, message).await?;
+        let dkim = refreshed.as_ref().unwrap_or(&message.dkim);
+        dkim_findings(
+            message,
+            crate::provider_dkim::report_for(message, dkim),
+            &mut collector,
+        );
         openpgp_identity_findings(message, &mut collector);
         navigation_findings(message, &context, &mut collector);
         attachment_findings(backend, message, &mut collector).await;
@@ -660,7 +666,11 @@ async fn references_known_thread(backend: &Backend, identifiers: &[String]) -> R
     Ok(rows.next().await?.is_some())
 }
 
-fn dkim_findings(message: &Message, collector: &mut FindingCollector) {
+fn dkim_findings(
+    message: &Message,
+    provider: Option<crate::ProviderDkimPass<'_>>,
+    collector: &mut FindingCollector,
+) {
     if message.dkim.status == DkimAuthenticationStatus::NotEvaluated {
         return;
     }
@@ -668,6 +678,20 @@ fn dkim_findings(message: &Message, collector: &mut FindingCollector) {
         signature.status == DkimSignatureStatus::Pass && signature.from_domain_aligned == Some(true)
     });
     if aligned {
+        return;
+    }
+    if let Some(report) = provider {
+        collector.push(message_finding(
+            "provider_dkim_pass",
+            FindingPresentation::MessageAnnotation,
+            FindingSeverity::Information,
+            json!({
+                "authserv_id": report.authserv_id,
+                "signing_domain": report.signing_domain,
+                "selector": report.selector,
+                "detail": report.gap.description(),
+            }),
+        ));
         return;
     }
     let from_domain = message

@@ -2275,8 +2275,9 @@ fn draw_reader(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
 
     let mut link_rows = Vec::new();
     let selected_link = app.reader_selected_link();
+    let restricted_links = app.reader_links_restricted();
     let (title, body_lines) = if let Some(page) = app.reader_html() {
-        let title = if app.security_override {
+        let title = if restricted_links {
             "Message · RESTRICTED VIEW · links made non-clickable"
         } else {
             "Message"
@@ -2287,7 +2288,7 @@ fn draw_reader(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                 page,
                 message,
                 inner_width,
-                app.security_override,
+                restricted_links,
                 selected_link,
                 &mut link_rows,
             ),
@@ -2304,14 +2305,14 @@ fn draw_reader(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         };
         let width = usize::from(chunks[1].width.saturating_sub(2).max(1));
         let mut lines = wrap_message_body(&message.body_text, width);
-        if app.security_override {
+        if restricted_links {
             defang_sender_lines(&mut lines);
         }
         append_backend_link_section(
             &mut lines,
             message,
             width,
-            app.security_override,
+            restricted_links,
             selected_link,
             &mut link_rows,
         );
@@ -2904,7 +2905,9 @@ fn append_restricted_link_explanation(
     message: &Message,
     width: usize,
 ) {
-    let identity_warning = if aligned_dkim_domain(&message.dkim.signatures).is_none() {
+    let identity_warning = if message.provider_dkim_pass().is_some() {
+        "The provider reported a DKIM pass at delivery. Lizard could not verify the signature locally.".into()
+    } else if aligned_dkim_domain(&message.dkim.signatures).is_none() {
         message
             .summary
             .from_address
@@ -6354,6 +6357,7 @@ mod tests {
                 from_domain_aligned: aligned,
                 key_bits: None,
                 key_testing: false,
+                body_hash_matches: None,
                 dns_key_record: None,
                 raw_header_value: None,
             };

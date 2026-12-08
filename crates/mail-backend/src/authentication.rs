@@ -166,6 +166,8 @@ impl DkimVerifier {
                     }),
                     key_bits: output.key_bits().and_then(|bits| u32::try_from(bits).ok()),
                     key_testing: output.key_is_testing(),
+                    body_hash_matches: signature
+                        .map(|signature| message.dkim_body_hash_matches(signature)),
                     dns_key_record: output
                         .key_record()
                         .filter(|record| record.len() <= MAX_ARCHIVED_KEY_BYTES)
@@ -334,6 +336,7 @@ fn temporary_signature_evidence(
         from_domain_aligned: from_domain.map(|from| domains_align(from, &signature.d)),
         key_bits: None,
         key_testing: false,
+        body_hash_matches: None,
         dns_key_record: None,
         raw_header_value: Some(String::from_utf8_lossy(header.value).into_owned()),
     }
@@ -375,6 +378,7 @@ fn error_code(error: &Error) -> &'static str {
         Error::NotAligned => "not_aligned",
         Error::Io(_) => "io",
         Error::Crypto(_) => "cryptographic_verification",
+        Error::Dns(mail_auth::DnsError::RecordNotFound(_)) => "selector_key_not_found",
         Error::Dns(_) => "dns",
         Error::Dkim(error) => match error {
             DkimError::DuplicateTag => "duplicate_tag",

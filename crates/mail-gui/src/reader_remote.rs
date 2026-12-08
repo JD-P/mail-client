@@ -76,6 +76,7 @@ pub(super) fn eligible(mail: &LoadedMail) -> bool {
     !mail.needs_sender_review()
         && mail.message.summary.inbox_class != InboxClass::Spam
         && !super::message_is_blocked(&mail.message)
+        && mail.message.provider_dkim_pass().is_none()
         && mail.message.body_html.is_some()
 }
 
@@ -116,6 +117,7 @@ pub(super) fn start(app: &mut App, id: MessageId, manual: bool) -> Task<UiMessag
             if message.summary.inbox_class == InboxClass::Spam
                 || (message.summary.inbox_class == InboxClass::Cold && !actionable_once)
                 || super::message_is_blocked(&message)
+                || message.provider_dkim_pass().is_some()
                 || message.body_html.is_none()
                 || preference.policy == RemoteContentPolicy::Block
             {

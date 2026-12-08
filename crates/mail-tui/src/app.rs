@@ -2605,12 +2605,23 @@ impl MailApp {
             .as_ref()
             .and_then(|thread| thread.messages.last())
             .is_some_and(|message| {
-                message.findings.iter().any(|finding| {
-                    finding.dismissed_at.is_none()
-                        && finding.presentation == FindingPresentation::OpenInterstitial
-                        && finding.severity >= FindingSeverity::Warning
-                })
+                message.dkim_blocks_opening()
+                    || message.findings.iter().any(|finding| {
+                        finding.dismissed_at.is_none()
+                            && finding.presentation == FindingPresentation::OpenInterstitial
+                            && finding.severity >= FindingSeverity::Warning
+                    })
             })
+    }
+
+    pub(crate) fn reader_links_restricted(&self) -> bool {
+        self.security_override
+            || self.reader_is_blocked()
+            || self
+                .current_thread
+                .as_ref()
+                .and_then(|thread| thread.messages.last())
+                .is_some_and(|message| message.provider_dkim_pass().is_some())
     }
 
     pub fn reader_load_status(&self) -> Option<&'static str> {
@@ -9933,7 +9944,7 @@ impl MailApp {
     }
 
     fn reader_browser_links(&self) -> Vec<String> {
-        if self.screen != Screen::Reader || self.security_override || self.reader_is_blocked() {
+        if self.screen != Screen::Reader || self.reader_links_restricted() {
             return Vec::new();
         }
         if let Some(page) = self.reader_html() {
@@ -9954,7 +9965,7 @@ impl MailApp {
     }
 
     fn move_reader_link(&mut self, delta: isize) {
-        if self.security_override || self.reader_is_blocked() {
+        if self.reader_links_restricted() {
             self.reader_selected_link = None;
             self.status = Some("Links are disabled in the restricted message view".into());
             return;
@@ -9986,7 +9997,7 @@ impl MailApp {
     }
 
     fn open_reader_link(&mut self) {
-        if self.security_override || self.reader_is_blocked() {
+        if self.reader_links_restricted() {
             self.pending_external_url = None;
             self.status = Some("Links are disabled in the restricted message view".into());
             return;

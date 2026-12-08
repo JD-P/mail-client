@@ -202,6 +202,20 @@ invalid signature and unavailable trustworthy verification without claiming
 to know which upstream component failed. The backend must preserve the more
 specific machine-readable result.
 
+For old mail, a configured receiving service can report that DKIM passed at
+delivery. Show a slate-blue **Provider reports DKIM pass** badge when the
+report identifies a From-aligned signature by domain or identity and by
+selector or signature prefix. The independent result must be an expired
+signature or a missing selector key, with a matching local body digest and
+no contradictory DKIM evidence. The badge identifies the provider and
+explains the local result. Any independent opening warning still applies.
+
+This badge permits reading without a DKIM interstitial. Show each link's
+actual destination and findings and let the user copy the address. Opening
+links and loading remote content remain disabled. Keep the provider report
+separate from the independently verified status. Recheck account trust on
+read so a removed provider loses this treatment.
+
 ### OpenPGP signatures and encryption
 
 OpenPGP evidence is separate from a domain DKIM signature.

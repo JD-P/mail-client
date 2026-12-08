@@ -10,6 +10,12 @@ pub const OPENPGP_KEY_GENERATION_HINT: &str = "Key generation relies on randomne
 pub const OPENPGP_KEY_GENERATION_INPUT_LIMIT: usize = 1024;
 
 pub fn dkim_summary(message: &Message) -> String {
+    if let Some(report) = message.provider_dkim_pass() {
+        return format!(
+            "{} reports a DKIM pass for {} at delivery. Lizard could not verify the signature locally. {} Links are copy-only.",
+            report.authserv_id, report.signing_domain, report.gap.description()
+        );
+    }
     if !message.dkim.signatures.is_empty() {
         let aligned = message
             .dkim
@@ -325,6 +331,12 @@ pub fn finding_summary(finding: &HeuristicFinding) -> String {
         "unsigned_dkim_provider_verified" => format!(
             "Unsigned: your mail provider verified delivery through servers authorized by {}, but the domain did not sign this message",
             string("from_domain").unwrap_or_else(|| "the visible From domain".into()),
+        ),
+        "provider_dkim_pass" => format!(
+            "{} reports a DKIM pass for {} at delivery. Lizard could not verify the signature locally. {}",
+            string("authserv_id").unwrap_or_else(|| "The receiving provider".into()),
+            string("signing_domain").unwrap_or_else(|| "the From domain".into()),
+            string("detail").unwrap_or_default(),
         ),
         "cross_domain_account_action" => format!(
             "This account-action link is in mail from {}, but it opens {}. Do not use it; use a bookmark, the official app, or type an address you already know",

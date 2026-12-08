@@ -11327,14 +11327,18 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         sender = sender.push(reader_contact_button(id, accent));
     }
     let dkim = dkim_summary(message);
-    let (dkim_color, dkim_tint) = match message.dkim.status {
-        DkimAuthenticationStatus::Pass => (iced::color!(0x236342), iced::color!(0xE3EEE2)),
-        DkimAuthenticationStatus::Failed => (iced::color!(0x942930), iced::color!(0xF5E0DD)),
-        DkimAuthenticationStatus::Unsigned | DkimAuthenticationStatus::TemporaryFailure => {
-            (iced::color!(0x86480B), iced::color!(0xFBE9D2))
-        }
-        DkimAuthenticationStatus::NotEvaluated => {
-            (reader_toolbar::SECONDARY_TEXT, iced::color!(0xEAE5DE))
+    let (dkim_color, dkim_tint) = if message.provider_dkim_pass().is_some() {
+        (iced::color!(0x355571), iced::color!(0xE0EAF3))
+    } else {
+        match message.dkim.status {
+            DkimAuthenticationStatus::Pass => (iced::color!(0x236342), iced::color!(0xE3EEE2)),
+            DkimAuthenticationStatus::Failed => (iced::color!(0x942930), iced::color!(0xF5E0DD)),
+            DkimAuthenticationStatus::Unsigned | DkimAuthenticationStatus::TemporaryFailure => {
+                (iced::color!(0x86480B), iced::color!(0xFBE9D2))
+            }
+            DkimAuthenticationStatus::NotEvaluated => {
+                (reader_toolbar::SECONDARY_TEXT, iced::color!(0xEAE5DE))
+            }
         }
     };
     let mut header = column![
@@ -11418,7 +11422,8 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     } else if let Some(rendered) = app.rendered.get(&message.summary.id).filter(|rendered| {
         !blue
             && (!rendered.with_remote_images
-                || mail.remote.preference.policy != RemoteContentPolicy::Block)
+                || mail.message.provider_dkim_pass().is_none()
+                    && mail.remote.preference.policy != RemoteContentPolicy::Block)
     }) {
         scrollable(
             column![
@@ -11478,7 +11483,10 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     // position and text selection survive changes in the header's height.
     let fold_on_hover =
         !collapsed && !blocked && (!app.loading_reader || blue) && app.reader_task_editor.is_none();
-    let mut reader = column![header, stack![body, reader_hover::trigger(id, fold_on_hover)]];
+    let mut reader = column![
+        header,
+        stack![body, reader_hover::trigger(id, fold_on_hover)]
+    ];
     if let Some(footer) = reader_remote::footer(mail) {
         reader = reader.push(footer);
     }
@@ -11816,6 +11824,7 @@ fn finish_reader_link_check(
     mail.links = reader_links::details(&message);
     mail.message.summary.inbox_class = message.summary.inbox_class;
     mail.message.dkim = message.dkim;
+    mail.message.delivery_authentication = message.delivery_authentication;
     mail.message.findings = message.findings;
     mail.message.links = message.links;
     if let Some(rendered) = app.rendered.get_mut(&id) {
@@ -12121,7 +12130,7 @@ fn identity_presentation(message: &Message, contact: Option<&Contact>) -> Identi
 }
 
 fn message_is_blocked(message: &Message) -> bool {
-    message.dkim.status == DkimAuthenticationStatus::Failed
+    message.dkim_blocks_opening()
         || message.findings.iter().any(|finding| {
             finding.dismissed_at.is_none()
                 && finding.presentation == FindingPresentation::OpenInterstitial
@@ -12130,6 +12139,9 @@ fn message_is_blocked(message: &Message) -> bool {
 }
 
 fn dkim_summary(message: &Message) -> String {
+    if message.provider_dkim_pass().is_some() {
+        return "Provider reports DKIM pass".into();
+    }
     if let Some(signature) = message.dkim.signatures.iter().find(|signature| {
         signature.status == DkimSignatureStatus::Pass && signature.from_domain_aligned == Some(true)
     }) {
@@ -17332,6 +17344,73 @@ mod tests {
             assert_ne!(app.status, "Opening link in the default browser…");
             assert_eq!(app.loaded[&id].links[0].destination, destination);
         }
+
+        let mail = app.loaded.get_mut(&id).unwrap();
+        mail.message.summary.inbox_class = InboxClass::Warm;
+        mail.message.dkim.status = DkimAuthenticationStatus::Pass;
+        // A passing but unaligned relay signature makes the aggregate Pass.
+        // The provider report must still keep links and images restricted.
+        let expired = lizard_mail_backend::DkimSignatureEvidence {
+            header_index: Some(0),
+            status: DkimSignatureStatus::Neutral,
+            reason_code: Some("signature_expired".into()),
+            reason: None,
+            signing_domain: Some("example.test".into()),
+            selector: Some("mail".into()),
+            identity: None,
+            algorithm: Some("ed25519-sha256".into()),
+            signed_headers: vec!["from".into()],
+            from_domain_aligned: Some(true),
+            key_bits: None,
+            key_testing: false,
+            body_hash_matches: Some(true),
+            dns_key_record: None,
+            raw_header_value: Some("v=1; a=ed25519-sha256; d=example.test; s=mail; x=200; h=from; bh=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=; b=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".into()),
+        };
+        let relay = lizard_mail_backend::DkimSignatureEvidence {
+            header_index: Some(1),
+            status: DkimSignatureStatus::Pass,
+            signing_domain: Some("relay.example".into()),
+            from_domain_aligned: Some(false),
+            ..expired.clone()
+        };
+        mail.message.dkim.signatures = vec![expired, relay];
+        mail.message.delivery_authentication = serde_json::from_value(serde_json::json!({
+            "observations": [{
+                "account_id": AccountId::new(), "limited": false,
+                "headers": [{
+                    "header_index": 1, "kind": "authentication_results",
+                    "authserv_id": "mx.example.test", "parse_status": "complete",
+                    "trust": "trusted", "raw_header_value": "",
+                    "methods": [{
+                        "kind": "dkim", "method": "dkim", "result": "pass", "raw_result": "pass",
+                        "properties": [
+                            {"namespace": "header", "name": "d", "value": "example.test"},
+                            {"namespace": "header", "name": "s", "value": "mail"},
+                        ]
+                    }]
+                }]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(dkim_summary(&mail.message), "Provider reports DKIM pass");
+        assert!(!message_is_blocked(&mail.message));
+        assert!(!reader_remote::eligible(mail));
+        mail.links = reader_links::details(&mail.message);
+        assert_eq!(mail.links[0].destination, destination);
+        assert!(!mail.links[0].findings.is_empty());
+        let _ = update(&mut app, UiMessage::OpenLink(id, destination.into()));
+        assert_eq!(app.screen, Screen::Mail);
+        assert!(app.pending_link.is_none());
+        assert!(app.status.contains("You can copy link addresses"));
+
+        let mail = app.loaded.get_mut(&id).unwrap();
+        mail.message.findings[0].presentation = FindingPresentation::OpenInterstitial;
+        mail.message.findings[0].severity = FindingSeverity::Danger;
+        assert!(
+            message_is_blocked(&mail.message),
+            "independent warnings still block opening"
+        );
     }
 
     #[test]

@@ -526,6 +526,20 @@ impl<'x> AuthenticatedMessage<'x> {
         &self.dkim_headers
     }
 
+    /// Check the declared body digest against the bounded parser's canonicalized
+    /// body hash. This check does not authenticate the DKIM signature.
+    pub fn dkim_body_hash_matches(&self, signature: &dkim::Signature) -> bool {
+        let algorithm = crate::crypto::HashAlgorithm::from(signature.a);
+        self.body_hashes
+            .iter()
+            .any(|(canonicalization, hash, length, digest)| {
+                *canonicalization == signature.cb
+                    && *hash == algorithm
+                    && *length == signature.l
+                    && digest == &signature.bh
+            })
+    }
+
     /// Returns the `DKIM2-Signature` headers that parsed successfully, sorted
     /// by signature sequence number (`i=` tag).
     pub fn dkim2_signatures(&self) -> &[Header<'x, dkim2::Signature>] {
