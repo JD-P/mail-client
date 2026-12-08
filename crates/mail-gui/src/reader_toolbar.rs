@@ -1,8 +1,9 @@
 use super::{
     blue_sender_actions, delayed_tooltip, format_local_datetime, message_move, reader_menu,
-    safe_single_line, shorten, waiting, App, LoadedMail, Queue, UiMessage, INK, PAPER,
+    safe_single_line, shorten, waiting, App, LoadedMail, Queue, ReaderTaskEditor, UiMessage, INK,
+    PAPER,
 };
-use iced::widget::{button, column, container, horizontal_rule, row, text, Space};
+use iced::widget::{button, column, container, horizontal_rule, row, text, text_input, Space};
 use iced::{alignment, border, color, font, Color, Element, Font, Length, Pixels};
 use lizard_mail_backend::http_api::MailClient as Backend;
 use lizard_mail_backend::{
@@ -177,7 +178,7 @@ fn trash(mail: &LoadedMail) -> Element<'static, UiMessage> {
     }
 }
 
-pub(super) fn date(mail: &LoadedMail) -> Element<'static, UiMessage> {
+pub(super) fn date(mail: &LoadedMail, collapsed: bool) -> Element<'static, UiMessage> {
     let summary = &mail.message.summary;
     let mut details = column![text(format_local_datetime(
         summary.received_at,
@@ -189,7 +190,14 @@ pub(super) fn date(mail: &LoadedMail) -> Element<'static, UiMessage> {
     .color(SECONDARY_TEXT)]
     .spacing(6)
     .align_x(alignment::Horizontal::Right);
-    if !mail.needs_sender_review() && summary.inbox_class != InboxClass::Spam {
+    if collapsed {
+        details = details.push(control(
+            reader_menu::chevron().size(20).line_height(Pixels(24.0)),
+            "Show mail controls",
+            Style::Outline,
+            Some(UiMessage::ShowReaderControls(summary.id, true)),
+        ));
+    } else if !mail.needs_sender_review() && summary.inbox_class != InboxClass::Spam {
         let calendar = container(column![
             Space::new(0, 4),
             horizontal_rule(1).style(super::rule_style(INK)),
@@ -327,6 +335,12 @@ pub(super) fn workflow(app: &App, mail: &LoadedMail, blocked: bool) -> Element<'
             Style::Quiet,
             UiMessage::Waiting(waiting::Event::Open(summary.id)),
         ));
+        controls = controls.push(action(
+            "To Do",
+            "Add a one-line task linked to this email.",
+            Style::Outline,
+            UiMessage::OpenReaderTask(summary.id),
+        ));
         match queue {
             Some(Queue::Action) => {
                 controls = controls.push(action(
@@ -372,6 +386,59 @@ pub(super) fn workflow(app: &App, mail: &LoadedMail, blocked: bool) -> Element<'
             ..container::Style::default()
         })
         .into()
+}
+
+pub(super) fn task_form(editor: &ReaderTaskEditor) -> Element<'_, UiMessage> {
+    let submit = (!editor.saving && !editor.description.trim().is_empty())
+        .then_some(UiMessage::SaveTask(editor.message_id));
+    container(
+        column![
+            control_label("Task description").color(INK),
+            row![
+                text_input("Describe your next action", &editor.description)
+                    .id(editor.input_id.clone())
+                    .on_input_maybe((!editor.saving).then_some(UiMessage::ReaderTaskChanged))
+                    .on_submit_maybe(submit.clone())
+                    .padding([7, 9])
+                    .size(14)
+                    .font(REGULAR)
+                    .style(|_, status| text_input::Style {
+                        background: Color::WHITE.into(),
+                        border: border::rounded(5).width(1).color(match status {
+                            text_input::Status::Focused => PRIMARY_BLUE,
+                            _ => reader_menu::CONTROL_BORDER,
+                        }),
+                        icon: INK,
+                        placeholder: SECONDARY_TEXT,
+                        value: INK,
+                        selection: color!(0xDAE8F8),
+                    }),
+                action(
+                    "Cancel",
+                    "Close the task form.",
+                    Style::Quiet,
+                    (!editor.saving).then_some(UiMessage::CancelReaderTask),
+                ),
+                action(
+                    if editor.saving {
+                        "Saving…"
+                    } else {
+                        "Add task"
+                    },
+                    "Save this task to your To-do list.",
+                    Style::Filled(PRIMARY_GREEN),
+                    submit,
+                ),
+            ]
+            .spacing(6)
+            .align_y(alignment::Vertical::Center),
+        ]
+        .spacing(5),
+    )
+    .padding([8, 9])
+    .width(Length::Fill)
+    .style(|_| container::background(WORKFLOW_BG).border(border::rounded(7)))
+    .into()
 }
 
 pub(super) fn tags(mail: &LoadedMail) -> Element<'_, UiMessage> {

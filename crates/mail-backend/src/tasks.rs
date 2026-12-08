@@ -3,7 +3,7 @@ use crate::{Backend, BackendError, MailTask, MailTaskId, MailTaskStatus, NewMail
 use chrono::Utc;
 use serde_json::json;
 
-const MAX_TASK_DESCRIPTION_BYTES: usize = 500;
+pub const MAX_TASK_DESCRIPTION_BYTES: usize = 500;
 const MAX_TASK_PAGE_SIZE: usize = 500;
 
 #[derive(Clone)]

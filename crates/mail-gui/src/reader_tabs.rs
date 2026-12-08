@@ -1,6 +1,6 @@
 use super::{
-    inbox_accent, panel, shorten_subject, styled_help_tooltip, subject_text, tab_button, ReaderTab,
-    UiMessage, LINE, MUTED,
+    inbox_accent, panel, shorten_subject, styled_help_tooltip, subject_text, ReaderTab, UiMessage,
+    LINE, LIST_BG, MUTED,
 };
 use iced::advanced::{
     layout, mouse, overlay, renderer,
@@ -31,18 +31,36 @@ pub(super) fn view(tabs: &[ReaderTab], active: Option<MessageId>) -> Element<'_,
         for tab in tabs {
             let selected = active == Some(tab.id);
             let accent = inbox_accent(tab.inbox_class);
-            strip = strip.push(row![
-                button(subject_text(shorten_subject(&tab.subject, 24)).size(11))
-                    .padding([6, 10])
-                    .height(Length::Fixed(28.0))
-                    .style(tab_button(selected, accent))
+            strip = strip.push(
+                container(row![
+                    button(
+                        container(subject_text(shorten_subject(&tab.subject, 24)).size(11))
+                            .center_y(26)
+                    )
+                    .padding([0, 9])
+                    .style(tab_control(selected))
                     .on_press(UiMessage::SelectTab(tab.id)),
-                button(text("×").size(12))
-                    .padding([6, 6])
-                    .height(Length::Fixed(28.0))
-                    .style(tab_button(selected, accent))
-                    .on_press(UiMessage::CloseTab(tab.id)),
-            ]);
+                    button(container(text("×").size(12)).center_y(26))
+                        .padding([0, 6])
+                        .style(tab_control(selected))
+                        .on_press(UiMessage::CloseTab(tab.id)),
+                ])
+                .padding(1)
+                .style(move |_| container::Style {
+                    background: Some(
+                        if selected {
+                            LIST_BG
+                        } else {
+                            Color::from_rgb8(13, 16, 21)
+                        }
+                        .into(),
+                    ),
+                    border: border::rounded(border::Radius::default().top(5.0))
+                        .color(accent)
+                        .width(1),
+                    ..container::Style::default()
+                }),
+            );
         }
         let direction = scrollable::Direction::Horizontal(
             scrollable::Scrollbar::new()
@@ -73,6 +91,22 @@ pub(super) fn view(tabs: &[ReaderTab], active: Option<MessageId>) -> Element<'_,
         .width(Length::Fill)
         .style(panel(Color::from_rgb(0.043, 0.052, 0.071), LINE))
         .into()
+}
+
+fn tab_control(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: hover.then(|| Color::from_rgb8(34, 43, 58).into()),
+            text_color: if selected || hover {
+                Color::WHITE
+            } else {
+                MUTED
+            },
+            border: border::rounded(3),
+            ..button::Style::default()
+        }
+    }
 }
 
 fn close_all_button() -> Element<'static, UiMessage> {
@@ -488,7 +522,7 @@ mod tests {
 
     #[test]
     fn open_tabs_keep_their_inbox_colors_when_selection_changes() {
-        // The inactive tab's half-point stroke is one pixel at 2×.
+        // Sample a horizontal scanline through the vertical edges.
         let viewport = Viewport::with_physical_size(Size::new(800, 140), 2.0);
         let mut renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(
             iced::Font::DEFAULT,
@@ -512,12 +546,23 @@ mod tests {
             for (tab, accent) in tabs.iter().zip([ACTION, COLD, SPAM]) {
                 let [red, green, blue, alpha] = accent.into_rgba8();
                 // Iced's software compositor stores pixels in BGRA order.
-                assert!(
-                    frame
-                        .data()
-                        .chunks_exact(4)
-                        .any(|pixel| pixel == [blue, green, red, alpha]),
-                    "the {:?} tab should keep its color when {:?} is selected",
+                let scanline = frame
+                    .data()
+                    .chunks_exact(frame.width() as usize * 4)
+                    .nth(40)
+                    .unwrap();
+                let mut previous_is_border = false;
+                let mut borders = 0;
+                for pixel in scanline.chunks_exact(4) {
+                    let is_border = pixel == [blue, green, red, alpha];
+                    if is_border && !previous_is_border {
+                        borders += 1;
+                    }
+                    previous_is_border = is_border;
+                }
+                assert_eq!(
+                    borders, 2,
+                    "the {:?} tab should have two outer edges in its inbox color when {:?} is selected",
                     tab.inbox_class,
                     selected.inbox_class,
                 );

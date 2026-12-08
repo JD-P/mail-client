@@ -96,7 +96,7 @@ pub use storage::{
     IntegrityIssueKind, IntegritySeverity, Storage, StorageLimits, StorageUsage,
 };
 pub use tags::Tags;
-pub use tasks::MailTasks;
+pub use tasks::{MailTasks, MAX_TASK_DESCRIPTION_BYTES};
 pub use thread::Threads;
 pub use types::*;
 

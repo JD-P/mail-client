@@ -3,8 +3,8 @@ mod initial_setup;
 use iced::{
     alignment, border, event, font, keyboard, time,
     widget::{
-        button, column, container, horizontal_rule, image as image_widget, keyed_column, row,
-        scrollable, stack, text, text_editor, text_input, tooltip, Space,
+        button, column, container, horizontal_rule, image as image_widget, keyed_column,
+        mouse_area, row, scrollable, stack, text, text_editor, text_input, tooltip, Space,
     },
     Background, Border, Color, Element, Font, Length, Padding, Shadow, Size, Subscription, Task,
     Theme,
@@ -22,29 +22,29 @@ use lizard_mail_backend::security_explanations::{
 };
 use lizard_mail_backend::{
     parse_query, restore_profile_backup, Account, AccountBodyPolicy, AccountId, AccountKind,
-    Attachment, AutomationEvaluationStatus, BackendEvent,
-    BodyRetentionPolicy, CalDavEngineConfig, CalendarAccount, CalendarAccountId, CalendarAttendee,
-    CalendarCollection, CalendarEvent, CalendarEventDraft, CalendarEventFilter, CalendarEventId,
-    CalendarId, CalendarMoment, AddressMessageGroup, Contact, ContactAddress,
-    ContactAddressHistoryEntry, ContactId, ContactMessageGroup, ContactMessageGroupFilter,
-    ContactRelationship, DkimAuthenticationStatus, DkimSignatureStatus, Draft,
-    DraftAttachmentDisposition, DraftContent, DraftId, DraftStatus, FilterAction, FilterCondition,
-    FilterRule, FilterRuleApplication, FilterRuleId, FilterRulePreview, FilterRuleReplay,
-    FindingPresentation, FindingSeverity, FindingTargetKind, Folder, FolderId, FolderKind,
-    Heuristic, HeuristicId, HeuristicPreview, HeuristicSourceKind, ImapAccountEngineConfig,
-    ImapAccountSyncReport, ImapAccountSyncState, ImapAccountSyncStatus, ImapCredential,
-    ImapMailboxSyncState, ImapSecurity, ImapSettings, InboxClass, IntegrityAuditOptions,
-    IntegrityAuditReport, MailExportFormat, MailSelection, MailTask, MailTaskId, MailTaskStatus,
-    MailTransferLimits, MailingListSuggestion, Message, MessageFilter, MessageId, MessageSummary,
-    MetaContact, MetaContactId, MetaContactKind, NewAccount, NewCalendarAccount, NewContact,
-    NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic, NewMailTask, NewMetaContact,
-    NewSavedSearch, NewUserTag, OfflineDownloadPolicy, OpenPgpBindingState, OpenPgpCertificate,
-    OpenPgpCertificateSource, OpenPgpDraftMode, OpenPgpDraftSecurity, OpenPgpSearchStatus,
-    OpenPgpSecretKeyProvider, OpenPgpSigningProfile, Page, ProfileRestoreReport, QueryExpr,
-    RelationshipKind, RemoteContentPolicy, ReplyAudience, SavedSearch, SavedSearchId,
-    SearchRequest, SendingLimits, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
-    SmtpSettings, StorageUsage, Submission, SubmissionId, SubmissionStatus, TagId, ThreadId,
-    ThreadWorkStatus, UserClassification, UserTag, WarmRoute, WorkflowView,
+    AddressMessageGroup, Attachment, AutomationEvaluationStatus, BackendEvent, BodyRetentionPolicy,
+    CalDavEngineConfig, CalendarAccount, CalendarAccountId, CalendarAttendee, CalendarCollection,
+    CalendarEvent, CalendarEventDraft, CalendarEventFilter, CalendarEventId, CalendarId,
+    CalendarMoment, Contact, ContactAddress, ContactAddressHistoryEntry, ContactId,
+    ContactMessageGroup, ContactMessageGroupFilter, ContactRelationship, DkimAuthenticationStatus,
+    DkimSignatureStatus, Draft, DraftAttachmentDisposition, DraftContent, DraftId, DraftStatus,
+    FilterAction, FilterCondition, FilterRule, FilterRuleApplication, FilterRuleId,
+    FilterRulePreview, FilterRuleReplay, FindingPresentation, FindingSeverity, FindingTargetKind,
+    Folder, FolderId, FolderKind, Heuristic, HeuristicId, HeuristicPreview, HeuristicSourceKind,
+    ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState, ImapAccountSyncStatus,
+    ImapCredential, ImapMailboxSyncState, ImapSecurity, ImapSettings, InboxClass,
+    IntegrityAuditOptions, IntegrityAuditReport, MailExportFormat, MailSelection, MailTask,
+    MailTaskId, MailTaskStatus, MailTransferLimits, MailingListSuggestion, Message, MessageFilter,
+    MessageId, MessageSummary, MetaContact, MetaContactId, MetaContactKind, NewAccount,
+    NewCalendarAccount, NewContact, NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic,
+    NewMailTask, NewMetaContact, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
+    OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource, OpenPgpDraftMode,
+    OpenPgpDraftSecurity, OpenPgpSearchStatus, OpenPgpSecretKeyProvider, OpenPgpSigningProfile,
+    Page, ProfileRestoreReport, QueryExpr, RelationshipKind, RemoteContentPolicy, ReplyAudience,
+    SavedSearch, SavedSearchId, SearchRequest, SendingLimits, SmtpAccount, SmtpAuthMethod,
+    SmtpEngineConfig, SmtpSecurity, SmtpSettings, StorageUsage, Submission, SubmissionId,
+    SubmissionStatus, TagId, ThreadId, ThreadWorkStatus, UserClassification, UserTag, WarmRoute,
+    WorkflowView, MAX_TASK_DESCRIPTION_BYTES,
 };
 use std::{
     cell::OnceCell,
@@ -606,6 +606,10 @@ impl LoadedMail {
     fn needs_sender_review(&self) -> bool {
         self.message.summary.inbox_class == InboxClass::Cold && !self.actionable_once
     }
+
+    fn can_add_task(&self) -> bool {
+        !self.needs_sender_review() && self.message.summary.inbox_class != InboxClass::Spam
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -959,6 +963,13 @@ struct TaskEditor {
     description: String,
 }
 
+struct ReaderTaskEditor {
+    input_id: text_input::Id,
+    message_id: MessageId,
+    description: String,
+    saving: bool,
+}
+
 #[derive(Clone)]
 struct CalendarAccountEditor {
     id: Option<CalendarAccountId>,
@@ -1211,6 +1222,9 @@ struct App {
     loading_addresses: bool,
     tabs: Vec<ReaderTab>,
     active_tab: Option<MessageId>,
+    reader_controls_collapsed: bool,
+    reader_viewport: Option<scrollable::Viewport>,
+    reader_task_editor: Option<ReaderTaskEditor>,
     loaded: HashMap<MessageId, LoadedMail>,
     rendered: HashMap<MessageId, RenderedMail>,
     toolbar_request: u64,
@@ -1281,7 +1295,6 @@ struct App {
     external_editor: String,
     search_input_id: text_input::Id,
     search_input: String,
-    task_input: String,
     loading_list: bool,
     loading_reader: bool,
     reader_work: Option<ReaderWork>,
@@ -1349,6 +1362,9 @@ impl App {
             loading_addresses: false,
             tabs: Vec::new(),
             active_tab: None,
+            reader_controls_collapsed: false,
+            reader_viewport: None,
+            reader_task_editor: None,
             loaded: HashMap::new(),
             rendered: HashMap::new(),
             toolbar_request: 0,
@@ -1434,7 +1450,6 @@ impl App {
             external_editor: env::var("EDITOR").unwrap_or_default(),
             search_input_id: text_input::Id::unique(),
             search_input: String::new(),
-            task_input: String::new(),
             loading_list: true,
             loading_reader: false,
             reader_work: None,
@@ -1501,6 +1516,15 @@ impl App {
     fn active_reader_tab(&self) -> Option<&ReaderTab> {
         let id = self.active_tab?;
         self.tabs.iter().find(|tab| tab.id == id)
+    }
+
+    fn set_active_reader(&mut self, id: Option<MessageId>) {
+        if self.active_tab != id {
+            self.active_tab = id;
+            self.reader_controls_collapsed = false;
+            self.reader_viewport = None;
+            self.reader_task_editor = None;
+        }
     }
 
     fn message_cursor_id(&self) -> Option<MessageId> {
@@ -1666,6 +1690,8 @@ enum UiMessage {
     SelectTab(MessageId),
     CloseTab(MessageId),
     CloseAllTabs,
+    ShowReaderControls(MessageId, bool),
+    ReaderScrolled(MessageId, scrollable::Viewport),
     MessageLoaded(
         MessageId,
         u64,
@@ -1855,9 +1881,11 @@ enum UiMessage {
     AcceptMailingListSuggestion(String),
     DismissMailingListSuggestion(String),
     MailingListSuggestionDismissed(String, Result<String, String>),
-    TaskInputChanged(String),
+    OpenReaderTask(MessageId),
+    ReaderTaskChanged(String),
+    CancelReaderTask,
     SaveTask(MessageId),
-    TaskSaved(Result<MailTask, String>),
+    TaskSaved(Option<text_input::Id>, Result<MailTask, String>),
     TasksReloaded(Result<Vec<MailTask>, String>),
     CompleteTask(lizard_mail_backend::MailTaskId),
     TaskCompleted(Result<MailTask, String>),
@@ -2611,7 +2639,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.reset_to_queue();
             app.mode = ViewMode::Inbox;
             app.scope = ListScope::Address(address);
-            if let Some(id) = app.active_tab.take() {
+            if let Some(id) = app.active_tab {
+                app.set_active_reader(None);
                 app.cancel_reader_work(id);
             }
             app.messages.clear();
@@ -2938,7 +2967,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             if !app.tabs.iter().any(|tab| tab.id == id) {
                 return Task::none();
             }
-            app.active_tab = Some(id);
+            app.set_active_reader(Some(id));
             app.remember_message_position(id);
             app.trace_reader_state("tab-selected");
             reveal_and_load_reader(app, id)
@@ -2948,13 +2977,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             let position = app.close_reader_tab(id);
             if was_active {
                 app.remember_message_position(id);
-                app.active_tab = position
+                let active = position
                     .and_then(|index| {
                         app.tabs
                             .get(index.saturating_sub(1))
                             .or_else(|| app.tabs.last())
                     })
                     .map(|tab| tab.id);
+                app.set_active_reader(active);
                 if let Some(active) = app.active_tab {
                     app.remember_message_position(active);
                 }
@@ -2976,13 +3006,37 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.reader_work = None;
             app.loading_reader = false;
             app.tabs.clear();
-            app.active_tab = None;
+            app.set_active_reader(None);
             app.loaded.clear();
             app.rendered.clear();
             app.restricted_overrides.clear();
             app.status = "Closed all reader tabs".into();
             app.trace_reader_state("tabs-closed");
             reveal_message_cursor(app)
+        }
+        UiMessage::ShowReaderControls(id, show) => {
+            if app.active_tab == Some(id) && (show || app.reader_task_editor.is_none()) {
+                app.reader_controls_collapsed = !show;
+                app.reader_viewport = None;
+            }
+            Task::none()
+        }
+        UiMessage::ReaderScrolled(id, viewport) => {
+            if app.active_tab == Some(id) && !app.reader_controls_collapsed {
+                let previous = app.reader_viewport.replace(viewport);
+                // A viewport can change when we reveal the header or load a
+                // render. Only motion within the same layout is scrolling.
+                if app.reader_task_editor.is_none()
+                    && previous.is_some_and(|previous| {
+                        previous.bounds() == viewport.bounds()
+                            && previous.content_bounds() == viewport.content_bounds()
+                            && previous.absolute_offset().y != viewport.absolute_offset().y
+                    })
+                {
+                    app.reader_controls_collapsed = true;
+                }
+            }
+            Task::none()
         }
         UiMessage::MessageLoaded(id, request, result) => {
             if !app.finish_reader_work(id, request) {
@@ -5071,8 +5125,65 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::none()
         }
-        UiMessage::TaskInputChanged(value) => {
-            app.task_input = value;
+        UiMessage::OpenReaderTask(id) => {
+            if app.screen != Screen::Mail || app.active_tab != Some(id) {
+                return Task::none();
+            }
+            let Some(mail) = app.loaded.get(&id) else {
+                return Task::none();
+            };
+            if !mail.can_add_task() {
+                return Task::none();
+            }
+            app.reader_controls_collapsed = false;
+            if let Some(editor) = &app.reader_task_editor {
+                return text_input::focus(editor.input_id.clone());
+            }
+            let mut description = mail
+                .message
+                .summary
+                .subject
+                .as_deref()
+                .map(safe_single_line)
+                .filter(|subject| !subject.is_empty())
+                .unwrap_or_else(|| "(no subject)".into());
+            if description.len() > MAX_TASK_DESCRIPTION_BYTES {
+                description.truncate(
+                    description.floor_char_boundary(MAX_TASK_DESCRIPTION_BYTES - '…'.len_utf8()),
+                );
+                description.push('…');
+            }
+            if let Some(task) = app.tasks.iter().find(|task| task.message_id == id) {
+                description.clone_from(&task.description);
+            }
+            let input_id = text_input::Id::unique();
+            app.reader_task_editor = Some(ReaderTaskEditor {
+                input_id: input_id.clone(),
+                message_id: id,
+                description,
+                saving: false,
+            });
+            text_input::focus(input_id)
+        }
+        UiMessage::ReaderTaskChanged(value) => {
+            if let Some(editor) = app
+                .reader_task_editor
+                .as_mut()
+                .filter(|editor| !editor.saving)
+            {
+                editor.description = value;
+            }
+            Task::none()
+        }
+        UiMessage::CancelReaderTask => {
+            if app.screen == Screen::Mail
+                && app
+                    .reader_task_editor
+                    .as_ref()
+                    .is_some_and(|editor| !editor.saving)
+            {
+                app.reader_task_editor = None;
+            }
             Task::none()
         }
         UiMessage::SaveTask(id) => {
@@ -5084,26 +5195,48 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 app.status = "Use Trust Once before adding a task from Blue mail".into();
                 return Task::none();
             }
-            let description = app.task_input.trim().to_owned();
-            if description.is_empty() {
-                app.status = "Describe the thing you need to do first".into();
+            if app.screen != Screen::Mail
+                || app.active_tab != Some(id)
+                || !app.loaded.get(&id).is_some_and(LoadedMail::can_add_task)
+            {
                 return Task::none();
             }
-            let Some(backend) = app.backend.clone() else {
+            let (Some(backend), Some(editor)) =
+                (app.backend.clone(), app.reader_task_editor.as_mut())
+            else {
                 return Task::none();
             };
-            Task::perform(save_task(backend, id, description), UiMessage::TaskSaved)
+            let description = safe_single_line(&editor.description);
+            if editor.message_id != id || editor.saving || description.is_empty() {
+                return Task::none();
+            }
+            editor.saving = true;
+            let input_id = editor.input_id.clone();
+            Task::perform(save_task(backend, id, description), move |result| {
+                UiMessage::TaskSaved(Some(input_id.clone()), result)
+            })
         }
-        UiMessage::TaskSaved(result) => {
+        UiMessage::TaskSaved(reader_input, result) => {
+            if let Some(editor) = app
+                .reader_task_editor
+                .as_mut()
+                .filter(|editor| reader_input.as_ref() == Some(&editor.input_id))
+            {
+                if result.is_ok() {
+                    app.reader_task_editor = None;
+                } else {
+                    editor.saving = false;
+                }
+            }
             match result {
                 Ok(task) => {
-                    let was_editing = app
-                        .task_editor
-                        .as_ref()
-                        .is_some_and(|editor| editor.task_id == task.id);
+                    let was_editing = reader_input.is_none()
+                        && app
+                            .task_editor
+                            .as_ref()
+                            .is_some_and(|editor| editor.task_id == task.id);
                     app.tasks.retain(|candidate| candidate.id != task.id);
                     app.tasks.push(task);
-                    app.task_input.clear();
                     if was_editing {
                         app.task_editor = None;
                         app.screen = Screen::Mail;
@@ -5169,7 +5302,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::perform(
                 save_task(backend, editor.message_id, description),
-                UiMessage::TaskSaved,
+                |result| UiMessage::TaskSaved(None, result),
             )
         }
         UiMessage::TaskEditCancel => {
@@ -11109,9 +11242,10 @@ fn reader_empty(app: &App) -> Element<'_, UiMessage> {
 
 fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessage> {
     let message = &mail.message;
+    let id = message.summary.id;
     let blue = mail.needs_sender_review();
-    let blocked =
-        message_is_blocked(message) && !app.restricted_overrides.contains(&message.summary.id);
+    let blocked = message_is_blocked(message) && !app.restricted_overrides.contains(&id);
+    let collapsed = app.reader_controls_collapsed;
     let contact = app.warm_sender_contact(message);
     let identity = identity_presentation(message, contact);
     let accent = inbox_accent(message.summary.inbox_class);
@@ -11123,8 +11257,8 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         .color(INK)]
     .spacing(6)
     .align_y(alignment::Vertical::Center);
-    if contact.is_some() {
-        sender = sender.push(reader_contact_button(message.summary.id, accent));
+    if !collapsed && contact.is_some() {
+        sender = sender.push(reader_contact_button(id, accent));
     }
     let dkim = dkim_summary(message);
     let (dkim_color, dkim_tint) = match message.dkim.status {
@@ -11137,58 +11271,71 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             (reader_toolbar::SECONDARY_TEXT, iced::color!(0xEAE5DE))
         }
     };
-    let header = container(
-        column![
-            row![
-                column![
-                    subject_text(message.summary.subject.as_deref().unwrap_or("(no subject)"))
+    let mut header = column![
+        row![
+            column![
+                subject_text(message.summary.subject.as_deref().unwrap_or("(no subject)"))
+                    .font(reader_toolbar::SEMIBOLD)
+                    .size(24)
+                    .line_height(iced::Pixels(31.0))
+                    .color(INK),
+                sender,
+                text(identity.secondary)
+                    .font(reader_toolbar::REGULAR)
+                    .size(13)
+                    .line_height(iced::Pixels(18.0))
+                    .shaping(text::Shaping::Advanced)
+                    .color(reader_toolbar::SECONDARY_TEXT)
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            reader_toolbar::date(mail, collapsed),
+        ]
+        .spacing(12)
+        .align_y(alignment::Vertical::Top),
+        row![
+            reader_security::hover(
+                container(
+                    text(dkim)
                         .font(reader_toolbar::SEMIBOLD)
-                        .size(24)
-                        .line_height(iced::Pixels(31.0))
-                        .color(INK),
-                    sender,
-                    text(identity.secondary)
-                        .font(reader_toolbar::REGULAR)
                         .size(13)
                         .line_height(iced::Pixels(18.0))
-                        .shaping(text::Shaping::Advanced)
-                        .color(reader_toolbar::SECONDARY_TEXT)
-                ]
-                .spacing(4)
-                .width(Length::Fill),
-                reader_toolbar::date(mail),
-            ]
-            .spacing(12)
-            .align_y(alignment::Vertical::Top),
-            row![
-                reader_security::hover(
-                    container(
-                        text(dkim)
-                            .font(reader_toolbar::SEMIBOLD)
-                            .size(13)
-                            .line_height(iced::Pixels(18.0))
-                            .color(dkim_color)
-                    )
-                    .padding([4, 8])
-                    .style(move |_| container::Style {
-                        background: Some(dkim_tint.into()),
-                        border: border::rounded(5).width(1).color(dkim_color),
-                        ..container::Style::default()
-                    }),
-                    reader_security::signature_explanation(message),
-                ),
-                Space::with_width(Length::Fill),
-            ]
-            .align_y(alignment::Vertical::Center),
-            reader_toolbar::commands(mail),
-            reader_toolbar::workflow(app, mail, blocked),
-            reader_toolbar::tags(mail),
+                        .color(dkim_color),
+                )
+                .padding([4, 8])
+                .style(move |_| container::Style {
+                    background: Some(dkim_tint.into()),
+                    border: border::rounded(5).width(1).color(dkim_color),
+                    ..container::Style::default()
+                }),
+                reader_security::signature_explanation(message),
+            ),
+            Space::with_width(Length::Fill),
         ]
-        .spacing(12),
-    )
-    .padding([16, 20])
-    .width(Length::Fill)
-    .style(|_| container::background(PAPER));
+        .align_y(alignment::Vertical::Center),
+    ]
+    .spacing(if collapsed { 6 } else { 12 });
+    if !collapsed {
+        header = header
+            .push(reader_toolbar::commands(mail))
+            .push(reader_toolbar::workflow(app, mail, blocked));
+        if let Some(editor) = app
+            .reader_task_editor
+            .as_ref()
+            .filter(|editor| editor.message_id == id && mail.can_add_task())
+        {
+            header = header.push(reader_toolbar::task_form(editor));
+        }
+        header = header.push(reader_toolbar::tags(mail));
+    }
+    let header = container(header)
+        .padding([if collapsed { 8 } else { 16 }, 20])
+        .width(Length::Fill)
+        .style(|_| container::background(PAPER));
+    let mut header = mouse_area(header);
+    if collapsed {
+        header = header.on_move(move |_| UiMessage::ShowReaderControls(id, true));
+    }
     let reply_footer = || -> Element<'_, UiMessage> {
         if blue || message.summary.inbox_class == InboxClass::Spam {
             container(reader_toolbar::reply(message.summary.id))
@@ -11200,6 +11347,14 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             Space::with_height(Length::Shrink).into()
         }
     };
+    let scroll_body = |content| {
+        let body = scrollable(content).height(Length::Fill);
+        if collapsed {
+            body
+        } else {
+            body.on_scroll(move |viewport| UiMessage::ReaderScrolled(id, viewport))
+        }
+    };
     let body: Element<'_, UiMessage> = if blocked {
         restricted_view(message)
     } else if let Some(rendered) = app.rendered.get(&message.summary.id).filter(|rendered| {
@@ -11207,7 +11362,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             && (!rendered.with_remote_images
                 || mail.remote.preference.policy != RemoteContentPolicy::Block)
     }) {
-        scrollable(
+        scroll_body(
             column![
                 safety_findings(message),
                 stack![
@@ -11236,7 +11391,6 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             ]
             .spacing(0),
         )
-        .height(Length::Fill)
         .into()
     } else if !blue && app.loading_reader {
         container(
@@ -11248,7 +11402,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         .center_y(Length::Fill)
         .into()
     } else {
-        scrollable(
+        scroll_body(
             column![
                 safety_findings(message),
                 reader_text_fallback(mail),
@@ -11258,14 +11412,17 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             ]
             .spacing(0),
         )
-        .height(Length::Fill)
         .into()
     };
-    let mut reader = column![header];
-    if !blue && message.summary.inbox_class != InboxClass::Spam {
-        reader = reader.push(reader_task_input(app, message.summary.id));
+    // Keep the body widget at the same position in the tree so its scroll
+    // position and text selection survive changes in the header's height.
+    let mut body = mouse_area(body);
+    if !collapsed && !blocked && (!app.loading_reader || blue) && app.reader_task_editor.is_none() {
+        body = body
+            .on_move(move |_| UiMessage::ShowReaderControls(id, false))
+            .on_scroll(move |_| UiMessage::ShowReaderControls(id, false));
     }
-    reader = reader.push(body);
+    let mut reader = column![header, body];
     if let Some(footer) = reader_remote::footer(mail) {
         reader = reader.push(footer);
     }
@@ -11291,25 +11448,6 @@ fn reader_contact_button(id: MessageId, accent: Color) -> Element<'static, UiMes
             .on_press(UiMessage::EditReaderContact(id)),
         "Edit contact details and mail preferences for this sender.",
     )
-}
-
-fn reader_task_input(app: &App, id: MessageId) -> Element<'_, UiMessage> {
-    row![
-        text_input("Add a one-line next action…", &app.task_input)
-            .on_input(UiMessage::TaskInputChanged)
-            .on_submit(UiMessage::SaveTask(id))
-            .padding(8)
-            .size(12)
-            .style(search_style),
-        reader_action(
-            "Add to-do",
-            "Save the action you typed to your to-do list and link it to this email.",
-            ACTION,
-            UiMessage::SaveTask(id),
-        ),
-    ]
-    .spacing(7)
-    .into()
 }
 
 fn blue_sender_actions(
@@ -12001,7 +12139,7 @@ fn open_reader_message(
             },
         );
     }
-    app.active_tab = Some(id);
+    app.set_active_reader(Some(id));
     app.remember_message_position(id);
     app.trace_reader_state("message-open");
     reveal_and_load_reader(app, id)
@@ -12231,7 +12369,7 @@ fn finish_completed_conversation(
     });
     if closed_active {
         app.reader_work = None;
-        app.active_tab = None;
+        app.set_active_reader(None);
         app.loading_reader = false;
     }
     app.status = status;
@@ -12296,6 +12434,12 @@ fn subscription(_: &App) -> Subscription<UiMessage> {
                 None
             }
             iced::Event::Keyboard(key_event) => {
+                if status == event::Status::Captured
+                    && matches!(&key_event, keyboard::Event::KeyPressed { key, .. }
+                        if key.as_ref() == keyboard::Key::Named(keyboard::key::Named::Escape))
+                {
+                    return Some(UiMessage::CancelReaderTask);
+                }
                 if let keyboard::Event::KeyPressed { key, modifiers, .. } = &key_event {
                     if (modifiers.control() || modifiers.logo())
                         && matches!(key.as_ref(), keyboard::Key::Character(c) if c.eq_ignore_ascii_case("c"))
@@ -12359,6 +12503,13 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
 
     if modifiers.control() || modifiers.alt() || modifiers.logo() {
         return Task::none();
+    }
+    if app.screen == Screen::Mail && app.reader_task_editor.is_some() {
+        return if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+            update(app, UiMessage::CancelReaderTask)
+        } else {
+            Task::none()
+        };
     }
     if matches!(key.as_ref(), Key::Character("?")) {
         app.screen = Screen::Help;
@@ -13855,7 +14006,7 @@ fn remove_messages_from_view(app: &mut App, ids: &HashSet<MessageId>) -> Task<Ui
     }
     app.tabs.retain(|tab| !ids.contains(&tab.id));
     if app.active_tab.is_some_and(|id| ids.contains(&id)) {
-        app.active_tab = app.tabs.last().map(|tab| tab.id);
+        app.set_active_reader(app.tabs.last().map(|tab| tab.id));
         if let Some(active) = app.active_tab {
             app.remember_message_position(active);
             return reveal_and_load_reader(app, active);
@@ -16602,25 +16753,6 @@ fn message_button(
     }
 }
 
-fn tab_button(active: bool, accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| button::Style {
-        background: Some(Background::Color(if active {
-            LIST_BG
-        } else if status == button::Status::Hovered {
-            Color::from_rgb(0.09, 0.108, 0.143)
-        } else {
-            Color::from_rgb(0.052, 0.063, 0.084)
-        })),
-        text_color: if active { Color::WHITE } else { MUTED },
-        border: Border {
-            color: accent,
-            width: if active { 1.0 } else { 0.5 },
-            radius: border::Radius::from(0.0).top(5.0),
-        },
-        shadow: Shadow::default(),
-    }
-}
-
 fn transparent_button(_: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: None,
@@ -16787,7 +16919,8 @@ mod tests {
             );
             app.active_tab = Some(id);
             app.restricted_overrides.insert(id);
-            app.task_input = "An unsolicited obligation".into();
+            let _ = update(&mut app, UiMessage::OpenReaderTask(id));
+            assert!(app.reader_task_editor.is_none());
             let _ = update(&mut app, UiMessage::SaveTask(id));
             assert!(app.status.starts_with("Use Trust Once"));
 
@@ -16816,6 +16949,15 @@ mod tests {
                         .actionable_once
                 );
                 assert!(backend.contacts().list().await.unwrap().is_empty());
+                let _ = update(&mut app, UiMessage::OpenReaderTask(id));
+                assert_eq!(
+                    app.reader_task_editor.as_ref().unwrap().description,
+                    *subject
+                );
+                let _ = update(&mut app, UiMessage::ShowReaderControls(id, false));
+                assert!(!app.reader_controls_collapsed);
+                let _ = update(&mut app, UiMessage::CancelReaderTask);
+                assert!(app.reader_task_editor.is_none());
                 app.queue = Queue::Cold;
             } else {
                 let _ = update(&mut app, UiMessage::AddSenderContact(id));
@@ -16844,6 +16986,149 @@ mod tests {
                 assert!(!app.loaded.contains_key(&id));
             }
         }
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[tokio::test]
+    async fn reader_controls_follow_pointer_without_resetting_scroll() {
+        use iced::advanced::{mouse, widget::operation};
+        use iced::futures::StreamExt;
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        use lizard_mail_backend::IngestMessage;
+
+        struct Offset(f32);
+        impl operation::Operation for Offset {
+            fn container(
+                &mut self,
+                _: Option<&iced::advanced::widget::Id>,
+                _: iced::Rectangle,
+                operate: &mut dyn FnMut(&mut dyn operation::Operation),
+            ) {
+                operate(self);
+            }
+
+            fn scrollable(
+                &mut self,
+                _: &mut dyn operation::Scrollable,
+                _: Option<&iced::advanced::widget::Id>,
+                _: iced::Rectangle,
+                _: iced::Rectangle,
+                translation: iced::Vector,
+            ) {
+                self.0 = translation.y;
+            }
+        }
+
+        let profile = tempfile::tempdir().unwrap();
+        let backend = Backend::open(BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let id = backend
+            .ingest(IngestMessage::local(
+                format!(
+                    "From: friend@example.test\r\nSubject: Reader test\r\n\r\n{}",
+                    "A line of text\r\n".repeat(120)
+                )
+                .into_bytes(),
+            ))
+            .await
+            .unwrap();
+        let (message, _, preference) = load_message(backend.clone(), id).await.unwrap();
+        let (mut app, _) = App::new(profile.path().to_path_buf());
+        app.backend = Some(backend.clone());
+        app.set_active_reader(Some(id));
+        app.restricted_overrides.insert(id);
+        app.loaded.insert(
+            id,
+            LoadedMail {
+                links: reader_links::details(&message),
+                message: *message,
+                actionable_once: true,
+                fallback_text: OnceCell::new(),
+                remote: reader_remote::RemoteImages::new(preference),
+                toolbar: reader_toolbar::Metadata::default(),
+                toolbar_request: 0,
+            },
+        );
+        app.rendered.insert(
+            id,
+            RenderedMail {
+                handle: iced::widget::image::Handle::from_rgba(
+                    700,
+                    1_200,
+                    vec![255; 700 * 1_200 * 4],
+                ),
+                width: 700,
+                height: 1_200,
+                selection_text: Arc::default(),
+                selection_fragments: Arc::default(),
+                links: Arc::default(),
+                with_remote_images: false,
+            },
+        );
+        let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            Font::DEFAULT,
+            iced::Pixels(16.0),
+        ));
+        let mut cache = Cache::default();
+        let mut send = |app: &mut App, y, event| {
+            let mut ui = UserInterface::build(
+                reader_message(app, &app.loaded[&id]),
+                Size::new(700.0, 550.0),
+                std::mem::take(&mut cache),
+                &mut renderer,
+            );
+            let mut messages = Vec::new();
+            ui.update(
+                &[iced::Event::Mouse(event)],
+                mouse::Cursor::Available(iced::Point::new(100.0, y)),
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+            let mut offset = Offset(0.0);
+            ui.operate(&renderer, &mut offset);
+            cache = ui.into_cache();
+            for message in messages {
+                let _ = update(app, message);
+            }
+            offset.0
+        };
+        let move_pointer = |y| mouse::Event::CursorMoved {
+            position: iced::Point::new(100.0, y),
+        };
+        send(&mut app, 470.0, move_pointer(470.0));
+        assert!(app.reader_controls_collapsed);
+        let scrolled = send(
+            &mut app,
+            470.0,
+            mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -180.0 },
+            },
+        );
+        assert!(scrolled > 0.0);
+        assert_eq!(send(&mut app, 28.0, move_pointer(28.0)), scrolled);
+        assert!(!app.reader_controls_collapsed);
+        assert_eq!(send(&mut app, 470.0, move_pointer(470.0)), scrolled);
+        assert!(app.reader_controls_collapsed);
+
+        let _ = update(&mut app, UiMessage::OpenReaderTask(id));
+        let save = update(&mut app, UiMessage::SaveTask(id));
+        let mut save = iced_runtime::task::into_stream(save).expect("save task action");
+        while let Some(action) = save.next().await {
+            if let iced_runtime::Action::Output(message) = action {
+                let _ = update(&mut app, message);
+            }
+        }
+        assert!(app.reader_task_editor.is_none());
+        let tasks = load_tasks(backend).await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].message_id, id);
+        assert_eq!(tasks[0].description, "Reader test");
+
+        app.rendered.remove(&id);
+        send(&mut app, 450.0, move_pointer(450.0));
+        assert!(app.reader_controls_collapsed, "plaintext also folds the controls");
     }
 
     #[tokio::test]
