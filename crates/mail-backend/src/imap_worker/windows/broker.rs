@@ -2,7 +2,10 @@
 //! control pipe. The supervisor chooses the endpoint and returns a connected
 //! pipe, keeping TLS and all IMAP and DNS parsing in the worker.
 
-use super::{acl, launch::native_error};
+use super::{
+    acl,
+    launch::{native_error, wide},
+};
 use hickory_resolver::{
     config::QUAD9,
     net::runtime::{iocompat::AsyncIoTokioAsStd, RuntimeProvider, TokioRuntimeProvider},
@@ -11,15 +14,15 @@ use std::{
     future::Future,
     io,
     net::SocketAddr,
-    os::windows::io::{AsRawHandle, OwnedHandle, RawHandle},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     pin::Pin,
-    ptr::null_mut,
+    ptr::{null, null_mut},
     time::Duration,
 };
 use tokio::{
     io::{self as async_io, AsyncReadExt, AsyncWriteExt},
     net::{
-        windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
+        windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions},
         TcpStream,
     },
     sync::{mpsc, oneshot},
@@ -27,8 +30,14 @@ use tokio::{
     time::timeout,
 };
 use windows_sys::Win32::{
-    Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS},
+    Foundation::{
+        DuplicateHandle, DUPLICATE_SAME_ACCESS, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    },
     Security::SECURITY_ATTRIBUTES,
+    Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT,
+    },
     System::Threading::GetCurrentProcess,
 };
 
@@ -38,7 +47,7 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Connect<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send>>;
 
-pub(super) async fn pipe_pair() -> io::Result<(NamedPipeServer, NamedPipeClient)> {
+pub(super) async fn pipe_pair() -> io::Result<(NamedPipeServer, OwnedHandle)> {
     let path = format!(r"\\.\pipe\Lizard.Mail.Imap.{}", uuid::Uuid::new_v4());
     let server = {
         let descriptor = acl::owner_dacl()?;
@@ -60,7 +69,25 @@ pub(super) async fn pipe_pair() -> io::Result<(NamedPipeServer, NamedPipeClient)
                 )?
         }
     };
-    let client = ClientOptions::new().open(&path)?;
+    // The client endpoint belongs to the worker. Opening it with Tokio here
+    // would associate its file object with the supervisor's completion port,
+    // which Windows cannot change after inheritance or handle duplication.
+    // SAFETY: The name is NUL terminated and the new handle is owned below.
+    let client = unsafe {
+        CreateFileW(
+            wide(&path).as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            null_mut(),
+        )
+    };
+    if client == INVALID_HANDLE_VALUE {
+        return Err(native_error("open IMAP worker relay endpoint"));
+    }
+    let client = unsafe { OwnedHandle::from_raw_handle(client) };
     server.connect().await?;
     Ok((server, client))
 }
@@ -114,7 +141,7 @@ pub(super) async fn serve(
     }
 }
 
-fn duplicate_pipe(peer: NamedPipeClient, worker: &OwnedHandle) -> io::Result<u64> {
+fn duplicate_pipe(peer: OwnedHandle, worker: &OwnedHandle) -> io::Result<u64> {
     let mut duplicate = null_mut();
     // SAFETY: The process and named-pipe handles are live. The duplicate
     // belongs to this worker only, with the same pipe rights and no inheritance.
