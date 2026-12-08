@@ -67,6 +67,7 @@ mod message_list_scroll;
 mod message_move;
 mod reader_copy_menu;
 mod reader_fonts;
+mod reader_hover;
 mod reader_links;
 mod reader_menu;
 mod reader_remote;
@@ -1067,6 +1068,15 @@ impl OpenPgpEditorMode {
             Self::RegisterYubiKey => Self::GenerateSoftware,
         }
     }
+
+    const fn submit_label(self) -> &'static str {
+        match self {
+            Self::GenerateSoftware => "Generate key",
+            Self::ImportSoftware => "Import key",
+            Self::RegisterGnuPg => "Register GnuPG key",
+            Self::RegisterYubiKey => "Register YubiKey",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1074,10 +1084,24 @@ struct OpenPgpEditor {
     mode: OpenPgpEditorMode,
     signing_profile: OpenPgpSigningProfile,
     account_id: Option<AccountId>,
-    value: String,
-    auxiliary: String,
+    user_id: String,
+    key_path: String,
+    fingerprint: String,
+    card_serial: String,
     gnu_pg_home: String,
     passphrase: Zeroizing<String>,
+}
+
+impl OpenPgpEditor {
+    fn primary_value_mut(&mut self, mode: OpenPgpEditorMode) -> &mut String {
+        match mode {
+            OpenPgpEditorMode::GenerateSoftware => &mut self.user_id,
+            OpenPgpEditorMode::ImportSoftware => &mut self.key_path,
+            OpenPgpEditorMode::RegisterGnuPg | OpenPgpEditorMode::RegisterYubiKey => {
+                &mut self.fingerprint
+            }
+        }
+    }
 }
 
 const OPENPGP_GENERATION_INPUT_ID: &str = "openpgp-generation-input";
@@ -1223,7 +1247,6 @@ struct App {
     tabs: Vec<ReaderTab>,
     active_tab: Option<MessageId>,
     reader_controls_collapsed: bool,
-    reader_viewport: Option<scrollable::Viewport>,
     reader_task_editor: Option<ReaderTaskEditor>,
     loaded: HashMap<MessageId, LoadedMail>,
     rendered: HashMap<MessageId, RenderedMail>,
@@ -1363,7 +1386,6 @@ impl App {
             tabs: Vec::new(),
             active_tab: None,
             reader_controls_collapsed: false,
-            reader_viewport: None,
             reader_task_editor: None,
             loaded: HashMap::new(),
             rendered: HashMap::new(),
@@ -1426,8 +1448,10 @@ impl App {
                 mode: OpenPgpEditorMode::GenerateSoftware,
                 signing_profile: OpenPgpSigningProfile::default(),
                 account_id: None,
-                value: String::new(),
-                auxiliary: String::new(),
+                user_id: String::new(),
+                key_path: String::new(),
+                fingerprint: String::new(),
+                card_serial: String::new(),
                 gnu_pg_home: String::new(),
                 passphrase: Zeroizing::new(String::new()),
             },
@@ -1522,7 +1546,6 @@ impl App {
         if self.active_tab != id {
             self.active_tab = id;
             self.reader_controls_collapsed = false;
-            self.reader_viewport = None;
             self.reader_task_editor = None;
         }
     }
@@ -1691,7 +1714,6 @@ enum UiMessage {
     CloseTab(MessageId),
     CloseAllTabs,
     ShowReaderControls(MessageId, bool),
-    ReaderScrolled(MessageId, scrollable::Viewport),
     MessageLoaded(
         MessageId,
         u64,
@@ -1993,8 +2015,8 @@ enum UiMessage {
     OpenPgpCycleMode,
     OpenPgpSelectSigningProfile(OpenPgpSigningProfile),
     OpenPgpSelectAccount(AccountId),
-    OpenPgpValueChanged(String),
-    OpenPgpAuxiliaryChanged(String),
+    OpenPgpValueChanged(OpenPgpEditorMode, String),
+    OpenPgpCardSerialChanged(String),
     OpenPgpHomeChanged(String),
     OpenPgpPassphraseChanged(String),
     OpenPgpRegister,
@@ -3017,24 +3039,6 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::ShowReaderControls(id, show) => {
             if app.active_tab == Some(id) && (show || app.reader_task_editor.is_none()) {
                 app.reader_controls_collapsed = !show;
-                app.reader_viewport = None;
-            }
-            Task::none()
-        }
-        UiMessage::ReaderScrolled(id, viewport) => {
-            if app.active_tab == Some(id) && !app.reader_controls_collapsed {
-                let previous = app.reader_viewport.replace(viewport);
-                // A viewport can change when we reveal the header or load a
-                // render. Only motion within the same layout is scrolling.
-                if app.reader_task_editor.is_none()
-                    && previous.is_some_and(|previous| {
-                        previous.bounds() == viewport.bounds()
-                            && previous.content_bounds() == viewport.content_bounds()
-                            && previous.absolute_offset().y != viewport.absolute_offset().y
-                    })
-                {
-                    app.reader_controls_collapsed = true;
-                }
             }
             Task::none()
         }
@@ -6323,12 +6327,12 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.openpgp_editor.account_id = Some(id);
             Task::none()
         }
-        UiMessage::OpenPgpValueChanged(value) => {
-            app.openpgp_editor.value = value;
+        UiMessage::OpenPgpValueChanged(mode, value) => {
+            *app.openpgp_editor.primary_value_mut(mode) = value;
             Task::none()
         }
-        UiMessage::OpenPgpAuxiliaryChanged(value) => {
-            app.openpgp_editor.auxiliary = value;
+        UiMessage::OpenPgpCardSerialChanged(value) => {
+            app.openpgp_editor.card_serial = value;
             Task::none()
         }
         UiMessage::OpenPgpHomeChanged(value) => {
@@ -6374,14 +6378,23 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::OpenPgpRegistered(result) => {
-            app.openpgp_pending_mode = None;
+            let mode = app.openpgp_pending_mode.take();
             app.openpgp_generation_input.zeroize();
             match result {
                 Ok(status) => {
                     app.status = status;
-                    app.openpgp_editor.value.clear();
-                    app.openpgp_editor.auxiliary.clear();
-                    app.openpgp_editor.passphrase.clear();
+                    if let Some(mode) = mode {
+                        app.openpgp_editor.primary_value_mut(mode).clear();
+                        match mode {
+                            OpenPgpEditorMode::RegisterYubiKey => {
+                                app.openpgp_editor.card_serial.clear()
+                            }
+                            OpenPgpEditorMode::ImportSoftware => {
+                                app.openpgp_editor.passphrase.zeroize()
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 Err(error) => {
                     app.status = format!("Could not configure OpenPGP provider: {error}");
@@ -10290,18 +10303,6 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
             );
         }
     }
-    let mode_hint = match editor.mode {
-        OpenPgpEditorMode::GenerateSoftware => "Enter a user ID like Alice <alice@example.com>.",
-        OpenPgpEditorMode::ImportSoftware => {
-            "Value: secret-key file path; the passphrase is never persisted"
-        }
-        OpenPgpEditorMode::RegisterGnuPg => {
-            "Value: full fingerprint; private key remains in the selected GnuPG home"
-        }
-        OpenPgpEditorMode::RegisterYubiKey => {
-            "Value: full fingerprint; auxiliary value: OpenPGP card serial"
-        }
-    };
     let mut mode_controls = column![setting_button(
         format!("Mode · {}", editor.mode.label()),
         UiMessage::OpenPgpCycleMode,
@@ -10311,12 +10312,21 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
     if editor.mode == OpenPgpEditorMode::GenerateSoftware {
         let mut profiles = row![].spacing(4);
         for profile in OpenPgpSigningProfile::ALL {
-            profiles = profiles.push(
+            let help = match profile {
+                OpenPgpSigningProfile::SlhDsaShake256s => {
+                    "The default. A stateless, hash-based post-quantum signature using SHAKE-256. The 256s variant favors smaller signatures within the SLH-DSA family."
+                }
+                OpenPgpSigningProfile::MlDsa87Ed448 => {
+                    "Hybrid signing. Combines lattice-based post-quantum ML-DSA-87 with classical Ed448. Both parts must verify. It produces smaller signatures and typically signs faster than SLH-DSA-SHAKE-256s."
+                }
+            };
+            profiles = profiles.push(delayed_tooltip::help(
                 button(text(profile.label()).size(11))
                     .padding([6, 8])
                     .style(nav_button(editor.signing_profile == profile, FYI))
                     .on_press(UiMessage::OpenPgpSelectSigningProfile(profile)),
-            );
+                help,
+            ));
         }
         mode_controls = mode_controls
             .push(text("Signing profile").size(11).color(MUTED))
@@ -10374,36 +10384,20 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
                     section_title("Add provider"),
                     account_buttons,
                     mode_controls,
-                    text(mode_hint).size(10).color(MUTED),
-                    text_input("User ID, key path, or fingerprint", &editor.value)
-                        .on_input(UiMessage::OpenPgpValueChanged)
-                        .padding(9)
-                        .style(search_style),
-                    text_input("Card serial (YubiKey only)", &editor.auxiliary)
-                        .on_input(UiMessage::OpenPgpAuxiliaryChanged)
-                        .padding(9)
-                        .style(search_style),
-                    text_input("GnuPG home (blank for default)", &editor.gnu_pg_home)
-                        .on_input(UiMessage::OpenPgpHomeChanged)
-                        .padding(9)
-                        .style(search_style),
-                    text_input("Secret-key passphrase (import only)", &editor.passphrase)
-                        .on_input(UiMessage::OpenPgpPassphraseChanged)
-                        .secure(true)
-                        .padding(9)
-                        .style(search_style),
+                    openpgp_provider_fields(editor),
                     row![
-                        small_button("← Mail", MUTED, UiMessage::ReturnToMail),
+                        reader_back_button("Mail", UiMessage::ReturnToMail),
                         button(text(if app.openpgp_pending_mode.is_some() {
                             "Configuring provider…"
                         } else {
-                            "Configure provider"
-                        }).size(10))
-                        .padding([5, 8])
-                        .style(nav_button(false, SUCCESS))
+                            editor.mode.submit_label()
+                        }).font(reader_toolbar::SEMIBOLD).size(13).line_height(iced::Pixels(20.0)))
+                        .padding([8, 12])
+                        .style(nav_button(app.openpgp_pending_mode.is_none(), SUCCESS))
                         .on_press_maybe(app.openpgp_pending_mode.is_none().then_some(UiMessage::OpenPgpRegister))
                     ]
-                    .spacing(7),
+                    .spacing(7)
+                    .align_y(alignment::Vertical::Center),
                 ]
                 .spacing(11)
             )
@@ -10414,6 +10408,78 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
     .width(Length::Fill)
     .height(Length::Fill)
     .into()
+}
+
+fn openpgp_provider_fields(editor: &OpenPgpEditor) -> Element<'_, UiMessage> {
+    use OpenPgpEditorMode::*;
+
+    let mode = editor.mode;
+    let (id, label, value, hint) = match mode {
+        GenerateSoftware => (
+            "openpgp-user-id",
+            "User ID",
+            &editor.user_id,
+            "Enter a user ID like Alice <alice@example.com>.",
+        ),
+        ImportSoftware => (
+            "openpgp-key-path",
+            "Secret-key file path",
+            &editor.key_path,
+            "Lizard stores the imported key and any supplied passphrase in its managed vault.",
+        ),
+        RegisterGnuPg => (
+            "openpgp-fingerprint",
+            "Full fingerprint",
+            &editor.fingerprint,
+            "GnuPG performs private-key operations using the selected GnuPG home.",
+        ),
+        RegisterYubiKey => (
+            "openpgp-fingerprint",
+            "Full fingerprint",
+            &editor.fingerprint,
+            "GnuPG connects to your YubiKey. Use the serial of its OpenPGP card.",
+        ),
+    };
+    let mut fields = column![
+        text(hint).size(10).color(MUTED),
+        text_input(label, value)
+            .id(text_input::Id::new(id))
+            .on_input(move |value| UiMessage::OpenPgpValueChanged(mode, value))
+            .padding(9)
+            .style(search_style)
+    ]
+    .spacing(11);
+
+    if mode == RegisterYubiKey {
+        fields = fields.push(
+            text_input("OpenPGP card serial", &editor.card_serial)
+                .id(text_input::Id::new("openpgp-card-serial"))
+                .on_input(UiMessage::OpenPgpCardSerialChanged)
+                .padding(9)
+                .style(search_style),
+        );
+    }
+    if matches!(mode, RegisterGnuPg | RegisterYubiKey) {
+        fields = fields.push(
+            text_input("GnuPG home (blank for default)", &editor.gnu_pg_home)
+                .id(text_input::Id::new("openpgp-gnupg-home"))
+                .on_input(UiMessage::OpenPgpHomeChanged)
+                .padding(9)
+                .style(search_style),
+        );
+    }
+    if mode == ImportSoftware {
+        fields = fields.push(
+            text_input("Secret-key passphrase (if required)", &editor.passphrase)
+                .id(text_input::Id::new("openpgp-passphrase"))
+                .on_input(UiMessage::OpenPgpPassphraseChanged)
+                .secure(true)
+                .padding(9)
+                .style(search_style),
+        );
+    }
+
+    keyed_column([(mode, fields.into())]).into()
 }
 
 fn offline_policy_label(policy: &OfflineDownloadPolicy) -> String {
@@ -11347,14 +11413,6 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             Space::with_height(Length::Shrink).into()
         }
     };
-    let scroll_body = |content| {
-        let body = scrollable(content).height(Length::Fill);
-        if collapsed {
-            body
-        } else {
-            body.on_scroll(move |viewport| UiMessage::ReaderScrolled(id, viewport))
-        }
-    };
     let body: Element<'_, UiMessage> = if blocked {
         restricted_view(message)
     } else if let Some(rendered) = app.rendered.get(&message.summary.id).filter(|rendered| {
@@ -11362,7 +11420,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             && (!rendered.with_remote_images
                 || mail.remote.preference.policy != RemoteContentPolicy::Block)
     }) {
-        scroll_body(
+        scrollable(
             column![
                 safety_findings(message),
                 stack![
@@ -11391,6 +11449,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             ]
             .spacing(0),
         )
+        .height(Length::Fill)
         .into()
     } else if !blue && app.loading_reader {
         container(
@@ -11402,7 +11461,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         .center_y(Length::Fill)
         .into()
     } else {
-        scroll_body(
+        scrollable(
             column![
                 safety_findings(message),
                 reader_text_fallback(mail),
@@ -11412,17 +11471,14 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             ]
             .spacing(0),
         )
+        .height(Length::Fill)
         .into()
     };
     // Keep the body widget at the same position in the tree so its scroll
     // position and text selection survive changes in the header's height.
-    let mut body = mouse_area(body);
-    if !collapsed && !blocked && (!app.loading_reader || blue) && app.reader_task_editor.is_none() {
-        body = body
-            .on_move(move |_| UiMessage::ShowReaderControls(id, false))
-            .on_scroll(move |_| UiMessage::ShowReaderControls(id, false));
-    }
-    let mut reader = column![header, body];
+    let fold_on_hover =
+        !collapsed && !blocked && (!app.loading_reader || blue) && app.reader_task_editor.is_none();
+    let mut reader = column![header, stack![body, reader_hover::trigger(id, fold_on_hover)]];
     if let Some(footer) = reader_remote::footer(mail) {
         reader = reader.push(footer);
     }
@@ -15996,13 +16052,13 @@ async fn register_openpgp_provider(
                 .openpgp()
                 .generate_software_key_with_profile(
                     account_id,
-                    editor.value.trim(),
+                    editor.user_id.trim(),
                     editor.signing_profile,
                 )
                 .await
         }
         OpenPgpEditorMode::ImportSoftware => {
-            let path = PathBuf::from(editor.value.trim());
+            let path = PathBuf::from(editor.key_path.trim());
             let metadata = tokio::fs::metadata(&path)
                 .await
                 .map_err(|error| format!("could not inspect {}: {error}", path.display()))?;
@@ -16030,7 +16086,7 @@ async fn register_openpgp_provider(
         OpenPgpEditorMode::RegisterGnuPg => {
             backend
                 .openpgp()
-                .register_gnupg_key(account_id, editor.value.trim(), home)
+                .register_gnupg_key(account_id, editor.fingerprint.trim(), home)
                 .await
         }
         OpenPgpEditorMode::RegisterYubiKey => {
@@ -16038,8 +16094,8 @@ async fn register_openpgp_provider(
                 .openpgp()
                 .register_yubikey(
                     account_id,
-                    editor.value.trim(),
-                    editor.auxiliary.trim(),
+                    editor.fingerprint.trim(),
+                    editor.card_serial.trim(),
                     home,
                 )
                 .await
@@ -17080,7 +17136,7 @@ mod tests {
             );
             let mut messages = Vec::new();
             ui.update(
-                &[iced::Event::Mouse(event)],
+                &[event],
                 mouse::Cursor::Available(iced::Point::new(100.0, y)),
                 &mut renderer,
                 &mut iced::advanced::clipboard::Null,
@@ -17094,23 +17150,46 @@ mod tests {
             }
             offset.0
         };
-        let move_pointer = |y| mouse::Event::CursorMoved {
-            position: iced::Point::new(100.0, y),
+        let move_pointer = |y| {
+            iced::Event::Mouse(mouse::Event::CursorMoved {
+                position: iced::Point::new(100.0, y),
+            })
         };
-        send(&mut app, 470.0, move_pointer(470.0));
-        assert!(app.reader_controls_collapsed);
+        let redraw = |at| iced::Event::Window(iced::window::Event::RedrawRequested(at));
+        let delay = reader_hover::FOLD_DELAY;
+        let entered = Instant::now();
+        send(&mut app, 470.0, redraw(entered));
+        send(
+            &mut app,
+            470.0,
+            redraw(entered + delay - Duration::from_millis(1)),
+        );
+        assert!(!app.reader_controls_collapsed);
+        send(&mut app, 28.0, move_pointer(28.0));
+        send(&mut app, 28.0, redraw(entered + delay));
+        assert!(
+            !app.reader_controls_collapsed,
+            "moving through the body cancels the fold"
+        );
+
+        let reentered = entered + delay;
+        send(&mut app, 470.0, redraw(reentered));
         let scrolled = send(
             &mut app,
             470.0,
-            mouse::Event::WheelScrolled {
+            iced::Event::Mouse(mouse::Event::WheelScrolled {
                 delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -180.0 },
-            },
+            }),
         );
         assert!(scrolled > 0.0);
+        assert!(
+            !app.reader_controls_collapsed,
+            "scrolling still allows the hover delay"
+        );
+        assert_eq!(send(&mut app, 470.0, redraw(reentered + delay)), scrolled);
+        assert!(app.reader_controls_collapsed);
         assert_eq!(send(&mut app, 28.0, move_pointer(28.0)), scrolled);
         assert!(!app.reader_controls_collapsed);
-        assert_eq!(send(&mut app, 470.0, move_pointer(470.0)), scrolled);
-        assert!(app.reader_controls_collapsed);
 
         let _ = update(&mut app, UiMessage::OpenReaderTask(id));
         let save = update(&mut app, UiMessage::SaveTask(id));
@@ -17127,8 +17206,14 @@ mod tests {
         assert_eq!(tasks[0].description, "Reader test");
 
         app.rendered.remove(&id);
-        send(&mut app, 450.0, move_pointer(450.0));
-        assert!(app.reader_controls_collapsed, "plaintext also folds the controls");
+        let entered = Instant::now();
+        send(&mut app, 450.0, redraw(entered));
+        assert!(!app.reader_controls_collapsed);
+        send(&mut app, 450.0, redraw(entered + delay));
+        assert!(
+            app.reader_controls_collapsed,
+            "plaintext also folds the controls"
+        );
     }
 
     #[tokio::test]
@@ -17286,6 +17371,71 @@ mod tests {
         assert_eq!(shorten_subject("A❤️BC", 3), "A❤️…");
         assert_eq!(shorten_subject("A❤️B", 3), "A❤️B");
         assert_eq!(shorten_subject("A👩‍🦰BC", 3), "A👩‍🦰…");
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[test]
+    fn openpgp_form_shows_only_fields_used_by_the_provider_mode() {
+        use iced::advanced::widget::{operation, Id};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        use OpenPgpEditorMode::*;
+
+        #[derive(Default)]
+        struct Inputs(Vec<Id>);
+        impl operation::Operation for Inputs {
+            fn container(
+                &mut self,
+                _: Option<&Id>,
+                _: iced::Rectangle,
+                visit: &mut dyn FnMut(&mut dyn operation::Operation),
+            ) {
+                visit(self);
+            }
+
+            fn text_input(&mut self, _: &mut dyn operation::TextInput, id: Option<&Id>) {
+                self.0.push(id.expect("named OpenPGP input").clone());
+            }
+        }
+
+        let (mut app, _) = App::new(PathBuf::new());
+        let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            Font::DEFAULT,
+            iced::Pixels(16.0),
+        ));
+        let cases: [(OpenPgpEditorMode, &[&str]); 4] = [
+            (GenerateSoftware, &["openpgp-user-id"]),
+            (ImportSoftware, &["openpgp-key-path", "openpgp-passphrase"]),
+            (
+                RegisterGnuPg,
+                &["openpgp-fingerprint", "openpgp-gnupg-home"],
+            ),
+            (
+                RegisterYubiKey,
+                &[
+                    "openpgp-fingerprint",
+                    "openpgp-card-serial",
+                    "openpgp-gnupg-home",
+                ],
+            ),
+        ];
+        let mut cache = Cache::default();
+        for (mode, expected) in cases {
+            assert_eq!(app.openpgp_editor.mode, mode);
+            let mut ui = UserInterface::build(
+                openpgp_settings_view(&app),
+                Size::new(750.0, 680.0),
+                cache,
+                &mut renderer,
+            );
+            let mut inputs = Inputs::default();
+            ui.operate(&renderer, &mut inputs);
+            assert_eq!(
+                inputs.0,
+                expected.iter().map(|id| Id::new(*id)).collect::<Vec<_>>()
+            );
+            cache = ui.into_cache();
+            let _ = update(&mut app, UiMessage::OpenPgpCycleMode);
+        }
     }
 
     #[cfg(feature = "test-harness")]

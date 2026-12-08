@@ -31,22 +31,22 @@ pub(super) fn view(tabs: &[ReaderTab], active: Option<MessageId>) -> Element<'_,
         for tab in tabs {
             let selected = active == Some(tab.id);
             let accent = inbox_accent(tab.inbox_class);
-            strip = strip.push(
-                container(row![
-                    button(
-                        container(subject_text(shorten_subject(&tab.subject, 24)).size(11))
-                            .center_y(26)
-                    )
-                    .padding([0, 9])
-                    .style(tab_control(selected))
-                    .on_press(UiMessage::SelectTab(tab.id)),
+            let mut controls = row![button(
+                container(subject_text(shorten_subject(&tab.subject, 24)).size(11)).center_y(26)
+            )
+            .padding([0, 9])
+            .style(tab_control(selected))
+            .on_press(UiMessage::SelectTab(tab.id))];
+            if selected {
+                controls = controls.push(
                     button(container(text("×").size(12)).center_y(26))
                         .padding([0, 6])
-                        .style(tab_control(selected))
+                        .style(tab_control(true))
                         .on_press(UiMessage::CloseTab(tab.id)),
-                ])
-                .padding(1)
-                .style(move |_| container::Style {
+                );
+            }
+            strip = strip.push(container(controls).padding(1).style(move |_| {
+                container::Style {
                     background: Some(
                         if selected {
                             LIST_BG
@@ -59,8 +59,8 @@ pub(super) fn view(tabs: &[ReaderTab], active: Option<MessageId>) -> Element<'_,
                         .color(accent)
                         .width(1),
                     ..container::Style::default()
-                }),
-            );
+                }
+            }));
         }
         let direction = scrollable::Direction::Horizontal(
             scrollable::Scrollbar::new()
@@ -535,7 +535,8 @@ mod tests {
                 inbox_class,
                 subject: format!("{inbox_class:?} message"),
             });
-        for selected in &tabs {
+        let mut widths = [[0; 3]; 3];
+        for (selected_index, selected) in tabs.iter().enumerate() {
             let mut ui = UserInterface::build(
                 view(&tabs, Some(selected.id)),
                 viewport.logical_size(),
@@ -543,7 +544,7 @@ mod tests {
                 &mut renderer,
             );
             let frame = render_strip(&mut ui, &mut renderer, Cursor::Unavailable, &viewport);
-            for (tab, accent) in tabs.iter().zip([ACTION, COLD, SPAM]) {
+            for (index, (tab, accent)) in tabs.iter().zip([ACTION, COLD, SPAM]).enumerate() {
                 let [red, green, blue, alpha] = accent.into_rgba8();
                 // Iced's software compositor stores pixels in BGRA order.
                 let scanline = frame
@@ -553,8 +554,14 @@ mod tests {
                     .unwrap();
                 let mut previous_is_border = false;
                 let mut borders = 0;
-                for pixel in scanline.chunks_exact(4) {
+                let mut first = None;
+                let mut last = 0;
+                for (x, pixel) in scanline.chunks_exact(4).enumerate() {
                     let is_border = pixel == [blue, green, red, alpha];
+                    if is_border {
+                        first.get_or_insert(x);
+                        last = x;
+                    }
                     if is_border && !previous_is_border {
                         borders += 1;
                     }
@@ -566,6 +573,17 @@ mod tests {
                     tab.inbox_class,
                     selected.inbox_class,
                 );
+                widths[selected_index][index] = last - first.unwrap();
+            }
+        }
+        for (selected, row) in widths.iter().enumerate() {
+            for (index, width) in row.iter().enumerate() {
+                if selected != index {
+                    assert!(
+                        *width + 16 < widths[index][index],
+                        "inactive tabs should reclaim the close button space"
+                    );
+                }
             }
         }
     }
@@ -724,6 +742,10 @@ mod tests {
         assert!(matches!(
             send(195.0, 12.0, &click).as_slice(),
             [UiMessage::SelectTab(id)] if Some(*id) == active
+        ));
+        assert!(matches!(
+            send(230.0, 12.0, &click).as_slice(),
+            [UiMessage::CloseTab(id)] if Some(*id) == active
         ));
 
         send(230.0, 13.0, &[MouseEvent::ButtonPressed(Button::Right)]);
