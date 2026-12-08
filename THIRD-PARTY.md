@@ -7,9 +7,13 @@ in `spec/standalone-adapters.json`. Lizard's `LICENSE` covers Lizard's own code.
 
 Other dependencies are acquired by Cargo using Cargo.lock and retain their own
 package licenses/notices. They are not relicensed by Lizard. System FreeType and
-approved OS fonts are runtime/build dependencies, not bundled font binaries.
+approved OS fonts used by the renderer are runtime/build dependencies.
 Firefox, geckodriver and Verus releases are downloaded separately by the optional
 checksummed bootstrap tool; their upstream licenses continue to apply.
+
+The desktop reader header embeds Noto Sans Regular and SemiBold from
+`notofonts/noto-fonts` commit `ffebf8c1ee449e544955a7e813c54f9b73848eac`.
+The original fonts and SIL Open Font License 1.1 are in `crates/mail-gui/assets`.
 
 `src/software_raster.rs` adapts the fixed-point analytic edge stepping used by
 Skia's anti-aliased path rasterizer into bounded safe Rust. Skia is Copyright

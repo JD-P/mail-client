@@ -27,13 +27,14 @@ contents="$app/Contents"
 service="$contents/XPCServices/com.lizardmail.gui.renderer.xpc"
 service_contents="$service/Contents"
 fonts="$service_contents/Resources/Fonts"
-mkdir -p "$contents/MacOS" "$service_contents/MacOS" "$fonts"
+mkdir -p "$contents/MacOS" "$contents/Resources" "$service_contents/MacOS" "$fonts"
 
 for face in DejaVu{Serif,Sans,SansMono}{,-Bold}.ttf \
     DejaVuSerif{-Italic,-BoldItalic}.ttf DejaVu{Sans,SansMono}{-Oblique,-BoldOblique}.ttf; do
     cp "$dejavu/ttf/$face" "$fonts/$face"
 done
 cp "$dejavu/LICENSE" "$fonts/LICENSE"
+install -m 0644 crates/mail-gui/assets/NotoSans-OFL.txt "$contents/Resources/"
 
 install -m 755 "$artifacts/lizard-mail-gui" "$contents/MacOS/"
 install -m 755 "$artifacts/lizard-mail-sync-worker" "$contents/MacOS/"

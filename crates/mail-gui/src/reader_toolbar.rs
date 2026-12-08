@@ -1,19 +1,25 @@
 use super::{
     blue_sender_actions, delayed_tooltip, format_local_datetime, message_move, reader_menu,
-    safe_single_line, shorten, waiting, App, LoadedMail, Queue, UiMessage, FYI, INK, PAPER,
+    safe_single_line, shorten, waiting, App, LoadedMail, Queue, UiMessage, INK, PAPER,
 };
 use iced::widget::{button, column, container, horizontal_rule, row, text, Space};
-use iced::{alignment, border, Color, Element, Length};
+use iced::{alignment, border, color, font, Color, Element, Font, Length, Pixels};
 use lizard_mail_backend::{
     Backend, InboxClass, MessageId, ReplyAudience, ThreadWorkStatus, UserTag, WarmRoute,
     WorkflowView,
 };
 
-const QUIET_TEXT: Color = Color::from_rgb(0.36, 0.37, 0.40);
-const WORKFLOW_BG: Color = Color::from_rgb(0.93, 0.92, 0.89);
-const TAG_BG: Color = Color::from_rgb(0.92, 0.91, 0.88);
-const PRIMARY_GREEN: Color = Color::from_rgb(0.15, 0.40, 0.29);
-pub(super) const PRIMARY_BLUE: Color = Color::from_rgb(0.13, 0.36, 0.68);
+pub(super) const REGULAR: Font = Font::with_name("Noto Sans");
+pub(super) const SEMIBOLD: Font = Font {
+    weight: font::Weight::Semibold,
+    ..REGULAR
+};
+pub(super) const SECONDARY_TEXT: Color = color!(0x454A50);
+pub(super) const CONTROL_HEIGHT: f32 = 32.0;
+const WORKFLOW_BG: Color = color!(0xEEEAE4);
+const TAG_BG: Color = color!(0xEAE5DE);
+const PRIMARY_GREEN: Color = color!(0x35734A);
+pub(super) const PRIMARY_BLUE: Color = color!(0x145EB2);
 
 #[derive(Clone, Default)]
 pub(super) struct Metadata {
@@ -52,7 +58,7 @@ fn button_style(style: Style, status: button::Status) -> button::Style {
             } else {
                 Color::TRANSPARENT
             },
-            if disabled { QUIET_TEXT } else { INK },
+            if disabled { SECONDARY_TEXT } else { INK },
             Color::TRANSPARENT,
         ),
         Style::Outline => (
@@ -61,7 +67,7 @@ fn button_style(style: Style, status: button::Status) -> button::Style {
             } else {
                 PAPER
             },
-            if disabled { QUIET_TEXT } else { INK },
+            if disabled { SECONDARY_TEXT } else { INK },
             reader_menu::CONTROL_BORDER,
         ),
         Style::Filled(color) if !disabled => (
@@ -73,7 +79,7 @@ fn button_style(style: Style, status: button::Status) -> button::Style {
             Color::WHITE,
             Color::TRANSPARENT,
         ),
-        Style::Filled(_) => (TAG_BG, QUIET_TEXT, Color::TRANSPARENT),
+        Style::Filled(_) => (TAG_BG, SECONDARY_TEXT, Color::TRANSPARENT),
     };
     button::Style {
         background: Some(background.into()),
@@ -89,12 +95,28 @@ pub(super) fn action(
     style: Style,
     message: impl Into<Option<UiMessage>>,
 ) -> Element<'static, UiMessage> {
+    control(control_label(label), help, style, message.into())
+}
+
+fn control_label(label: &'static str) -> iced::widget::Text<'static> {
+    text(label)
+        .font(SEMIBOLD)
+        .size(14)
+        .line_height(Pixels(20.0))
+        .wrapping(text::Wrapping::None)
+}
+
+fn control(
+    content: impl Into<Element<'static, UiMessage>>,
+    help: &'static str,
+    style: Style,
+    message: Option<UiMessage>,
+) -> Element<'static, UiMessage> {
     delayed_tooltip::help(
-        button(text(label).size(12).wrapping(text::Wrapping::None))
-            .height(30)
-            .padding([4, 9])
+        button(container(content).center_y(CONTROL_HEIGHT))
+            .padding([0, 10])
             .style(move |_, status| button_style(style, status))
-            .on_press_maybe(message.into()),
+            .on_press_maybe(message),
         help,
     )
 }
@@ -107,10 +129,13 @@ fn split(
     more: Vec<reader_menu::Item>,
     align_right: bool,
 ) -> Element<'static, UiMessage> {
-    container(row![
-        action(label, help, Style::Quiet, message),
-        reader_menu::arrow(id, more, align_right),
-    ])
+    container(
+        row![
+            action(label, help, Style::Quiet, message),
+            reader_menu::arrow(id, more, align_right),
+        ]
+        .align_y(alignment::Vertical::Center),
+    )
     .padding(1)
     .style(|_| container::Style {
         background: Some(PAPER.into()),
@@ -164,28 +189,33 @@ pub(super) fn date(mail: &LoadedMail) -> Element<'static, UiMessage> {
         summary.received_at,
         "%a, %b %-d, %Y · %-I:%M %p",
     ))
-    .size(11)
-    .color(QUIET_TEXT)]
+    .font(REGULAR)
+    .size(12)
+    .line_height(Pixels(18.0))
+    .color(SECONDARY_TEXT)]
     .spacing(6)
     .align_x(alignment::Horizontal::Right);
     if !mail.needs_sender_review() && summary.inbox_class != InboxClass::Spam {
         let calendar = container(column![
-            Space::new(0, 3),
+            Space::new(0, 4),
             horizontal_rule(1).style(super::rule_style(INK)),
         ])
-        .width(12)
-        .height(11)
+        .width(14)
+        .height(13)
         .style(|_| container::Style {
             border: border::rounded(2).width(1).color(INK),
             ..container::Style::default()
         });
         details = details.push(delayed_tooltip::help(
             button(
-                row![calendar, text("Calendar").size(12)]
-                    .spacing(5)
-                    .align_y(alignment::Vertical::Center),
+                container(
+                    row![calendar, control_label("Calendar")]
+                        .spacing(6)
+                        .align_y(alignment::Vertical::Center),
+                )
+                .center_y(28),
             )
-            .padding([5, 8])
+            .padding([0, 8])
             .style(|_, status| button_style(Style::Outline, status))
             .on_press(UiMessage::CalendarEventFromMessage(summary.id)),
             "Draft a calendar event from this email. Requires a writable calendar.",
@@ -197,16 +227,18 @@ pub(super) fn date(mail: &LoadedMail) -> Element<'static, UiMessage> {
 pub(super) fn commands(mail: &LoadedMail) -> Element<'static, UiMessage> {
     let summary = &mail.message.summary;
     let spam = summary.inbox_class == InboxClass::Spam;
-    let mut actions = row![].spacing(6).align_y(alignment::Vertical::Center);
+    let mut actions = row![].spacing(8).align_y(alignment::Vertical::Center);
     if !spam {
         if !mail.needs_sender_review() {
             actions = actions.push(reply(summary.id));
         }
-        actions = actions.push(action(
-            "Move ▾",
+        actions = actions.push(control(
+            row![control_label("Move"), reader_menu::chevron()]
+                .spacing(7)
+                .align_y(alignment::Vertical::Center),
             "Choose a folder for this message.",
             Style::Quiet,
-            UiMessage::Move(message_move::Event::Open(summary.id)),
+            Some(UiMessage::Move(message_move::Event::Open(summary.id))),
         ));
     }
     actions
@@ -237,29 +269,34 @@ pub(super) fn workflow(app: &App, mail: &LoadedMail, blocked: bool) -> Element<'
         _ => None,
     };
     let label = queue.map_or("Warm", Queue::label);
-    let accent = queue.map_or(FYI, Queue::accent);
+    let (accent, tint) = match queue {
+        Some(Queue::Action) => (color!(0xC22C36), color!(0xF6DCD5)),
+        Some(Queue::Cold) => (color!(0x1369C5), color!(0xDAE8F8)),
+        Some(Queue::Spam) => (color!(0x6437A2), color!(0xE8DBF3)),
+        Some(Queue::Done) => (color!(0x2A6B49), color!(0xD9EADF)),
+        _ => (color!(0xA35413), color!(0xF5E4D1)),
+    };
+    let dot = container(Space::new(8, 8))
+        .style(move |_| container::background(accent).border(border::rounded(4)));
     let badge = container(
-        row![
-            text("●").size(9).color(accent),
-            text(label).size(12).color(INK)
-        ]
-        .spacing(5)
-        .align_y(alignment::Vertical::Center),
-    )
-    .padding([4, 7])
-    .style(move |_| container::Style {
-        background: Some(Color::from_rgba(accent.r, accent.g, accent.b, 0.16).into()),
-        border: border::rounded(5),
-        ..container::Style::default()
-    });
-    let mut controls = row![
-        row![text("Workflow").size(11).color(QUIET_TEXT), badge]
+        row![dot, control_label(label).color(INK)]
             .spacing(7)
             .align_y(alignment::Vertical::Center),
-        container(Space::new(1, 17)).style(|_| container::background(reader_menu::CONTROL_BORDER)),
+    )
+    .padding([4, 9])
+    .style(move |_| container::Style {
+        background: Some(tint.into()),
+        border: border::rounded(6),
+        ..container::Style::default()
+    });
+    let group = row![
+        control_label("Workflow").color(INK),
+        badge,
+        container(Space::new(1, 20)).style(|_| container::background(reader_menu::CONTROL_BORDER)),
     ]
-    .spacing(6)
+    .spacing(9)
     .align_y(alignment::Vertical::Center);
+    let mut controls = row![group].spacing(7).align_y(alignment::Vertical::Center);
     if queue == Some(Queue::Spam) {
         controls = controls.push(action(
             "Rescue",
@@ -333,25 +370,28 @@ pub(super) fn workflow(app: &App, mail: &LoadedMail, blocked: bool) -> Element<'
         }
     }
     container(controls.wrap())
-        .padding([5, 7])
+        .padding([6, 9])
         .width(Length::Fill)
         .style(|_| container::Style {
             background: Some(WORKFLOW_BG.into()),
-            border: border::rounded(6),
+            border: border::rounded(7),
             ..container::Style::default()
         })
         .into()
 }
 
 pub(super) fn tags(mail: &LoadedMail) -> Element<'_, UiMessage> {
-    let mut tags = row![text("Tags").size(11).color(QUIET_TEXT)]
-        .spacing(6)
+    let mut tags = row![control_label("Tags").color(SECONDARY_TEXT)]
+        .spacing(8)
         .align_y(alignment::Vertical::Center);
     for tag in &mail.toolbar.tags {
         tags = tags.push(
             container(
                 text(shorten(&safe_single_line(&tag.name), 30))
-                    .size(11)
+                    .font(SEMIBOLD)
+                    .size(13)
+                    .line_height(Pixels(18.0))
+                    .shaping(text::Shaping::Advanced)
                     .color(INK),
             )
             .padding([4, 7])
@@ -363,8 +403,8 @@ pub(super) fn tags(mail: &LoadedMail) -> Element<'_, UiMessage> {
         );
     }
     let can_tag = !mail.message.instances.is_empty();
-    tags.push(action(
-        "+",
+    tags.push(control(
+        text("+").font(SEMIBOLD).size(20).height(24).center(),
         if can_tag {
             "Add, remove, or create tags for this message."
         } else {

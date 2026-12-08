@@ -57,6 +57,7 @@ jobs:
             test "$("$RUNNER_TEMP/$bundle/$binary" --version)" = "$binary $version"
           done
           cp packaging/README.md "$RUNNER_TEMP/$bundle/README.md"
+          cp crates/mail-gui/assets/NotoSans-OFL.txt "$RUNNER_TEMP/$bundle/"
           tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/$bundle.tar.gz" "$bundle"
 
       - name: Upload Linux desktop artifact

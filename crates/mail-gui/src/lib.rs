@@ -129,6 +129,8 @@ pub fn run() -> iced::Result {
     iced::application("Lizard Mail", update, view)
         .theme(|app: &App| app.appearance.theme())
         .antialiasing(true)
+        .font(include_bytes!("../assets/NotoSans-Regular.ttf").as_slice())
+        .font(include_bytes!("../assets/NotoSans-SemiBold.ttf").as_slice())
         .window_size(Size::new(DEFAULT_WINDOW_WIDTH as f32, 920.0))
         .centered()
         .subscription(subscription)
@@ -11085,30 +11087,44 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     let contact = app.warm_sender_contact(message);
     let identity = identity_presentation(message, contact);
     let accent = inbox_accent(message.summary.inbox_class);
-    let mut sender = row![text(identity.primary).size(14).color(INK)]
-        .spacing(6)
-        .align_y(alignment::Vertical::Center);
+    let mut sender = row![text(identity.primary)
+        .font(reader_toolbar::SEMIBOLD)
+        .size(15)
+        .line_height(iced::Pixels(22.0))
+        .shaping(text::Shaping::Advanced)
+        .color(INK)]
+    .spacing(6)
+    .align_y(alignment::Vertical::Center);
     if contact.is_some() {
         sender = sender.push(reader_contact_button(message.summary.id, accent));
     }
     let dkim = dkim_summary(message);
-    let dkim_color = match message.dkim.status {
-        DkimAuthenticationStatus::Pass => SUCCESS,
-        DkimAuthenticationStatus::Failed => DANGER,
-        DkimAuthenticationStatus::Unsigned | DkimAuthenticationStatus::TemporaryFailure => FYI,
-        DkimAuthenticationStatus::NotEvaluated => MUTED,
+    let (dkim_color, dkim_tint) = match message.dkim.status {
+        DkimAuthenticationStatus::Pass => (iced::color!(0x236342), iced::color!(0xE3EEE2)),
+        DkimAuthenticationStatus::Failed => (iced::color!(0x942930), iced::color!(0xF5E0DD)),
+        DkimAuthenticationStatus::Unsigned | DkimAuthenticationStatus::TemporaryFailure => {
+            (iced::color!(0x86480B), iced::color!(0xFBE9D2))
+        }
+        DkimAuthenticationStatus::NotEvaluated => {
+            (reader_toolbar::SECONDARY_TEXT, iced::color!(0xEAE5DE))
+        }
     };
     let header = container(
         column![
             row![
                 column![
                     subject_text(message.summary.subject.as_deref().unwrap_or("(no subject)"))
-                        .size(22)
+                        .font(reader_toolbar::SEMIBOLD)
+                        .size(24)
+                        .line_height(iced::Pixels(31.0))
                         .color(INK),
                     sender,
                     text(identity.secondary)
-                        .size(11)
-                        .color(Color::from_rgb(0.38, 0.40, 0.43))
+                        .font(reader_toolbar::REGULAR)
+                        .size(13)
+                        .line_height(iced::Pixels(18.0))
+                        .shaping(text::Shaping::Advanced)
+                        .color(reader_toolbar::SECONDARY_TEXT)
                 ]
                 .spacing(4)
                 .width(Length::Fill),
@@ -11118,12 +11134,19 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             .align_y(alignment::Vertical::Top),
             row![
                 reader_security::hover(
-                    container(text(dkim).size(11).color(dkim_color))
-                        .padding([5, 8])
-                        .style(panel(
-                            Color::from_rgba(dkim_color.r, dkim_color.g, dkim_color.b, 0.10),
-                            dkim_color
-                        )),
+                    container(
+                        text(dkim)
+                            .font(reader_toolbar::SEMIBOLD)
+                            .size(13)
+                            .line_height(iced::Pixels(18.0))
+                            .color(dkim_color)
+                    )
+                    .padding([4, 8])
+                    .style(move |_| container::Style {
+                        background: Some(dkim_tint.into()),
+                        border: border::rounded(5).width(1).color(dkim_color),
+                        ..container::Style::default()
+                    }),
                     reader_security::signature_explanation(message),
                 ),
                 Space::with_width(Length::Fill),
@@ -11137,7 +11160,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     )
     .padding([16, 20])
     .width(Length::Fill)
-    .style(panel(PAPER, accent));
+    .style(|_| container::background(PAPER));
     let reply_footer = || -> Element<'_, UiMessage> {
         if blue || message.summary.inbox_class == InboxClass::Spam {
             container(reader_toolbar::reply(message.summary.id))

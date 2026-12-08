@@ -1,21 +1,22 @@
-use super::{UiMessage, INK, PAPER};
+use super::{reader_toolbar, UiMessage, INK, PAPER};
 use iced::advanced::{
     layout, mouse, overlay,
     renderer::{self, Renderer as _},
+    text::Renderer as _,
     widget::{tree, Tree},
     Clipboard, Layout, Shell, Widget,
 };
 use iced::widget::{container, overlay::menu, text};
 use iced::{
-    border, event, keyboard, window, Color, Element, Event, Length, Point, Rectangle, Renderer,
-    Size, Theme, Vector,
+    border, color, event, keyboard, window, Color, Element, Event, Length, Pixels, Point,
+    Rectangle, Renderer, Size, Theme, Vector,
 };
 use lizard_mail_backend::MessageId;
 use std::fmt;
 
 const MENU_WIDTH: f32 = 136.0;
-pub(super) const CONTROL_BORDER: Color = Color::from_rgb(0.72, 0.71, 0.68);
-pub(super) const CONTROL_HOVER: Color = Color::from_rgb(0.90, 0.89, 0.86);
+pub(super) const CONTROL_BORDER: Color = color!(0xB8B2A8);
+pub(super) const CONTROL_HOVER: Color = color!(0xE9E3DA);
 
 #[derive(Clone)]
 pub(super) struct Item(pub &'static str, pub UiMessage);
@@ -24,6 +25,14 @@ impl fmt::Display for Item {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
     }
+}
+
+pub(super) fn chevron() -> iced::widget::Text<'static> {
+    text(Renderer::ARROW_DOWN_ICON.to_string())
+        .font(Renderer::ICON_FONT)
+        .size(12)
+        .line_height(Pixels(16.0))
+        .color(INK)
 }
 
 pub(super) fn arrow(
@@ -35,9 +44,9 @@ pub(super) fn arrow(
         id,
         items,
         align_right,
-        icon: container(text("▾").size(14).color(INK))
+        icon: container(chevron())
             .center_x(28)
-            .center_y(30)
+            .center_y(reader_toolbar::CONTROL_HEIGHT)
             .into(),
     })
 }
@@ -255,7 +264,8 @@ impl Widget<UiMessage, Theme, Renderer> for Arrow {
                 &state.style,
             )
             .width(MENU_WIDTH)
-            .text_size(13)
+            .font(reader_toolbar::SEMIBOLD)
+            .text_size(14)
             .padding([7, 10])
             .overlay(Point::new(x, bounds.y) + translation, bounds.height + 2.0),
         )
