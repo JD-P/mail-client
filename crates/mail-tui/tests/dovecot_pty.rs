@@ -358,7 +358,7 @@ fn policy_cases() -> Vec<PolicyCase> {
             expected_findings: &["warm_sender_name_mismatch"],
             absent_findings: &["cold_contact_name_collision"],
             expected_screen: &[
-                "known address claims a different name: Chase Bank",
+                "This message claims the name Chase Bank",
                 "Warm-name-mismatch positive control.",
             ],
             absent_screen: &["MESSAGE BODY BLOCKED"],
@@ -795,7 +795,7 @@ fn policy_cases() -> Vec<PolicyCase> {
             kind: PolicyCaseKind::Negative,
             id: "same-domain-action",
             sender_name: "Example Security",
-            sender_address: "security@example.com",
+            sender_address: "security@notices.accounts.example.com",
             subject: "Policy NEG same domain action",
             extra_headers: "",
             content_type: "text/html; charset=utf-8",

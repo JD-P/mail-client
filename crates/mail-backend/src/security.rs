@@ -26,7 +26,7 @@ const BUILTIN_ID: Uuid = Uuid::from_u128(0x5f01da21_0f79_5f3e_b210_0d96438890ac)
 // Increment whenever native detector semantics change. Stored findings are
 // joined through this version, so a bump hides obsolete evidence immediately
 // and schedules existing messages for background re-evaluation.
-const BUILTIN_VERSION: u32 = 8;
+const BUILTIN_VERSION: u32 = 9;
 const BUILTIN_SOURCE: &str = "native:security-evidence";
 const MAX_FINDINGS: usize = 256;
 const MAX_HTML_TOKENS: usize = 100_000;
@@ -35,6 +35,9 @@ const MAX_REMOTE_RESOURCES: usize = 128;
 const MAX_CREDENTIAL_FORMS: usize = 64;
 const MAX_STYLE_BYTES: usize = 64 * 1024;
 const MAX_CONTACT_FACTS: usize = 4_096;
+const SENDER_NAME_RECENT_SECONDS: i64 = 30 * 24 * 60 * 60;
+const SENDER_NAME_RECENT_MESSAGES: usize = 10;
+const SENDER_NAME_HISTORY_LIMIT: i64 = 64;
 const ARCHIVE_INPUT_BYTES: u64 = 8 * 1024 * 1024;
 
 pub(crate) struct NativeEvaluation {
@@ -263,7 +266,7 @@ impl FindingCollector {
 }
 
 struct ContactFacts {
-    names_by_address: HashMap<String, Vec<String>>,
+    accepted_names_by_address: HashMap<String, Vec<String>>,
     all_names: Arc<HashSet<String>>,
     all_name_skeletons: Arc<HashSet<String>>,
     meaningful_domains: Arc<BTreeSet<String>>,
@@ -271,7 +274,7 @@ struct ContactFacts {
 }
 
 struct ContactContext {
-    matched_names: Vec<String>,
+    accepted_names: Option<Vec<String>>,
     all_names: Arc<HashSet<String>>,
     all_name_skeletons: Arc<HashSet<String>>,
     meaningful_domains: Arc<BTreeSet<String>>,
@@ -287,7 +290,7 @@ async fn load_contact_facts(backend: &Backend) -> Result<ContactFacts> {
             (i64::try_from(MAX_CONTACT_FACTS + 1).unwrap_or(i64::MAX),),
         )
         .await?;
-    let mut names_by_address = HashMap::<String, Vec<String>>::new();
+    let mut accepted_names_by_address = HashMap::<String, Vec<String>>::new();
     let mut all_names = HashSet::new();
     let mut all_name_skeletons = HashSet::new();
     let mut meaningful_domains = BTreeSet::new();
@@ -304,11 +307,13 @@ async fn load_contact_facts(backend: &Backend) -> Result<ContactFacts> {
         let accepted_name = row.get::<Option<String>>(2)?;
         all_names.insert(normalize_name(&display_name));
         all_name_skeletons.insert(skeleton_string(&display_name));
-        let names = names_by_address
+        let names = accepted_names_by_address
             .entry(normalize_address(&address))
             .or_default();
-        names.push(display_name);
-        if let Some(name) = accepted_name.as_deref() {
+        if let Some(name) = accepted_name
+            .as_deref()
+            .filter(|name| !normalize_name(name).is_empty())
+        {
             all_names.insert(normalize_name(name));
             all_name_skeletons.insert(skeleton_string(name));
             names.push(name.to_owned());
@@ -318,7 +323,7 @@ async fn load_contact_facts(backend: &Backend) -> Result<ContactFacts> {
         }
     }
     Ok(ContactFacts {
-        names_by_address,
+        accepted_names_by_address,
         all_names: Arc::new(all_names),
         all_name_skeletons: Arc::new(all_name_skeletons),
         meaningful_domains: Arc::new(meaningful_domains),
@@ -327,12 +332,15 @@ async fn load_contact_facts(backend: &Backend) -> Result<ContactFacts> {
 }
 
 fn contact_context(facts: &ContactFacts, from: Option<&str>) -> ContactContext {
-    let matched_names = from
-        .and_then(|address| facts.names_by_address.get(&normalize_address(address)))
-        .cloned()
-        .unwrap_or_default();
+    let accepted_names = from
+        .and_then(|address| {
+            facts
+                .accepted_names_by_address
+                .get(&normalize_address(address))
+        })
+        .cloned();
     ContactContext {
-        matched_names,
+        accepted_names,
         all_names: Arc::clone(&facts.all_names),
         all_name_skeletons: Arc::clone(&facts.all_name_skeletons),
         meaningful_domains: Arc::clone(&facts.meaningful_domains),
@@ -416,28 +424,16 @@ async fn identity_findings(
         }
     }
     if let Some(claimed_name) = message.summary.from_name.as_deref() {
-        let claimed = normalize_name(claimed_name);
-        if !context.matched_names.is_empty()
-            && context
-                .matched_names
-                .iter()
-                .all(|name| normalize_name(name) != claimed)
-        {
-            collector.push(message_finding(
-                "warm_sender_name_mismatch",
-                FindingPresentation::MessageAnnotation,
-                FindingSeverity::Warning,
-                json!({
-                    "claimed_name": claimed_name,
-                    "local_names": context.matched_names,
-                    "from_address": message.summary.from_address,
-                }),
-            ));
-        } else if context.matched_names.is_empty()
-            && (context.all_names.contains(&claimed)
-                || context
-                    .all_name_skeletons
-                    .contains(&skeleton_string(claimed_name)))
+        if let Some(accepted_names) = &context.accepted_names {
+            if let Some(finding) =
+                warm_sender_name_finding(backend, message, claimed_name, accepted_names).await?
+            {
+                collector.push(finding);
+            }
+        } else if context.all_names.contains(&normalize_name(claimed_name))
+            || context
+                .all_name_skeletons
+                .contains(&skeleton_string(claimed_name))
         {
             collector.push(message_finding(
                 "cold_contact_name_collision",
@@ -528,6 +524,99 @@ async fn identity_findings(
         }
     }
     Ok(())
+}
+
+async fn warm_sender_name_finding(
+    backend: &Backend,
+    message: &Message,
+    claimed_name: &str,
+    accepted_names: &[String],
+) -> Result<Option<ProducedFinding>> {
+    let claimed = normalize_name(claimed_name);
+    if claimed.is_empty()
+        || accepted_names
+            .iter()
+            .any(|name| normalize_name(name) == claimed)
+    {
+        return Ok(None);
+    }
+    let summary = &message.summary;
+    let Some(address) = summary.from_address.as_deref() else {
+        return Ok(None);
+    };
+    let connection = backend.inner.connection.lock().await;
+    // Use the existing sender/received index. Count unnamed messages toward
+    // the message window, while leaving them out of the name comparison.
+    let mut rows = connection
+        .query(
+            "SELECT from_name, received_at FROM messages\n\
+             WHERE from_address COLLATE NOCASE = ?1 AND from_address IS NOT NULL\n\
+               AND received_at <= ?2 AND (received_at < ?2 OR id < ?3)\n\
+             ORDER BY received_at DESC, id DESC LIMIT ?4",
+            (
+                address,
+                summary.received_at,
+                summary.id.to_string(),
+                SENDER_NAME_HISTORY_LIMIT,
+            ),
+        )
+        .await?;
+    let mut observations = Vec::new();
+    let mut message_count = 0;
+    while let Some(row) = rows.next().await? {
+        message_count += 1;
+        if let Some(name) = row.get::<Option<String>>(0)? {
+            let normalized = normalize_name(&name);
+            if !normalized.is_empty() {
+                observations.push((name, normalized, row.get::<i64>(1)?, message_count));
+            }
+        }
+    }
+    let evidence = if let Some((position, (previous_name, _, received_at, previous_messages))) =
+        observations
+            .iter()
+            .enumerate()
+            .find(|(_, (_, name, _, _))| *name != claimed)
+    {
+        let within_days = *received_at
+            >= summary
+                .received_at
+                .saturating_sub(SENDER_NAME_RECENT_SECONDS);
+        let in_latest_messages = *previous_messages < SENDER_NAME_RECENT_MESSAGES;
+        // Returning to a recurring name is ordinary, even if a different
+        // name appeared in between. A new run of one name is not yet recurring.
+        let recurring = observations[position + 1..]
+            .iter()
+            .filter(|(_, name, _, _)| *name == claimed)
+            .take(2)
+            .count()
+            == 2;
+        if recurring || !(within_days || in_latest_messages) {
+            return Ok(None);
+        }
+        json!({
+            "from_address": address,
+            "claimed_name": claimed_name,
+            "previous_name": previous_name,
+            "previous_name_received_at": received_at,
+            "comparison": if within_days { "previous_30_days" } else { "last_ten_messages" },
+        })
+    } else if observations.is_empty() && !accepted_names.is_empty() {
+        json!({
+            "from_address": address,
+            "claimed_name": claimed_name,
+            "accepted_names": accepted_names,
+            "comparison": "accepted_names",
+        })
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(message_finding(
+        "warm_sender_name_mismatch",
+        FindingPresentation::MessageAnnotation,
+        FindingSeverity::Warning,
+        evidence,
+    )))
 }
 
 fn openpgp_identity_findings(message: &Message, collector: &mut FindingCollector) {
@@ -719,7 +808,11 @@ fn navigation_findings(
         .summary
         .from_address
         .as_deref()
-        .and_then(address_domain);
+        .and_then(address_domain)
+        .map(|domain| match Host::parse(&domain) {
+            Ok(Host::Domain(canonical)) => canonical,
+            _ => domain,
+        });
     for link in &message.links {
         let target = Some(link.id.clone());
         if let Some(host) = link.host.as_deref() {
@@ -799,20 +892,25 @@ fn navigation_findings(
                 json!({"destination": link.destination, "nested_destination": nested}),
             ));
         }
-        if account_action
-            && from_domain.is_some()
-            && link.registrable_domain.is_some()
-            && from_domain.as_ref() != link.registrable_domain.as_ref()
+        if let (true, Some(sender), Some(Host::Domain(destination))) =
+            (account_action, from_domain.as_deref(), url.host())
         {
-            collector.push(link_finding(
-                "cross_domain_account_action",
-                target,
-                FindingSeverity::Warning,
-                json!({
-                    "from_domain": from_domain,
-                    "destination_domain": link.registrable_domain,
-                }),
-            ));
+            // A sender can link to its own host or move up to a parent within
+            // its registration. A shared suffix alone does not cover siblings.
+            if !host_is_same_or_subdomain(sender, destination)
+                || !domains_align(sender, destination)
+            {
+                collector.push(link_finding(
+                    "cross_domain_account_action",
+                    target,
+                    FindingSeverity::Warning,
+                    json!({
+                        "from_domain": sender,
+                        "destination_host": destination,
+                        "destination_domain": link.registrable_domain,
+                    }),
+                ));
+            }
         }
     }
 

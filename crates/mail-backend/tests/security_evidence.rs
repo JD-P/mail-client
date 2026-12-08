@@ -1,7 +1,8 @@
 use base64::Engine;
 use lizard_mail_backend::{
-    ArchiveInspectionState, ArchiveIsolationConfig, ArchiveLimits, Backend, BackendConfig,
-    ContactAddress, FindingSeverity, IngestMessage, NewContact,
+    security_explanations::finding_summary, ArchiveInspectionState, ArchiveIsolationConfig,
+    ArchiveLimits, Backend, BackendConfig, ContactAddress, FindingSeverity, IngestMessage,
+    NewContact,
 };
 use std::collections::BTreeSet;
 use std::io::{Cursor, Write};
@@ -205,6 +206,93 @@ async fn native_identity_evidence_uses_contacts_and_separates_sender_fields() {
         .unwrap();
     assert!(builtin.enabled);
     assert!(backend.heuristics().remove(builtin.id).await.is_err());
+}
+
+#[tokio::test]
+async fn warm_name_evidence_uses_claim_history_and_keeps_the_contact_label_independent() {
+    const MISMATCH: &str = "warm_sender_name_mismatch";
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let address = ContactAddress {
+        address: "notices@registrar.example".into(),
+        accepted_name: None,
+    };
+    let contact = backend
+        .contacts()
+        .add(NewContact {
+            display_name: "Domains".into(),
+            addresses: vec![address.clone()],
+        })
+        .await
+        .unwrap();
+    let ingest = |name, day: i64| {
+        let mut request = IngestMessage::local(message(
+            &format!("{name} <notices@registrar.example>"),
+            "Account notice",
+            "",
+            "text/plain",
+            "A note from your registrar.",
+        ));
+        request.received_at = Some(1_780_000_000 + day * 86_400);
+        let backend = &backend;
+        async move {
+            let id = backend.messages().ingest(request).await.unwrap();
+            backend.messages().get(id).await.unwrap()
+        }
+    };
+
+    assert!(!codes(&ingest("Registrar Alerts", 0).await).contains(MISMATCH));
+    backend
+        .contacts()
+        .update(
+            contact.id,
+            NewContact {
+                display_name: "Domain renewals".into(),
+                addresses: vec![address],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!codes(&ingest("REGISTRAR ALERTS", 1).await).contains(MISMATCH));
+
+    let recent = ingest("Support Desk", 3).await;
+    let finding = recent
+        .findings
+        .iter()
+        .find(|finding| finding.code == MISMATCH)
+        .unwrap();
+    assert_eq!(finding.evidence["comparison"], "previous_30_days");
+    assert_eq!(finding.evidence["previous_name"], "REGISTRAR ALERTS");
+    assert!(finding_summary(finding).contains("30 days before this message"));
+    assert!(!codes(&ingest("Registrar Alerts", 4).await).contains(MISMATCH));
+
+    let sparse = ingest("Registration Help", 40).await;
+    let finding = sparse
+        .findings
+        .iter()
+        .find(|finding| finding.code == MISMATCH)
+        .unwrap();
+    assert_eq!(finding.evidence["comparison"], "last_ten_messages");
+    assert!(finding_summary(finding).contains("last 10 messages"));
+    let mut stable = sparse;
+    for day in 41..=50 {
+        stable = ingest("Registration Help", day).await;
+    }
+    assert!(!codes(&stable).contains(MISMATCH));
+
+    let mut repeated = ingest("Registrar Billing", 51).await;
+    for day in 52..=61 {
+        repeated = ingest("Registrar Billing", day).await;
+    }
+    let finding = repeated
+        .findings
+        .iter()
+        .find(|finding| finding.code == MISMATCH)
+        .unwrap();
+    assert_eq!(finding.evidence["comparison"], "previous_30_days");
+    assert_eq!(finding.evidence["previous_name"], "Registration Help");
 }
 
 #[tokio::test]
@@ -461,6 +549,82 @@ async fn native_navigation_evidence_parses_html_without_loading_or_executing_it(
         .find(|finding| finding.code == "remote_tracking_resource")
         .unwrap();
     assert_eq!(resources.evidence["resources"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn account_action_links_exempt_only_the_sender_host_and_its_parents() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    for (sender, destination, cross_domain) in [
+        ("notify.example.com", "https://example.com/terms", false),
+        (
+            "notify.example.com",
+            "https://notify.example.com/login",
+            false,
+        ),
+        (
+            "notify.example.com",
+            "https://accounts.example.com/login",
+            true,
+        ),
+        ("example.com", "https://accounts.example.com/login", true),
+        ("notify.example.CO.UK", "https://example.co.uk/login", false),
+        (
+            "notifications.first.github.io",
+            "https://first.github.io/login",
+            false,
+        ),
+        ("first.github.io", "https://github.io/login", true),
+        ("first.github.io", "https://second.github.io/login", true),
+        (
+            "notify.example.com",
+            "https://example.com.unrelated.net/login",
+            true,
+        ),
+        (
+            "notify.example.com",
+            "https://example.com/login?next=https%3A%2F%2Funrelated.net",
+            false,
+        ),
+    ] {
+        let id = backend
+            .messages()
+            .ingest(IngestMessage::local(message(
+                &format!("Notices <notices@{sender}>"),
+                "Please reset your password",
+                "",
+                "text/html",
+                &format!(r#"<a href="{destination}">Review account</a>"#),
+            )))
+            .await
+            .unwrap();
+        let stored = backend.messages().get(id).await.unwrap();
+        let findings = codes(&stored);
+        assert_eq!(
+            findings.contains("cross_domain_account_action"),
+            cross_domain,
+            "{sender} → {destination}: {findings:?}"
+        );
+        if destination.contains("?next=") {
+            assert!(findings.contains("nested_redirect"));
+        }
+        if cross_domain {
+            let host = url::Url::parse(destination)
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .to_owned();
+            let finding = stored
+                .findings
+                .iter()
+                .find(|finding| finding.code == "cross_domain_account_action")
+                .unwrap();
+            assert_eq!(finding.evidence["destination_host"], host);
+            assert!(finding_summary(finding).contains(&format!("it opens {host}")));
+        }
+    }
 }
 
 #[tokio::test]

@@ -127,18 +127,26 @@ Frank
 frank@example.com
 ```
 
-If the message supplies a materially different name:
+Security evidence compares a message's claimed name with names observed on
+earlier mail from that exact address. The address-book label is independent of
+those claims. A new name can be flagged when another name appears among the
+last ten messages through the current one, or in the preceding 30 days of
+sampled history. The sample is bounded to 64 earlier messages. A name already
+used twice before the most recent different claim is treated as recurring.
+
+For example:
 
 ```text
 Frank
 frank@example.com
 
-This message claims the sender is "Chase Bank."
-You know this address as "Frank."
+This message claims the name Chase Bank.
+This address used Frank in the 30 days before this message.
 ```
 
-Legitimate name changes may be confirmed by the user and stored as accepted
-aliases. Message-supplied names must never silently update contact data.
+Explicitly accepted names are recognized and can provide a baseline when
+there are no earlier named messages. Message-supplied names must never
+silently update contact data.
 
 ## Domain signatures
 
@@ -312,7 +320,13 @@ Trigger when both conditions hold:
 1. the message contains account-action language such as password, reset,
    account, sign in, login, verify, security alert, unlock, confirm identity or
    unusual activity; and
-2. a link's registrable domain differs from the visible From domain.
+2. the link opens a hostname other than the From host or a DNS parent of that
+   host within the same registrable domain, using the Public Suffix List
+   including private suffixes.
+
+For example, a link from `notify.example.com` to `example.com` passes this
+check. A link from `notify.example.com` to `accounts.example.com` triggers
+the warning. Independent link and sender findings still apply.
 
 ```text
 This message claims to be from example.com and asks you to reset or verify an

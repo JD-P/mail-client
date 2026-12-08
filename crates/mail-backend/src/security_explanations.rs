@@ -263,10 +263,26 @@ pub fn finding_summary(finding: &HeuristicFinding) -> String {
         ),
         "invisible_or_bidi_sender_identity" =>
             "The sender identity contains invisible or bidirectional characters".into(),
-        "warm_sender_name_mismatch" => format!(
-            "This known address claims a different name: {}",
-            string("claimed_name").unwrap_or_else(|| "an untrusted name".into()),
-        ),
+        "warm_sender_name_mismatch" => {
+            let claimed = string("claimed_name").unwrap_or_else(|| "an unfamiliar name".into());
+            let previous = || string("previous_name").unwrap_or_else(|| "a different name".into());
+            let history = match string("comparison").as_deref() {
+                Some("previous_30_days") => format!(
+                    "Earlier mail with this From address claimed {} in the 30 days before this message",
+                    previous()
+                ),
+                Some("last_ten_messages") => format!(
+                    "Mail with this From address also claimed {} within the last 10 messages at the time",
+                    previous()
+                ),
+                Some("accepted_names") => format!(
+                    "The accepted sender name for this address is {}",
+                    strings("accepted_names").unwrap_or_else(|| "a different name".into())
+                ),
+                _ => "This address has a different recorded sender name".into(),
+            };
+            format!("This message claims the name {claimed}. {history}")
+        }
         "cold_contact_name_collision" => format!(
             "This unknown address claims the name of one of your contacts: {}",
             string("claimed_name").unwrap_or_else(|| "contact name".into()),
@@ -313,7 +329,9 @@ pub fn finding_summary(finding: &HeuristicFinding) -> String {
         "cross_domain_account_action" => format!(
             "This account-action link is in mail from {}, but it opens {}. Do not use it; use a bookmark, the official app, or type an address you already know",
             string("from_domain").unwrap_or_else(|| "unknown".into()),
-            string("destination_domain").unwrap_or_else(|| "another site".into()),
+            string("destination_host")
+                .or_else(|| string("destination_domain"))
+                .unwrap_or_else(|| "another site".into()),
         ),
         "openpgp_protected_header_mismatch" =>
             "The outer headers disagree with the integrity-protected OpenPGP headers".into(),
