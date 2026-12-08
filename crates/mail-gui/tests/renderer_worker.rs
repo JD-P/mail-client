@@ -23,8 +23,9 @@ fn run_worker(job: serde_json::Value) -> (Vec<u8>, serde_json::Value) {
         .spawn()
         .expect("start GUI renderer worker");
 
-    let width = job["width"].as_u64().unwrap() as usize;
-    let height = job["height"].as_u64().unwrap() as usize;
+    let scale = job["raster_scale"].as_f64().unwrap_or(1.0);
+    let width = (job["width"].as_f64().unwrap() * scale).ceil() as usize;
+    let height = (job["height"].as_f64().unwrap() * scale).ceil() as usize;
     let compact = job["compact_surface"].as_bool().unwrap_or_default();
     let packet = serde_json::to_vec(&job).expect("encode renderer job");
     let mut input = child.stdin.take().expect("worker stdin");
@@ -62,6 +63,49 @@ fn run_worker(job: serde_json::Value) -> (Vec<u8>, serde_json::Value) {
         String::from_utf8_lossy(&result.stderr)
     );
     (rgba, details)
+}
+
+#[test]
+fn scaled_reader_raster_preserves_css_geometry() {
+    let mut job = serde_json::json!({
+        "html": "<style>body{margin:0} p{margin:0;font:14px sans-serif}</style>
+                 <p><a href='https://example.test'>Sphinx of black quartz</a></p>",
+        "width": 321,
+        "height": 3200,
+        "selection_geometry": true,
+        "compact_surface": true,
+    });
+    let (base, geometry) = run_worker(job.clone());
+    assert!(!geometry["selection_fragments"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!geometry["reader_links"].as_array().unwrap().is_empty());
+    assert!(base.chunks_exact(4).any(|pixel| pixel[0] < 32));
+    for scale in [1.25_f64, 1.5, 2.0] {
+        job["raster_scale"] = scale.into();
+        let (sharp, scaled_geometry) = run_worker(job.clone());
+        assert_eq!(geometry, scaled_geometry);
+        let width = (321.0 * scale).ceil() as usize;
+        let height = sharp.len() / (width * 4);
+        assert_eq!(
+            height,
+            ((base.len() / (321 * 4)) as f64 * scale).ceil() as usize
+        );
+        let text_rows =
+            (geometry["reader_content_height"].as_f64().unwrap() * scale).ceil() as usize;
+        let differs_from_nearest = sharp[..width * text_rows * 4]
+            .chunks_exact(4)
+            .enumerate()
+            .any(|(index, pixel)| {
+                let x = ((index % width) as f64 / scale) as usize;
+                let y = ((index / width) as f64 / scale) as usize;
+                let source = (x.min(320) + y * 321) * 4;
+                pixel != &base[source..source + 4]
+            });
+        assert!(sharp.chunks_exact(4).any(|pixel| pixel[0] < 32));
+        assert!(differs_from_nearest, "expected fresh glyph rasterization");
+    }
 }
 
 #[test]

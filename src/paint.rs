@@ -5012,8 +5012,9 @@ pub struct Painter<'a> {
     rx: mpsc::Receiver<()>,
     gl: Rc<dyn gl::Gl>,
     width: u32,
-    height: u32,
     viewport_height: u32,
+    surface_size: DeviceIntSize,
+    raster_scale: f32,
     document_height: Au,
     epoch: u32,
     frame_id: u64,
@@ -5021,7 +5022,7 @@ pub struct Painter<'a> {
 }
 impl<'a> Painter<'a> {
     pub fn new(fonts: &'a Fonts, width: u32, height: u32) -> Result<Self> {
-        Self::with_surface(fonts, width, height, height)
+        Self::with_surface(fonts, width, height, height, 1.0)
     }
 
     fn with_surface(
@@ -5029,6 +5030,7 @@ impl<'a> Painter<'a> {
         width: u32,
         viewport_height: u32,
         height: u32,
+        raster_scale: f32,
     ) -> Result<Self> {
         if width == 0
             || height == 0
@@ -5038,10 +5040,21 @@ impl<'a> Painter<'a> {
         {
             return Err(Error::Budget("surface size"));
         }
+        let surface_size = DeviceIntSize::new(
+            raster_pixels(width, raster_scale) as i32,
+            raster_pixels(height, raster_scale) as i32,
+        );
         let context = ContextOwner(swgl::Context::create());
         let ctx = context.0;
         ctx.make_current();
-        ctx.init_default_framebuffer(0, 0, width as i32, height as i32, 0, ptr::null_mut());
+        ctx.init_default_framebuffer(
+            0,
+            0,
+            surface_size.width,
+            surface_size.height,
+            0,
+            ptr::null_mut(),
+        );
         let gl: Rc<dyn gl::Gl> = Rc::new(ctx);
         let mut options = WebRenderOptions::default();
         options.enable_debugger = false;
@@ -5080,7 +5093,7 @@ impl<'a> Painter<'a> {
         .map_err(|e| Error::Resource(format!("WebRender init: {e:?}")))?;
 
         let api = sender.create_api();
-        let doc = api.add_document(DeviceIntSize::new(width as i32, height as i32));
+        let doc = api.add_document(surface_size);
         let pipe = PipelineId(0, 0);
         Ok(Self {
             fonts,
@@ -5094,8 +5107,9 @@ impl<'a> Painter<'a> {
             rx,
             gl,
             width,
-            height,
             viewport_height,
+            surface_size,
+            raster_scale,
             document_height: viewport_height as Au * PX,
             epoch: 0,
             frame_id: 0,
@@ -5132,10 +5146,13 @@ impl<'a> Painter<'a> {
                 return Err(Error::Invalid("RGBA byte length"));
             }
         }
+        let scaled = self.raster_scale != 1.0;
         let mut uploads: Vec<_> = images.iter().map(premultiplied).collect();
         let mut derived_images = HashMap::<(usize, u32, u32, bool, u8), usize>::new();
         let mut rasterized_images = HashMap::<(usize, u32, u32), usize>::new();
-        for primitive in &scene.primitives {
+        // The 1x media paths precompute CSS-sized bitmaps for Gecko's device
+        // sampling rules. At higher scales use the original decoded pixels.
+        for primitive in scene.primitives.iter().filter(|_| !scaled) {
             if let Draw::Image {
                 rect,
                 resource,
@@ -5478,7 +5495,8 @@ impl<'a> Painter<'a> {
         let mut flattened_images = HashMap::<usize, usize>::new();
         let mut flattened_cache = HashMap::<(usize, u32), usize>::new();
         let mut opacity_depth = 0usize;
-        for (primitive_index, primitive) in scene.primitives.iter().enumerate() {
+        for (primitive_index, primitive) in scene.primitives.iter().enumerate().filter(|_| !scaled)
+        {
             match &primitive.draw {
                 Draw::BeginOpacity { .. } => {
                     opacity_depth += 1;
@@ -6076,7 +6094,7 @@ impl<'a> Painter<'a> {
             opacity_group_images.insert(start, (image_index, *border_rect));
             opacity_group_skips.extend(start + 1..=start + 3);
         }
-        for start in 0..scene.primitives.len().saturating_sub(2) {
+        for start in (0..scene.primitives.len().saturating_sub(2)).filter(|_| !scaled) {
             if opacity_group_images.contains_key(&start) {
                 continue;
             }
@@ -6781,10 +6799,31 @@ impl<'a> Painter<'a> {
         let pipe = self.pipe;
         let scroll = 0;
         let mut builder = DisplayListBuilder::new(pipe);
-        builder.begin(60.0);
+        builder.begin(60.0 / self.raster_scale);
         let original = SpaceAndClipInfo::root_scroll(pipe);
+        // Keep CSS viewport units and text shaping in layout space. Scale
+        // the display list so WebRender rasterizes glyphs in device pixels.
+        let parent = if scaled {
+            builder.push_reference_frame(
+                LayoutPoint::zero(),
+                original.spatial_id,
+                TransformStyle::Flat,
+                PropertyBinding::Value(LayoutTransform::scale(
+                    self.raster_scale,
+                    self.raster_scale,
+                    1.0,
+                )),
+                ReferenceFrameKind::Transform {
+                    is_2d_scale_translation: true,
+                    should_snap: false,
+                    paired_with_perspective: false,
+                },
+            )
+        } else {
+            original.spatial_id
+        };
         let sid = builder.define_scroll_frame(
-            original.spatial_id,
+            parent,
             ExternalScrollId(1, pipe),
             rect(
                 Rect::new(
@@ -7245,7 +7284,7 @@ impl<'a> Painter<'a> {
                     for glyph in run
                         .glyphs
                         .iter()
-                        .filter(|glyph| glyph.font == run.font && glyph.index == 83)
+                        .filter(|glyph| !scaled && glyph.font == run.font && glyph.index == 83)
                     {
                         let origin = *x + glyph.x;
                         let phase = origin.rem_euclid(PX);
@@ -7669,6 +7708,9 @@ impl<'a> Painter<'a> {
             }
         }
         builder.pop_stacking_context();
+        if scaled {
+            builder.pop_reference_frame();
+        }
         txn.set_display_list(Epoch(self.epoch), api.get_namespace_id(), builder.end());
         txn.set_root_pipeline(pipe);
         self.epoch = self
@@ -7711,15 +7753,15 @@ impl<'a> Painter<'a> {
             .ok_or(Error::Invalid("renderer closed"))?;
         renderer.update();
         renderer
-            .render(DeviceIntSize::new(self.width as i32, self.height as i32), 0)
+            .render(self.surface_size, 0)
             .map_err(|e| Error::Resource(format!("WebRender draw: {e:?}")))?;
         self.gl.finish();
         let _ = renderer.flush_pipeline_info();
         Ok(self.gl.read_pixels(
             0,
             0,
-            self.width as i32,
-            self.height as i32,
+            self.surface_size.width,
+            self.surface_size.height,
             gl::RGBA,
             gl::UNSIGNED_BYTE,
         ))
@@ -7803,11 +7845,16 @@ pub(crate) fn render_reader(
     width: u32,
     height: u32,
     minimum: Au,
+    raster_scale: f32,
 ) -> Result<Vec<u8>> {
     let surface_height = reader_surface_height(scene, width, height, minimum);
-    let mut painter = Painter::with_surface(fonts, width, height, surface_height)?;
+    let mut painter = Painter::with_surface(fonts, width, height, surface_height, raster_scale)?;
     painter.set_scene(scene, images)?;
     painter.frame(0)
+}
+
+pub(crate) fn raster_pixels(css_pixels: u32, scale: f32) -> u32 {
+    (f64::from(css_pixels) * f64::from(scale)).ceil() as u32
 }
 
 pub fn render(

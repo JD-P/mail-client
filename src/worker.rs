@@ -46,6 +46,7 @@ pub(crate) fn render_surface(
 
 const MAX_JOB: usize = 20_000_000;
 const MAX_TRACE: usize = 16_777_216;
+pub(crate) const MAX_SURFACE_BYTES: u64 = 67_108_864;
 pub(crate) const WALL_LIMIT: Duration = Duration::from_secs(8);
 
 pub(crate) const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -135,7 +136,7 @@ impl SurfaceRequest {
             .width
             .checked_mul(4)
             .ok_or(Error::Budget("surface stride"))?;
-        let max_bytes = image_len(self.width, self.height, stride, 67_108_864)?;
+        let max_bytes = image_len(self.width, self.height, stride, MAX_SURFACE_BYTES)?;
         Ok(SurfaceResponse {
             max_bytes,
             row_bytes: stride as usize,

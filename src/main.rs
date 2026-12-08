@@ -60,6 +60,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         remote_images: vec![],
         diagnostic_trace: args.get(6).is_some(),
         selection_geometry: false,
+        raster_scale: 1.0,
     };
     let started = std::time::Instant::now();
     let frame = lizard::runtime::render_isolated(&job)?;

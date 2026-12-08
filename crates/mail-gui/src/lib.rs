@@ -623,8 +623,8 @@ enum BlueDecision {
 #[derive(Clone)]
 struct RenderedMail {
     handle: iced::widget::image::Handle,
-    width: u32,
-    height: u32,
+    viewport: ReaderViewport,
+    display_size: Size,
     selection_text: Arc<String>,
     selection_fragments: Arc<Vec<SelectionFragment>>,
     links: Arc<Vec<reader_links::HitTarget>>,
@@ -636,12 +636,20 @@ struct RenderedPixels {
     rgba: Vec<u8>,
     width: u32,
     height: u32,
+    raster_scale: f32,
+    viewport: ReaderViewport,
     selection_text: String,
     selection_fragments: Vec<SelectionFragment>,
     selection_complete: bool,
     links: Vec<ReaderLink>,
     remote_image_sources: Vec<String>,
     remote_images_decoded: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ReaderViewport {
+    width: u32,
+    scale: f32,
 }
 
 #[derive(Clone)]
@@ -1324,7 +1332,7 @@ struct App {
     reader_request: u64,
     checking_reader_fonts: bool,
     reader_font_warning: Option<reader_fonts::Warning>,
-    reader_render_width: u32,
+    reader_viewport: ReaderViewport,
     loading_people: bool,
     status: String,
 }
@@ -1480,7 +1488,10 @@ impl App {
             reader_request: 0,
             checking_reader_fonts: true,
             reader_font_warning: None,
-            reader_render_width: DEFAULT_RENDER_WIDTH,
+            reader_viewport: ReaderViewport {
+                width: DEFAULT_RENDER_WIDTH,
+                scale: 1.0,
+            },
             loading_people: false,
             status: format!("Opening {}", profile.display()),
         };
@@ -1738,7 +1749,8 @@ enum UiMessage {
     CheckReaderFonts,
     ReaderFontsChecked(Option<reader_fonts::Warning>),
     TraceReaderWindow(iced::window::Id),
-    WindowReaderWidthChanged(u32),
+    RefreshReaderViewport(iced::window::Id),
+    ReaderViewportChanged(ReaderViewport),
     ReadRestricted(MessageId),
     NavigateMessage(i8),
     OpenLink(MessageId, String),
@@ -2066,6 +2078,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
     match message {
         UiMessage::Tick => {
             let mut tasks = vec![initial_setup::refresh(app)];
+            // Iced does not expose a scale-factor change event. A monitor
+            // change can update the scale without resizing the window.
+            if app.screen == Screen::Mail && app.active_tab.is_some() {
+                tasks.push(iced::window::get_latest().and_then(read_reader_viewport));
+            }
             if let Some(backend) = app.backend.clone().filter(|backend| !app.checking_waits && !backend.is_remote()) {
                 app.checking_waits = true;
                 tasks.push(Task::perform(
@@ -3195,15 +3212,16 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             match result {
                 Ok(frame) => {
                     trace_reader(format_args!(
-                        "render-complete message={id} size={}x{} reader_width={} text_bytes={} fragments={} selection_complete={}",
+                        "render-complete message={id} size={}x{} reader_width={} raster_scale={} text_bytes={} fragments={} selection_complete={}",
                         frame.width,
                         frame.height,
-                        app.reader_render_width,
+                        frame.viewport.width,
+                        frame.raster_scale,
                         frame.selection_text.len(),
                         frame.selection_fragments.len(),
                         frame.selection_complete,
                     ));
-                    if frame.width != app.reader_render_width {
+                    if frame.viewport != app.reader_viewport {
                         app.status =
                             "Reader resized; refreshing the HTML at native resolution…".into();
                         return if app.active_tab == Some(id) {
@@ -3238,8 +3256,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         id,
                         RenderedMail {
                             handle,
-                            width: frame.width,
-                            height: frame.height,
+                            viewport: frame.viewport,
+                            display_size: Size::new(
+                                frame.width as f32 / frame.raster_scale,
+                                frame.height as f32 / frame.raster_scale,
+                            ),
                             selection_text: Arc::new(frame.selection_text),
                             selection_fragments: Arc::new(frame.selection_fragments),
                             links: Arc::new(links),
@@ -3364,18 +3385,17 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             trace_reader(format_args!("window-opened backend={backend}"));
         })
         .discard(),
-        UiMessage::WindowReaderWidthChanged(width) => {
-            let width = width.clamp(320, 4096);
-            if app.reader_render_width.abs_diff(width) <= 1 {
+        UiMessage::RefreshReaderViewport(id) => read_reader_viewport(id),
+        UiMessage::ReaderViewportChanged(viewport) => {
+            if app.reader_viewport == viewport {
                 return Task::none();
             }
-            app.reader_render_width = width;
+            app.reader_viewport = viewport;
             app.rendered
-                .retain(|_, rendered| rendered.width == app.reader_render_width);
+                .retain(|_, rendered| rendered.viewport == viewport);
             let Some(id) = app.active_tab else {
                 return Task::none();
             };
-            app.status = format!("Fitting HTML to the {width}px reader viewport…");
             maybe_render_active(app, id)
         }
         UiMessage::ReadRestricted(id) => {
@@ -7151,7 +7171,7 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
         scrollable(container(navigation).padding(Padding::new(0.0).right(12))).height(Length::Fill);
     container(column![brand, compose, navigation].spacing(16))
         .padding(16)
-        .width(Length::Fixed(220.0))
+        .width(Length::Fixed(MAIL_SIDEBAR_WIDTH as f32))
         .height(Length::Fill)
         .style(panel(SIDEBAR, LINE))
         .into()
@@ -10899,7 +10919,7 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
     };
     container(column![header, horizontal_rule(1).style(rule_style(LINE)), body].spacing(12))
         .padding([14, 12])
-        .width(Length::Fixed(400.0))
+        .width(Length::Fixed(MESSAGE_LIST_WIDTH as f32))
         .height(Length::Fill)
         .style(panel(LIST_BG, LINE))
         .into()
@@ -11429,11 +11449,10 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             column![
                 safety_findings(message),
                 stack![
-                    image_widget(rendered.handle.clone()).width(Length::Fill),
+                    image_widget(rendered.handle.clone()).width(rendered.display_size.width),
                     selectable_image::overlay(
                         message.summary.id,
-                        rendered.width,
-                        rendered.height,
+                        rendered.display_size,
                         Arc::clone(&rendered.selection_text),
                         Arc::clone(&rendered.selection_fragments),
                         if message.summary.inbox_class == InboxClass::Cold {
@@ -11442,8 +11461,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                             Arc::clone(&rendered.links)
                         },
                     ),
-                ]
-                .width(Length::Fill),
+                ],
                 reader_attachments(app, mail),
                 if message.summary.inbox_class == InboxClass::Cold {
                     link_safety_section(mail)
@@ -12310,7 +12328,7 @@ fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
     };
     let with_remote_images = !images.is_empty();
     if app.rendered.get(&id).is_some_and(|rendered| {
-        rendered.width == app.reader_render_width
+        rendered.viewport == app.reader_viewport
             && rendered.with_remote_images == with_remote_images
     }) {
         app.cancel_reader_work(id);
@@ -12319,7 +12337,7 @@ fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
     app.rendered.remove(&id);
     let html = email_document(message);
     let has_html = message.body_html.is_some();
-    let width = app.reader_render_width;
+    let viewport = app.reader_viewport;
     app.reader_request += 1;
     let request = app.reader_request;
     let cancellation = RenderCancellation::default();
@@ -12330,10 +12348,11 @@ fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
     });
     app.loading_reader = true;
     trace_reader(format_args!(
-        "render-start message={id} width={width} has_html={has_html}",
+        "render-start message={id} width={} scale={} has_html={has_html}",
+        viewport.width, viewport.scale,
     ));
     Task::perform(
-        render_mail(html, width, images, cancellation),
+        render_mail(html, viewport, images, cancellation),
         move |result| UiMessage::MessageRendered(id, request, with_remote_images, result),
     )
 }
@@ -12487,12 +12506,10 @@ fn subscription(_: &App) -> Subscription<UiMessage> {
         } else {
             Subscription::none()
         },
-        event::listen_with(|event, status, _| match event {
+        event::listen_with(|event, status, id| match event {
             iced::Event::Window(
-                iced::window::Event::Opened { size, .. } | iced::window::Event::Resized(size),
-            ) => Some(UiMessage::WindowReaderWidthChanged(
-                reader_width_for_window(size.width),
-            )),
+                iced::window::Event::Opened { .. } | iced::window::Event::Resized(_),
+            ) => Some(UiMessage::RefreshReaderViewport(id)),
             iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
                 trace_reader(format_args!("window-press status={status:?}"));
                 None
@@ -12522,8 +12539,23 @@ fn subscription(_: &App) -> Subscription<UiMessage> {
     ])
 }
 
+fn read_reader_viewport(id: iced::window::Id) -> Task<UiMessage> {
+    iced::window::get_size(id).then(move |size| {
+        iced::window::get_scale_factor(id).map(move |scale| {
+            UiMessage::ReaderViewportChanged(ReaderViewport {
+                width: reader_width_for_window(size.width),
+                scale: if scale.is_finite() {
+                    scale.clamp(1.0, 4.0)
+                } else {
+                    1.0
+                },
+            })
+        })
+    })
+}
+
 fn reader_width_for_window(window_width: f32) -> u32 {
-    (window_width.round().max(0.0) as u32)
+    (window_width as u32)
         .saturating_sub(MAIL_SIDEBAR_WIDTH + MESSAGE_LIST_WIDTH)
         .clamp(320, 4096)
 }
@@ -14959,13 +14991,14 @@ fn security_evidence_text(message: &Message) -> String {
 
 async fn render_mail(
     html: String,
-    width: u32,
+    viewport: ReaderViewport,
     remote_images: Arc<Vec<EncodedRemoteImage>>,
     cancellation: RenderCancellation,
 ) -> Result<RenderedPixels, String> {
     tokio::task::spawn_blocking(move || {
-        let mut job = RenderJob::new(html, width, RENDER_HEIGHT);
+        let mut job = RenderJob::new(html, viewport.width, RENDER_HEIGHT);
         job.selection_geometry = true;
+        job.raster_scale = viewport.scale;
         job.remote_images = Arc::unwrap_or_clone(remote_images);
         let mut frame = render_gui_isolated_cancellable(&job, &cancellation)
             .map_err(|error| error.to_string())?;
@@ -14977,6 +15010,8 @@ async fn render_mail(
             rgba: frame.rgba,
             width: frame.width,
             height,
+            raster_scale: frame.raster_scale,
+            viewport,
             selection_text: frame.selection_text,
             selection_fragments: frame.selection_fragments,
             selection_complete: frame.selection_complete,
@@ -15005,7 +15040,8 @@ fn compact_reader_height(frame: &lizard::runtime::RenderFrame) -> u32 {
         )
         .max()
         .unwrap_or(0);
-    let minimum = layout_height.max(((geometry_bottom + 59) / 60) as u32);
+    let minimum_css_height = layout_height.max(((geometry_bottom + 59) / 60) as u32);
+    let minimum = (f64::from(minimum_css_height) * f64::from(frame.raster_scale)).ceil() as u32;
     let row_bytes = frame.width as usize * 4;
     let Some(last_pixel) = frame.rgba.get(frame.rgba.len().saturating_sub(4)..) else {
         return frame.height;
@@ -17126,8 +17162,8 @@ mod tests {
                     1_200,
                     vec![255; 700 * 1_200 * 4],
                 ),
-                width: 700,
-                height: 1_200,
+                viewport: app.reader_viewport,
+                display_size: Size::new(700.0, 1_200.0),
                 selection_text: Arc::default(),
                 selection_fragments: Arc::default(),
                 links: Arc::default(),
@@ -17418,6 +17454,7 @@ mod tests {
         let mut frame = lizard::runtime::RenderFrame {
             width: 4,
             height: 100,
+            raster_scale: 1.0,
             rgba: vec![255; 4 * 100 * 4],
             metadata: Default::default(),
             selection_text: String::new(),
@@ -17431,6 +17468,11 @@ mod tests {
         assert_eq!(super::compact_reader_height(&frame), 20);
         frame.rgba[26 * 4 * 4] = 0;
         assert_eq!(super::compact_reader_height(&frame), 27);
+
+        frame.raster_scale = 1.5;
+        assert_eq!(super::compact_reader_height(&frame), 30);
+        frame.rgba[40 * 4 * 4] = 0;
+        assert_eq!(super::compact_reader_height(&frame), 41);
     }
 
     use super::*;

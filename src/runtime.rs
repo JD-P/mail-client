@@ -9,9 +9,10 @@ use crate::{
     core::{image_len, px, Au, Budget, Error, Limits, Rect, Result, PX},
     dom::{Document, Kind, NodeId},
     layout::{Draw, Engine, ImageResource, Scene},
+    paint::raster_pixels,
     style::{Display, Style, WhiteSpace},
     text::Fonts,
-    worker::SurfaceRequest,
+    worker::{SurfaceRequest, MAX_SURFACE_BYTES},
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,9 @@ pub struct RenderJob {
     /// additional worker metadata.
     #[serde(default)]
     pub selection_geometry: bool,
+    /// Device pixels per CSS pixel for a compact desktop reader surface.
+    #[serde(default = "default_raster_scale")]
+    pub raster_scale: f32,
 }
 
 impl RenderJob {
@@ -78,7 +82,54 @@ impl RenderJob {
             remote_images: Vec::new(),
             diagnostic_trace: false,
             selection_geometry: false,
+            raster_scale: default_raster_scale(),
         }
+    }
+
+    fn surface(&self, compact: bool) -> Result<(SurfaceRequest, f32)> {
+        if self.width == 0 || self.height == 0 || self.width > 4096 || self.height > 4096 {
+            return Err(Error::Budget("viewport"));
+        }
+        if !self.raster_scale.is_finite() || !(1.0..=4.0).contains(&self.raster_scale) {
+            return Err(Error::Invalid("reader raster scale"));
+        }
+        if self.raster_scale != 1.0
+            && !(compact && self.selection_geometry && self.scroll == 0 && !self.diagnostic_trace)
+        {
+            return Err(Error::Invalid(
+                "scaled surface requires a compact reader job",
+            ));
+        }
+        let dimensions = |scale| SurfaceRequest {
+            width: raster_pixels(self.width, scale),
+            height: raster_pixels(self.height, scale),
+            compact,
+        };
+        let mut scale = self.raster_scale;
+        let requested = dimensions(scale);
+        const MAX_DIMENSION: u32 = 8192;
+        if requested.width > MAX_DIMENSION
+            || requested.height > MAX_DIMENSION
+            || u64::from(requested.width) * u64::from(requested.height) * 4 > MAX_SURFACE_BYTES
+        {
+            // Leave room for rounding each raster dimension up to a whole
+            // device pixel, while preserving the full CSS viewport.
+            let area_limit = (MAX_SURFACE_BYTES as f64
+                / (4.0 * f64::from(self.width + 1) * f64::from(self.height + 1)))
+            .sqrt();
+            let dimension_limit = f64::from(MAX_DIMENSION) / f64::from(self.width.max(self.height));
+            let limit = area_limit.min(dimension_limit);
+            let rounded = limit as f32;
+            scale = if f64::from(rounded) > limit {
+                rounded.next_down()
+            } else {
+                rounded
+            }
+            .clamp(1.0, scale);
+        }
+        let surface = dimensions(scale);
+        surface.response(&[])?;
+        Ok((surface, scale))
     }
 }
 
@@ -94,6 +145,8 @@ struct WorkerJob<T> {
 pub struct RenderFrame {
     pub width: u32,
     pub height: u32,
+    /// Actual device pixels per CSS pixel after applying surface budgets.
+    pub raster_scale: f32,
     pub rgba: Vec<u8>,
     pub metadata: serde_json::Value,
     /// Bounded logical text addressed by every selection fragment. Clipboard
@@ -160,6 +213,10 @@ const fn default_height() -> u32 {
     600
 }
 
+const fn default_raster_scale() -> f32 {
+    1.0
+}
+
 pub fn render_job(
     job: RenderJob,
     preloaded: Option<Fonts>,
@@ -173,9 +230,7 @@ fn render_job_with_surface(
     compact_surface: bool,
 ) -> Result<(Vec<u8>, serde_json::Value)> {
     let limits = Limits::default();
-    if job.width == 0 || job.height == 0 || job.width > 4096 || job.height > 4096 {
-        return Err(Error::Budget("viewport"));
-    }
+    let (_, raster_scale) = job.surface(compact_surface)?;
     if job.resources.len() > 256 {
         return Err(Error::Budget("image capabilities"));
     }
@@ -276,6 +331,7 @@ fn render_job_with_surface(
                 job.width,
                 job.height,
                 minimum,
+                raster_scale,
             )
         }
         _ => crate::paint::render(
@@ -417,22 +473,17 @@ fn render_isolated_with(
     ) -> Result<(Vec<u8>, Vec<u8>)>,
 ) -> Result<RenderFrame> {
     crate::worker::check_cancelled(cancellation)?;
+    let (surface, raster_scale) = job.surface(compact)?;
     let packet = serde_json::to_vec(&WorkerJob {
         job,
         compact_surface: compact,
     })
     .map_err(|_| Error::Invalid("render job serialization"))?;
-    let (rgba, metadata) = render(
-        &packet,
-        SurfaceRequest {
-            width: job.width,
-            height: job.height,
-            compact,
-        },
-        cancellation,
-    )?;
+    let (rgba, metadata) = render(&packet, surface, cancellation)?;
     crate::worker::check_cancelled(cancellation)?;
-    let height = (rgba.len() / (job.width as usize * 4)) as u32;
+    let height = (rgba.len() / (surface.width as usize * 4)) as u32;
+    let css_height = (f64::from(height) / f64::from(raster_scale)).floor() as u32;
+    let css_height = css_height.min(job.height);
     let metadata: serde_json::Value =
         serde_json::from_slice(&metadata).map_err(|_| Error::Invalid("worker metadata JSON"))?;
     let selection: SelectionMetadata = serde_json::from_value(metadata.clone())
@@ -441,9 +492,9 @@ fn render_isolated_with(
         &selection.selection_text,
         &selection.selection_fragments,
         job.width,
-        height,
+        css_height,
     )?;
-    validate_reader_links(&selection.reader_links, job.width, height)?;
+    validate_reader_links(&selection.reader_links, job.width, css_height)?;
     if selection.remote_image_sources.len() > crate::resources::MAX_REMOTE_IMAGES
         || selection
             .remote_image_sources
@@ -455,13 +506,14 @@ fn render_isolated_with(
     }
     if selection
         .reader_content_height
-        .is_some_and(|content_height| content_height == 0 || content_height > height)
+        .is_some_and(|content_height| content_height == 0 || content_height > css_height)
     {
         return Err(Error::Invalid("reader content height"));
     }
     Ok(RenderFrame {
-        width: job.width,
+        width: surface.width,
         height,
+        raster_scale,
         rgba,
         metadata,
         selection_text: selection.selection_text,
@@ -1088,6 +1140,30 @@ mod tests {
         assert_eq!(job.scroll, 0);
         assert!(!job.diagnostic_trace);
         assert!(!job.selection_geometry);
+        assert_eq!(job.raster_scale, 1.0);
+    }
+
+    #[test]
+    fn reader_scale_is_bounded_without_shrinking_the_css_viewport() {
+        let mut job = RenderJob::new("", 860, 3_200);
+        job.selection_geometry = true;
+        job.raster_scale = 2.0;
+        let (surface, scale) = job.surface(true).unwrap();
+        assert_eq!((surface.width, surface.height, scale), (1_720, 6_400, 2.0));
+        assert!(job.surface(false).is_err());
+
+        job.width = 4_096;
+        let (surface, scale) = job.surface(true).unwrap();
+        assert!((1.0..2.0).contains(&scale));
+        assert_eq!(surface.width, raster_pixels(4_096, scale));
+        assert_eq!(surface.height, raster_pixels(3_200, scale));
+        assert!(u64::from(surface.width) * u64::from(surface.height) * 4 <= MAX_SURFACE_BYTES);
+        job.width = 320;
+        job.height = 3_500;
+        job.raster_scale = 3.0;
+        assert_eq!(job.surface(true).unwrap().0.height, 8_192);
+        job.raster_scale = f32::NAN;
+        assert!(job.surface(true).is_err());
     }
 
     #[test]

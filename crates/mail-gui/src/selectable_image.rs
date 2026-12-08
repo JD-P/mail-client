@@ -20,8 +20,7 @@ const APP_UNITS_PER_PIXEL: f32 = 60.0;
 
 pub(super) fn overlay(
     message_id: MessageId,
-    source_width: u32,
-    source_height: u32,
+    source_size: Size,
     selection_text: Arc<String>,
     fragments: Arc<Vec<SelectionFragment>>,
     links: Arc<Vec<HitTarget>>,
@@ -29,8 +28,7 @@ pub(super) fn overlay(
     Element::new(SelectableOverlay {
         message_key: message_id.to_string(),
         message_id: Some(message_id),
-        source_width: source_width.max(1),
-        source_height: source_height.max(1),
+        source_size,
         selection_text,
         fragments,
         links,
@@ -40,8 +38,7 @@ pub(super) fn overlay(
 struct SelectableOverlay {
     message_key: String,
     message_id: Option<MessageId>,
-    source_width: u32,
-    source_height: u32,
+    source_size: Size,
     selection_text: Arc<String>,
     fragments: Arc<Vec<SelectionFragment>>,
     links: Arc<Vec<HitTarget>>,
@@ -113,14 +110,14 @@ impl SelectableOverlay {
 
     fn source_point(&self, bounds: Rectangle, point: Point) -> Point {
         Point::new(
-            (point.x - bounds.x) * self.source_width as f32 / bounds.width.max(1.0),
-            (point.y - bounds.y) * self.source_height as f32 / bounds.height.max(1.0),
+            (point.x - bounds.x) * self.source_size.width / bounds.width.max(1.0),
+            (point.y - bounds.y) * self.source_size.height / bounds.height.max(1.0),
         )
     }
 
     fn fragment_rect(&self, bounds: Rectangle, fragment: &SelectionFragment) -> Rectangle {
-        let scale_x = bounds.width / self.source_width as f32;
-        let scale_y = bounds.height / self.source_height as f32;
+        let scale_x = bounds.width / self.source_size.width;
+        let scale_y = bounds.height / self.source_size.height;
         Rectangle {
             x: bounds.x + fragment.x as f32 / APP_UNITS_PER_PIXEL * scale_x,
             y: bounds.y + fragment.y as f32 / APP_UNITS_PER_PIXEL * scale_y,
@@ -339,8 +336,7 @@ pub(super) fn drag_selection_for_test(
         message_key: "integration-test".into(),
         message_id: None,
         links: Arc::default(),
-        source_width: source_width.max(1),
-        source_height: source_height.max(1),
+        source_size: Size::new(source_width.max(1) as f32, source_height.max(1) as f32),
         selection_text: Arc::new(selection_text),
         fragments: Arc::new(fragments),
     };
@@ -719,8 +715,7 @@ mod tests {
         ));
         let root = overlay(
             MessageId::new(),
-            500,
-            180,
+            Size::new(500.0, 180.0),
             Arc::default(),
             Arc::default(),
             Arc::new(vec![HitTarget {
@@ -824,8 +819,7 @@ mod tests {
             message_key: "message".into(),
             message_id: None,
             links: Arc::default(),
-            source_width: 100,
-            source_height: 100,
+            source_size: Size::new(100.0, 100.0),
             selection_text: Arc::new(text.into()),
             fragments: Arc::new(fragments),
         }
