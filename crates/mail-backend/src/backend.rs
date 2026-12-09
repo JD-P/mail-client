@@ -4241,6 +4241,25 @@ impl Messages {
         .await
     }
 
+    /// Return Spam whose explicit retention clock has elapsed. The clock is
+    /// independent of the message's delivery timestamp.
+    pub async fn spam_retention_candidates(&self, cutoff: i64) -> Result<Vec<MessageId>> {
+        let connection = self.0.inner.connection.lock().await;
+        let mut rows = connection
+            .query(
+                &format!(
+                    "SELECT m.id FROM messages m WHERE {SPAM_PREDICATE} AND {PUBLISHED_MAIL_PREDICATE} AND m.spam_since IS NOT NULL AND m.spam_since <= ?1 ORDER BY m.spam_since, m.id"
+                ),
+                (cutoff,),
+            )
+            .await?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await? {
+            ids.push(parse_id(row.get::<String>(0)?, "message")?);
+        }
+        Ok(ids)
+    }
+
     /// Load the first workflow page and count matching messages across all pages.
     /// Warm lists retain completed mail for reference, but their counts exclude it.
     pub async fn workflow_page(
@@ -7836,6 +7855,7 @@ pub(crate) async fn refresh_provider_spam_evidence_in_transaction(
             )
             .await?;
     }
+    crate::spam::refresh_spam_since_on(connection, message_id, now).await?;
     Ok(())
 }
 
@@ -7877,6 +7897,7 @@ pub(crate) async fn refresh_junk_mailbox_evidence_in_transaction(
             .await?;
     }
     for message_id in &message_ids {
+        crate::spam::refresh_spam_since_on(connection, *message_id, observed_at).await?;
         enqueue_search_on(connection, *message_id).await?;
     }
     Ok(message_ids)

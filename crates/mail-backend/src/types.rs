@@ -1012,9 +1012,12 @@ pub struct ThreadSummary {
     pub starred_count: u64,
     pub latest_message_id: MessageId,
     /// Oldest message receipt time still represented by this conversation.
-    /// This lets quarantine views show the next exact retention deadline.
     #[serde(default)]
     pub earliest_received_at: i64,
+    /// Oldest active Spam-entry time represented by this conversation.
+    /// Retention deadlines use this rather than the delivery timestamp.
+    #[serde(default)]
+    pub earliest_spam_since: Option<i64>,
     pub latest_received_at: i64,
     pub latest_preview: String,
     /// Priority of the newest message, for deterministic priority-oriented

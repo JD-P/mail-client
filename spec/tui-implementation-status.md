@@ -144,6 +144,9 @@ not implemented merely because it is described there.
   ledger and reconciliation status.
 - Spam supports Rescue, explanation, recoverable Trash, confirmed Delete Now,
   confirmed Empty Spam, and configurable 7/30/90-day or disabled retention.
+  Retention is disabled by default so permanent deletion requires an explicit
+  user choice. An enabled retention period starts when the message enters Spam,
+  not when it was originally received; rescuing and reclassifying restarts it.
   The queue shows the next deletion date and expiry work runs in the background.
 - Contacts expose address history, deterministic merge, vCard import/export,
   sender-profile navigation, and accepted/retired OpenPGP certificate bindings.

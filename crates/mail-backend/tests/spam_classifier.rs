@@ -1,3 +1,4 @@
+use chrono::Utc;
 use lizard_mail_backend::{
     AccountKind, Backend, BackendConfig, FolderKind, ImapFetchedMessage, ImapSecurity,
     ImapSettings, InboxClass, LocalSpamVerdict, NewAccount, NewFolder, SearchRequest,
@@ -285,6 +286,78 @@ async fn explicit_feedback_trains_idempotently_and_relabels_reversibly() {
     let cleared = reopened.spam_classifier().status().await.unwrap();
     assert_eq!(cleared.user_spam_messages, 0);
     assert_eq!(cleared.user_ham_messages, 0);
+}
+
+#[tokio::test]
+async fn spam_retention_starts_on_classification_and_resets_after_rescue() {
+    let (_profile, backend) = open().await;
+    let id = backend
+        .messages()
+        .ingest(lizard_mail_backend::IngestMessage {
+            raw: email(
+                "sender@novel.example",
+                "Old delivery, recent classification",
+                "ordinary correspondence",
+                101,
+            ),
+            remote: None,
+            received_at: Some(1),
+            user_classification: None,
+        })
+        .await
+        .unwrap();
+
+    backend
+        .messages()
+        .classify(id, Some(UserClassification::Spam))
+        .await
+        .unwrap();
+    assert!(backend
+        .messages()
+        .spam_retention_candidates(2)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(backend
+        .messages()
+        .spam_retention_candidates(Utc::now().timestamp())
+        .await
+        .unwrap()
+        .contains(&id));
+
+    backend
+        .messages()
+        .classify(id, Some(UserClassification::NotSpam))
+        .await
+        .unwrap();
+    assert!(backend
+        .messages()
+        .spam_retention_candidates(i64::MAX)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let first_period_cutoff = Utc::now().timestamp();
+    while Utc::now().timestamp() <= first_period_cutoff {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    backend
+        .messages()
+        .classify(id, Some(UserClassification::Spam))
+        .await
+        .unwrap();
+    assert!(backend
+        .messages()
+        .spam_retention_candidates(first_period_cutoff)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(backend
+        .messages()
+        .spam_retention_candidates(i64::MAX)
+        .await
+        .unwrap()
+        .contains(&id));
 }
 
 #[tokio::test]

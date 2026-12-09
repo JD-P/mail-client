@@ -581,7 +581,9 @@ impl Default for TuiPreferences {
 }
 
 const fn default_spam_retention_days() -> u32 {
-    30
+    // Permanent deletion must be an explicit user choice. A saved non-zero
+    // preference still enables the hourly retention job for existing users.
+    0
 }
 
 pub struct TagEditor {
@@ -10179,29 +10181,10 @@ impl Drop for MailApp {
 }
 
 async fn purge_expired_spam(backend: Backend, cutoff: i64) -> Result<SpamRetentionReport> {
-    let mut cursor = None;
-    let mut expired = Vec::new();
-    loop {
-        let page = backend
-            .messages()
-            .list(MessageFilter {
-                inbox_class: Some(InboxClass::Spam),
-                page_size: 200,
-                cursor: cursor.clone(),
-                ..MessageFilter::default()
-            })
-            .await?;
-        expired.extend(
-            page.items
-                .into_iter()
-                .filter(|message| message.received_at <= cutoff)
-                .map(|message| message.id),
-        );
-        cursor = page.next_cursor;
-        if cursor.is_none() {
-            break;
-        }
-    }
+    let expired = backend
+        .messages()
+        .spam_retention_candidates(cutoff)
+        .await?;
     let mut accounts = HashSet::new();
     let mut deleted_messages = 0u64;
     for message_id in expired {
@@ -11143,6 +11126,15 @@ mod tests {
             .await
             .unwrap();
         (profile, backend, account.id)
+    }
+
+    #[test]
+    fn spam_retention_defaults_to_manual_deletion() {
+        assert_eq!(TuiPreferences::default().spam_retention_days, 0);
+
+        let preferences: TuiPreferences = serde_json::from_value(serde_json::json!({}))
+            .expect("preferences missing the retention field should use the safe default");
+        assert_eq!(preferences.spam_retention_days, 0);
     }
 
     #[test]

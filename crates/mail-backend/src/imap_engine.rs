@@ -2298,6 +2298,7 @@ impl ImapAccountEngine {
                 let id = crate::MessageId::from_str(message_id).map_err(|_| {
                     BackendError::InvalidInput("database contains invalid message ID".into())
                 })?;
+                crate::spam::refresh_spam_since_on(&transaction, id, now).await?;
                 enqueue_search_on(&transaction, id).await?;
             } else {
                 let deleted_message_id = crate::MessageId::from_str(message_id).map_err(|_| {

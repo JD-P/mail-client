@@ -125,7 +125,12 @@ async fn merge_on(
          SELECT ?1, blob_hash, evidence_json FROM dkim_verified_bodies WHERE message_id = ?2",
         "UPDATE messages SET is_read = min(is_read, (SELECT is_read FROM messages WHERE id = ?2)),
              is_starred = max(is_starred, (SELECT is_starred FROM messages WHERE id = ?2)),
-             received_at = max(received_at, (SELECT received_at FROM messages WHERE id = ?2))
+             received_at = max(received_at, (SELECT received_at FROM messages WHERE id = ?2)),
+             spam_since = CASE
+                 WHEN spam_since IS NULL THEN (SELECT spam_since FROM messages WHERE id = ?2)
+                 WHEN (SELECT spam_since FROM messages WHERE id = ?2) IS NULL THEN spam_since
+                 ELSE min(spam_since, (SELECT spam_since FROM messages WHERE id = ?2))
+             END
          WHERE id = ?1",
     ] {
         transaction.execute(sql, ids).await?;
@@ -142,6 +147,7 @@ async fn merge_on(
     let canonical = keep
         .parse::<MessageId>()
         .map_err(|_| BackendError::InvalidInput("database contains invalid message ID".into()))?;
+    crate::spam::refresh_spam_since_on(transaction, canonical, Utc::now().timestamp()).await?;
     enqueue_search_on(transaction, canonical).await?;
     insert_event(
         transaction,

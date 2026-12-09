@@ -416,11 +416,32 @@ pub(crate) async fn classify_message_on(
             (message_id.to_string(),),
         )
         .await?;
+    refresh_spam_since_on(connection, message_id, now).await?;
     let changed = previous.as_ref().map(|(verdict, _)| verdict.as_str()) != Some(verdict);
     if changed {
         enqueue_search_on(connection, message_id).await?;
     }
     Ok(changed)
+}
+
+/// Keep the retention clock aligned with the message's effective Spam state.
+/// Entering Spam starts the clock once; leaving Spam clears it so a later
+/// reclassification receives a new full retention period.
+pub(crate) async fn refresh_spam_since_on(
+    connection: &Connection,
+    message_id: MessageId,
+    now: i64,
+) -> Result<()> {
+    connection
+        .execute(
+            &format!(
+                "UPDATE messages AS m SET spam_since = CASE WHEN {} THEN COALESCE(spam_since, ?2) ELSE NULL END WHERE m.id = ?1",
+                crate::backend::SPAM_PREDICATE
+            ),
+            (message_id.to_string(), now),
+        )
+        .await?;
+    Ok(())
 }
 
 pub(crate) async fn sync_user_training_on(

@@ -1,4 +1,5 @@
 use crate::Result;
+use chrono::Utc;
 use std::collections::HashSet;
 
 pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
@@ -11,7 +12,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 version INTEGER NOT NULL
             );
             INSERT INTO schema_meta(version)
-                SELECT 32 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
+                SELECT 33 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
 
             CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY,
@@ -240,6 +241,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 priority TEXT NOT NULL DEFAULT 'normal'
                     CHECK(priority IN ('low', 'normal', 'high')),
                 user_classification TEXT,
+                spam_since INTEGER,
                 content_state TEXT NOT NULL,
                 search_metadata TEXT NOT NULL,
                 dkim_json TEXT NOT NULL,
@@ -1919,7 +1921,36 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             .await?;
         version = 32;
     }
-    if version != 32 {
+    if version == 32 {
+        let mut columns = connection.query("PRAGMA table_info(messages)", ()).await?;
+        let mut has_spam_since = false;
+        while let Some(row) = columns.next().await? {
+            has_spam_since |= row.get::<String>(1)? == "spam_since";
+        }
+        drop(columns);
+        if !has_spam_since {
+            connection
+                .execute("ALTER TABLE messages ADD COLUMN spam_since INTEGER", ())
+                .await?;
+        }
+        // Profiles that predate the transition timestamp receive a complete
+        // retention period after upgrading. Receipt time is deliberately not
+        // used: retention begins when mail enters Spam.
+        connection
+            .execute(
+                &format!(
+                    "UPDATE messages AS m SET spam_since = ?1 WHERE spam_since IS NULL AND {}",
+                    crate::backend::SPAM_PREDICATE
+                ),
+                (Utc::now().timestamp(),),
+            )
+            .await?;
+        connection
+            .execute("UPDATE schema_meta SET version = 33", ())
+            .await?;
+        version = 33;
+    }
+    if version != 33 {
         return Err(crate::BackendError::InvalidInput(format!(
             "unsupported database schema version {version}"
         )));
@@ -1942,6 +1973,8 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 ON thread_participants(thread_id, address);
             CREATE INDEX IF NOT EXISTS messages_content_availability
                 ON messages(content_availability);
+            CREATE INDEX IF NOT EXISTS messages_spam_since
+                ON messages(spam_since, id) WHERE spam_since IS NOT NULL;
             CREATE INDEX IF NOT EXISTS messages_list_id_received
                 ON messages(list_id COLLATE NOCASE, received_at DESC, id)
                 WHERE list_id IS NOT NULL;
@@ -2300,7 +2333,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 32);
+        assert_eq!(row.get::<i64>(0).unwrap(), 33);
         assert_eq!(row.get::<String>(1).unwrap(), r#"{"received_at":123}"#);
         drop(rows);
 
@@ -2343,7 +2376,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            32
+            33
         );
         drop(rows);
 
@@ -2480,7 +2513,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 32);
+        assert_eq!(row.get::<i64>(0).unwrap(), 33);
         assert_eq!(row.get::<String>(1).unwrap(), "CaseSensitive@example.test");
         assert!(row.get::<bool>(2).unwrap());
         assert!(row.get::<bool>(3).unwrap());
@@ -2529,7 +2562,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 32);
+        assert_eq!(row.get::<i64>(0).unwrap(), 33);
         assert_eq!(row.get::<String>(1).unwrap(), "action");
         assert_eq!(row.get::<String>(2).unwrap(), "manual");
         assert_eq!(row.get::<Option<String>>(3).unwrap(), None);
@@ -2585,7 +2618,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            32
+            33
         );
         drop(rows);
         let mut rows = connection
@@ -2647,7 +2680,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 32);
+        assert_eq!(row.get::<i64>(0).unwrap(), 33);
         assert_eq!(row.get::<String>(1).unwrap(), "folder-one");
     }
 
@@ -2705,7 +2738,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 32);
+        assert_eq!(row.get::<i64>(0).unwrap(), 33);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
     }
 
@@ -2759,7 +2792,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            32
+            33
         );
     }
 
@@ -2848,6 +2881,59 @@ mod tests {
         assert_eq!(row.get::<Option<String>>(0).unwrap(), None);
         assert_eq!(row.get::<i64>(1).unwrap(), 0);
         assert_eq!(row.get::<i64>(2).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn version_thirty_two_backfills_spam_retention_from_upgrade_time() {
+        let profile = tempfile::tempdir().unwrap();
+        let backend = crate::Backend::open(crate::BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let id = backend
+            .messages()
+            .ingest(crate::IngestMessage {
+                raw: b"From: sender@example.test\r\nSubject: migrated spam\r\n\r\nbody\r\n"
+                    .to_vec(),
+                remote: None,
+                received_at: Some(1),
+                user_classification: Some(crate::UserClassification::Spam),
+            })
+            .await
+            .unwrap();
+        drop(backend);
+
+        let path = profile.path().join("mail.db");
+        let database = turso::Builder::new_local(path.to_str().unwrap())
+            .experimental_index_method(true)
+            .build()
+            .await
+            .unwrap();
+        let connection = database.connect().unwrap();
+        connection
+            .execute_batch(
+                "UPDATE messages SET spam_since = NULL; UPDATE schema_meta SET version = 32;",
+            )
+            .await
+            .unwrap();
+        drop(connection);
+        drop(database);
+
+        let migration_started_at = Utc::now().timestamp();
+        let reopened = crate::Backend::open(crate::BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let connection = reopened.inner.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT spam_since, received_at, (SELECT version FROM schema_meta) FROM messages WHERE id = ?1",
+                (id.to_string(),),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert!(row.get::<i64>(0).unwrap() >= migration_started_at);
+        assert_eq!(row.get::<i64>(1).unwrap(), 1);
+        assert_eq!(row.get::<i64>(2).unwrap(), 33);
     }
 
     #[tokio::test]
@@ -2940,7 +3026,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            32
+            33
         );
     }
 }

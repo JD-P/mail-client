@@ -580,12 +580,17 @@ fn draw_queue(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             let retention = if workflow == WorkflowView::SpamQuarantine
                 && app.management.preferences.spam_retention_days > 0
             {
-                format!(
-                    " [next auto-delete {}]",
-                    format_queue_timestamp(thread.earliest_received_at.saturating_add(
-                        i64::from(app.management.preferences.spam_retention_days) * 86_400,
-                    ),)
-                )
+                thread
+                    .earliest_spam_since
+                    .map(|spam_since| {
+                        format!(
+                            " [next auto-delete {}]",
+                            format_queue_timestamp(spam_since.saturating_add(
+                                i64::from(app.management.preferences.spam_retention_days) * 86_400,
+                            ))
+                        )
+                    })
+                    .unwrap_or_default()
             } else {
                 String::new()
             };

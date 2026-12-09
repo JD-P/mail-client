@@ -844,6 +844,7 @@ async fn load_summaries_on(
                 SUM(CASE WHEN m.is_starred = 1 THEN 1 ELSE 0 END)
                     OVER (PARTITION BY m.thread_id) AS starred_count,
                 MIN(m.received_at) OVER (PARTITION BY m.thread_id) AS earliest_received_at,
+                MIN(m.spam_since) OVER (PARTITION BY m.thread_id) AS earliest_spam_since,
                 ROW_NUMBER() OVER (
                     PARTITION BY m.thread_id
                     ORDER BY m.received_at DESC, m.id DESC
@@ -854,6 +855,7 @@ async fn load_summaries_on(
         )
         SELECT s.thread_id, t.subject, t.normalized_subject, t.sender_trust,
             mr.message_count, mr.unread_count, mr.starred_count, mr.earliest_received_at,
+            mr.earliest_spam_since,
             t.openpgp_encryption_required,
             mr.id, mr.received_at, mr.preview, mr.priority, mr.from_address, mr.from_name,
             COALESCE(tws.status, 'active'), tws.snoozed_until,
@@ -884,31 +886,32 @@ async fn load_summaries_on(
             unread_count: nonnegative_u64(row.get(5)?, "thread unread count")?,
             starred_count: nonnegative_u64(row.get(6)?, "thread starred count")?,
             earliest_received_at: row.get(7)?,
-            openpgp_encryption_required: row.get(8)?,
-            latest_message_id: parse_message_id(row.get(9)?)?,
-            latest_received_at: row.get(10)?,
-            latest_preview: row.get(11)?,
-            latest_priority: parse_message_priority(&row.get::<String>(12)?)?,
-            latest_from_address: row.get(13)?,
-            latest_from_name: row.get(14)?,
+            earliest_spam_since: row.get(8)?,
+            openpgp_encryption_required: row.get(9)?,
+            latest_message_id: parse_message_id(row.get(10)?)?,
+            latest_received_at: row.get(11)?,
+            latest_preview: row.get(12)?,
+            latest_priority: parse_message_priority(&row.get::<String>(13)?)?,
+            latest_from_address: row.get(14)?,
+            latest_from_name: row.get(15)?,
             participants: Vec::new(),
             work_state: ThreadWorkState {
-                status: parse_work_status(&row.get::<String>(15)?)?,
-                snoozed_until: row.get(16)?,
-                actionable_once: row.get(17)?,
+                status: parse_work_status(&row.get::<String>(16)?)?,
+                snoozed_until: row.get(17)?,
+                actionable_once: row.get(18)?,
                 route_override: row
-                    .get::<Option<String>>(18)?
+                    .get::<Option<String>>(19)?
                     .map(|value| parse_warm_route(&value))
                     .transpose()?,
                 route_override_source: row
-                    .get::<Option<String>>(19)?
+                    .get::<Option<String>>(20)?
                     .map(|value| parse_route_source(&value))
                     .transpose()?,
                 route_override_rule_id: row
-                    .get::<Option<String>>(20)?
+                    .get::<Option<String>>(21)?
                     .map(|value| parse_similarity_rule_id(&value))
                     .transpose()?,
-                updated_at: row.get(21)?,
+                updated_at: row.get(22)?,
             },
         });
     }

@@ -47,6 +47,7 @@ mail_operations! {
         Read get(id: MessageId) -> Message;
         Read raw(id: MessageId) -> Vec<u8>;
         Read list(filter: MessageFilter) -> Page<MessageSummary>;
+        Read spam_retention_candidates(cutoff: i64) -> Vec<MessageId>;
         Read workflow_for_message(id: MessageId) -> Option<WorkflowView>;
         Read workflow_page_filtered(workflow: WorkflowView, page_size: usize, exclude_done: bool) -> (Page<MessageSummary>, u64);
         Read contact_message_groups(filter: ContactMessageGroupFilter) -> Vec<ContactMessageGroup>;
