@@ -3,6 +3,17 @@
 This is a reproducible dependency-status snapshot, not an adversarial finding
 and not an assertion that the dependency graph is vulnerability-free.
 
+## 2026-12-09 stack-overflow advisory remediation
+
+The workspace lockfile now selects `url 2.5.9` and `serde_json 1.0.157`, which
+resolve `RUSTSEC-2026-0592` and `RUSTSEC-2026-0650`, respectively. The `url`
+advisory affected recursive `Url::origin()` handling for nested `blob:` URLs;
+Lizard's origin comparison is confined to its validated HTTPS backend URL.
+The `serde_json` advisory required the optional `raw_value` feature, which is
+not enabled in Lizard's backend, GUI, or TUI feature graphs. Both packages are
+updated despite that limited reachability so future call sites and feature
+changes inherit the upstream fixes.
+
 ## 2026-11-19 scan
 
 `cargo-audit 0.23.0` scanned the workspace lockfile against RustSec
