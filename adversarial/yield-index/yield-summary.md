@@ -1,4 +1,4 @@
-# Mail-client adversarial yield — Passes 1–3
+# Mail-client adversarial yield — Passes 1–4
 
 This summary covers only the Lizard mail-client index. No httpd-rs search,
 finding, duration or point total is included.
@@ -10,6 +10,10 @@ findings. Pass-2 P2-A was remediated by
 `4d1ab6614bfcb103edb2d8cd721f63fdef0e96a4`. Pass-3 P3-A is confirmed at the
 reviewed commit and was not remediated there; a disposable-copy verification
 of the proposed fix is retained with the Pass-3 harness.
+Pass-4 P4-A is unremediated in the reviewed dirty worktree. The Pass-4
+segment begins only at the first recoverable documentation action after the
+source review, so its duration is a lower bound and its per-hour rates are
+correspondingly upper bounds.
 
 ## Formula
 
@@ -83,21 +87,44 @@ listed model prices ($0.15 per million input, $0.60 per million output,
 $0.003 per million cache read) is **$0.585079**, and the harness value is
 authoritative.
 
+## Pass-4 calculation
+
+The recoverable Pass-4 segment runs from `2026-12-09T00:13:07.287828Z`
+(first retained documentation timestamp; the prompt and source audit were
+earlier but unavailable) through `2026-12-09T00:16:58.110263Z`, or 230.822
+seconds / **0.064117 hours**. This is a particularly incomplete time bound;
+the rates below must not be compared naively with earlier passes.
+
+| Claim | Severity | Behaviors | Factor | Adjusted points |
+|---|---:|---:|---:|---:|
+| P4-A | high (100) | 1 | 1.0 | 100.0 |
+| **Pass-4 total** |  |  |  | **100.0** |
+
+- Confirmed findings per recoverable search-hour: **15.60**
+- Adjusted points per recoverable search-hour: **1,559.64**
+
+The IMAP-worker credential/profile boundary, header accounting, OpenPGP work
+scaling, GnuPG containment, Reply-To confirmation and dependency advisories
+are retained as unscored observations. None contributes to the finding or
+point totals.
+
 ## Cumulative calculation
 
-The three retained segments total 8,031.766 seconds / **2.231046 hours**.
+The four retained segments total 8,262.588 seconds / **2.295163 hours**.
 
 | Pass | Confirmed findings | Adjusted points |
 |---|---:|---:|
 | Pass 1 | 2 | 101.0 |
 | Pass 2 | 1 | 100.0 |
 | Pass 3 | 1 | 10.0 |
-| **Total** | **4** | **211.0** |
+| Pass 4 | 1 | 100.0 |
+| **Total** | **5** | **311.0** |
 
-- Confirmed findings per recoverable search-hour: **1.79**
-- Adjusted points per recoverable search-hour: **94.57**
+- Confirmed findings per recoverable search-hour: **2.18**
+- Adjusted points per recoverable search-hour: **135.50**
 
-Three searches are still not a trend. Pass 2's and Pass 3's unavailable
-pre-timestamp intervals prevent their rates from being compared naively with
-Pass 1, and Pass 3's single scored finding is an availability defect in a
-fail-closed control rather than an attacker-triggered primitive.
+Four searches are still not a trend. Pass 2's, Pass 3's and especially Pass
+4's unavailable pre-timestamp intervals prevent their rates from being
+compared naively with Pass 1. Pass 3's single scored finding is an
+availability defect in a fail-closed control rather than an
+attacker-triggered primitive.

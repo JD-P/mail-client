@@ -1,0 +1,30 @@
+Pass 4 reviewed worktree identity
+=================================
+
+Review date: 2026-12-09
+Branch: desktop-bulk-move
+Base commit: d4bfc6ca050573800b1bba615cf823e2b433311f
+Pre-report git status entries: 66
+Tracked diff summary before adversarial records: 55 files changed, 2426 insertions(+), 1156 deletions(-)
+
+The worktree was intentionally dirty with the user's in-progress mail-client
+changes. Pass 4 did not edit product source. These hashes identify the exact
+security-relevant file contents reviewed before the report was added:
+
+4b4a3d6fdfe3a48de57748168fc0616ae73955aa3ca25aa75c31ad89c0266920  Cargo.lock
+dcfd18c071a4ca0438d964423e3746e2955b1d3a4195161623f36f0840e5beda  crates/mail-backend/src/backend.rs
+9b0cc50c734295f55e62a5b69c815ccad52533f73397f5bb6fd2465301b4cc8e  crates/mail-backend/src/http_api/client.rs
+b8dcfb5ed3cd455b105a8248d165553d7262aed9f4d8398a58d883f6542ab534  crates/mail-backend/src/imap_worker.rs
+d220de3bb9ba41ffcd289d815c1b4adce6697d1892c9361e1babb62302f2ed9b  crates/mail-backend/src/openpgp.rs
+1534190aaba0398477ac6d0e216d624d07e8c7b952c52c7ce219d5e1c757a254  crates/mail-backend/src/security.rs
+9bef45bd2944f8ed0b2547eab6be296d0d356d9b641c8be695f0f3cf6bb9ba1b  crates/mail-backend/src/thread.rs
+a98fe92a93a544035591a6ce822d505539357963eb9128241ed7c51301cdbbdc  crates/mail-backend/src/types.rs
+ac888bbbc3ba7dd6d2627e7653e555db3ccc7c41a07a29cebc46e2d0e9050c0d  crates/mail-gui/src/lib.rs
+f0583b0ea9d954d2f24f955ef7f0142c57149a5c8118515d9008c2281eecc51a  src/runtime.rs
+
+Relevant pre-report status included modifications to all of the files above,
+plus untracked HTTP API, Windows worker, provider-DKIM and GUI asset/hover
+files. The full status contained 66 entries; it is described rather than
+copied because untracked directories make a base-commit patch an incomplete
+representation. The hashes above are the authoritative reviewed-state
+references for the claims in findings_p4.md.
