@@ -618,6 +618,118 @@ async fn blue_groups_existing_exact_copies_across_folders_and_before_pagination(
 }
 
 #[tokio::test]
+async fn startup_repair_consolidates_legacy_folder_copies_without_remote_deletion() {
+    use lizard_mail_backend::{IngestMessage, NewMailTask, RemoteMessageIdentity};
+
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let account = object_id_account(&backend, "legacy-reader").await;
+    let raw = b"From: Bluesky <jay@bsky.app>\r\nDate: Mon, 12 Mar 2023 12:30:00 +0000\r\nMessage-ID: <newsletter@bsky.app>\r\nSubject: Bluesky Invite Code\r\n\r\nYour invite code.\r\n";
+    let mut folders = Vec::new();
+    let mut ids = Vec::new();
+    for (position, name) in ["INBOX", "All Mail", "Important", "Newsletters"]
+        .into_iter()
+        .enumerate()
+    {
+        let folder = object_id_folder(&backend, account, name).await;
+        folders.push(folder);
+        ids.push(
+            backend
+                .ingest(IngestMessage {
+                    raw: raw.to_vec(),
+                    remote: Some(RemoteMessageIdentity {
+                        account_id: account,
+                        folder_id: folder,
+                        uid_validity: 42,
+                        uid: position as u32 + 1,
+                        mod_sequence: None,
+                        flags: Vec::new(),
+                    }),
+                    received_at: Some(1_678_624_200 + position as i64),
+                    user_classification: None,
+                })
+                .await
+                .unwrap(),
+        );
+    }
+    let task = backend
+        .mail_tasks()
+        .upsert(NewMailTask {
+            message_id: ids[3],
+            description: "Redeem the invite".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.messages().cold_address_groups().await.unwrap()[0].message_count,
+        4
+    );
+    drop(backend);
+
+    let database_path = profile.path().join("mail.db");
+    let database = turso::Builder::new_local(database_path.to_str().unwrap())
+        .experimental_index_method(true)
+        .build()
+        .await
+        .unwrap();
+    let connection = database.connect().unwrap();
+    connection
+        .execute("UPDATE schema_meta SET version = 33", ())
+        .await
+        .unwrap();
+    drop(connection);
+    drop(database);
+
+    let reopened = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let groups = reopened.messages().cold_address_groups().await.unwrap();
+    assert_eq!(groups[0].message_count, 1);
+    let survivor_id = reopened
+        .messages()
+        .list(MessageFilter {
+            folder_id: Some(folders[0]),
+            ..MessageFilter::default()
+        })
+        .await
+        .unwrap()
+        .items[0]
+        .id;
+    let survivor = reopened.messages().get(survivor_id).await.unwrap();
+    assert_eq!(survivor.instances.len(), 4);
+    assert_eq!(
+        reopened
+            .mail_tasks()
+            .for_message(survivor_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        task.id
+    );
+    assert!(reopened
+        .imap_mutations()
+        .list(Some(account))
+        .await
+        .unwrap()
+        .is_empty());
+    for folder in folders {
+        let page = reopened
+            .messages()
+            .list(MessageFilter {
+                folder_id: Some(folder),
+                ..MessageFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, survivor_id);
+    }
+}
+
+#[tokio::test]
 async fn repairs_legacy_copies_locally_without_redownloading_headers() {
     use lizard_mail_backend::{NewMailTask, ThreadWorkStatus, WorkflowView};
 
@@ -630,9 +742,12 @@ async fn repairs_legacy_copies_locally_without_redownloading_headers() {
         object_id_folder(&backend, account, "INBOX").await,
         object_id_folder(&backend, account, "Archive").await,
     ];
-    let headers = "From: report@example.test\r\nMessage-ID: <meeting@example.test>\r\nSubject: Neighborhood meeting\r\n\r\n";
+    let headers = [
+        "From: report@example.test\r\nMessage-ID: <meeting@example.test>\r\nSubject: Neighborhood meeting\r\n\r\n",
+        "From: report@example.test\r\nMessage-ID: <meeting@example.test>\r\nSubject: Neighborhood meeting\r\nX-Projection: archive\r\n\r\n",
+    ];
     let mut original = Vec::new();
-    for folder in folders {
+    for (&folder, headers) in folders.iter().zip(headers) {
         let responses = format!(
             "A0001 OK authenticated\r\n\
              * CAPABILITY IMAP4rev1\r\nA0002 OK capabilities\r\n\

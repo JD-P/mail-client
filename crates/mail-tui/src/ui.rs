@@ -56,6 +56,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &MailApp) {
         Screen::Accounts => draw_accounts(frame, app, areas[1]),
         Screen::AccountEdit => draw_account_editor(frame, app, areas[1]),
         Screen::AccountDeleteConfirm => draw_account_delete_confirm(frame, app, areas[1]),
+        Screen::LocalDeleteConfirm => draw_local_delete_confirm(frame, app, areas[1]),
         Screen::Onboarding => draw_onboarding(frame, app, areas[1]),
         Screen::OnboardingEdit => draw_onboarding_edit(frame, app, areas[1]),
         Screen::OnboardingReview => draw_onboarding_review(frame, app, areas[1]),
@@ -469,7 +470,8 @@ fn draw_account_delete_confirm(frame: &mut Frame<'_>, app: &MailApp, area: Rect)
         frame.render_widget(Paragraph::new("No account selected for removal"), area);
         return;
     };
-    let text = Text::from(vec![
+    let impact = app.pending_account_delete_impact.unwrap_or_default();
+    let mut lines = vec![
         Line::styled(
             "REMOVE THIS ACCOUNT FROM LIZARD?",
             Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
@@ -482,8 +484,26 @@ fn draw_account_delete_confirm(frame: &mut Frame<'_>, app: &MailApp, area: Rect)
         ),
         Line::raw("Mail stored on the remote server is not deleted."),
         Line::raw(""),
-        Line::styled("Press Y to remove, or N/Esc to cancel.", Style::default().fg(DANGER)),
-    ]);
+    ];
+    if impact.has_unsent_mail() {
+        lines.push(Line::styled(
+            format!(
+                "UNSENT MAIL: {} draft record(s), {} non-sent Outbox submission(s).",
+                impact.unsent_drafts, impact.unsent_submissions
+            ),
+            Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::raw(
+            "Ordinary removal is disabled. Press uppercase X to discard them and remove the account.",
+        ));
+    } else {
+        lines.push(Line::styled(
+            "No unsent drafts or submissions were found. Press Y to remove.",
+            Style::default().fg(DANGER),
+        ));
+    }
+    lines.push(Line::raw("Press N/Esc to cancel."));
+    let text = Text::from(lines);
     frame.render_widget(
         Paragraph::new(text)
             .block(
@@ -493,6 +513,31 @@ fn draw_account_delete_confirm(frame: &mut Frame<'_>, app: &MailApp, area: Rect)
                     .border_style(Style::default().fg(DANGER)),
             )
             .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_local_delete_confirm(frame: &mut Frame<'_>, _app: &MailApp, area: Rect) {
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            Line::styled(
+                "PERMANENTLY DELETE THIS LOCAL-ONLY MESSAGE?",
+                Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
+            ),
+            Line::raw(""),
+            Line::raw(
+                "This message has no server copy. Its local bytes and metadata will be deleted and cannot be recovered through Lizard.",
+            ),
+            Line::raw(""),
+            Line::styled("Press Y/Enter to delete, or N/Esc to cancel.", Style::default().fg(DANGER)),
+        ]))
+        .block(
+            Block::default()
+                .title("Confirm permanent deletion")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(DANGER)),
+        )
+        .wrap(Wrap { trim: false }),
         area,
     );
 }
@@ -2042,13 +2087,26 @@ fn draw_folder_delete_confirm(frame: &mut Frame<'_>, app: &MailApp, area: Rect) 
         frame.render_widget(Paragraph::new("No folder is selected for deletion"), area);
         return;
     };
+    let selected = editor
+        .choices
+        .get(editor.selected_choice)
+        .map_or("No disposition available", |(_, label)| label.as_str());
     frame.render_widget(
         Paragraph::new(Text::from(vec![
             Line::styled(
                 "This deletes the folder. Remote folders are also deleted from the IMAP server.",
                 Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
             ),
-            Line::raw("Messages may remain wherever another server folder still contains them."),
+            Line::raw(format!(
+                "It contains {} message(s); {} exist nowhere else.",
+                editor.impact.messages, editor.impact.uniquely_owned_messages
+            )),
+            Line::raw(""),
+            Line::styled(
+                format!("Message handling: {selected}"),
+                Style::default().fg(COLD).add_modifier(Modifier::BOLD),
+            ),
+            Line::raw("Use Left/Right or Up/Down to choose."),
             Line::raw(""),
             Line::raw(format!(
                 "Type {} to confirm:",
@@ -5788,7 +5846,8 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Screen::AccountEdit => {
             "↑/↓ or Tab fields · type value · Space toggle · Ctrl-S save · Esc cancel"
         }
-        Screen::AccountDeleteConfirm => "y remove account · n/Esc cancel",
+        Screen::AccountDeleteConfirm => "y remove if safe · X discard unsent mail and remove · n/Esc cancel",
+        Screen::LocalDeleteConfirm => "y/Enter permanently delete · n/Esc cancel",
         Screen::OnboardingReview => "Enter finish onboarding · r review suggestions again",
         Screen::SimilarityPreview => {
             "j/k inspect matches · y/Enter save rule · + stricter · - broader · n/Esc cancel"
@@ -5888,7 +5947,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         }
         Screen::MessageMove => "j/k choose destination · Enter move · Esc cancel",
         Screen::FolderEdit => "type folder name · Enter save · Esc cancel",
-        Screen::FolderDeleteConfirm => "type exact folder name · Enter delete · Esc cancel",
+        Screen::FolderDeleteConfirm => "←/→ message handling · type exact folder name · Enter delete · Esc cancel",
         Screen::SnoozeEdit => "type local date/time · Enter snooze · T/W/M presets · Esc cancel",
         Screen::Tags => "j/k move · n new · r rename · d delete · Esc back",
         Screen::TagEdit => "type tag name · Enter save · Esc cancel",
@@ -6039,6 +6098,7 @@ fn accent(app: &MailApp) -> Color {
         Screen::MessageAttachments | Screen::MessageExport | Screen::RawMessage => Color::Gray,
         Screen::SearchInput | Screen::SearchResults => Color::Gray,
         Screen::FolderDeleteConfirm
+        | Screen::LocalDeleteConfirm
         | Screen::SpamDeleteConfirm
         | Screen::SpamEmptyConfirm
         | Screen::CalendarEventDeleteConfirm => DANGER,
@@ -6095,6 +6155,7 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::Accounts => "ACCOUNTS",
         Screen::AccountEdit => "ACCOUNT / MAIL CONNECTIONS",
         Screen::AccountDeleteConfirm => "ACCOUNT / CONFIRM REMOVAL",
+        Screen::LocalDeleteConfirm => "MESSAGE / CONFIRM PERMANENT DELETION",
         Screen::Onboarding => "ONBOARDING / CONTACT SUGGESTIONS",
         Screen::OnboardingEdit => "ONBOARDING / EDIT RELATIONSHIP",
         Screen::OnboardingReview => "ONBOARDING / REVIEW",

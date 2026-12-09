@@ -62,7 +62,11 @@ async fn creates_renames_and_deletes_remote_mailboxes_against_dovecot() {
 
     backend
         .folders()
-        .delete_remote(&mut session, folder.id)
+        .delete_remote_with_disposition(
+            &mut session,
+            folder.id,
+            lizard_mail_backend::FolderDeleteDisposition::DeleteUnowned,
+        )
         .await
         .unwrap();
     assert!(backend.folders().get(folder.id).await.is_err());

@@ -12,7 +12,12 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 version INTEGER NOT NULL
             );
             INSERT INTO schema_meta(version)
-                SELECT 33 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
+                SELECT 34 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
+
+            CREATE TABLE IF NOT EXISTS maintenance_jobs (
+                name TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY,
@@ -1950,7 +1955,19 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             .await?;
         version = 33;
     }
-    if version != 33 {
+    if version == 33 {
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO maintenance_jobs(name, created_at) VALUES ('repair_imap_folder_copies_v2', ?1)",
+                (Utc::now().timestamp(),),
+            )
+            .await?;
+        connection
+            .execute("UPDATE schema_meta SET version = 34", ())
+            .await?;
+        version = 34;
+    }
+    if version != 34 {
         return Err(crate::BackendError::InvalidInput(format!(
             "unsupported database schema version {version}"
         )));
@@ -1980,6 +1997,8 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 WHERE list_id IS NOT NULL;
             CREATE INDEX IF NOT EXISTS instances_account_message
                 ON message_instances(account_id, message_id);
+            CREATE INDEX IF NOT EXISTS instances_message_account_folder
+                ON message_instances(message_id, account_id, folder_id);
             CREATE INDEX IF NOT EXISTS instances_server_object
                 ON message_instances(account_id, server_object_id, message_id)
                 WHERE server_object_id IS NOT NULL;
@@ -2333,7 +2352,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 33);
+        assert_eq!(row.get::<i64>(0).unwrap(), 34);
         assert_eq!(row.get::<String>(1).unwrap(), r#"{"received_at":123}"#);
         drop(rows);
 
@@ -2376,7 +2395,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            33
+            34
         );
         drop(rows);
 
@@ -2513,7 +2532,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 33);
+        assert_eq!(row.get::<i64>(0).unwrap(), 34);
         assert_eq!(row.get::<String>(1).unwrap(), "CaseSensitive@example.test");
         assert!(row.get::<bool>(2).unwrap());
         assert!(row.get::<bool>(3).unwrap());
@@ -2562,7 +2581,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 33);
+        assert_eq!(row.get::<i64>(0).unwrap(), 34);
         assert_eq!(row.get::<String>(1).unwrap(), "action");
         assert_eq!(row.get::<String>(2).unwrap(), "manual");
         assert_eq!(row.get::<Option<String>>(3).unwrap(), None);
@@ -2618,7 +2637,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            33
+            34
         );
         drop(rows);
         let mut rows = connection
@@ -2680,7 +2699,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 33);
+        assert_eq!(row.get::<i64>(0).unwrap(), 34);
         assert_eq!(row.get::<String>(1).unwrap(), "folder-one");
     }
 
@@ -2738,7 +2757,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 33);
+        assert_eq!(row.get::<i64>(0).unwrap(), 34);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
     }
 
@@ -2792,7 +2811,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            33
+            34
         );
     }
 
@@ -2933,7 +2952,7 @@ mod tests {
         let row = rows.next().await.unwrap().unwrap();
         assert!(row.get::<i64>(0).unwrap() >= migration_started_at);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
-        assert_eq!(row.get::<i64>(2).unwrap(), 33);
+        assert_eq!(row.get::<i64>(2).unwrap(), 34);
     }
 
     #[tokio::test]
@@ -3026,7 +3045,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            33
+            34
         );
     }
 }

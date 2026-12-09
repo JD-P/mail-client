@@ -967,6 +967,8 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
     if screen == Screen::FolderDeleteConfirm {
         return match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => Some(AppCommand::Back),
+            (KeyCode::Left | KeyCode::Up, _) => Some(AppCommand::FolderPreviousDeleteChoice),
+            (KeyCode::Right | KeyCode::Down, _) => Some(AppCommand::FolderNextDeleteChoice),
             (KeyCode::Enter, _) => Some(AppCommand::FolderConfirmDelete),
             (KeyCode::Backspace, _) => Some(AppCommand::EditBackspace),
             (KeyCode::Char(character), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
@@ -1022,7 +1024,15 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
     if screen == Screen::AccountDeleteConfirm {
         return match key.code {
             KeyCode::Char('y' | 'Y') => Some(AppCommand::AccountConfirmDelete),
+            KeyCode::Char('X') => Some(AppCommand::AccountForceDelete),
             KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(AppCommand::AccountCancelDelete),
+            _ => None,
+        };
+    }
+    if screen == Screen::LocalDeleteConfirm {
+        return match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => Some(AppCommand::ConfirmLocalDelete),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(AppCommand::Back),
             _ => None,
         };
     }

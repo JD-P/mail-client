@@ -7,9 +7,10 @@ use crate::query::parse_query;
 use crate::schema;
 use crate::search_index::{QueuedSearchDocument, SearchDocument, SearchIndex};
 use crate::{
-    Account, AccountId, AccountKind, Attachment, BackendConfig, BackendError, BackendEvent,
-    AddressMessageGroup, ColdAddressGroup, Contact, ContactAddress, ContactId, ContactMessageGroup,
-    ContactMessageGroupFilter, ContentState, Folder, FolderId, FolderKind, FolderShortcut,
+    Account, AccountId, AccountKind, AccountRemovalImpact, AddressMessageGroup, Attachment,
+    BackendConfig, BackendError, BackendEvent, ColdAddressGroup, Contact, ContactAddress,
+    ContactId, ContactMessageGroup, ContactMessageGroupFilter, ContentState, Folder,
+    FolderDeleteDisposition, FolderDeletionImpact, FolderId, FolderKind, FolderShortcut,
     ImapFetchedHeaders, ImapFetchedMessage, ImapSettings, InboxClass, IngestMessage, Message,
     MessageContentAvailability, MessageContentStatus, MessageDirection, MessageFilter, MessageId,
     MessageInstance, MessageLink, MessageLinkSource, MessageSort, MessageSummary,
@@ -429,6 +430,7 @@ impl Backend {
         }
         backend.drain_credential_cleanup(64).await?;
         backend.recover_interrupted_downloads().await?;
+        backend.repair_legacy_imap_copies().await?;
         backend.backfill_sender_projection().await?;
         backend.backfill_delivery_authentication().await?;
         backend.backfill_thread_projection().await?;
@@ -461,6 +463,39 @@ impl Backend {
             backend.schedule_startup_storage_measurement();
         }
         Ok(backend)
+    }
+
+    /// Version 34 replaces the old display-only duplicate suppression with a
+    /// one-time local repair. No IMAP mutation is queued: every remote folder
+    /// instance is retargeted to the surviving local message record.
+    async fn repair_legacy_imap_copies(&self) -> Result<()> {
+        let mut connection = self.inner.connection.lock().await;
+        let transaction = connection.transaction().await?;
+        let mut rows = transaction
+            .query(
+                "SELECT 1 FROM maintenance_jobs WHERE name = 'repair_imap_folder_copies_v2'",
+                (),
+            )
+            .await?;
+        let required = rows.next().await?.is_some();
+        drop(rows);
+        if !required {
+            transaction.commit().await?;
+            return Ok(());
+        }
+        let events = crate::imap_copy_repair::repair_existing_on(&transaction).await?;
+        transaction
+            .execute(
+                "DELETE FROM maintenance_jobs WHERE name = 'repair_imap_folder_copies_v2'",
+                (),
+            )
+            .await?;
+        transaction.commit().await?;
+        drop(connection);
+        for event in events {
+            let _ = self.inner.events.send(event);
+        }
+        Ok(())
     }
 
     fn schedule_startup_storage_measurement(&self) {
@@ -3003,6 +3038,30 @@ impl Backend {
 pub struct Accounts(Backend);
 
 impl Accounts {
+    pub async fn removal_impact(&self, id: AccountId) -> Result<AccountRemovalImpact> {
+        self.get(id).await?;
+        let connection = self.0.inner.connection.lock().await;
+        let mut rows = connection
+            .query(
+                r#"SELECT
+                    (SELECT COUNT(*) FROM drafts WHERE account_id = ?1 AND status != 'sent'),
+                    (SELECT COUNT(*) FROM submissions WHERE account_id = ?1 AND status != 'sent')"#,
+                (id.to_string(),),
+            )
+            .await?;
+        let row = rows.next().await?.ok_or_else(|| {
+            BackendError::InvalidInput("database failed to count unsent mail".into())
+        })?;
+        Ok(AccountRemovalImpact {
+            unsent_drafts: u64::try_from(row.get::<i64>(0)?).map_err(|_| {
+                BackendError::InvalidInput("database contains an invalid draft count".into())
+            })?,
+            unsent_submissions: u64::try_from(row.get::<i64>(1)?).map_err(|_| {
+                BackendError::InvalidInput("database contains an invalid submission count".into())
+            })?,
+        })
+    }
+
     pub async fn add_with_credential(
         &self,
         mut account: NewAccount,
@@ -3267,10 +3326,40 @@ impl Accounts {
     }
 
     pub async fn remove(&self, id: AccountId) -> Result<()> {
+        self.remove_inner(id, false).await
+    }
+
+    /// Remove an account even when it contains unsent drafts or submissions.
+    /// Callers must obtain an explicit confirmation before using this method.
+    pub async fn remove_with_unsent(&self, id: AccountId) -> Result<()> {
+        self.remove_inner(id, true).await
+    }
+
+    async fn remove_inner(&self, id: AccountId, discard_unsent: bool) -> Result<()> {
         let _search_guard = self.0.inner.search_sync.write().await;
         let now = Utc::now().timestamp();
         let mut connection = self.0.inner.connection.lock().await;
         let transaction = connection.transaction().await?;
+        let mut rows = transaction
+            .query(
+                r#"SELECT
+                    (SELECT COUNT(*) FROM drafts WHERE account_id = ?1 AND status != 'sent'),
+                    (SELECT COUNT(*) FROM submissions WHERE account_id = ?1 AND status != 'sent')"#,
+                (id.to_string(),),
+            )
+            .await?;
+        let row = rows.next().await?.ok_or_else(|| {
+            BackendError::InvalidInput("database failed to count unsent mail".into())
+        })?;
+        let unsent_drafts = row.get::<i64>(0)?;
+        let unsent_submissions = row.get::<i64>(1)?;
+        drop(rows);
+        if !discard_unsent && (unsent_drafts > 0 || unsent_submissions > 0) {
+            transaction.rollback().await?;
+            return Err(BackendError::Conflict(format!(
+                "account contains {unsent_drafts} unsent draft(s) and {unsent_submissions} non-sent submission(s); explicit discard confirmation is required"
+            )));
+        }
         let mut rows = transaction
             .query(
                 r#"SELECT credential_ref FROM accounts
@@ -3436,6 +3525,75 @@ impl Accounts {
 pub struct Folders(Backend);
 
 impl Folders {
+    pub async fn deletion_impact(&self, id: FolderId) -> Result<FolderDeletionImpact> {
+        self.get(id).await?;
+        let connection = self.0.inner.connection.lock().await;
+        let mut rows = connection
+            .query(
+                r#"WITH affected(message_id) AS (
+                    SELECT message_id FROM message_instances WHERE folder_id = ?1
+                    UNION
+                    SELECT message_id FROM local_folder_memberships WHERE folder_id = ?1
+                )
+                SELECT COUNT(*), COALESCE(SUM(CASE WHEN
+                    NOT EXISTS(SELECT 1 FROM message_instances mi
+                               WHERE mi.message_id = affected.message_id AND mi.folder_id != ?1)
+                    AND NOT EXISTS(SELECT 1 FROM local_folder_memberships lm
+                                   WHERE lm.message_id = affected.message_id AND lm.folder_id != ?1)
+                    THEN 1 ELSE 0 END), 0)
+                FROM affected"#,
+                (id.to_string(),),
+            )
+            .await?;
+        let row = rows.next().await?.ok_or_else(|| {
+            BackendError::InvalidInput("database failed to count folder messages".into())
+        })?;
+        Ok(FolderDeletionImpact {
+            messages: u64::try_from(row.get::<i64>(0)?).map_err(|_| {
+                BackendError::InvalidInput("database contains an invalid message count".into())
+            })?,
+            uniquely_owned_messages: u64::try_from(row.get::<i64>(1)?).map_err(|_| {
+                BackendError::InvalidInput("database contains an invalid message count".into())
+            })?,
+        })
+    }
+
+    pub(crate) async fn uniquely_owned_message_ids(&self, id: FolderId) -> Result<Vec<MessageId>> {
+        self.get(id).await?;
+        let connection = self.0.inner.connection.lock().await;
+        let mut rows = connection
+            .query(
+                r#"WITH affected(message_id) AS (
+                    SELECT message_id FROM message_instances WHERE folder_id = ?1
+                    UNION
+                    SELECT message_id FROM local_folder_memberships WHERE folder_id = ?1
+                )
+                SELECT message_id FROM affected WHERE
+                    NOT EXISTS(SELECT 1 FROM message_instances mi
+                               WHERE mi.message_id = affected.message_id AND mi.folder_id != ?1)
+                    AND NOT EXISTS(SELECT 1 FROM local_folder_memberships lm
+                                   WHERE lm.message_id = affected.message_id AND lm.folder_id != ?1)"#,
+                (id.to_string(),),
+            )
+            .await?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await? {
+            ids.push(parse_id(row.get::<String>(0)?, "message")?);
+        }
+        Ok(ids)
+    }
+
+    pub(crate) async fn has_unfinished_mutations(&self, id: FolderId) -> Result<bool> {
+        let connection = self.0.inner.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT 1 FROM imap_mutations WHERE source_folder_id = ?1 AND status IN ('pending', 'in_flight', 'conflict') LIMIT 1",
+                (id.to_string(),),
+            )
+            .await?;
+        Ok(rows.next().await?.is_some())
+    }
+
     pub async fn add(&self, folder: NewFolder) -> Result<Folder> {
         require_nonempty("folder name", &folder.name)?;
         match folder.kind {
@@ -3592,7 +3750,29 @@ impl Folders {
                 "use delete_remote with an authenticated IMAP session".into(),
             ));
         }
-        self.remove_local_state(id, "folder_removed").await
+        if self.deletion_impact(id).await?.uniquely_owned_messages > 0 {
+            return Err(BackendError::Conflict(
+                "deleting this folder would delete messages; choose where to keep them or explicitly delete them"
+                    .into(),
+            ));
+        }
+        self.remove_local_state(id, "folder_removed", FolderDeleteDisposition::DeleteUnowned)
+            .await
+    }
+
+    pub async fn remove_with_disposition(
+        &self,
+        id: FolderId,
+        disposition: FolderDeleteDisposition,
+    ) -> Result<()> {
+        let folder = self.get(id).await?;
+        if folder.kind == FolderKind::Remote {
+            return Err(BackendError::InvalidInput(
+                "use the IMAP engine to delete a remote folder".into(),
+            ));
+        }
+        self.remove_local_state(id, "folder_removed", disposition)
+            .await
     }
 
     pub async fn shortcuts(&self) -> Result<Vec<FolderShortcut>> {
@@ -3768,6 +3948,30 @@ impl Folders {
     where
         T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
     {
+        if self.deletion_impact(id).await?.uniquely_owned_messages > 0 {
+            return Err(BackendError::Conflict(
+                "deleting this mailbox would delete messages; choose where to keep them or explicitly delete them"
+                    .into(),
+            ));
+        }
+        self.delete_remote_with_disposition(session, id, FolderDeleteDisposition::DeleteUnowned)
+            .await
+    }
+
+    pub async fn delete_remote_with_disposition<T>(
+        &self,
+        session: &mut async_imap::Session<T>,
+        id: FolderId,
+        disposition: FolderDeleteDisposition,
+    ) -> Result<()>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+    {
+        if !matches!(disposition, FolderDeleteDisposition::DeleteUnowned) {
+            return Err(BackendError::InvalidInput(
+                "move mailbox messages before deleting the remote mailbox".into(),
+            ));
+        }
         let folder = self.get(id).await?;
         if folder.kind != FolderKind::Remote {
             return Err(BackendError::InvalidInput(
@@ -3792,10 +3996,20 @@ impl Folders {
             }
         }
         session.delete(&remote_name).await.map_err(imap_error)?;
-        self.remove_local_state(id, "remote_mailbox_deleted").await
+        self.remove_local_state(
+            id,
+            "remote_mailbox_deleted",
+            FolderDeleteDisposition::DeleteUnowned,
+        )
+        .await
     }
 
-    async fn remove_local_state(&self, id: FolderId, event_kind: &'static str) -> Result<()> {
+    async fn remove_local_state(
+        &self,
+        id: FolderId,
+        event_kind: &'static str,
+        disposition: FolderDeleteDisposition,
+    ) -> Result<()> {
         let _search_guard = self.0.inner.search_sync.write().await;
         let now = Utc::now().timestamp();
         let mut connection = self.0.inner.connection.lock().await;
@@ -3814,6 +4028,41 @@ impl Folders {
             ));
         }
         drop(rows);
+        if let FolderDeleteDisposition::MoveToFolder(destination_id) = disposition {
+            if destination_id == id {
+                transaction.rollback().await?;
+                return Err(BackendError::InvalidInput(
+                    "a folder cannot be moved into itself".into(),
+                ));
+            }
+            let mut rows = transaction
+                .query(
+                    "SELECT kind FROM folders WHERE id = ?1",
+                    (destination_id.to_string(),),
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                drop(rows);
+                transaction.rollback().await?;
+                return Err(not_found("folder", destination_id));
+            };
+            let destination_kind = parse_folder_kind(&row.get::<String>(0)?)?;
+            drop(rows);
+            if destination_kind != FolderKind::Local {
+                transaction.rollback().await?;
+                return Err(BackendError::InvalidInput(
+                    "local folder messages can only be moved to another local folder".into(),
+                ));
+            }
+            for (message_id, _) in &affected {
+                transaction
+                    .execute(
+                        "INSERT OR IGNORE INTO local_folder_memberships(message_id, folder_id, created_at) VALUES (?1, ?2, ?3)",
+                        (message_id.to_string(), destination_id.to_string(), now),
+                    )
+                    .await?;
+            }
+        }
         if transaction
             .execute("DELETE FROM folders WHERE id = ?1", (id.to_string(),))
             .await?
@@ -3836,7 +4085,7 @@ impl Folders {
             })?;
             let retained = row.get::<bool>(0)? || row.get::<bool>(1)?;
             drop(rows);
-            if retained {
+            if retained || matches!(disposition, FolderDeleteDisposition::KeepInInbox) {
                 enqueue_search_on(&transaction, message_id).await?;
             } else {
                 transaction

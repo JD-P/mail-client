@@ -22,22 +22,23 @@ use lizard_mail_backend::security_explanations::{
 };
 use lizard_mail_backend::{
     parse_query, restore_profile_backup, Account, AccountBodyPolicy, AccountId, AccountKind,
-    AddressMessageGroup, Attachment, AutomationEvaluationStatus, BackendEvent, BodyRetentionPolicy,
-    CalDavEngineConfig, CalendarAccount, CalendarAccountId, CalendarAttendee, CalendarCollection,
-    CalendarEvent, CalendarEventDraft, CalendarEventFilter, CalendarEventId, CalendarId,
-    CalendarMoment, Contact, ContactAddress, ContactAddressHistoryEntry, ContactId,
-    ContactMessageGroup, ContactMessageGroupFilter, ContactRelationship, DkimAuthenticationStatus,
-    DkimSignatureStatus, Draft, DraftAttachmentDisposition, DraftContent, DraftId, DraftStatus,
-    FilterAction, FilterCondition, FilterRule, FilterRuleApplication, FilterRuleId,
-    FilterRulePreview, FilterRuleReplay, FindingPresentation, FindingSeverity, FindingTargetKind,
-    Folder, FolderId, FolderKind, Heuristic, HeuristicId, HeuristicPreview, HeuristicSourceKind,
-    ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState, ImapAccountSyncStatus,
-    ImapCredential, ImapMailboxSyncState, ImapSecurity, ImapSettings, InboxClass,
-    IntegrityAuditOptions, IntegrityAuditReport, MailExportFormat, MailSelection, MailTask,
-    MailTaskId, MailTaskStatus, MailTransferLimits, MailingListSuggestion, Message, MessageFilter,
-    MessageId, MessageSummary, MetaContact, MetaContactId, MetaContactKind, NewAccount,
-    NewCalendarAccount, NewContact, NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic,
-    NewMailTask, NewMetaContact, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
+    AccountRemovalImpact, AddressMessageGroup, Attachment, AutomationEvaluationStatus,
+    BackendEvent, BodyRetentionPolicy, CalDavEngineConfig, CalendarAccount, CalendarAccountId,
+    CalendarAttendee, CalendarCollection, CalendarEvent, CalendarEventDraft, CalendarEventFilter,
+    CalendarEventId, CalendarId, CalendarMoment, Contact, ContactAddress,
+    ContactAddressHistoryEntry, ContactId, ContactMessageGroup, ContactMessageGroupFilter,
+    ContactRelationship, DkimAuthenticationStatus, DkimSignatureStatus, Draft,
+    DraftAttachmentDisposition, DraftContent, DraftId, DraftStatus, FilterAction, FilterCondition,
+    FilterRule, FilterRuleApplication, FilterRuleId, FilterRulePreview, FilterRuleReplay,
+    FindingPresentation, FindingSeverity, FindingTargetKind, Folder, FolderDeleteDisposition,
+    FolderDeletionImpact, FolderId, FolderKind, Heuristic, HeuristicId, HeuristicPreview,
+    HeuristicSourceKind, ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState,
+    ImapAccountSyncStatus, ImapCredential, ImapMailboxSyncState, ImapSecurity, ImapSettings,
+    InboxClass, IntegrityAuditOptions, IntegrityAuditReport, MailExportFormat, MailSelection,
+    MailTask, MailTaskId, MailTaskStatus, MailTransferLimits, MailingListSuggestion, Message,
+    MessageFilter, MessageId, MessageSummary, MetaContact, MetaContactId, MetaContactKind,
+    NewAccount, NewCalendarAccount, NewContact, NewDraftAttachment, NewFilterRule, NewFolder,
+    NewHeuristic, NewMailTask, NewMetaContact, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
     OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource, OpenPgpDraftMode,
     OpenPgpDraftSecurity, OpenPgpSearchStatus, OpenPgpSecretKeyProvider, OpenPgpSigningProfile,
     Page, ProfileRestoreReport, QueryExpr, RelationshipKind, RemoteContentPolicy, ReplyAudience,
@@ -245,6 +246,7 @@ impl ViewMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Screen {
     Mail,
+    TrashConfirm,
     Accounts,
     AccountEdit,
     InitialContacts,
@@ -857,6 +859,13 @@ struct ReaderMutationResult {
 }
 
 #[derive(Clone)]
+struct TrashConfirmation {
+    ids: Vec<MessageId>,
+    local_only: usize,
+    bulk: bool,
+}
+
+#[derive(Clone)]
 struct PagedMessages {
     items: Vec<MessageSummary>,
     next_cursor: Option<String>,
@@ -1216,6 +1225,7 @@ struct App {
     account_saving: bool,
     account_delete_pending: Option<AccountId>,
     account_delete_text: String,
+    account_delete_impact: Option<AccountRemovalImpact>,
     smtp_worker: Option<Arc<BackgroundWorker>>,
     event_worker: Option<Arc<BackgroundWorker>>,
     live_events: Option<Arc<StdMutex<VecDeque<BackendEvent>>>>,
@@ -1241,6 +1251,7 @@ struct App {
     search_index_complete: bool,
     search_content_complete: bool,
     selected_messages: HashMap<MessageId, InboxClass>,
+    trash_confirmation: Option<TrashConfirmation>,
     bulk_selection_request: u64,
     bulk_selection_task: Option<iced::task::Handle>,
     rescue_prompt: Option<(MessageId, String)>,
@@ -1278,6 +1289,8 @@ struct App {
     folder_editor: Option<FolderEditor>,
     folder_delete_pending: Option<FolderId>,
     folder_delete_text: String,
+    folder_delete_impact: Option<FolderDeletionImpact>,
+    folder_delete_disposition: Option<FolderDeleteDisposition>,
     contact_relationships: HashMap<ContactId, ContactRelationship>,
     contact_editor: Option<ContactEditor>,
     contact_history: Vec<ContactAddressHistoryEntry>,
@@ -1355,6 +1368,7 @@ impl App {
             account_saving: false,
             account_delete_pending: None,
             account_delete_text: String::new(),
+            account_delete_impact: None,
             smtp_worker: None,
             event_worker: None,
             live_events: None,
@@ -1380,6 +1394,7 @@ impl App {
             search_index_complete: true,
             search_content_complete: true,
             selected_messages: HashMap::new(),
+            trash_confirmation: None,
             bulk_selection_request: 0,
             bulk_selection_task: None,
             rescue_prompt: None,
@@ -1417,6 +1432,8 @@ impl App {
             folder_editor: None,
             folder_delete_pending: None,
             folder_delete_text: String::new(),
+            folder_delete_impact: None,
+            folder_delete_disposition: None,
             contact_relationships: HashMap::new(),
             contact_editor: None,
             contact_history: Vec::new(),
@@ -1676,8 +1693,10 @@ enum UiMessage {
     AccountStatesLoaded(Result<HashMap<AccountId, ImapAccountSyncState>, String>),
     FoldersReloaded(Result<Vec<Folder>, String>),
     AccountDelete(AccountId),
+    AccountDeleteImpactLoaded(AccountId, Result<AccountRemovalImpact, String>),
     AccountDeleteTextChanged(String),
     AccountConfirmDelete,
+    AccountForceDelete,
     AccountCancelDelete,
     AccountDeleted(AccountId, Result<(), String>),
     ReturnToMail,
@@ -1720,6 +1739,9 @@ enum UiMessage {
     BulkRescue,
     BulkApply(BulkAction),
     BulkFinished(BulkAction, Result<String, String>),
+    TrashPrepared(Result<TrashConfirmation, String>),
+    TrashConfirm,
+    TrashCancel,
     OpenMessage(MessageSummary),
     SelectTab(MessageId),
     CloseTab(MessageId),
@@ -1847,7 +1869,9 @@ enum UiMessage {
     FolderSave,
     FolderChanged(Result<String, String>),
     FolderDelete(FolderId),
+    FolderDeletionImpactLoaded(FolderId, Result<FolderDeletionImpact, String>),
     FolderDeleteTextChanged(String),
+    FolderDeleteDispositionChanged(FolderDeleteDisposition),
     FolderDeleteCancel,
     FolderDeleteConfirm,
     FolderToggleSubscription(FolderId),
@@ -1964,7 +1988,7 @@ enum UiMessage {
     FilterActionsChanged(String),
     FilterToggleEnabled,
     FilterPreview,
-    FilterPreviewed(Result<FilterRulePreview, String>),
+    FilterPreviewed(String, Result<FilterRulePreview, String>),
     FilterSave,
     FilterSaved(Result<FilterRule, String>),
     FilterReplay(FilterRuleId),
@@ -2458,6 +2482,34 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             app.account_delete_pending = Some(id);
             app.account_delete_text.clear();
+            app.account_delete_impact = None;
+            app.status = "Checking this account for unsent mail…".into();
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(load_account_removal_impact(backend, id), move |result| {
+                UiMessage::AccountDeleteImpactLoaded(id, result)
+            })
+        }
+        UiMessage::AccountDeleteImpactLoaded(id, result) => {
+            if app.account_delete_pending != Some(id) {
+                return Task::none();
+            }
+            match result {
+                Ok(impact) => {
+                    app.account_delete_impact = Some(impact);
+                    app.status = if impact.has_unsent_mail() {
+                        "This account has unsent mail; removal requires an explicit discard".into()
+                    } else {
+                        "Review the account-removal summary".into()
+                    };
+                }
+                Err(error) => {
+                    app.account_delete_pending = None;
+                    app.account_delete_impact = None;
+                    app.status = format!("Could not inspect account: {error}");
+                }
+            }
             Task::none()
         }
         UiMessage::AccountDeleteTextChanged(value) => {
@@ -2467,13 +2519,23 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::AccountCancelDelete => {
             app.account_delete_pending = None;
             app.account_delete_text.clear();
+            app.account_delete_impact = None;
             Task::none()
         }
-        UiMessage::AccountConfirmDelete => {
+        action @ (UiMessage::AccountConfirmDelete | UiMessage::AccountForceDelete) => {
+            let force = matches!(action, UiMessage::AccountForceDelete);
             let (Some(backend), Some(id)) = (app.backend.clone(), app.account_delete_pending)
             else {
                 return Task::none();
             };
+            let Some(impact) = app.account_delete_impact else {
+                app.status = "Wait for the unsent-mail check to finish".into();
+                return Task::none();
+            };
+            if impact.has_unsent_mail() && !force {
+                app.status = "Refusing to remove an account with unsent mail without the explicit discard action".into();
+                return Task::none();
+            }
             if app.syncing_accounts.contains(&id) || app.sync_queue.contains(&id) {
                 app.status =
                     "Wait for synchronization to finish before removing this account".into();
@@ -2489,7 +2551,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             }
             app.status = "Removing account and its stored credentials…".into();
-            Task::perform(delete_account(backend, id), move |result| {
+            Task::perform(delete_account(backend, id, force), move |result| {
                 UiMessage::AccountDeleted(id, result)
             })
         }
@@ -2503,6 +2565,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.sync_queue.retain(|candidate| *candidate != id);
                     app.account_delete_pending = None;
                     app.account_delete_text.clear();
+                    app.account_delete_impact = None;
                     app.status = "Account and managed credentials removed".into();
                     if app.accounts.is_empty() {
                         app.account_editor = Some(AccountEditor::new());
@@ -2517,6 +2580,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.pending_link = None;
             app.move_picker = None;
             app.rescue_prompt = None;
+            app.trash_confirmation = None;
             app.screen = Screen::Mail;
             if let Some(id) = app.active_tab {
                 load_active_reader(app, id)
@@ -2986,6 +3050,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             if ids.is_empty() {
                 app.status = "Select at least one message first".into();
                 return Task::none();
+            }
+            if action == BulkAction::Trash {
+                app.status = "Checking whether any selected messages are local-only…".into();
+                return Task::perform(prepare_trash(backend, ids, true), UiMessage::TrashPrepared);
             }
             app.status = format!("Applying bulk action to {} messages…", ids.len());
             Task::perform(apply_bulk_action(backend, ids, action), move |result| {
@@ -3523,11 +3591,87 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
-            app.status = "Moving server copies to Trash…".into();
+            if app
+                .loaded
+                .get(&id)
+                .is_some_and(|mail| mail.message.instances.is_empty())
+            {
+                app.trash_confirmation = Some(TrashConfirmation {
+                    ids: vec![id],
+                    local_only: 1,
+                    bulk: false,
+                });
+                app.screen = Screen::TrashConfirm;
+                return Task::none();
+            }
+            app.status = "Checking the message before moving it to Trash…".into();
             Task::perform(
-                trash_message(backend, id),
-                UiMessage::ReaderMutationFinished,
+                prepare_trash(backend, vec![id], false),
+                UiMessage::TrashPrepared,
             )
+        }
+        UiMessage::TrashPrepared(result) => {
+            let confirmation = match result {
+                Ok(confirmation) => confirmation,
+                Err(error) => {
+                    app.status = format!("Could not inspect message ownership: {error}");
+                    return Task::none();
+                }
+            };
+            if confirmation.local_only > 0 {
+                app.trash_confirmation = Some(confirmation);
+                app.screen = Screen::TrashConfirm;
+                return Task::none();
+            }
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            if confirmation.bulk {
+                let ids = confirmation.ids;
+                app.status = format!("Applying Trash to {} messages…", ids.len());
+                Task::perform(
+                    apply_bulk_action(backend, ids, BulkAction::Trash),
+                    |result| UiMessage::BulkFinished(BulkAction::Trash, result),
+                )
+            } else {
+                let Some(id) = confirmation.ids.first().copied() else {
+                    return Task::none();
+                };
+                app.status = "Moving server copies to Trash…".into();
+                Task::perform(
+                    trash_message(backend, id),
+                    UiMessage::ReaderMutationFinished,
+                )
+            }
+        }
+        UiMessage::TrashConfirm => {
+            let (Some(backend), Some(confirmation)) =
+                (app.backend.clone(), app.trash_confirmation.take())
+            else {
+                return Task::none();
+            };
+            app.screen = Screen::Mail;
+            if confirmation.bulk {
+                let ids = confirmation.ids;
+                Task::perform(
+                    apply_bulk_action(backend, ids, BulkAction::Trash),
+                    |result| UiMessage::BulkFinished(BulkAction::Trash, result),
+                )
+            } else {
+                let Some(id) = confirmation.ids.first().copied() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    trash_message(backend, id),
+                    UiMessage::ReaderMutationFinished,
+                )
+            }
+        }
+        UiMessage::TrashCancel => {
+            app.trash_confirmation = None;
+            app.screen = Screen::Mail;
+            app.status = "Trash cancelled".into();
+            Task::none()
         }
         UiMessage::ReportSpam(id) => {
             let Some(backend) = app.backend.clone() else {
@@ -4308,6 +4452,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.folder_editor = None;
                     app.folder_delete_pending = None;
                     app.folder_delete_text.clear();
+                    app.folder_delete_impact = None;
+                    app.folder_delete_disposition = None;
                     app.screen = Screen::Folders;
                     app.status =
                         "Folders reflect the server; workflow queues remain local projections"
@@ -4405,15 +4551,68 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             app.folder_delete_pending = Some(id);
             app.folder_delete_text.clear();
+            app.folder_delete_impact = None;
+            app.folder_delete_disposition = None;
+            app.status = "Counting messages owned by this folder…".into();
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            Task::perform(load_folder_deletion_impact(backend, id), move |result| {
+                UiMessage::FolderDeletionImpactLoaded(id, result)
+            })
+        }
+        UiMessage::FolderDeletionImpactLoaded(id, result) => {
+            if app.folder_delete_pending != Some(id) {
+                return Task::none();
+            }
+            match result {
+                Ok(impact) => {
+                    app.folder_delete_impact = Some(impact);
+                    let folder = app.folders.iter().find(|folder| folder.id == id);
+                    let can_keep_in_inbox = folder.is_some_and(|folder| {
+                        folder.kind == FolderKind::Local
+                            || !folder
+                                .remote_name
+                                .as_deref()
+                                .is_some_and(|name| name.eq_ignore_ascii_case("INBOX"))
+                    });
+                    app.folder_delete_disposition = Some(if can_keep_in_inbox {
+                        FolderDeleteDisposition::KeepInInbox
+                    } else if let Some(target) = folder.and_then(|source| {
+                        app.folders.iter().find(|target| {
+                            target.id != source.id
+                                && target.kind == source.kind
+                                && (source.kind == FolderKind::Local
+                                    || target.account_id == source.account_id)
+                        })
+                    }) {
+                        FolderDeleteDisposition::MoveToFolder(target.id)
+                    } else {
+                        FolderDeleteDisposition::DeleteUnowned
+                    });
+                    app.status =
+                        "Choose what should happen to mail owned only by this folder".into();
+                }
+                Err(error) => {
+                    app.folder_delete_pending = None;
+                    app.status = format!("Could not inspect folder: {error}");
+                }
+            }
             Task::none()
         }
         UiMessage::FolderDeleteTextChanged(value) => {
             app.folder_delete_text = value;
             Task::none()
         }
+        UiMessage::FolderDeleteDispositionChanged(disposition) => {
+            app.folder_delete_disposition = Some(disposition);
+            Task::none()
+        }
         UiMessage::FolderDeleteCancel => {
             app.folder_delete_pending = None;
             app.folder_delete_text.clear();
+            app.folder_delete_impact = None;
+            app.folder_delete_disposition = None;
             Task::none()
         }
         UiMessage::FolderDeleteConfirm => {
@@ -4421,6 +4620,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             };
             let Some(folder) = app.folders.iter().find(|folder| folder.id == id) else {
+                return Task::none();
+            };
+            if app.folder_delete_impact.is_none() {
+                app.status = "Wait for the folder message count to finish".into();
+                return Task::none();
+            }
+            let Some(disposition) = app.folder_delete_disposition else {
+                app.status = "Choose what to do with messages owned by this folder".into();
                 return Task::none();
             };
             if app.folder_delete_text.trim() != folder.name {
@@ -4435,7 +4642,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             }
             Task::perform(
-                delete_folder(backend, folder.clone()),
+                delete_folder(backend, folder.clone(), disposition),
                 UiMessage::FolderChanged,
             )
         }
@@ -5636,12 +5843,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::FilterNameChanged(value) => {
             if let Some(editor) = app.filter_editor.as_mut() {
                 editor.name = value;
+                editor.preview = None;
             }
             Task::none()
         }
         UiMessage::FilterPriorityChanged(value) => {
             if let Some(editor) = app.filter_editor.as_mut() {
                 editor.priority = value;
+                editor.preview = None;
             }
             Task::none()
         }
@@ -5662,6 +5871,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::FilterToggleEnabled => {
             if let Some(editor) = app.filter_editor.as_mut() {
                 editor.enabled = !editor.enabled;
+                editor.preview = None;
             }
             Task::none()
         }
@@ -5677,16 +5887,29 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     return Task::none();
                 }
             };
+            let token = filter_preview_token(&rule);
             app.status = "Evaluating the rule without changing mail…".into();
-            Task::perform(preview_filter(backend, rule), UiMessage::FilterPreviewed)
+            Task::perform(preview_filter(backend, rule), move |result| {
+                UiMessage::FilterPreviewed(token.clone(), result)
+            })
         }
-        UiMessage::FilterPreviewed(result) => {
+        UiMessage::FilterPreviewed(token, result) => {
+            let current_token = app.filter_editor.as_ref().and_then(|editor| {
+                filter_input(editor, &app.accounts, &app.folders)
+                    .ok()
+                    .map(|rule| filter_preview_token(&rule))
+            });
+            if current_token.as_deref() != Some(token.as_str()) {
+                app.status =
+                    "The rule changed while previewing; preview the current revision again".into();
+                return Task::none();
+            }
             match result {
                 Ok(preview) => {
                     if let Some(editor) = app.filter_editor.as_mut() {
                         editor.preview = Some(preview);
                     }
-                    app.status = "Preview complete; no messages were changed".into();
+                    app.status = "Preview complete; review it, then press Save again".into();
                 }
                 Err(error) => app.status = format!("Could not preview filter: {error}"),
             }
@@ -5705,6 +5928,15 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     return Task::none();
                 }
             };
+            if editor.preview.is_none() {
+                let token = filter_preview_token(&rule);
+                app.status =
+                    "A current preview is required before saving; evaluating without changes…"
+                        .into();
+                return Task::perform(preview_filter(backend, rule), move |result| {
+                    UiMessage::FilterPreviewed(token.clone(), result)
+                });
+            }
             Task::perform(save_filter(backend, id, rule), UiMessage::FilterSaved)
         }
         UiMessage::FilterSaved(result) => {
@@ -6829,6 +7061,7 @@ fn view(app: &App) -> Element<'_, UiMessage> {
             .width(Length::Fill)
             .height(Length::Fill)
             .into(),
+        Screen::TrashConfirm => trash_confirm_view(app),
         Screen::Accounts => accounts_view(app),
         Screen::AccountEdit => account_editor_view(app),
         Screen::InitialContacts => initial_setup::view(app),
@@ -7191,6 +7424,51 @@ fn management_header(title: &str, subtitle: &str) -> Element<'static, UiMessage>
     .into()
 }
 
+fn trash_confirm_view(app: &App) -> Element<'_, UiMessage> {
+    let Some(confirmation) = &app.trash_confirmation else {
+        return empty_state("Nothing to delete", "Return to Mail and choose a message.");
+    };
+    let detail = if confirmation.local_only == 1 {
+        "One selected message has no server copy. Trash will permanently delete its local bytes and metadata; this cannot be undone.".to_owned()
+    } else {
+        format!(
+            "{} selected messages have no server copy. Trash will permanently delete their local bytes and metadata; this cannot be undone.",
+            confirmation.local_only
+        )
+    };
+    container(
+        column![
+            text("Permanently delete local-only mail?")
+                .size(26)
+                .color(DANGER),
+            text(detail).size(13).color(Color::WHITE),
+            text("Messages with server copies will only be queued for the server Trash folder.")
+                .size(12)
+                .color(MUTED),
+            row![
+                button(text("Cancel").size(12))
+                    .padding([9, 14])
+                    .style(nav_button(false, MUTED))
+                    .on_press(UiMessage::TrashCancel),
+                button(text("Permanently delete local-only mail").size(12))
+                    .padding([9, 14])
+                    .style(nav_button(true, DANGER))
+                    .on_press(UiMessage::TrashConfirm),
+            ]
+            .spacing(8),
+        ]
+        .spacing(14)
+        .max_width(650),
+    )
+    .padding(32)
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(panel(READER_CHROME, LINE))
+    .into()
+}
+
 fn accounts_view(app: &App) -> Element<'_, UiMessage> {
     let mut cards = column![].spacing(10);
     if app.accounts.is_empty() {
@@ -7231,11 +7509,29 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
             .unwrap_or_default();
         let deleting = app.account_delete_pending == Some(account.id);
         let controls: Element<'_, UiMessage> = if deleting {
+            let impact = app.account_delete_impact;
+            let summary = match impact {
+                Some(impact) if impact.has_unsent_mail() => format!(
+                    "This account contains {} unsent draft record(s) and {} non-sent Outbox submission(s). Removing it will discard them, along with local mail, folders, sync state, and managed credentials.",
+                    impact.unsent_drafts, impact.unsent_submissions
+                ),
+                Some(_) => "No unsent drafts or submissions were found. Removing this account also removes its local mail, folders, sync state, and managed credentials.".into(),
+                None => "Checking for unsent drafts and Outbox submissions…".into(),
+            };
+            let confirm = if impact.is_some_and(AccountRemovalImpact::has_unsent_mail) {
+                button(text("Discard unsent mail and remove").size(11))
+                    .padding([7, 10])
+                    .style(nav_button(true, DANGER))
+                    .on_press(UiMessage::AccountForceDelete)
+            } else {
+                button(text("Remove account").size(11))
+                    .padding([7, 10])
+                    .style(nav_button(true, DANGER))
+                    .on_press_maybe(impact.map(|_| UiMessage::AccountConfirmDelete))
+            };
             column![
-                text(format!(
-                    "This removes local mail and managed credentials. Type {:?} to confirm.",
-                    account.name
-                ))
+                text(summary).size(11).color(DANGER),
+                text(format!("Type {:?} to confirm.", account.name))
                 .size(11)
                 .color(DANGER),
                 row![
@@ -7248,10 +7544,7 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
                         .padding([7, 10])
                         .style(nav_button(false, MUTED))
                         .on_press(UiMessage::AccountCancelDelete),
-                    button(text("Remove account").size(11))
-                        .padding([7, 10])
-                        .style(nav_button(true, DANGER))
-                        .on_press(UiMessage::AccountConfirmDelete),
+                    confirm,
                 ]
                 .spacing(7),
             ]
@@ -8257,15 +8550,76 @@ fn folders_view(app: &App) -> Element<'_, UiMessage> {
         ]
         .spacing(8);
         if app.folder_delete_pending == Some(folder.id) {
+            let mut choices = column![].spacing(5);
+            let can_keep_in_inbox = folder.kind == FolderKind::Local
+                || !folder
+                    .remote_name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("INBOX"));
+            if can_keep_in_inbox {
+                let disposition = FolderDeleteDisposition::KeepInInbox;
+                choices = choices.push(
+                    button(text("Keep otherwise-unowned messages in Inbox").size(10))
+                        .padding([7, 9])
+                        .style(nav_button(
+                            app.folder_delete_disposition == Some(disposition),
+                            SUCCESS,
+                        ))
+                        .on_press(UiMessage::FolderDeleteDispositionChanged(disposition)),
+                );
+            }
+            for destination in app.folders.iter().filter(|destination| {
+                destination.id != folder.id
+                    && destination.kind == folder.kind
+                    && (folder.kind == FolderKind::Local
+                        || destination.account_id == folder.account_id)
+            }) {
+                let disposition = FolderDeleteDisposition::MoveToFolder(destination.id);
+                choices = choices.push(
+                    button(
+                        text(format!(
+                            "Move otherwise-unowned messages to {}",
+                            destination.name
+                        ))
+                        .size(10),
+                    )
+                    .padding([7, 9])
+                    .style(nav_button(
+                        app.folder_delete_disposition == Some(disposition),
+                        COLD,
+                    ))
+                    .on_press(UiMessage::FolderDeleteDispositionChanged(disposition)),
+                );
+            }
+            let destructive = FolderDeleteDisposition::DeleteUnowned;
+            choices = choices.push(
+                button(text("Delete messages owned only by this folder").size(10))
+                    .padding([7, 9])
+                    .style(nav_button(
+                        app.folder_delete_disposition == Some(destructive),
+                        DANGER,
+                    ))
+                    .on_press(UiMessage::FolderDeleteDispositionChanged(destructive)),
+            );
+            let impact = app.folder_delete_impact.map_or_else(
+                || "Counting messages…".to_owned(),
+                |impact| {
+                    format!(
+                        "This folder contains {} message(s); {} exist nowhere else and need an explicit destination or deletion choice.",
+                        impact.messages, impact.uniquely_owned_messages
+                    )
+                },
+            );
             card = card.push(
                 container(
                     column![
                         text(format!(
-                            "Type {} exactly. Deleting a server mailbox removes it remotely.",
-                            folder.name
+                            "{}. Type {} exactly. Deleting a server mailbox also removes the mailbox remotely.",
+                            impact, folder.name
                         ))
                         .size(11)
                         .color(DANGER),
+                        choices,
                         row![
                             text_input("Folder name", &app.folder_delete_text)
                                 .on_input(UiMessage::FolderDeleteTextChanged)
@@ -12945,11 +13299,17 @@ async fn load_account_editor(
     smtp: Option<SmtpAccount>,
 ) -> Result<AccountEditor, String> {
     let authentication = match account.credential_ref.as_deref() {
-        Some(reference) => if backend.credential_uses_oauth(reference).await.map_err(|error| error.to_string())? {
-            AccountAuthentication::OAuthAccessToken
-        } else {
-            AccountAuthentication::Password
-        },
+        Some(reference) => {
+            if backend
+                .credential_uses_oauth(reference)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                AccountAuthentication::OAuthAccessToken
+            } else {
+                AccountAuthentication::Password
+            }
+        }
         None => AccountAuthentication::Password,
     };
     AccountEditor::from_account(&account, authentication, smtp.as_ref())
@@ -12971,12 +13331,24 @@ async fn load_account_states(
     Ok(states)
 }
 
-async fn delete_account(backend: Backend, id: AccountId) -> Result<(), String> {
+async fn load_account_removal_impact(
+    backend: Backend,
+    id: AccountId,
+) -> Result<AccountRemovalImpact, String> {
     backend
         .accounts()
-        .remove(id)
+        .removal_impact(id)
         .await
         .map_err(|error| error.to_string())
+}
+
+async fn delete_account(backend: Backend, id: AccountId, force: bool) -> Result<(), String> {
+    let result = if force {
+        backend.accounts().remove_with_unsent(id).await
+    } else {
+        backend.accounts().remove(id).await
+    };
+    result.map_err(|error| error.to_string())
 }
 
 async fn create_new_draft(backend: Backend, account_id: AccountId) -> Result<Draft, String> {
@@ -14008,6 +14380,31 @@ async fn trash_message(
     })
 }
 
+async fn prepare_trash(
+    backend: Backend,
+    ids: Vec<MessageId>,
+    bulk: bool,
+) -> Result<TrashConfirmation, String> {
+    let mut local_only = 0;
+    for id in &ids {
+        if backend
+            .messages()
+            .get(*id)
+            .await
+            .map_err(|error| error.to_string())?
+            .instances
+            .is_empty()
+        {
+            local_only += 1;
+        }
+    }
+    Ok(TrashConfirmation {
+        ids,
+        local_only,
+        bulk,
+    })
+}
+
 async fn classify_message(
     backend: Backend,
     message_id: MessageId,
@@ -14357,11 +14754,26 @@ async fn save_folder(backend: Backend, editor: FolderEditor) -> Result<String, S
     }
 }
 
-async fn delete_folder(backend: Backend, folder: Folder) -> Result<String, String> {
+async fn load_folder_deletion_impact(
+    backend: Backend,
+    id: FolderId,
+) -> Result<FolderDeletionImpact, String> {
+    backend
+        .folders()
+        .deletion_impact(id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn delete_folder(
+    backend: Backend,
+    folder: Folder,
+    disposition: FolderDeleteDisposition,
+) -> Result<String, String> {
     match folder.kind {
         FolderKind::Local => backend
             .folders()
-            .remove(folder.id)
+            .remove_with_disposition(folder.id, disposition)
             .await
             .map_err(|error| error.to_string())?,
         FolderKind::Remote => {
@@ -14371,7 +14783,7 @@ async fn delete_folder(backend: Backend, folder: Folder) -> Result<String, Strin
             backend
                 .managed_imap_account_engine(ImapAccountEngineConfig::default())
                 .map_err(|error| error.to_string())?
-                .delete_mailbox(account_id, folder.id)
+                .delete_mailbox_with_disposition(account_id, folder.id, disposition)
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -15594,6 +16006,10 @@ fn filter_input(
         conditions: parse_filter_conditions(&editor.conditions, accounts, folders)?,
         actions: parse_filter_actions(&editor.actions, folders)?,
     })
+}
+
+fn filter_preview_token(rule: &NewFilterRule) -> String {
+    format!("{rule:?}")
 }
 
 async fn preview_filter(
@@ -18031,7 +18447,11 @@ mod tests {
             delete_contact(backend.clone(), saved.contact.id)
                 .await
                 .expect("remove contact");
-            delete_folder(backend.clone(), folder)
+            delete_folder(
+                backend.clone(),
+                folder,
+                FolderDeleteDisposition::KeepInInbox,
+            )
                 .await
                 .expect("remove folder");
             assert!(backend

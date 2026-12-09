@@ -1,8 +1,9 @@
 use lizard_mail_backend::{
-    AccountKind, Backend, BackendConfig, ContactAddress, ContactProvenanceKind, FilterAction,
-    FilterCondition, FolderKind, ImapMutationOperation, ImapMutationStatus, ImapSecurity,
-    ImapSettings, IngestMessage, MessageFilter, MessagePriority, NewAccount, NewContact,
-    NewFilterRule, NewFolder, NewSavedSearch, RemoteMessageIdentity,
+    AccountKind, Backend, BackendConfig, ContactAddress, ContactProvenanceKind, DraftContent,
+    FilterAction, FilterCondition, FolderDeleteDisposition, FolderKind, ImapMutationOperation,
+    ImapMutationStatus, ImapSecurity, ImapSettings, IngestMessage, MessageFilter, MessagePriority,
+    NewAccount, NewContact, NewFilterRule, NewFolder, NewSavedSearch, RemoteMessageIdentity,
+    ThreadId,
 };
 
 fn message(subject: &str, from: &str) -> Vec<u8> {
@@ -534,6 +535,118 @@ async fn accounts_and_local_folders_can_be_updated_and_removed() {
     backend.accounts().remove(account.id).await.unwrap();
     assert!(backend.accounts().get(account.id).await.is_err());
     assert!(backend.messages().get(account_local_message).await.is_err());
+}
+
+#[tokio::test]
+async fn account_removal_requires_an_explicit_unsent_mail_override() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let account = backend
+        .accounts()
+        .add(imap_account("Draft owner"))
+        .await
+        .unwrap();
+    backend
+        .drafts()
+        .create(DraftContent {
+            account_id: account.id,
+            identity_id: None,
+            thread_id: ThreadId::new(),
+            parent_message_id: None,
+            to_addresses: vec!["recipient@example.test".into()],
+            cc_addresses: Vec::new(),
+            bcc_addresses: Vec::new(),
+            subject: "Unsent".into(),
+            body_text: "Do not discard silently".into(),
+            body_html: None,
+            in_reply_to: None,
+            references: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let impact = backend.accounts().removal_impact(account.id).await.unwrap();
+    assert_eq!(impact.unsent_drafts, 1);
+    assert_eq!(impact.unsent_submissions, 0);
+    assert!(backend.accounts().remove(account.id).await.is_err());
+    assert!(backend.accounts().get(account.id).await.is_ok());
+
+    backend
+        .accounts()
+        .remove_with_unsent(account.id)
+        .await
+        .unwrap();
+    assert!(backend.accounts().get(account.id).await.is_err());
+}
+
+#[tokio::test]
+async fn folder_removal_requires_a_message_disposition() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let source = backend
+        .folders()
+        .add(NewFolder {
+            account_id: None,
+            name: "Temporary".into(),
+            kind: FolderKind::Local,
+            remote_name: None,
+        })
+        .await
+        .unwrap();
+    let destination = backend
+        .folders()
+        .add(NewFolder {
+            account_id: None,
+            name: "Preserved".into(),
+            kind: FolderKind::Local,
+            remote_name: None,
+        })
+        .await
+        .unwrap();
+    let message_id = backend
+        .messages()
+        .ingest(IngestMessage {
+            raw: message("Folder ownership", "sender@example.test"),
+            remote: None,
+            received_at: None,
+            user_classification: None,
+        })
+        .await
+        .unwrap();
+    backend
+        .messages()
+        .add_to_local_folder(message_id, source.id)
+        .await
+        .unwrap();
+
+    let impact = backend.folders().deletion_impact(source.id).await.unwrap();
+    assert_eq!(impact.messages, 1);
+    assert_eq!(impact.uniquely_owned_messages, 1);
+    assert!(backend.folders().remove(source.id).await.is_err());
+
+    backend
+        .folders()
+        .remove_with_disposition(
+            source.id,
+            FolderDeleteDisposition::MoveToFolder(destination.id),
+        )
+        .await
+        .unwrap();
+    assert!(backend.messages().get(message_id).await.is_ok());
+    let page = backend
+        .messages()
+        .list(MessageFilter {
+            folder_id: Some(destination.id),
+            ..MessageFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, message_id);
 }
 
 #[tokio::test]

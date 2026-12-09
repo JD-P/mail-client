@@ -1,20 +1,21 @@
 use lizard_mail_backend::http_api::{CalDavClient, MailClient as Backend};
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use lizard_mail_backend::{
-    parse_query, Account, AccountBodyPolicy, AccountId, AccountKind, ArchiveInspection,
-    ArchiveLimits, Attachment, BackendError, BodyRetentionPolicy, CalDavEngineConfig,
-    CalDavIsolationConfig, CalendarAccount, CalendarAccountId, CalendarCollection,
-    CalendarDiscoveryReport, CalendarEvent, CalendarEventDraft, CalendarEventFilter,
-    CalendarEventId, CalendarId, CalendarMoment, CalendarSyncReport, Contact, ContactAddress,
-    ContactAddressHistoryEntry, ContactId, ContactMessageGroupFilter, ContactRelationship,
-    ContactSuggestion, Draft, DraftAttachmentDisposition, FilterAction, FilterCondition,
-    FilterRule, FilterRuleEvaluation, FilterRuleId, FindingPresentation, FindingSeverity, Folder,
-    FolderId, FolderKind, Heuristic, HeuristicEvaluation, HeuristicId, HeuristicSourceKind,
-    ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState, ImapCredential,
-    ImapMailboxSyncState, ImapSecurity, InboxClass, IntegrityAuditOptions, MailExportFormat,
-    MailSelection, MailTask, MailTaskId, MailTaskStatus, MailTransferLimits, MailingListSuggestion,
-    Message, MessageContentAvailability, MessageDirection, MessageFilter, MessageId,
-    MessageInstance, MessagePriority, MessageSummary, MetaContact, MetaContactId, MetaContactKind,
+    parse_query, Account, AccountBodyPolicy, AccountId, AccountKind, AccountRemovalImpact,
+    ArchiveInspection, ArchiveLimits, Attachment, BackendError, BodyRetentionPolicy,
+    CalDavEngineConfig, CalDavIsolationConfig, CalendarAccount, CalendarAccountId,
+    CalendarCollection, CalendarDiscoveryReport, CalendarEvent, CalendarEventDraft,
+    CalendarEventFilter, CalendarEventId, CalendarId, CalendarMoment, CalendarSyncReport, Contact,
+    ContactAddress, ContactAddressHistoryEntry, ContactId, ContactMessageGroupFilter,
+    ContactRelationship, ContactSuggestion, Draft, DraftAttachmentDisposition, FilterAction,
+    FilterCondition, FilterRule, FilterRuleEvaluation, FilterRuleId, FindingPresentation,
+    FindingSeverity, Folder, FolderDeleteDisposition, FolderDeletionImpact, FolderId, FolderKind,
+    Heuristic, HeuristicEvaluation, HeuristicId, HeuristicSourceKind, ImapAccountEngineConfig,
+    ImapAccountSyncReport, ImapAccountSyncState, ImapCredential, ImapMailboxSyncState,
+    ImapSecurity, InboxClass, IntegrityAuditOptions, MailExportFormat, MailSelection, MailTask,
+    MailTaskId, MailTaskStatus, MailTransferLimits, MailingListSuggestion, Message,
+    MessageContentAvailability, MessageDirection, MessageFilter, MessageId, MessageInstance,
+    MessagePriority, MessageSummary, MetaContact, MetaContactId, MetaContactKind,
     MetaContactMessageGroupFilter, MimeStructure, NewAccount, NewCalendarAccount, NewContact,
     NewContactRelationship, NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic,
     NewMailTask, NewMetaContact, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
@@ -54,6 +55,7 @@ pub enum Screen {
     Accounts,
     AccountEdit,
     AccountDeleteConfirm,
+    LocalDeleteConfirm,
     Onboarding,
     OnboardingEdit,
     OnboardingReview,
@@ -320,6 +322,9 @@ pub struct FolderDeleteEditor {
     pub folder_id: FolderId,
     pub expected_name: String,
     pub typed_name: String,
+    pub impact: FolderDeletionImpact,
+    pub choices: Vec<(FolderDeleteDisposition, String)>,
+    pub selected_choice: usize,
 }
 
 impl ComposeEditor {
@@ -1004,11 +1009,14 @@ pub enum AppCommand {
     FolderRename,
     FolderSave,
     FolderDelete,
+    FolderPreviousDeleteChoice,
+    FolderNextDeleteChoice,
     FolderConfirmDelete,
     FolderToggleSubscription,
     MessageMoveStart,
     MessageMoveConfirm,
     TrashMessage,
+    ConfirmLocalDelete,
     ReportMalicious,
     RescueSpam,
     ExplainSpam,
@@ -1067,6 +1075,7 @@ pub enum AppCommand {
     AccountSync,
     AccountDelete,
     AccountConfirmDelete,
+    AccountForceDelete,
     AccountCancelDelete,
     ContactEdit,
     ContactProfile,
@@ -1204,6 +1213,8 @@ pub struct MailApp {
     folder_return_selected: usize,
     folder_list_selected: usize,
     pub pending_account_delete: Option<AccountId>,
+    pub pending_account_delete_impact: Option<AccountRemovalImpact>,
+    pending_local_delete: Option<(MessageId, ThreadId, Screen)>,
     pub onboarding_account: Option<AccountId>,
     pub suggestions: Vec<ContactSuggestion>,
     pub onboarding_edit: Option<OnboardingEdit>,
@@ -1383,6 +1394,8 @@ impl MailApp {
             account_states: HashMap::new(),
             smtp_accounts,
             pending_account_delete: None,
+            pending_account_delete_impact: None,
+            pending_local_delete: None,
             compose_editor: None,
             compose_account_candidates: Vec::new(),
             compose_attachment_path: None,
@@ -1615,6 +1628,7 @@ impl MailApp {
             | Screen::SearchResults
             | Screen::FolderEdit
             | Screen::FolderDeleteConfirm
+            | Screen::LocalDeleteConfirm
             | Screen::AccountEdit
             | Screen::AccountDeleteConfirm
             | Screen::CalendarAccountEdit
@@ -1728,7 +1742,9 @@ impl MailApp {
             AppCommand::FolderNew => self.begin_new_folder(),
             AppCommand::FolderRename => self.begin_folder_rename(),
             AppCommand::FolderSave => self.save_folder().await?,
-            AppCommand::FolderDelete => self.begin_folder_delete(),
+            AppCommand::FolderDelete => self.begin_folder_delete().await?,
+            AppCommand::FolderPreviousDeleteChoice => self.cycle_folder_delete_choice(-1),
+            AppCommand::FolderNextDeleteChoice => self.cycle_folder_delete_choice(1),
             AppCommand::FolderConfirmDelete => self.confirm_folder_delete().await?,
             AppCommand::FolderToggleSubscription => self.toggle_folder_subscription().await?,
             AppCommand::MessageMoveStart => self.begin_message_move().await?,
@@ -1740,6 +1756,7 @@ impl MailApp {
                     self.trash_selected_message().await?;
                 }
             }
+            AppCommand::ConfirmLocalDelete => self.confirm_local_delete().await?,
             AppCommand::ReportMalicious => self.report_selected_malicious().await?,
             AppCommand::RescueSpam => self.rescue_selected_spam().await?,
             AppCommand::ExplainSpam => self.explain_selected_spam().await?,
@@ -1826,8 +1843,9 @@ impl MailApp {
             AppCommand::AccountEdit => self.begin_selected_account_edit().await?,
             AppCommand::AccountSave => self.save_account().await?,
             AppCommand::AccountSync => self.sync_selected_account()?,
-            AppCommand::AccountDelete => self.begin_account_delete(),
+            AppCommand::AccountDelete => self.begin_account_delete().await?,
             AppCommand::AccountConfirmDelete => self.confirm_account_delete().await?,
+            AppCommand::AccountForceDelete => self.force_account_delete().await?,
             AppCommand::AccountCancelDelete => self.cancel_account_delete(),
             AppCommand::ContactEdit => self.begin_selected_contact_edit().await?,
             AppCommand::ContactProfile => self.open_sender_profile().await?,
@@ -3649,24 +3667,70 @@ impl MailApp {
         Ok(())
     }
 
-    fn begin_folder_delete(&mut self) {
+    async fn begin_folder_delete(&mut self) -> Result<()> {
         let Some(folder) = self.folders.get(self.selected) else {
-            return;
+            return Ok(());
         };
         if folder.kind == FolderKind::Remote && self.account_sync_task.is_some() {
             self.status = Some("Wait for the current account synchronization to finish".into());
-            return;
+            return Ok(());
         }
+        let folder = folder.clone();
         let expected_name = folder
             .remote_name
             .clone()
             .unwrap_or_else(|| folder.name.clone());
+        let impact = self.backend.folders().deletion_impact(folder.id).await?;
+        let mut choices = Vec::new();
+        if folder.kind == FolderKind::Local
+            || !folder
+                .remote_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("INBOX"))
+        {
+            choices.push((
+                FolderDeleteDisposition::KeepInInbox,
+                "Keep otherwise-unowned messages in Inbox".into(),
+            ));
+        }
+        for destination in self.folders.iter().filter(|destination| {
+            destination.id != folder.id
+                && destination.kind == folder.kind
+                && (folder.kind == FolderKind::Local || destination.account_id == folder.account_id)
+        }) {
+            choices.push((
+                FolderDeleteDisposition::MoveToFolder(destination.id),
+                format!("Move otherwise-unowned messages to {}", destination.name),
+            ));
+        }
+        choices.push((
+            FolderDeleteDisposition::DeleteUnowned,
+            "Delete messages owned only by this folder".into(),
+        ));
         self.folder_delete_editor = Some(FolderDeleteEditor {
             folder_id: folder.id,
             expected_name,
             typed_name: String::new(),
+            impact,
+            choices,
+            selected_choice: 0,
         });
         self.screen = Screen::FolderDeleteConfirm;
+        Ok(())
+    }
+
+    fn cycle_folder_delete_choice(&mut self, delta: isize) {
+        let Some(editor) = self.folder_delete_editor.as_mut() else {
+            return;
+        };
+        let len = editor.choices.len();
+        if len == 0 {
+            return;
+        }
+        editor.selected_choice = editor
+            .selected_choice
+            .saturating_add_signed(delta)
+            .min(len - 1);
     }
 
     async fn confirm_folder_delete(&mut self) -> Result<()> {
@@ -3678,6 +3742,12 @@ impl MailApp {
             self.folder_delete_editor = Some(editor);
             return Ok(());
         }
+        let Some((disposition, _)) = editor.choices.get(editor.selected_choice) else {
+            self.status = Some("Choose what should happen to folder messages".into());
+            self.folder_delete_editor = Some(editor);
+            return Ok(());
+        };
+        let disposition = *disposition;
         let folder = self.backend.folders().get(editor.folder_id).await?;
         if folder.kind == FolderKind::Remote && self.account_sync_task.is_some() {
             self.status = Some("Wait for the current account synchronization to finish".into());
@@ -3685,14 +3755,19 @@ impl MailApp {
             return Ok(());
         }
         match folder.kind {
-            FolderKind::Local => self.backend.folders().remove(folder.id).await?,
+            FolderKind::Local => {
+                self.backend
+                    .folders()
+                    .remove_with_disposition(folder.id, disposition)
+                    .await?
+            }
             FolderKind::Remote => {
                 let account_id = folder.account_id.ok_or_else(|| {
                     BackendError::InvalidInput("remote folder is missing an account".into())
                 })?;
                 self.backend
                     .managed_imap_account_engine(ImapAccountEngineConfig::default())?
-                    .delete_mailbox(account_id, folder.id)
+                    .delete_mailbox_with_disposition(account_id, folder.id, disposition)
                     .await?;
             }
         }
@@ -3973,11 +4048,12 @@ impl MailApp {
             }
         }
         if operations.is_empty() {
-            self.status = Some(if message.instances.is_empty() {
-                "This local-only message has no server copy to move to Trash".into()
+            if message.instances.is_empty() {
+                self.pending_local_delete = Some((message_id, thread_id, self.screen));
+                self.screen = Screen::LocalDeleteConfirm;
             } else {
-                "This message is already in Trash".into()
-            });
+                self.status = Some("This message is already in Trash".into());
+            }
             return Ok(());
         }
         let mut queued_accounts = HashSet::new();
@@ -3992,6 +4068,20 @@ impl MailApp {
             self.enqueue_sync(account_id, false, false);
         }
         self.status = Some("Message moved to Trash; server synchronization is queued".into());
+        self.remove_selected_result_and_advance(thread_id, message_id)
+            .await
+    }
+
+    async fn confirm_local_delete(&mut self) -> Result<()> {
+        let Some((message_id, thread_id, return_screen)) = self.pending_local_delete.take() else {
+            return Ok(());
+        };
+        self.backend
+            .messages()
+            .delete_local_only(message_id)
+            .await?;
+        self.screen = return_screen;
+        self.status = Some("Permanently deleted the local-only message".into());
         self.remove_selected_result_and_advance(thread_id, message_id)
             .await
     }
@@ -7330,11 +7420,13 @@ impl MailApp {
             return Ok(());
         };
         let authentication = match account.credential_ref.as_deref() {
-            Some(reference) => if self.backend.credential_uses_oauth(reference).await? {
-                AccountAuthentication::OAuthAccessToken
-            } else {
-                AccountAuthentication::Password
-            },
+            Some(reference) => {
+                if self.backend.credential_uses_oauth(reference).await? {
+                    AccountAuthentication::OAuthAccessToken
+                } else {
+                    AccountAuthentication::Password
+                }
+            }
             None => AccountAuthentication::Password,
         };
         self.account_editor = Some(AccountEditor::from_account(
@@ -7589,22 +7681,51 @@ impl MailApp {
         }
     }
 
-    fn begin_account_delete(&mut self) {
+    async fn begin_account_delete(&mut self) -> Result<()> {
         if self.account_sync_task.is_some() {
             self.status = Some("Wait for the current account synchronization to finish".into());
-            return;
+            return Ok(());
         }
         if let Some(account_id) = self.selected_account().map(|account| account.id) {
+            let impact = self.backend.accounts().removal_impact(account_id).await?;
             self.pending_account_delete = Some(account_id);
+            self.pending_account_delete_impact = Some(impact);
             self.screen = Screen::AccountDeleteConfirm;
         }
+        Ok(())
     }
 
     async fn confirm_account_delete(&mut self) -> Result<()> {
+        if self
+            .pending_account_delete_impact
+            .is_some_and(AccountRemovalImpact::has_unsent_mail)
+        {
+            self.status = Some(
+                "Refusing ordinary removal because unsent mail exists; press uppercase X to discard it and remove the account"
+                    .into(),
+            );
+            return Ok(());
+        }
+        self.remove_pending_account(false).await
+    }
+
+    async fn force_account_delete(&mut self) -> Result<()> {
+        self.remove_pending_account(true).await
+    }
+
+    async fn remove_pending_account(&mut self, force: bool) -> Result<()> {
         let Some(account_id) = self.pending_account_delete.take() else {
             return Ok(());
         };
-        self.backend.accounts().remove(account_id).await?;
+        self.pending_account_delete_impact = None;
+        if force {
+            self.backend
+                .accounts()
+                .remove_with_unsent(account_id)
+                .await?;
+        } else {
+            self.backend.accounts().remove(account_id).await?;
+        }
         self.sync_queue
             .retain(|request| request.account_id != account_id);
         self.refresh_accounts().await?;
@@ -7621,6 +7742,7 @@ impl MailApp {
 
     fn cancel_account_delete(&mut self) {
         self.pending_account_delete = None;
+        self.pending_account_delete_impact = None;
         self.screen = Screen::Accounts;
     }
 
@@ -8777,6 +8899,14 @@ impl MailApp {
             Screen::FolderDeleteConfirm => {
                 self.folder_delete_editor = None;
                 self.screen = Screen::Folders;
+            }
+            Screen::LocalDeleteConfirm => {
+                let return_screen = self
+                    .pending_local_delete
+                    .take()
+                    .map_or(Screen::Reader, |(_, _, screen)| screen);
+                self.screen = return_screen;
+                self.status = Some("Trash cancelled".into());
             }
             Screen::MessageAttachments => {
                 let return_screen = self

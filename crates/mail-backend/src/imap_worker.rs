@@ -10,10 +10,10 @@
 
 use crate::{
     backend::DownloadAttemptGuard, AccountId, Backend, BackendConfig, BackendError,
-    CredentialProvider, DkimDnsResolver, Folder, FolderId, ImapAccountEngine,
-    ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState, ImapAccountSyncStatus,
-    ImapCredential, ImapMailboxSyncState, InitialImportReport, InitialImportStep,
-    MessageContentStatus, MessageId, Result, SecretValue, StorageUsage,
+    CredentialProvider, DkimDnsResolver, Folder, FolderDeleteDisposition, FolderId,
+    ImapAccountEngine, ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState,
+    ImapAccountSyncStatus, ImapCredential, ImapMailboxSyncState, InitialImportReport,
+    InitialImportStep, MessageContentStatus, MessageId, Result, SecretValue, StorageUsage,
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,7 @@ mod macos;
 #[cfg(windows)]
 pub(crate) mod windows;
 
-const WORKER_PROTOCOL_VERSION: u32 = 3;
+const WORKER_PROTOCOL_VERSION: u32 = 4;
 const MAX_WORKER_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORKER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORKER_ERROR_CHARS: usize = 4 * 1024;
@@ -180,7 +180,39 @@ impl IsolatedImapAccountEngine {
     pub async fn delete_mailbox(&self, account_id: AccountId, folder_id: FolderId) -> Result<()> {
         let cursor = self.backend.current_change_cursor().await?;
         let outcome = self
-            .execute(account_id, WorkerOperation::DeleteMailbox { folder_id })
+            .execute(
+                account_id,
+                WorkerOperation::DeleteMailbox {
+                    folder_id,
+                    disposition: None,
+                },
+            )
+            .await;
+        self.backend.publish_worker_changes(cursor).await?;
+        match outcome {
+            Ok(WorkerResult::Done) => Ok(()),
+            Ok(_) => Err(BackendError::Imap(
+                "isolated IMAP worker returned the wrong result type".into(),
+            )),
+            Err(error) => Err(error.into_backend_error()),
+        }
+    }
+
+    pub async fn delete_mailbox_with_disposition(
+        &self,
+        account_id: AccountId,
+        folder_id: FolderId,
+        disposition: FolderDeleteDisposition,
+    ) -> Result<()> {
+        let cursor = self.backend.current_change_cursor().await?;
+        let outcome = self
+            .execute(
+                account_id,
+                WorkerOperation::DeleteMailbox {
+                    folder_id,
+                    disposition: Some(disposition),
+                },
+            )
             .await;
         self.backend.publish_worker_changes(cursor).await?;
         match outcome {
@@ -781,6 +813,7 @@ enum WorkerOperation {
     },
     DeleteMailbox {
         folder_id: FolderId,
+        disposition: Option<FolderDeleteDisposition>,
     },
     SetMailboxSubscription {
         folder_id: FolderId,
@@ -1168,10 +1201,16 @@ async fn run_worker_request(
             .rename_mailbox(request.account_id, folder_id, new_remote_name)
             .await
             .map(WorkerResult::Folder),
-        WorkerOperation::DeleteMailbox { folder_id } => engine
-            .delete_mailbox(request.account_id, folder_id)
-            .await
-            .map(|()| WorkerResult::Done),
+        WorkerOperation::DeleteMailbox {
+            folder_id,
+            disposition,
+        } => match disposition {
+            Some(disposition) => engine
+                .delete_mailbox_with_disposition(request.account_id, folder_id, disposition)
+                .await,
+            None => engine.delete_mailbox(request.account_id, folder_id).await,
+        }
+        .map(|()| WorkerResult::Done),
         WorkerOperation::SetMailboxSubscription {
             folder_id,
             subscribed,

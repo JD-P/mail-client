@@ -147,6 +147,7 @@ engine_operations! {
         create_mailbox(id: AccountId, name: String) -> Folder;
         rename_mailbox(id: AccountId, folder_id: FolderId, name: String) -> Folder;
         delete_mailbox(id: AccountId, folder_id: FolderId) -> ();
+        delete_mailbox_with_disposition(id: AccountId, folder_id: FolderId, disposition: FolderDeleteDisposition) -> ();
         set_mailbox_subscription(id: AccountId, folder_id: FolderId, subscribed: bool) -> ();
         fetch_message_content(id: MessageId) -> MessageContentStatus;
     }

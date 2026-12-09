@@ -5,10 +5,10 @@ use crate::backend::{
 use crate::imap::{imap_fetch_state, ImapObjectIdKind};
 use crate::imap_mutation::normalize_mutable_flags;
 use crate::{
-    Account, AccountId, AccountKind, Backend, BackendError, Folder, FolderId, ImapMutation,
-    ImapMutationConflictKind, ImapMutationOperation, ImapMutationStatus, ImapSecurity,
-    MessageContentAvailability, MessageContentStatus, MessageId, OfflineDownloadProgress,
-    RemoteMessageIdentity, Result,
+    Account, AccountId, AccountKind, Backend, BackendError, Folder, FolderDeleteDisposition,
+    FolderId, FolderKind, ImapMutation, ImapMutationConflictKind, ImapMutationOperation,
+    ImapMutationStatus, ImapSecurity, MessageContentAvailability, MessageContentStatus, MessageId,
+    OfflineDownloadProgress, RemoteMessageIdentity, Result,
 };
 use async_imap::extensions::idle::IdleResponse;
 use async_imap::types::{Capabilities, Capability, CopyUid, NameAttribute};
@@ -578,6 +578,114 @@ impl ImapAccountEngine {
         .await;
         let _ = timeout(self.config.command_timeout, session.logout()).await;
         result.map_err(|_| BackendError::Imap("deleting the remote mailbox timed out".into()))?
+    }
+
+    pub async fn delete_mailbox_with_disposition(
+        &self,
+        account_id: AccountId,
+        folder_id: FolderId,
+        disposition: FolderDeleteDisposition,
+    ) -> Result<()> {
+        self.require_folder_account(account_id, folder_id).await?;
+        let destination = match disposition {
+            FolderDeleteDisposition::DeleteUnowned => None,
+            FolderDeleteDisposition::MoveToFolder(destination_id) => {
+                let destination = self.backend.folders().get(destination_id).await?;
+                if destination.id == folder_id
+                    || destination.kind != FolderKind::Remote
+                    || destination.account_id != Some(account_id)
+                {
+                    return Err(BackendError::InvalidInput(
+                        "the destination must be another server folder in the same account".into(),
+                    ));
+                }
+                Some(destination.id)
+            }
+            FolderDeleteDisposition::KeepInInbox => {
+                let folders = self.backend.folders().list(Some(account_id)).await?;
+                let mut inboxes = folders.into_iter().filter(|folder| {
+                    folder.id != folder_id
+                        && folder.kind == FolderKind::Remote
+                        && folder
+                            .remote_name
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("INBOX"))
+                });
+                let Some(inbox) = inboxes.next() else {
+                    return Err(BackendError::Conflict(
+                        "this account does not have a distinct server Inbox to preserve messages in"
+                            .into(),
+                    ));
+                };
+                if inboxes.next().is_some() {
+                    return Err(BackendError::Conflict(
+                        "this account has more than one server folder named Inbox".into(),
+                    ));
+                }
+                Some(inbox.id)
+            }
+        };
+
+        let account = self.load_imap_account(account_id).await?;
+        let (mut session, capabilities) = self.connect_and_authenticate(&account).await?;
+        let operation = async {
+            if let Some(destination_id) = destination {
+                if self
+                    .backend
+                    .folders()
+                    .has_unfinished_mutations(folder_id)
+                    .await?
+                {
+                    return Err(BackendError::Conflict(
+                        "remote mailbox has an unfinished message mutation".into(),
+                    ));
+                }
+                let message_ids = self
+                    .backend
+                    .folders()
+                    .uniquely_owned_message_ids(folder_id)
+                    .await?;
+                for message_id in message_ids {
+                    self.backend
+                        .imap_mutations()
+                        .move_to(message_id, folder_id, destination_id)
+                        .await?;
+                }
+                while self
+                    .backend
+                    .folders()
+                    .has_unfinished_mutations(folder_id)
+                    .await?
+                {
+                    let report = self
+                        .process_mutations(&mut session, account_id, &capabilities)
+                        .await?;
+                    if report.conflicts > 0 {
+                        return Err(BackendError::Conflict(
+                            "a message could not be preserved before mailbox deletion".into(),
+                        ));
+                    }
+                    if report.attempted == 0 {
+                        return Err(BackendError::Conflict(
+                            "message preservation did not make progress".into(),
+                        ));
+                    }
+                }
+            }
+            self.backend
+                .folders()
+                .delete_remote_with_disposition(
+                    &mut session,
+                    folder_id,
+                    FolderDeleteDisposition::DeleteUnowned,
+                )
+                .await
+        };
+        let result = timeout(self.config.folder_sync_timeout, operation).await;
+        let _ = timeout(self.config.command_timeout, session.logout()).await;
+        result.map_err(|_| {
+            BackendError::Imap("preserving mail and deleting the remote mailbox timed out".into())
+        })?
     }
 
     pub async fn set_mailbox_subscription(

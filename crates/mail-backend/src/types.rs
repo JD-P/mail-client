@@ -127,6 +127,22 @@ pub struct Account {
     pub created_at: i64,
 }
 
+/// Data which would be discarded when an account is removed.
+///
+/// Drafts which were already sent are deliberately omitted: their immutable
+/// submission history is not mail waiting to leave the profile.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AccountRemovalImpact {
+    pub unsent_drafts: u64,
+    pub unsent_submissions: u64,
+}
+
+impl AccountRemovalImpact {
+    pub const fn has_unsent_mail(self) -> bool {
+        self.unsent_drafts > 0 || self.unsent_submissions > 0
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NewAccount {
     pub name: String,
@@ -353,6 +369,23 @@ pub struct Folder {
     pub kind: FolderKind,
     pub remote_name: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FolderDeletionImpact {
+    pub messages: u64,
+    pub uniquely_owned_messages: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderDeleteDisposition {
+    /// Keep messages which would otherwise become unowned in Lizard's inbox.
+    KeepInInbox,
+    /// Give every message in the deleted folder a membership in this folder.
+    MoveToFolder(FolderId),
+    /// Delete messages which have no other local or remote owner.
+    DeleteUnowned,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -4,16 +4,20 @@ mail_operations! {
         Admin add(account: NewAccount) -> Account;
         Read list() -> Vec<Account>;
         Read get(id: AccountId) -> Account;
+        Read removal_impact(id: AccountId) -> AccountRemovalImpact;
         Admin update(id: AccountId, account: NewAccount) -> Account;
         Admin remove(id: AccountId) -> ();
+        Admin remove_with_unsent(id: AccountId) -> ();
         Admin set_trusted_authserv_ids(id: AccountId, values: Vec<String>) -> Account;
     }
     folders Folders {
         Write add(folder: NewFolder) -> Folder;
         Read list(account_id: Option<AccountId>) -> Vec<Folder>;
         Read get(id: FolderId) -> Folder;
+        Read deletion_impact(id: FolderId) -> FolderDeletionImpact;
         Write update(id: FolderId, folder: NewFolder) -> Folder;
         Write remove(id: FolderId) -> ();
+        Write remove_with_disposition(id: FolderId, disposition: FolderDeleteDisposition) -> ();
         Read shortcuts() -> Vec<FolderShortcut>;
         Local bind_shortcut(digit: u8, folder_id: FolderId) -> FolderShortcut;
     }
