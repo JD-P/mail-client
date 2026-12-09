@@ -14,38 +14,39 @@ use lizard::runtime::{
     SelectionFragment,
 };
 use lizard_mail_backend::http_api::MailClient as Backend;
-#[cfg(test)]
-use lizard_mail_backend::BackendConfig;
 use lizard_mail_backend::remote_images::{RemoteImagePreference, RemoteImagePromptAnswer};
 use lizard_mail_backend::security_explanations::{
     finding_summary, OPENPGP_KEY_GENERATION_HINT, OPENPGP_KEY_GENERATION_INPUT_LIMIT,
 };
+#[cfg(test)]
+use lizard_mail_backend::BackendConfig;
 use lizard_mail_backend::{
-    parse_query, restore_profile_backup, Account, AccountBodyPolicy, AccountId, AccountKind,
-    AccountRemovalImpact, AddressMessageGroup, Attachment, AutomationEvaluationStatus,
-    BackendEvent, BodyRetentionPolicy, CalDavEngineConfig, CalendarAccount, CalendarAccountId,
-    CalendarAttendee, CalendarCollection, CalendarEvent, CalendarEventDraft, CalendarEventFilter,
-    CalendarEventId, CalendarId, CalendarMoment, Contact, ContactAddress,
-    ContactAddressHistoryEntry, ContactId, ContactMessageGroup, ContactMessageGroupFilter,
-    ContactRelationship, DkimAuthenticationStatus, DkimSignatureStatus, Draft,
-    DraftAttachmentDisposition, DraftContent, DraftId, DraftStatus, FilterAction, FilterCondition,
-    FilterRule, FilterRuleApplication, FilterRuleId, FilterRulePreview, FilterRuleReplay,
-    FindingPresentation, FindingSeverity, FindingTargetKind, Folder, FolderDeleteDisposition,
-    FolderDeletionImpact, FolderId, FolderKind, Heuristic, HeuristicId, HeuristicPreview,
-    HeuristicSourceKind, ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState,
-    ImapAccountSyncStatus, ImapCredential, ImapMailboxSyncState, ImapSecurity, ImapSettings,
-    InboxClass, IntegrityAuditOptions, IntegrityAuditReport, MailExportFormat, MailSelection,
-    MailTask, MailTaskId, MailTaskStatus, MailTransferLimits, MailingListSuggestion, Message,
-    MessageFilter, MessageId, MessageSummary, MetaContact, MetaContactId, MetaContactKind,
-    NewAccount, NewCalendarAccount, NewContact, NewDraftAttachment, NewFilterRule, NewFolder,
-    NewHeuristic, NewMailTask, NewMetaContact, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
-    OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource, OpenPgpDraftMode,
-    OpenPgpDraftSecurity, OpenPgpSearchStatus, OpenPgpSecretKeyProvider, OpenPgpSigningProfile,
-    Page, ProfileRestoreReport, QueryExpr, RelationshipKind, RemoteContentPolicy, ReplyAudience,
-    SavedSearch, SavedSearchId, SearchRequest, SendingLimits, SmtpAccount, SmtpAuthMethod,
-    SmtpEngineConfig, SmtpSecurity, SmtpSettings, StorageUsage, Submission, SubmissionId,
-    SubmissionStatus, TagId, ThreadId, ThreadWorkStatus, UserClassification, UserTag, WarmRoute,
-    WorkflowView, MAX_TASK_DESCRIPTION_BYTES,
+    attachment_export_decision, parse_query, restore_profile_backup, Account, AccountBodyPolicy,
+    AccountId, AccountKind, AccountRemovalImpact, AddressMessageGroup, Attachment,
+    AttachmentExportDecision, AutomationEvaluationStatus, BackendEvent, BodyRetentionPolicy,
+    CalDavEngineConfig, CalendarAccount, CalendarAccountId, CalendarAttendee, CalendarCollection,
+    CalendarEvent, CalendarEventDraft, CalendarEventFilter, CalendarEventId, CalendarId,
+    CalendarMoment, Contact, ContactAddress, ContactAddressHistoryEntry, ContactId,
+    ContactMessageGroup, ContactMessageGroupFilter, ContactRelationship, DkimAuthenticationStatus,
+    DkimSignatureStatus, Draft, DraftAttachmentDisposition, DraftContent, DraftId, DraftStatus,
+    FilterAction, FilterCondition, FilterRule, FilterRuleApplication, FilterRuleId,
+    FilterRulePreview, FilterRuleReplay, FindingPresentation, FindingSeverity, FindingTargetKind,
+    Folder, FolderDeleteDisposition, FolderDeletionImpact, FolderId, FolderKind, Heuristic,
+    HeuristicId, HeuristicPreview, HeuristicSourceKind, ImapAccountEngineConfig,
+    ImapAccountSyncReport, ImapAccountSyncState, ImapAccountSyncStatus, ImapCredential,
+    ImapMailboxSyncState, ImapSecurity, ImapSettings, InboxClass, IntegrityAuditOptions,
+    IntegrityAuditReport, MailExportFormat, MailSelection, MailTask, MailTaskId, MailTaskStatus,
+    MailTransferLimits, MailingListSuggestion, Message, MessageFilter, MessageId, MessageSummary,
+    MetaContact, MetaContactId, MetaContactKind, NewAccount, NewCalendarAccount, NewContact,
+    NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic, NewMailTask, NewMetaContact,
+    NewSavedSearch, NewUserTag, OfflineDownloadPolicy, OpenPgpBindingState, OpenPgpCertificate,
+    OpenPgpCertificateSource, OpenPgpDraftMode, OpenPgpDraftSecurity, OpenPgpSearchStatus,
+    OpenPgpSecretKeyProvider, OpenPgpSigningProfile, Page, ProfileRestoreReport, QueryExpr,
+    RelationshipKind, RemoteContentPolicy, ReplyAudience, SavedSearch, SavedSearchId,
+    SearchRequest, SendingLimits, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
+    SmtpSettings, StorageUsage, Submission, SubmissionId, SubmissionStatus, TagId, ThreadId,
+    ThreadWorkStatus, UninspectableArchiveWarning, UserClassification, UserTag, WarmRoute,
+    WorkflowView, ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE, MAX_TASK_DESCRIPTION_BYTES,
 };
 use std::{
     cell::OnceCell,
@@ -260,6 +261,7 @@ enum Screen {
     MessageTags,
     SecurityEvidence,
     LinkReview,
+    AttachmentReview,
     Waiting,
     Folders,
     FolderEdit,
@@ -1202,6 +1204,7 @@ struct Bootstrap {
     queues: HashMap<Queue, WorkflowPage>,
     appearance: AppearanceMode,
     compact_rows: bool,
+    allow_executable_attachments: bool,
     external_editor: String,
     smtp_worker: Arc<BackgroundWorker>,
     event_worker: Arc<BackgroundWorker>,
@@ -1282,6 +1285,7 @@ struct App {
     tag_name: String,
     security_message_id: Option<MessageId>,
     pending_link: Option<(MessageId, String)>,
+    pending_attachment_export: Option<(MessageId, String, UninspectableArchiveWarning)>,
     waiting_editor: Option<waiting::Editor>,
     checking_waits: bool,
     folder_states: HashMap<FolderId, ImapMailboxSyncState>,
@@ -1336,6 +1340,7 @@ struct App {
     storage_transfer: StorageTransferEditor,
     appearance: AppearanceMode,
     compact_rows: bool,
+    allow_executable_attachments: bool,
     external_editor: String,
     search_input_id: text_input::Id,
     search_input: String,
@@ -1425,6 +1430,7 @@ impl App {
             tag_name: String::new(),
             security_message_id: None,
             pending_link: None,
+            pending_attachment_export: None,
             waiting_editor: None,
             checking_waits: false,
             folder_states: HashMap::new(),
@@ -1496,6 +1502,7 @@ impl App {
             },
             appearance: AppearanceMode::Standard,
             compact_rows: false,
+            allow_executable_attachments: false,
             external_editor: env::var("EDITOR").unwrap_or_default(),
             search_input_id: text_input::Id::unique(),
             search_input: String::new(),
@@ -1651,7 +1658,10 @@ impl App {
     }
 
     fn refresh_visible_bulk_selection(&mut self, items: &[MessageSummary]) {
-        let visible: HashMap<_, _> = items.iter().map(|mail| (mail.id, mail.inbox_class)).collect();
+        let visible: HashMap<_, _> = items
+            .iter()
+            .map(|mail| (mail.id, mail.inbox_class))
+            .collect();
         for mail in &self.messages {
             if let std::collections::hash_map::Entry::Occupied(mut selected) =
                 self.selected_messages.entry(mail.id)
@@ -1787,6 +1797,7 @@ enum UiMessage {
     OpenRawMessage(MessageId),
     RawMessageLoaded(MessageId, Result<RawMessageView, String>),
     BeginAttachmentExport(MessageId, String),
+    ConfirmAttachmentExport,
     BeginRawExport(MessageId),
     Exported(Result<Option<String>, String>),
     Move(message_move::Event),
@@ -2082,6 +2093,7 @@ enum UiMessage {
     OpenPreferences,
     AppearanceCycle,
     ToggleCompactRows,
+    ToggleExecutableAttachments,
     ExternalEditorChanged(String),
     SavePreferences,
     PreferencesSaved(Result<(), String>),
@@ -2107,7 +2119,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             if app.screen == Screen::Mail && app.active_tab.is_some() {
                 tasks.push(iced::window::get_latest().and_then(read_reader_viewport));
             }
-            if let Some(backend) = app.backend.clone().filter(|backend| !app.checking_waits && !backend.is_remote()) {
+            if let Some(backend) = app
+                .backend
+                .clone()
+                .filter(|backend| !app.checking_waits && !backend.is_remote())
+            {
                 app.checking_waits = true;
                 tasks.push(Task::perform(
                     async move {
@@ -2130,7 +2146,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 }
             }
             if app.last_auto_sync.elapsed() >= Duration::from_secs(5 * 60)
-                && app.backend.as_ref().is_some_and(|backend| !backend.is_remote())
+                && app
+                    .backend
+                    .as_ref()
+                    .is_some_and(|backend| !backend.is_remote())
             {
                 app.last_auto_sync = Instant::now();
                 let ids = app
@@ -2183,6 +2202,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.queue_cache = data.queues;
                     app.appearance = data.appearance;
                     app.compact_rows = data.compact_rows;
+                    app.allow_executable_attachments = data.allow_executable_attachments;
                     app.external_editor = data.external_editor;
                     app.smtp_worker = Some(data.smtp_worker);
                     app.event_worker = Some(data.event_worker);
@@ -2200,7 +2220,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             .iter()
                             .map(|account| account.id)
                             .collect::<Vec<_>>();
-                        if app.backend.as_ref().is_some_and(|backend| !backend.is_remote()) {
+                        if app
+                            .backend
+                            .as_ref()
+                            .is_some_and(|backend| !backend.is_remote())
+                        {
                             for id in ids {
                                 queue_account_sync(app, id);
                             }
@@ -2578,6 +2602,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         }
         UiMessage::ReturnToMail => {
             app.pending_link = None;
+            app.pending_attachment_export = None;
             app.move_picker = None;
             app.rescue_prompt = None;
             app.trash_confirmation = None;
@@ -2998,7 +3023,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::BulkSelectAll => {
-            if app.bulk_selection_task.is_some() || app.mode != ViewMode::Inbox || app.loading_list {
+            if app.bulk_selection_task.is_some() || app.mode != ViewMode::Inbox || app.loading_list
+            {
                 return Task::none();
             }
             let Some(cursor) = app.next_cursor.clone() else {
@@ -3039,7 +3065,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         }
         UiMessage::BulkRescue if app.bulk_selection_task.is_none() && app.has_spam_selection() => {
             let ids = app.selected_messages.keys().copied().collect();
-            update(app, UiMessage::ApplySpamRescue(SpamRescueTarget::Messages(ids)))
+            update(
+                app,
+                UiMessage::ApplySpamRescue(SpamRescueTarget::Messages(ids)),
+            )
         }
         UiMessage::BulkRescue => Task::none(),
         UiMessage::BulkApply(action) => {
@@ -3157,7 +3186,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         },
                     );
                     if app.active_tab == Some(id) {
-                        Task::batch([maybe_render_active(app, id), refresh_reader_toolbar(app, id)])
+                        Task::batch([
+                            maybe_render_active(app, id),
+                            refresh_reader_toolbar(app, id),
+                        ])
                     } else {
                         Task::none()
                     }
@@ -3169,7 +3201,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
         }
         UiMessage::ReaderToolbarLoaded(id, request, result) => {
-            if let Some(mail) = app.loaded.get_mut(&id).filter(|mail| mail.toolbar_request == request) {
+            if let Some(mail) = app
+                .loaded
+                .get_mut(&id)
+                .filter(|mail| mail.toolbar_request == request)
+            {
                 match result {
                     Ok(toolbar) => mail.toolbar = toolbar,
                     Err(error) if app.active_tab == Some(id) => {
@@ -3532,7 +3568,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             };
             app.status = "Loading the exact RFC 5322 message…".into();
-            Task::perform(load_raw_message(backend, id), move |result| UiMessage::RawMessageLoaded(id, result))
+            Task::perform(load_raw_message(backend, id), move |result| {
+                UiMessage::RawMessageLoaded(id, result)
+            })
         }
         UiMessage::RawMessageLoaded(id, result) => {
             if app.screen != Screen::SecurityEvidence || app.security_message_id != Some(id) {
@@ -3560,11 +3598,52 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             else {
                 return Task::none();
             };
-            if let Some(reason) = attachment_export_denial(mail.needs_sender_review(), attachment) {
-                app.status = reason.into();
-                return Task::none();
+            match attachment_export_decision(
+                &mail.message,
+                attachment,
+                mail.actionable_once,
+                app.allow_executable_attachments,
+            ) {
+                AttachmentExportDecision::Block(block) => {
+                    app.status = block.message().into();
+                    return Task::none();
+                }
+                AttachmentExportDecision::Confirm(warning) => {
+                    app.pending_attachment_export = Some((message_id, attachment_id, warning));
+                    app.screen = Screen::AttachmentReview;
+                    return Task::none();
+                }
+                AttachmentExportDecision::Allow => {}
             }
             let name = safe_attachment_name(attachment);
+            begin_file_export(
+                app,
+                ExportTarget::Attachment {
+                    message_id,
+                    attachment_id,
+                },
+                &name,
+            )
+        }
+        UiMessage::ConfirmAttachmentExport => {
+            if app.screen != Screen::AttachmentReview {
+                return Task::none();
+            }
+            let Some((message_id, attachment_id, _)) = app.pending_attachment_export.take() else {
+                return Task::none();
+            };
+            let Some(attachment) = app.loaded.get(&message_id).and_then(|mail| {
+                mail.message
+                    .attachments
+                    .iter()
+                    .find(|attachment| attachment.id == attachment_id)
+            }) else {
+                app.screen = Screen::Mail;
+                app.status = "This attachment is no longer available".into();
+                return Task::none();
+            };
+            let name = safe_attachment_name(attachment);
+            app.screen = Screen::Mail;
             begin_file_export(
                 app,
                 ExportTarget::Attachment {
@@ -3784,10 +3863,15 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             };
             app.tag_message_id = Some(id);
-            Task::perform(load_message_tags(backend, id), move |result| UiMessage::MessageTagsLoaded(id, result))
+            Task::perform(load_message_tags(backend, id), move |result| {
+                UiMessage::MessageTagsLoaded(id, result)
+            })
         }
         UiMessage::MessageTagsLoaded(id, result) => {
-            if app.screen != Screen::Mail || app.active_tab != Some(id) || app.tag_message_id != Some(id) {
+            if app.screen != Screen::Mail
+                || app.active_tab != Some(id)
+                || app.tag_message_id != Some(id)
+            {
                 return Task::none();
             }
             match result {
@@ -6884,6 +6968,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.compact_rows = !app.compact_rows;
             save_preferences_task(app)
         }
+        UiMessage::ToggleExecutableAttachments => {
+            app.allow_executable_attachments = !app.allow_executable_attachments;
+            save_preferences_task(app)
+        }
         UiMessage::ExternalEditorChanged(value) => {
             app.external_editor = value;
             Task::none()
@@ -6950,7 +7038,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             if kinds.iter().any(|kind| {
                 kind.starts_with("thread_")
                     || kind.starts_with("user_tag_")
-                    || matches!(*kind,
+                    || matches!(
+                        *kind,
                         "message_user_tag_changed"
                             | "contact_relationship_changed"
                             | "meta_contact_added"
@@ -7075,6 +7164,7 @@ fn view(app: &App) -> Element<'_, UiMessage> {
         Screen::MessageTags => message_tags_view(app),
         Screen::SecurityEvidence => security_evidence_view(app),
         Screen::LinkReview => link_review_view(app),
+        Screen::AttachmentReview => attachment_review_view(app),
         Screen::Waiting => waiting::view(app),
         Screen::Folders => folders_view(app),
         Screen::FolderEdit => folder_editor_view(app),
@@ -7532,8 +7622,8 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
             column![
                 text(summary).size(11).color(DANGER),
                 text(format!("Type {:?} to confirm.", account.name))
-                .size(11)
-                .color(DANGER),
+                    .size(11)
+                    .color(DANGER),
                 row![
                     text_input("Account name", &app.account_delete_text)
                         .on_input(UiMessage::AccountDeleteTextChanged)
@@ -8225,9 +8315,15 @@ fn reader_attachments(app: &App, mail: &LoadedMail) -> Element<'static, UiMessag
     if message.attachments.is_empty() {
         return Space::with_height(Length::Shrink).into();
     }
-    let needs_review = mail.needs_sender_review();
     let mut rows = column![text("Attachments").size(15).color(INK)].spacing(8);
-    if needs_review {
+    if mail.message.summary.inbox_class == InboxClass::Spam {
+        rows = rows.push(
+            container(text("Rescue this message, then trust the conversation once or add the sender to Contacts before exporting attachments.").size(12).color(INK))
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(panel(PAPER, LINE)),
+        );
+    } else if mail.needs_sender_review() {
         rows = rows.push(
             container(text(BLUE_ATTACHMENT_EXPORT_HELP).size(12).color(INK))
                 .padding([6, 10])
@@ -8242,10 +8338,24 @@ fn reader_attachments(app: &App, mail: &LoadedMail) -> Element<'static, UiMessag
             .as_deref()
             .or(attachment.declared_media_type.as_deref())
             .unwrap_or("unknown type");
-        let denial = attachment_export_denial(needs_review, attachment);
+        let decision = attachment_export_decision(
+            message,
+            attachment,
+            mail.actionable_once,
+            app.allow_executable_attachments,
+        );
+        let denial = match &decision {
+            AttachmentExportDecision::Block(block) => Some(block.message()),
+            _ => None,
+        };
+        let explanation = if matches!(decision, AttachmentExportDecision::Confirm(_)) {
+            "Review the archive warning before choosing where to save it."
+        } else {
+            denial.unwrap_or("Choose where to save a copy of this attachment.")
+        };
         let export = reader_action(
             "Export…",
-            denial.unwrap_or("Choose where to save a copy of this attachment."),
+            explanation,
             if denial.is_some() { DANGER } else { COLD },
             (denial.is_none() && !app.export_in_progress).then(|| {
                 UiMessage::BeginAttachmentExport(message.summary.id, attachment.id.clone())
@@ -11058,7 +11168,7 @@ fn storage_view(app: &App) -> Element<'_, UiMessage> {
 fn preferences_view(app: &App) -> Element<'_, UiMessage> {
     column![
         management_header(
-            "Appearance and tools",
+            "Appearance, security, and tools",
             "These are bounded, non-secret frontend preferences."
         ),
         container(
@@ -11080,6 +11190,22 @@ fn preferences_view(app: &App) -> Element<'_, UiMessage> {
                     UiMessage::ToggleCompactRows,
                     FYI
                 ),
+                text("Attachment security").size(13).color(INK),
+                setting_button(
+                    format!(
+                        "Allow executable attachments · {}",
+                        if app.allow_executable_attachments {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    ),
+                    UiMessage::ToggleExecutableAttachments,
+                    if app.allow_executable_attachments { DANGER } else { SUCCESS }
+                ),
+                text("Off by default. Enabling this permits direct executable attachments, but deceptive double extensions and archives containing executables remain blocked.")
+                    .size(10)
+                    .color(MUTED),
                 text("External editor command").size(11).color(MUTED),
                 text_input("$EDITOR, e.g. nvim", &app.external_editor)
                     .on_input(UiMessage::ExternalEditorChanged)
@@ -11293,13 +11419,15 @@ fn inbox_rows(app: &App) -> Element<'_, UiMessage> {
     let mut rows = column![].spacing(5);
     for (index, message) in app.messages.iter().enumerate() {
         let row = container(message_row(app, message, index));
-        rows = rows.push(if app.active_tab == Some(message.id)
-            || (app.active_tab.is_none() && app.message_cursor == Some(index))
-        {
-            row.id(message_list_scroll::row_id(message.id))
-        } else {
-            row
-        });
+        rows = rows.push(
+            if app.active_tab == Some(message.id)
+                || (app.active_tab.is_none() && app.message_cursor == Some(index))
+            {
+                row.id(message_list_scroll::row_id(message.id))
+            } else {
+                row
+            },
+        );
     }
     if let Some(_cursor) = &app.next_cursor {
         rows = rows.push(
@@ -11340,7 +11468,9 @@ fn inbox_rows(app: &App) -> Element<'_, UiMessage> {
 fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
     if app.bulk_selection_task.is_some() {
         return row![
-            text("Selecting all matching messages…").size(11).color(MUTED),
+            text("Selecting all matching messages…")
+                .size(11)
+                .color(MUTED),
             small_button("Cancel", MUTED, UiMessage::BulkClear),
         ]
         .spacing(8)
@@ -11349,10 +11479,12 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
     }
     let count = app.selected_messages.len();
     let can_select_all = app.queue == Queue::Spam
-        || matches!(app.scope, ListScope::Search(_) | ListScope::Person(..) | ListScope::Address(_));
+        || matches!(
+            app.scope,
+            ListScope::Search(_) | ListScope::Person(..) | ListScope::Address(_)
+        );
     if count == 0 {
-        let loading_sender =
-            app.loading_addresses && matches!(app.scope, ListScope::Address(_));
+        let loading_sender = app.loading_addresses && matches!(app.scope, ListScope::Address(_));
         let loaded = !app.loading_list && !loading_sender && !app.messages.is_empty();
         let label = if can_select_all && app.next_cursor.is_none() {
             "Select all"
@@ -11650,11 +11782,14 @@ fn reader(app: &App) -> Element<'_, UiMessage> {
         } else {
             reader_empty(app)
         };
-    container(column![reader_tabs::view(&app.tabs, app.active_tab), content])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(panel(READER_CHROME, LINE))
-        .into()
+    container(column![
+        reader_tabs::view(&app.tabs, app.active_tab),
+        content
+    ])
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(panel(READER_CHROME, LINE))
+    .into()
 }
 
 fn reader_empty(app: &App) -> Element<'_, UiMessage> {
@@ -12291,6 +12426,72 @@ fn link_review_view(app: &App) -> Element<'_, UiMessage> {
     .into()
 }
 
+fn attachment_review_view(app: &App) -> Element<'_, UiMessage> {
+    let Some((message_id, attachment_id, warning)) = &app.pending_attachment_export else {
+        return empty_state(
+            "Attachment unavailable",
+            "Press Esc to return to the message.",
+        );
+    };
+    let Some(attachment) = app.loaded.get(message_id).and_then(|mail| {
+        mail.message
+            .attachments
+            .iter()
+            .find(|attachment| &attachment.id == attachment_id)
+    }) else {
+        return empty_state(
+            "Attachment unavailable",
+            "Press Esc to return to the message.",
+        );
+    };
+    let name = safe_attachment_name(attachment);
+    let mut detail = column![
+        text(warning.headline()).size(22).color(DANGER),
+        text(reader_links::display_destination(&name))
+            .size(16)
+            .wrapping(text::Wrapping::Glyph)
+            .color(INK),
+        text(warning.explanation())
+            .size(13)
+            .wrapping(text::Wrapping::Word)
+            .color(INK),
+    ]
+    .spacing(12);
+    if let Some(reason) = &warning.reason {
+        detail = detail.push(
+            text(format!("Inspection detail: {reason}"))
+                .size(11)
+                .wrapping(text::Wrapping::Word)
+                .color(MUTED),
+        );
+    }
+    column![
+        management_header(
+            "Review attachment warning",
+            "Lizard could not verify the contents of this archive before export."
+        ),
+        container(detail)
+            .padding(24)
+            .max_width(760)
+            .width(Length::Fill),
+        container(
+            row![
+                small_button("Cancel", MUTED, UiMessage::ReturnToMail),
+                small_button(
+                    "Export archive anyway…",
+                    DANGER,
+                    UiMessage::ConfirmAttachmentExport
+                ),
+            ]
+            .spacing(8)
+        )
+        .padding(16),
+    ]
+    .height(Length::Fill)
+    .width(Length::Fill)
+    .into()
+}
+
 fn link_safety_section(mail: &LoadedMail) -> Element<'_, UiMessage> {
     if mail.links.is_empty() {
         return Space::with_height(Length::Shrink).into();
@@ -12632,7 +12833,10 @@ fn load_active_reader(app: &mut App, id: MessageId) -> Task<UiMessage> {
         return Task::none();
     }
     if app.loaded.contains_key(&id) {
-        return Task::batch([maybe_render_active(app, id), refresh_reader_toolbar(app, id)]);
+        return Task::batch([
+            maybe_render_active(app, id),
+            refresh_reader_toolbar(app, id),
+        ]);
     }
     let Some(backend) = app.backend.clone() else {
         return Task::none();
@@ -12724,7 +12928,10 @@ fn preserve_message_cursor(app: &mut App, selected: Option<MessageId>) {
     } else {
         selected
             .and_then(|id| app.messages.iter().position(|message| message.id == id))
-            .or_else(|| app.message_cursor.map(|index| index.min(app.messages.len() - 1)))
+            .or_else(|| {
+                app.message_cursor
+                    .map(|index| index.min(app.messages.len() - 1))
+            })
     };
 }
 
@@ -12925,7 +13132,9 @@ fn move_mail_selection(app: &mut App, delta: i8) -> Task<UiMessage> {
                 return Task::none();
             }
             app.message_cursor = Some(
-                app.message_cursor.map_or(0, step).min(app.messages.len() - 1),
+                app.message_cursor
+                    .map_or(0, step)
+                    .min(app.messages.len() - 1),
             );
             return reveal_message_cursor(app);
         }
@@ -12978,6 +13187,7 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
             }
         } else if app.screen != Screen::Mail {
             app.pending_link = None;
+            app.pending_attachment_export = None;
             app.move_picker = None;
             app.rescue_prompt = None;
             app.screen = Screen::Mail;
@@ -13540,17 +13750,20 @@ async fn load_outgoing(backend: Backend) -> Result<OutgoingData, String> {
 }
 
 async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
-    let backend = Backend::connect_profile(&profile).await.map_err(|error| error.to_string())?;
+    let backend = Backend::connect_profile(&profile)
+        .await
+        .map_err(|error| error.to_string())?;
     bootstrap_backend(backend).await
 }
 
 async fn bootstrap_backend(backend: Backend) -> Result<Bootstrap, String> {
-    while !backend.is_remote() && backend
-        .threads()
-        .finish_due_waits()
-        .await
-        .map_err(|error| error.to_string())?
-        > 0
+    while !backend.is_remote()
+        && backend
+            .threads()
+            .finish_due_waits()
+            .await
+            .map_err(|error| error.to_string())?
+            > 0
     {}
     let accounts = async {
         backend
@@ -13660,6 +13873,12 @@ async fn bootstrap_backend(backend: Backend) -> Result<Bootstrap, String> {
         .await
         .map_err(|error| error.to_string())?
         .unwrap_or(false);
+    let allow_executable_attachments = backend
+        .preferences()
+        .get::<bool>(ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE)
+        .await
+        .map_err(|error| error.to_string())?
+        .unwrap_or(false);
     let external_editor = backend
         .preferences()
         .get::<String>("gui.external_editor")
@@ -13711,6 +13930,7 @@ async fn bootstrap_backend(backend: Backend) -> Result<Bootstrap, String> {
         ]),
         appearance,
         compact_rows,
+        allow_executable_attachments,
         external_editor,
         smtp_worker,
         event_worker,
@@ -14005,7 +14225,11 @@ async fn collect_message_selection(
             MESSAGE_PAGE_SIZE,
         )
         .await?;
-        selected.extend(page.items.into_iter().map(|mail| (mail.id, mail.inbox_class)));
+        selected.extend(
+            page.items
+                .into_iter()
+                .map(|mail| (mail.id, mail.inbox_class)),
+        );
         let Some(next) = page.next_cursor else {
             return Ok(selected);
         };
@@ -14113,7 +14337,10 @@ async fn load_message(
     backend: Backend,
     id: MessageId,
 ) -> Result<(Box<Message>, bool, RemoteImagePreference), String> {
-    let (message, actionable_once, preference) = backend.load_reader(id).await.map_err(|error| error.to_string())?;
+    let (message, actionable_once, preference) = backend
+        .load_reader(id)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok((Box::new(message), actionable_once, preference))
 }
 
@@ -14310,20 +14537,34 @@ async fn export_target(
                 .get(message_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            let needs_review = message.summary.inbox_class == InboxClass::Cold
-                && !backend
+            let actionable_once = if message.summary.inbox_class == InboxClass::Cold {
+                backend
                     .threads()
                     .work_state(message.summary.thread_id)
                     .await
                     .map_err(|error| error.to_string())?
-                    .actionable_once;
+                    .actionable_once
+            } else {
+                false
+            };
+            let allow_executable_attachments = backend
+                .preferences()
+                .get::<bool>(ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE)
+                .await
+                .map_err(|error| error.to_string())?
+                .unwrap_or(false);
             let attachment = message
                 .attachments
                 .iter()
                 .find(|item| item.id == attachment_id)
                 .ok_or_else(|| "This attachment is unavailable".to_owned())?;
-            if let Some(reason) = attachment_export_denial(needs_review, attachment) {
-                return Err(reason.into());
+            if let AttachmentExportDecision::Block(block) = attachment_export_decision(
+                &message,
+                attachment,
+                actionable_once,
+                allow_executable_attachments,
+            ) {
+                return Err(block.message().into());
             }
             backend
                 .mime()
@@ -14499,7 +14740,10 @@ fn remove_messages_from_view(app: &mut App, ids: &HashSet<MessageId>) -> Task<Ui
     app.messages.retain(|message| !ids.contains(&message.id));
     preserve_message_cursor(app, selected);
     for loaded in app.queue_cache.values_mut() {
-        loaded.page.items.retain(|message| !ids.contains(&message.id));
+        loaded
+            .page
+            .items
+            .retain(|message| !ids.contains(&message.id));
     }
     app.tabs.retain(|tab| !ids.contains(&tab.id));
     if app.active_tab.is_some_and(|id| ids.contains(&id)) {
@@ -15196,34 +15440,8 @@ fn safe_attachment_name(attachment: &Attachment) -> String {
         .unwrap_or_else(|| format!("attachment-{}.bin", attachment.ordinal + 1))
 }
 
-fn attachment_export_blocked(attachment: &Attachment) -> bool {
-    attachment
-        .detected_media_type
-        .iter()
-        .chain(attachment.declared_media_type.iter())
-        .any(|media_type| {
-            matches!(
-                media_type.to_ascii_lowercase().as_str(),
-                "application/x-dosexec"
-                    | "application/x-executable"
-                    | "application/x-msdownload"
-                    | "application/vnd.microsoft.portable-executable"
-            )
-        })
-}
-
 const BLUE_ATTACHMENT_EXPORT_HELP: &str =
     "Use Trust Once or add this sender to Contacts to export attachments.";
-
-fn attachment_export_denial(needs_review: bool, attachment: &Attachment) -> Option<&'static str> {
-    if attachment_export_blocked(attachment) {
-        Some("Executable attachments are blocked from export.")
-    } else if needs_review {
-        Some(BLUE_ATTACHMENT_EXPORT_HELP)
-    } else {
-        None
-    }
-}
 
 fn security_evidence_text(message: &Message) -> String {
     let mut sections = Vec::new();
@@ -16759,6 +16977,7 @@ fn save_preferences_task(app: &App) -> Task<UiMessage> {
     };
     let appearance = app.appearance.preference_value().to_owned();
     let compact_rows = app.compact_rows;
+    let allow_executable_attachments = app.allow_executable_attachments;
     let external_editor = app.external_editor.clone();
     Task::perform(
         async move {
@@ -16769,6 +16988,13 @@ fn save_preferences_task(app: &App) -> Task<UiMessage> {
                 .map_err(|error| error.to_string())?;
             preferences
                 .set("gui.compact_rows", &compact_rows)
+                .await
+                .map_err(|error| error.to_string())?;
+            preferences
+                .set(
+                    ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE,
+                    &allow_executable_attachments,
+                )
                 .await
                 .map_err(|error| error.to_string())?;
             preferences
@@ -18078,8 +18304,8 @@ mod tests {
     }
 
     #[test]
-    fn attachment_names_and_executable_policy_match_the_tui_boundary() {
-        let mut attachment = Attachment {
+    fn attachment_names_are_reduced_to_safe_leaf_names() {
+        let attachment = Attachment {
             id: "attachment-1".into(),
             ordinal: 0,
             mime_part_id: 1,
@@ -18092,13 +18318,6 @@ mod tests {
             decode_state: lizard_mail_backend::MimeDecodeState::Complete,
         };
         assert_eq!(safe_attachment_name(&attachment), "quarterly-report.pdf");
-        assert!(!attachment_export_blocked(&attachment));
-
-        attachment.detected_media_type = Some("application/x-dosexec".into());
-        assert!(attachment_export_blocked(&attachment));
-        attachment.detected_media_type = Some("application/pdf".into());
-        attachment.declared_media_type = Some("application/x-executable".into());
-        assert!(attachment_export_blocked(&attachment));
     }
 
     #[test]
@@ -18107,7 +18326,9 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().expect("test runtime");
         let data = runtime
             .block_on(async {
-                let backend = Backend::open(BackendConfig::new(profile.path())).await.unwrap();
+                let backend = Backend::open(BackendConfig::new(profile.path()))
+                    .await
+                    .unwrap();
                 bootstrap_backend(backend).await
             })
             .expect("empty profile should open");
@@ -18452,8 +18673,8 @@ mod tests {
                 folder,
                 FolderDeleteDisposition::KeepInInbox,
             )
-                .await
-                .expect("remove folder");
+            .await
+            .expect("remove folder");
             assert!(backend
                 .folders()
                 .list(None)

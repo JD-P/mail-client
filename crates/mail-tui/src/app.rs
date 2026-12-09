@@ -1,16 +1,17 @@
-use lizard_mail_backend::http_api::{CalDavClient, MailClient as Backend};
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use lizard_mail_backend::http_api::{CalDavClient, MailClient as Backend};
 use lizard_mail_backend::{
-    parse_query, Account, AccountBodyPolicy, AccountId, AccountKind, AccountRemovalImpact,
-    ArchiveInspection, ArchiveLimits, Attachment, BackendError, BodyRetentionPolicy,
-    CalDavEngineConfig, CalDavIsolationConfig, CalendarAccount, CalendarAccountId,
-    CalendarCollection, CalendarDiscoveryReport, CalendarEvent, CalendarEventDraft,
-    CalendarEventFilter, CalendarEventId, CalendarId, CalendarMoment, CalendarSyncReport, Contact,
-    ContactAddress, ContactAddressHistoryEntry, ContactId, ContactMessageGroupFilter,
-    ContactRelationship, ContactSuggestion, Draft, DraftAttachmentDisposition, FilterAction,
-    FilterCondition, FilterRule, FilterRuleEvaluation, FilterRuleId, FindingPresentation,
-    FindingSeverity, Folder, FolderDeleteDisposition, FolderDeletionImpact, FolderId, FolderKind,
-    Heuristic, HeuristicEvaluation, HeuristicId, HeuristicSourceKind, ImapAccountEngineConfig,
+    attachment_export_decision_for, parse_query, Account, AccountBodyPolicy, AccountId,
+    AccountKind, AccountRemovalImpact, ArchiveInspection, ArchiveLimits, Attachment,
+    AttachmentExportDecision, BackendError, BodyRetentionPolicy, CalDavEngineConfig,
+    CalDavIsolationConfig, CalendarAccount, CalendarAccountId, CalendarCollection,
+    CalendarDiscoveryReport, CalendarEvent, CalendarEventDraft, CalendarEventFilter,
+    CalendarEventId, CalendarId, CalendarMoment, CalendarSyncReport, Contact, ContactAddress,
+    ContactAddressHistoryEntry, ContactId, ContactMessageGroupFilter, ContactRelationship,
+    ContactSuggestion, Draft, DraftAttachmentDisposition, FilterAction, FilterCondition,
+    FilterRule, FilterRuleEvaluation, FilterRuleId, FindingPresentation, FindingSeverity, Folder,
+    FolderDeleteDisposition, FolderDeletionImpact, FolderId, FolderKind, Heuristic,
+    HeuristicEvaluation, HeuristicId, HeuristicSourceKind, ImapAccountEngineConfig,
     ImapAccountSyncReport, ImapAccountSyncState, ImapCredential, ImapMailboxSyncState,
     ImapSecurity, InboxClass, IntegrityAuditOptions, MailExportFormat, MailSelection, MailTask,
     MailTaskId, MailTaskStatus, MailTransferLimits, MailingListSuggestion, Message,
@@ -25,7 +26,8 @@ use lizard_mail_backend::{
     SearchRequest, SecretValue, SendingLimits, SimilarityPreview, SimilarityRule, SmtpAccount,
     SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity, SmtpSettings, Submission, SubmissionId,
     SubmissionStatus, TagId, Thread, ThreadFilter, ThreadId, ThreadSummary, ThreadWorkStatus,
-    UserClassification, UserTag, WarmRoute, WorkflowView, DEFAULT_SIMILARITY_CUTOFF_MILLIS,
+    UninspectableArchiveWarning, UserClassification, UserTag, WarmRoute, WorkflowView,
+    ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE, DEFAULT_SIMILARITY_CUTOFF_MILLIS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -64,6 +66,7 @@ pub enum Screen {
     Reader,
     MessageEvidence,
     MessageAttachments,
+    AttachmentReview,
     MessageExport,
     RawMessage,
     ComposeAccount,
@@ -123,6 +126,7 @@ pub enum Screen {
     OpenPgpProviderDeleteConfirm,
     StorageSettings,
     StorageTransfer,
+    AttachmentSecuritySettings,
     AppearanceSettings,
     ExternalEditorEdit,
     Help,
@@ -347,6 +351,8 @@ pub struct MessageAttachmentView {
     pub subject: String,
     pub attachments: Vec<Attachment>,
     pub findings: Vec<lizard_mail_backend::HeuristicFinding>,
+    pub inbox_class: InboxClass,
+    pub actionable_once: bool,
     pub mime_structure: MimeStructure,
     pub archive_inspection: Option<ArchiveInspection>,
     pub text_preview: Option<String>,
@@ -961,6 +967,7 @@ pub enum AppCommand {
     ReaderOpenLink,
     ShowAttachments,
     ExportSelectedAttachment,
+    ConfirmAttachmentExport,
     InspectSelectedAttachment,
     PreviewSelectedAttachment,
     ShowRawMessage,
@@ -1155,6 +1162,7 @@ pub enum AppCommand {
     StorageBeginQuota,
     StorageCycleTransferFormat,
     StorageConfirmTransfer,
+    SecurityToggleExecutableAttachments,
     AppearanceCyclePalette,
     AppearanceToggleCompact,
     AppearanceToggleHints,
@@ -1190,6 +1198,7 @@ pub struct MailApp {
     compose_return_screen: Screen,
     compose_return_selected: usize,
     pub message_attachment_view: Option<MessageAttachmentView>,
+    pub attachment_export_warning: Option<UninspectableArchiveWarning>,
     pub file_export_editor: Option<FileExportEditor>,
     pub raw_message_view: Option<RawMessageView>,
     pub search_editor: Option<SearchEditor>,
@@ -1266,6 +1275,7 @@ pub struct MailApp {
     pub status: Option<String>,
     pub background_status: Option<String>,
     pub security_override: bool,
+    pub allow_executable_attachments: bool,
     pub reader_scroll: usize,
     reader_selected_link: Option<usize>,
     reader_link_rows: RefCell<Vec<usize>>,
@@ -1341,7 +1351,9 @@ impl MailApp {
                 if review.accepted_contacts > 0 || review.dismissed_senders > 0 {
                     initial_onboarding_review = Some(review);
                 } else {
-                    if !backend.is_read_only() { backend.onboarding().complete(account_id, false).await?; }
+                    if !backend.is_read_only() {
+                        backend.onboarding().complete(account_id, false).await?;
+                    }
                     onboarding_account = None;
                 }
             }
@@ -1381,7 +1393,13 @@ impl MailApp {
             .get::<TuiPreferences>("tui.preferences")
             .await?
             .unwrap_or_default();
-        let server_events = matches!(backend, Backend::Http(_)).then(|| backend.events().subscribe());
+        let allow_executable_attachments = backend
+            .preferences()
+            .get::<bool>(ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE)
+            .await?
+            .unwrap_or(false);
+        let server_events =
+            matches!(backend, Backend::Http(_)).then(|| backend.events().subscribe());
         let mut app = Self {
             backend,
             screen,
@@ -1403,6 +1421,7 @@ impl MailApp {
             compose_return_screen: Screen::Queue(WorkflowView::WarmAction),
             compose_return_selected: 0,
             message_attachment_view: None,
+            attachment_export_warning: None,
             file_export_editor: None,
             raw_message_view: None,
             search_editor: None,
@@ -1478,6 +1497,7 @@ impl MailApp {
             status: None,
             background_status: None,
             security_override: false,
+            allow_executable_attachments,
             reader_scroll: 0,
             reader_selected_link: None,
             reader_link_rows: RefCell::new(Vec::new()),
@@ -1620,6 +1640,7 @@ impl MailApp {
             | Screen::ComposeAttachmentPath
             | Screen::ComposeReview
             | Screen::MessageAttachments
+            | Screen::AttachmentReview
             | Screen::MessageExport
             | Screen::RawMessage
             | Screen::MessageMove
@@ -1658,6 +1679,7 @@ impl MailApp {
             | Screen::SpamDeleteConfirm
             | Screen::SpamEmptyConfirm
             | Screen::Settings
+            | Screen::AttachmentSecuritySettings
             | Screen::AppearanceSettings
             | Screen::OpenPgpKeyEdit
             | Screen::OpenPgpProviderDeleteConfirm
@@ -1695,6 +1717,7 @@ impl MailApp {
             AppCommand::ReaderOpenLink => self.open_reader_link(),
             AppCommand::ShowAttachments => self.show_message_attachments().await?,
             AppCommand::ExportSelectedAttachment => self.begin_attachment_export(),
+            AppCommand::ConfirmAttachmentExport => self.confirm_attachment_export(),
             AppCommand::InspectSelectedAttachment => self.inspect_selected_attachment().await?,
             AppCommand::PreviewSelectedAttachment => self.preview_selected_attachment().await?,
             AppCommand::ShowRawMessage => self.show_raw_message().await?,
@@ -1957,6 +1980,9 @@ impl MailApp {
             }
             AppCommand::StorageCycleTransferFormat => self.cycle_storage_transfer_format(),
             AppCommand::StorageConfirmTransfer => self.confirm_storage_transfer().await?,
+            AppCommand::SecurityToggleExecutableAttachments => {
+                self.toggle_executable_attachments().await?
+            }
             AppCommand::AppearanceCyclePalette => self.cycle_palette().await?,
             AppCommand::AppearanceToggleCompact => self.toggle_compact_rows().await?,
             AppCommand::AppearanceToggleHints => self.toggle_key_hints().await?,
@@ -1985,10 +2011,32 @@ impl MailApp {
             let mut changed = false;
             while let Some(event) = events.try_recv() {
                 changed |= event.map_or(true, |event| {
-                    ["message_", "thread_", "draft_", "submission_", "account_", "contact_", "folder_"].iter().any(|prefix| event.kind.starts_with(prefix))
+                    [
+                        "message_",
+                        "thread_",
+                        "draft_",
+                        "submission_",
+                        "account_",
+                        "contact_",
+                        "folder_",
+                    ]
+                    .iter()
+                    .any(|prefix| event.kind.starts_with(prefix))
                 });
             }
-            if changed && matches!(self.screen, Screen::Queue(_) | Screen::FolderMessages | Screen::ContactMessages | Screen::SearchResults | Screen::Accounts | Screen::OutgoingDrafts | Screen::OutgoingOutbox | Screen::OutgoingSent) {
+            if changed
+                && matches!(
+                    self.screen,
+                    Screen::Queue(_)
+                        | Screen::FolderMessages
+                        | Screen::ContactMessages
+                        | Screen::SearchResults
+                        | Screen::Accounts
+                        | Screen::OutgoingDrafts
+                        | Screen::OutgoingOutbox
+                        | Screen::OutgoingSent
+                )
+            {
                 self.refresh().await?;
             }
         }
@@ -4782,6 +4830,15 @@ impl MailApp {
             self.status = Some("This message has no attachments".into());
             return Ok(());
         }
+        let actionable_once = if message.summary.inbox_class == InboxClass::Cold {
+            self.backend
+                .threads()
+                .work_state(message.summary.thread_id)
+                .await?
+                .actionable_once
+        } else {
+            false
+        };
         let mime_structure = self.backend.mime().structure(message_id).await?;
         self.message_attachment_view = Some(MessageAttachmentView {
             message_id,
@@ -4791,6 +4848,8 @@ impl MailApp {
                 .unwrap_or_else(|| "(no subject)".into()),
             attachments: message.attachments,
             findings: message.findings,
+            inbox_class: message.summary.inbox_class,
+            actionable_once,
             mime_structure,
             archive_inspection: None,
             text_preview: None,
@@ -4808,13 +4867,43 @@ impl MailApp {
         let Some(attachment) = view.attachments.get(view.selected) else {
             return;
         };
-        if attachment_export_blocked(attachment) {
-            self.status = Some(
-                "Executable attachments are blocked. Use raw-message export only if forensic preservation is required."
-                    .into(),
-            );
+        match attachment_export_decision_for(
+            view.inbox_class,
+            &view.findings,
+            attachment,
+            view.actionable_once,
+            self.allow_executable_attachments,
+        ) {
+            AttachmentExportDecision::Block(block) => {
+                self.status = Some(block.message().into());
+                return;
+            }
+            AttachmentExportDecision::Confirm(warning) => {
+                self.attachment_export_warning = Some(warning);
+                self.screen = Screen::AttachmentReview;
+                return;
+            }
+            AttachmentExportDecision::Allow => {}
+        }
+        self.open_attachment_export_editor();
+    }
+
+    fn confirm_attachment_export(&mut self) {
+        if self.screen != Screen::AttachmentReview
+            || self.attachment_export_warning.take().is_none()
+        {
             return;
         }
+        self.open_attachment_export_editor();
+    }
+
+    fn open_attachment_export_editor(&mut self) {
+        let Some(view) = &self.message_attachment_view else {
+            return;
+        };
+        let Some(attachment) = view.attachments.get(view.selected) else {
+            return;
+        };
         let name = safe_attachment_name(attachment);
         self.file_export_editor = Some(FileExportEditor {
             message_id: view.message_id,
@@ -6181,6 +6270,10 @@ impl MailApp {
                 self.screen = Screen::StorageSettings;
                 self.refresh_storage_settings().await
             }
+            2 => {
+                self.screen = Screen::AttachmentSecuritySettings;
+                Ok(())
+            }
             _ => {
                 self.screen = Screen::AppearanceSettings;
                 Ok(())
@@ -6189,7 +6282,7 @@ impl MailApp {
     }
 
     fn selected_setting_index(&self) -> usize {
-        self.selected.min(2)
+        self.selected.min(3)
     }
 
     async fn refresh_encryption_settings(&mut self) -> Result<()> {
@@ -6660,6 +6753,24 @@ impl MailApp {
             .await
     }
 
+    async fn toggle_executable_attachments(&mut self) -> Result<()> {
+        self.allow_executable_attachments = !self.allow_executable_attachments;
+        self.backend
+            .preferences()
+            .set(
+                ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE,
+                &self.allow_executable_attachments,
+            )
+            .await?;
+        self.status = Some(if self.allow_executable_attachments {
+            "Executable attachment export enabled; deceptive double extensions and executable archives remain blocked"
+                .into()
+        } else {
+            "Executable attachment export disabled".into()
+        });
+        Ok(())
+    }
+
     async fn cycle_palette(&mut self) -> Result<()> {
         self.management.preferences.palette = match self.management.preferences.palette {
             PaletteChoice::Standard => PaletteChoice::HighContrast,
@@ -6915,7 +7026,11 @@ impl MailApp {
         let Some(account) = self.calendar_accounts.get(self.selected).cloned() else {
             return Ok(());
         };
-        let authentication = if self.backend.credential_uses_oauth(&account.credential_ref).await? {
+        let authentication = if self
+            .backend
+            .credential_uses_oauth(&account.credential_ref)
+            .await?
+        {
             AccountAuthentication::OAuthAccessToken
         } else {
             AccountAuthentication::Password
@@ -8916,6 +9031,10 @@ impl MailApp {
                 self.message_attachment_view = None;
                 self.screen = return_screen;
             }
+            Screen::AttachmentReview => {
+                self.attachment_export_warning = None;
+                self.screen = Screen::MessageAttachments;
+            }
             Screen::MessageExport => {
                 let return_screen = self
                     .file_export_editor
@@ -9013,7 +9132,10 @@ impl MailApp {
                 self.screen = self.management.settings_return_screen;
                 self.refresh().await?;
             }
-            Screen::EncryptionSettings | Screen::StorageSettings | Screen::AppearanceSettings => {
+            Screen::EncryptionSettings
+            | Screen::StorageSettings
+            | Screen::AttachmentSecuritySettings
+            | Screen::AppearanceSettings => {
                 self.screen = Screen::Settings;
                 self.selected = 0;
             }
@@ -9892,7 +10014,7 @@ impl MailApp {
                 1 => self.management.heuristics.len(),
                 _ => self.management.similarity_rules.len(),
             },
-            Screen::Settings => 3,
+            Screen::Settings => 4,
             Screen::StorageSettings => self.accounts.len(),
             Screen::EncryptionSettings => self.management.openpgp_providers.len(),
             Screen::MessageMove => self
@@ -10244,7 +10366,7 @@ impl MailApp {
                 1 => self.management.heuristics.len(),
                 _ => self.management.similarity_rules.len(),
             },
-            Screen::Settings => 3,
+            Screen::Settings => 4,
             Screen::StorageSettings => self.accounts.len(),
             Screen::EncryptionSettings => self.management.openpgp_providers.len(),
             Screen::MessageMove => self
@@ -10311,10 +10433,7 @@ impl Drop for MailApp {
 }
 
 async fn purge_expired_spam(backend: Backend, cutoff: i64) -> Result<SpamRetentionReport> {
-    let expired = backend
-        .messages()
-        .spam_retention_candidates(cutoff)
-        .await?;
+    let expired = backend.messages().spam_retention_candidates(cutoff).await?;
     let mut accounts = HashSet::new();
     let mut deleted_messages = 0u64;
     for message_id in expired {
@@ -10495,22 +10614,6 @@ fn safe_attachment_name(attachment: &Attachment) -> String {
                 .collect::<String>()
         });
     candidate.unwrap_or_else(|| format!("attachment-{}.bin", attachment.ordinal + 1))
-}
-
-fn attachment_export_blocked(attachment: &Attachment) -> bool {
-    attachment
-        .detected_media_type
-        .iter()
-        .chain(attachment.declared_media_type.iter())
-        .any(|media_type| {
-            matches!(
-                media_type.to_ascii_lowercase().as_str(),
-                "application/x-dosexec"
-                    | "application/x-executable"
-                    | "application/x-msdownload"
-                    | "application/vnd.microsoft.portable-executable"
-            )
-        })
 }
 
 fn default_export_destination(name: &str) -> PathBuf {
@@ -11493,7 +11596,7 @@ mod tests {
 
     #[test]
     fn attachment_paths_do_not_control_names_or_executable_policy() {
-        let mut attachment = Attachment {
+        let attachment = Attachment {
             id: "attachment:0".into(),
             ordinal: 0,
             mime_part_id: 1,
@@ -11506,9 +11609,6 @@ mod tests {
             decode_state: lizard_mail_backend::MimeDecodeState::Complete,
         };
         assert_eq!(safe_attachment_name(&attachment), "escape.txt");
-        assert!(!attachment_export_blocked(&attachment));
-        attachment.detected_media_type = Some("application/x-dosexec".into());
-        assert!(attachment_export_blocked(&attachment));
         assert_eq!(media_type_for_path(Path::new("event.ics")), "text/calendar");
     }
 }

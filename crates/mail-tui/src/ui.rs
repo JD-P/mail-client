@@ -65,6 +65,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &MailApp) {
         Screen::Reader => draw_reader(frame, app, areas[1]),
         Screen::MessageEvidence => draw_message_evidence(frame, app, areas[1]),
         Screen::MessageAttachments => draw_message_attachments(frame, app, areas[1]),
+        Screen::AttachmentReview => draw_attachment_review(frame, app, areas[1]),
         Screen::MessageExport => draw_message_export(frame, app, areas[1]),
         Screen::RawMessage => draw_raw_message(frame, app, areas[1]),
         Screen::ComposeAccount => draw_compose_account(frame, app, areas[1]),
@@ -130,6 +131,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &MailApp) {
         }
         Screen::StorageSettings => draw_storage_settings(frame, app, areas[1]),
         Screen::StorageTransfer => draw_storage_transfer(frame, app, areas[1]),
+        Screen::AttachmentSecuritySettings => {
+            draw_attachment_security_settings(frame, app, areas[1])
+        }
         Screen::AppearanceSettings => draw_appearance_settings(frame, app, areas[1]),
         Screen::ExternalEditorEdit => draw_external_editor_editor(frame, app, areas[1]),
         Screen::Help => draw_help(frame, app, areas[1]),
@@ -1229,6 +1233,55 @@ fn draw_message_attachments(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             )
             .wrap(Wrap { trim: false }),
         chunks[1],
+    );
+}
+
+fn draw_attachment_review(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let Some(warning) = &app.attachment_export_warning else {
+        frame.render_widget(
+            Paragraph::new("No attachment warning is pending. Press Esc to return."),
+            area,
+        );
+        return;
+    };
+    let name = app
+        .message_attachment_view
+        .as_ref()
+        .and_then(|view| view.attachments.get(view.selected))
+        .and_then(|attachment| attachment.name.as_deref())
+        .map(safe_single_line_text)
+        .unwrap_or_else(|| "unnamed archive".into());
+    let mut lines = vec![
+        Line::styled(
+            warning.headline(),
+            Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(""),
+        Line::styled(name, Style::default().add_modifier(Modifier::BOLD)),
+        Line::raw(""),
+        Line::raw(warning.explanation()),
+    ];
+    if let Some(reason) = &warning.reason {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!("Inspection detail: {}", safe_single_line_text(reason)),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        "Press Enter or e to export anyway. Press Esc to cancel.",
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(
+                Block::default()
+                    .title("Review attachment warning")
+                    .borders(Borders::ALL),
+            )
+            .wrap(Wrap { trim: false }),
+        area,
     );
 }
 
@@ -5486,6 +5539,16 @@ fn draw_settings(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         ])),
         ListItem::new(Text::from(vec![
             Line::styled(
+                "Attachment security",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                "  Executable attachment export policy",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])),
+        ListItem::new(Text::from(vec![
+            Line::styled(
                 "Appearance and interaction",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
@@ -5775,6 +5838,34 @@ fn draw_storage_transfer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     );
 }
 
+fn draw_attachment_security_settings(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
+    let state = if app.allow_executable_attachments {
+        "ON — direct executable attachments may be exported"
+    } else {
+        "OFF — executable attachments are blocked (recommended)"
+    };
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            Line::styled(
+                "Executable attachments",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Line::raw(format!("Allow executable attachments: {state}")),
+            Line::raw(""),
+            Line::raw("This setting is off by default. Enabling it does not permit deceptive double extensions or archives that contain executable files."),
+            Line::raw(""),
+            Line::raw("Press x or Enter to toggle this setting."),
+        ]))
+        .block(
+            Block::default()
+                .title("Attachment security")
+                .borders(Borders::ALL),
+        )
+        .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn draw_appearance_settings(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     let preferences = &app.management.preferences;
     frame.render_widget(Paragraph::new(Text::from(vec![
@@ -5912,6 +6003,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Screen::MessageAttachments => {
             "j/k choose · p text preview · i safe ZIP inspect · Enter/e export · V raw · Esc"
         }
+        Screen::AttachmentReview => "Enter/e export anyway · Esc cancel",
         Screen::MessageExport => "type exact path · Enter export without overwrite · Esc cancel",
         Screen::RawMessage => {
             "j/k scroll · PgUp/PgDn page · g/G top/bottom · e export exact EML · Esc back"
@@ -6004,6 +6096,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Screen::OpenPgpProviderDeleteConfirm => "y remove provider · Esc cancel",
         Screen::StorageSettings => "j/k account · o offline · r body retention · s spam · q quota · b backup · e export · i import · a audit",
         Screen::StorageTransfer => "type value/path · Ctrl-F format · Enter run · Esc cancel",
+        Screen::AttachmentSecuritySettings => "x/Enter toggle executable export · Esc back",
         Screen::AppearanceSettings => "p palette · c compact · h hints · l Action layout · k keybindings · e editor · Esc",
         Screen::ExternalEditorEdit => "type absolute editor path · Enter save · Esc cancel",
         Screen::Help => "j/k scroll · PgUp/PgDn page · g/G top/bottom · Esc back",
@@ -6095,7 +6188,10 @@ fn accent(app: &MailApp) -> Color {
         | Screen::ComposeAttachments
         | Screen::ComposeAttachmentPath
         | Screen::ComposeReview => WARM,
-        Screen::MessageAttachments | Screen::MessageExport | Screen::RawMessage => Color::Gray,
+        Screen::MessageAttachments
+        | Screen::AttachmentReview
+        | Screen::MessageExport
+        | Screen::RawMessage => Color::Gray,
         Screen::SearchInput | Screen::SearchResults => Color::Gray,
         Screen::FolderDeleteConfirm
         | Screen::LocalDeleteConfirm
@@ -6202,6 +6298,7 @@ fn screen_title(app: &MailApp) -> &'static str {
         },
         Screen::MessageEvidence => "MESSAGE / SECURITY EVIDENCE",
         Screen::MessageAttachments => "MESSAGE / ATTACHMENTS",
+        Screen::AttachmentReview => "MESSAGE / ATTACHMENT WARNING",
         Screen::MessageExport => "MESSAGE / SAFE EXPORT",
         Screen::RawMessage => "MESSAGE / RAW SOURCE",
         Screen::ComposeAccount => "COMPOSE / CHOOSE ACCOUNT",
@@ -6278,6 +6375,7 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::OpenPgpProviderDeleteConfirm => "SETTINGS / REMOVE OPENPGP PROVIDER",
         Screen::StorageSettings => "SETTINGS / STORAGE AND OFFLINE MAIL",
         Screen::StorageTransfer => "SETTINGS / STORAGE OPERATION",
+        Screen::AttachmentSecuritySettings => "SETTINGS / ATTACHMENT SECURITY",
         Screen::AppearanceSettings => "SETTINGS / APPEARANCE",
         Screen::ExternalEditorEdit => "SETTINGS / EXTERNAL EDITOR",
         Screen::Help => "HELP",

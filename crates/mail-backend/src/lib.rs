@@ -8,6 +8,7 @@
 //! outbound mutation queue; it still shares the same ingestion path.
 
 mod archive_worker;
+mod attachment_policy;
 mod authentication;
 mod automation;
 mod backend;
@@ -55,6 +56,10 @@ mod types;
 mod worker_path;
 
 pub use archive_worker::ArchiveIsolationConfig;
+pub use attachment_policy::{
+    attachment_export_decision, attachment_export_decision_for, AttachmentExportBlock,
+    AttachmentExportDecision, UninspectableArchiveWarning, ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE,
+};
 pub use automation::{FilterRules, Heuristics};
 pub use backend::{Accounts, Backend, Contacts, Events, Folders, Messages, Search, Sync};
 pub use caldav::{CalDavCredentialProvider, CalDavEngine, CalendarAccounts, Calendars};
@@ -77,8 +82,8 @@ pub use imap_engine::{
     ImapMailboxCompleteness, ImapMailboxSyncState, ImapMutationSyncReport, ImapOrganizationSync,
     SecretValue,
 };
-pub use imap_mutation::ImapMutations;
 pub use imap_engine::{InitialImportProgress, InitialImportReport, InitialImportStep};
+pub use imap_mutation::ImapMutations;
 pub use imap_worker::{ImapSyncIsolationConfig, IsolatedImapAccountEngine};
 pub use lifecycle::{restore_profile_backup, DataLifecycle};
 pub use meta_contact::MetaContacts;
@@ -87,6 +92,7 @@ pub use onboarding::Onboarding;
 pub use openpgp::{OpenPgp, OpenPgpSigningProfile};
 pub use organization::SavedSearches;
 pub use preferences::Preferences;
+pub use provider_dkim::{ProviderDkimGap, ProviderDkimPass};
 pub use query::{parse_query, QueryExpr, QueryParseError, QueryTerm};
 pub use sending::{Drafts, Outbox, Sending};
 pub use similarity::SimilarityRules;
@@ -100,7 +106,6 @@ pub use tags::Tags;
 pub use tasks::{MailTasks, MAX_TASK_DESCRIPTION_BYTES};
 pub use thread::Threads;
 pub use types::*;
-pub use provider_dkim::{ProviderDkimGap, ProviderDkimPass};
 
 #[doc(hidden)]
 pub fn __run_imap_sync_worker() -> std::result::Result<(), String> {

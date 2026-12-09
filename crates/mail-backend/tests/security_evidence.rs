@@ -698,6 +698,7 @@ async fn archive_security_reads_directory_metadata_but_never_inflates_entries() 
         .iter()
         .filter(|finding| finding.code == "uninspectable_archive")
     {
+        assert_eq!(finding.severity, FindingSeverity::Danger);
         assert_eq!(
             finding.evidence["inspection"],
             "zip_directory_metadata_only"

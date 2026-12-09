@@ -269,6 +269,28 @@ pub fn finding_summary(finding: &HeuristicFinding) -> String {
         ),
         "invisible_or_bidi_sender_identity" =>
             "The sender identity contains invisible or bidirectional characters".into(),
+        "bidi_filename" => format!(
+            "The attachment name {} contains invisible or direction-changing characters and may not display in its true order",
+            string("filename").unwrap_or_else(|| "shown below".into()),
+        ),
+        "double_extension" => format!(
+            "The attachment name {} disguises an executable extension behind another extension",
+            string("filename").unwrap_or_else(|| "shown below".into()),
+        ),
+        "executable_attachment" => format!(
+            "The attachment {} is executable content",
+            string("filename").unwrap_or_else(|| "shown below".into()),
+        ),
+        "attachment_type_mismatch" =>
+            "The attachment's declared type does not match the type detected from its bytes".into(),
+        "executable_in_archive" => format!(
+            "The archive contains executable content: {}",
+            strings("entries").unwrap_or_else(|| "one or more hidden entries".into()),
+        ),
+        "uninspectable_archive" => format!(
+            "Lizard could not completely inspect this archive: {}",
+            string("reason").unwrap_or_else(|| "its contents could not be verified".into()),
+        ),
         "warm_sender_name_mismatch" => {
             let claimed = string("claimed_name").unwrap_or_else(|| "an unfamiliar name".into());
             let previous = || string("previous_name").unwrap_or_else(|| "a different name".into());

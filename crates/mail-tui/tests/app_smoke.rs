@@ -623,13 +623,18 @@ async fn attachment_inspector_exports_decoded_files_and_exact_raw_mail() {
     )
     .as_bytes()
     .to_vec();
-    backend
+    let message_id = backend
         .ingest(IngestMessage::local(raw.clone()))
+        .await
+        .unwrap();
+    let message = backend.messages().get(message_id).await.unwrap();
+    backend
+        .threads()
+        .set_actionable_once(message.summary.thread_id, true)
         .await
         .unwrap();
 
     let mut app = MailApp::open(backend).await.unwrap();
-    app.dispatch(AppCommand::Cold).await.unwrap();
     app.dispatch(AppCommand::Open).await.unwrap();
     wait_for_reader_metadata(&mut app).await;
     app.dispatch(AppCommand::ShowAttachments).await.unwrap();

@@ -6,8 +6,8 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use lizard_mail_backend::security_explanations::OPENPGP_KEY_GENERATION_INPUT_LIMIT;
 use lizard_mail_backend::http_api::MailClient;
+use lizard_mail_backend::security_explanations::OPENPGP_KEY_GENERATION_INPUT_LIMIT;
 use lizard_mail_backend::WorkflowView;
 use lizard_mail_tui::app::{AppCommand, KeybindingPreset, MailApp, OpenPgpKeyEditorMode, Screen};
 use ratatui::backend::CrosstermBackend;
@@ -38,12 +38,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     if arguments.first().is_some_and(|flag| flag == "--backend") {
-        lizard_mail_backend::http_api::run_command(arguments.into_iter().skip(1)).await.map_err(|error| error.to_string())?;
+        lizard_mail_backend::http_api::run_command(arguments.into_iter().skip(1))
+            .await
+            .map_err(|error| error.to_string())?;
         return Ok(());
     }
     if let [flag, profile] = arguments.as_slice() {
         if flag == "--backend-local" {
-            lizard_mail_backend::http_api::run_local(PathBuf::from(profile)).await.map_err(|error| error.to_string())?;
+            lizard_mail_backend::http_api::run_local(PathBuf::from(profile))
+                .await
+                .map_err(|error| error.to_string())?;
             return Ok(());
         }
     }
@@ -51,7 +55,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let backend = MailClient::connect_profile(&profile).await?;
     let remote = backend.is_remote();
     let mut app = MailApp::open(backend).await?;
-    if !remote { app.enable_auto_sync(); }
+    if !remote {
+        app.enable_auto_sync();
+    }
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -684,6 +690,15 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             _ => None,
         };
     }
+    if screen == Screen::AttachmentSecuritySettings {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Char('x' | 'X') | KeyCode::Enter => {
+                Some(AppCommand::SecurityToggleExecutableAttachments)
+            }
+            _ => None,
+        };
+    }
     if screen == Screen::AppearanceSettings {
         return match key.code {
             KeyCode::Esc => Some(AppCommand::Back),
@@ -775,6 +790,13 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::Char('p' | 'P') => Some(AppCommand::PreviewSelectedAttachment),
             KeyCode::Char('i' | 'I') => Some(AppCommand::InspectSelectedAttachment),
             KeyCode::Char('V') => Some(AppCommand::ShowRawMessage),
+            _ => None,
+        };
+    }
+    if screen == Screen::AttachmentReview {
+        return match key.code {
+            KeyCode::Esc => Some(AppCommand::Back),
+            KeyCode::Enter | KeyCode::Char('e' | 'E') => Some(AppCommand::ConfirmAttachmentExport),
             _ => None,
         };
     }

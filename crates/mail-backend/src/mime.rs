@@ -367,6 +367,20 @@ pub(crate) fn detect_media_type(bytes: &[u8]) -> Option<&'static str> {
         Some("application/x-executable")
     } else if bytes.starts_with(b"MZ") {
         Some("application/vnd.microsoft.portable-executable")
+    } else if matches!(
+        bytes.get(..4),
+        Some(
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+                | [0xca, 0xfe, 0xba, 0xbf]
+                | [0xbf, 0xba, 0xfe, 0xca]
+        )
+    ) {
+        Some("application/x-mach-binary")
     } else if bytes.starts_with(b"{\\rtf") {
         Some("application/rtf")
     } else {
@@ -627,5 +641,21 @@ mod tests {
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].host.as_deref(), Some("evil.example"));
         assert_eq!(links[1].scheme, "javascript");
+    }
+
+    #[test]
+    fn detects_thin_and_fat_mach_o_headers() {
+        for magic in [
+            [0xfe, 0xed, 0xfa, 0xce],
+            [0xce, 0xfa, 0xed, 0xfe],
+            [0xfe, 0xed, 0xfa, 0xcf],
+            [0xcf, 0xfa, 0xed, 0xfe],
+            [0xca, 0xfe, 0xba, 0xbe],
+            [0xbe, 0xba, 0xfe, 0xca],
+            [0xca, 0xfe, 0xba, 0xbf],
+            [0xbf, 0xba, 0xfe, 0xca],
+        ] {
+            assert_eq!(detect_media_type(&magic), Some("application/x-mach-binary"));
+        }
     }
 }

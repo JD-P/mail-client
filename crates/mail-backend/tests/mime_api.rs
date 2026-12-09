@@ -4,6 +4,7 @@ use lizard_mail_backend::{
     ArchiveInspectionState, ArchiveIsolationConfig, ArchiveLimits, Backend, BackendConfig,
     BackendError, DocumentExtractionLimits, DocumentExtractionRequest, DocumentExtractionResult,
     IngestMessage, MimeDecodeState, MimeParseState, MimePartKind, SandboxedDocumentExtractor,
+    ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE,
 };
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
@@ -110,6 +111,28 @@ fn message(zip: &[u8]) -> Vec<u8> {
     .into_bytes()
 }
 
+fn attachment_message(message_id: &str, filename: &str, bytes: &[u8]) -> Vec<u8> {
+    format!(
+        concat!(
+            "From: Sender <sender@example.test>\r\n",
+            "To: Reader <reader@example.test>\r\n",
+            "Message-ID: <{}>\r\n",
+            "Subject: Attachment export policy\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: application/octet-stream; name=\"{}\"\r\n",
+            "Content-Disposition: attachment; filename=\"{}\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "{}\r\n"
+        ),
+        message_id,
+        filename,
+        filename,
+        STANDARD.encode(bytes),
+    )
+    .into_bytes()
+}
+
 #[tokio::test]
 async fn materializes_mime_tree_and_streams_decoded_resources() {
     let profile = tempfile::tempdir().unwrap();
@@ -137,6 +160,11 @@ async fn materializes_mime_tree_and_streams_decoded_resources() {
     }));
 
     let stored = backend.messages().get(id).await.unwrap();
+    backend
+        .threads()
+        .set_actionable_once(stored.summary.thread_id, true)
+        .await
+        .unwrap();
     let archive = stored
         .attachments
         .iter()
@@ -259,6 +287,120 @@ async fn materializes_mime_tree_and_streams_decoded_resources() {
         .await
         .unwrap();
     assert_eq!(extracted.text, "sandbox result");
+}
+
+#[tokio::test]
+async fn backend_export_enforces_opt_in_and_unconditional_filename_blocks() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+
+    let direct_id = backend
+        .messages()
+        .ingest(IngestMessage::local(attachment_message(
+            "direct-executable@example.test",
+            "installer.sh",
+            b"#!/bin/sh\nexit 0\n",
+        )))
+        .await
+        .unwrap();
+    let direct = backend.messages().get(direct_id).await.unwrap();
+    backend
+        .threads()
+        .set_actionable_once(direct.summary.thread_id, true)
+        .await
+        .unwrap();
+    let direct_attachment = &direct.attachments[0];
+    let blocked_destination = profile.path().join("blocked.sh");
+    let error = backend
+        .mime()
+        .export_attachment(
+            direct_id,
+            &direct_attachment.id,
+            &blocked_destination,
+            1_024,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("blocked from export"));
+    assert!(!blocked_destination.exists());
+
+    backend
+        .preferences()
+        .set(ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE, &true)
+        .await
+        .unwrap();
+    let allowed_destination = profile.path().join("allowed.sh");
+    backend
+        .mime()
+        .export_attachment(
+            direct_id,
+            &direct_attachment.id,
+            &allowed_destination,
+            1_024,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::fs::read(&allowed_destination).await.unwrap(),
+        b"#!/bin/sh\nexit 0\n"
+    );
+
+    let disguised_id = backend
+        .messages()
+        .ingest(IngestMessage::local(attachment_message(
+            "double-extension@example.test",
+            "invoice.pdf.desktop",
+            b"[Desktop Entry]\nExec=false\n",
+        )))
+        .await
+        .unwrap();
+    let disguised = backend.messages().get(disguised_id).await.unwrap();
+    backend
+        .threads()
+        .set_actionable_once(disguised.summary.thread_id, true)
+        .await
+        .unwrap();
+    let disguised_destination = profile.path().join("invoice.pdf.desktop");
+    let error = backend
+        .mime()
+        .export_attachment(
+            disguised_id,
+            &disguised.attachments[0].id,
+            &disguised_destination,
+            1_024,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("deceptive double extension"));
+    assert!(!disguised_destination.exists());
+
+    let bidi_id = backend
+        .messages()
+        .ingest(IngestMessage::local(attachment_message(
+            "bidi-filename@example.test",
+            "photo\u{202e}gpj.exe",
+            b"not an executable",
+        )))
+        .await
+        .unwrap();
+    let bidi = backend.messages().get(bidi_id).await.unwrap();
+    backend
+        .threads()
+        .set_actionable_once(bidi.summary.thread_id, true)
+        .await
+        .unwrap();
+    let bidi_destination = profile.path().join("bidi-attachment");
+    let error = backend
+        .mime()
+        .export_attachment(bidi_id, &bidi.attachments[0].id, &bidi_destination, 1_024)
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("invisible or direction-changing"));
+    assert!(!bidi_destination.exists());
 }
 
 #[tokio::test]

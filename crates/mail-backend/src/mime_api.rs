@@ -1,9 +1,10 @@
 use crate::{
     archive_worker::{self, ArchiveOperation, ArchiveOutput},
-    ArchiveInspection, ArchiveInspectionState, ArchiveIsolationConfig, ArchiveLimits, Backend,
-    BackendError, DocumentExtractionLimits, DocumentExtractionRequest, DocumentExtractionResult,
-    MessageContentAvailability, MessageId, MimeDecodeState, MimeParseState, MimePart, MimePartKind,
-    MimePartRole, MimeStructure, Result,
+    attachment_export_decision, ArchiveInspection, ArchiveInspectionState, ArchiveIsolationConfig,
+    ArchiveLimits, AttachmentExportDecision, Backend, BackendError, DocumentExtractionLimits,
+    DocumentExtractionRequest, DocumentExtractionResult, InboxClass, MessageContentAvailability,
+    MessageId, MimeDecodeState, MimeParseState, MimePart, MimePartKind, MimePartRole,
+    MimeStructure, Result, ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE,
 };
 use futures_util::future::BoxFuture;
 use std::{path::Path, time::Duration};
@@ -175,6 +176,38 @@ impl Mime {
         destination: &Path,
         maximum_bytes: u64,
     ) -> Result<u64> {
+        let message = self.0.messages().get(message_id).await?;
+        let attachment = message
+            .attachments
+            .iter()
+            .find(|attachment| attachment.id == attachment_id)
+            .ok_or_else(|| BackendError::NotFound {
+                entity: "attachment",
+                id: attachment_id.to_owned(),
+            })?;
+        let actionable_once = if message.summary.inbox_class == InboxClass::Cold {
+            self.0
+                .threads()
+                .work_state(message.summary.thread_id)
+                .await?
+                .actionable_once
+        } else {
+            false
+        };
+        let allow_executable_attachments = self
+            .0
+            .preferences()
+            .get::<bool>(ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE)
+            .await?
+            .unwrap_or(false);
+        if let AttachmentExportDecision::Block(block) = attachment_export_decision(
+            &message,
+            attachment,
+            actionable_once,
+            allow_executable_attachments,
+        ) {
+            return Err(BackendError::InvalidInput(block.message().into()));
+        }
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

@@ -1,3 +1,6 @@
+use crate::attachment_policy::{
+    double_extension, executable_media_type, executable_name, has_invisible_or_bidi,
+};
 use crate::heuristic::ProducedFinding;
 use crate::{
     ArchiveInspectionState, ArchiveLimits, AuthenticationMethodKind, AuthenticationMethodResult,
@@ -1296,67 +1299,6 @@ fn media_type_mismatch(declared: Option<&str>, detected: Option<&str>) -> bool {
     true
 }
 
-fn executable_media_type(value: &str) -> bool {
-    matches!(
-        value.to_ascii_lowercase().as_str(),
-        "application/x-executable"
-            | "application/vnd.microsoft.portable-executable"
-            | "application/x-msdownload"
-            | "application/x-mach-binary"
-    )
-}
-
-fn executable_name(value: &str) -> bool {
-    let extension = value
-        .rsplit_once('.')
-        .map(|(_, extension)| extension.to_ascii_lowercase());
-    extension.as_deref().is_some_and(|extension| {
-        matches!(
-            extension,
-            "exe"
-                | "com"
-                | "scr"
-                | "msi"
-                | "msp"
-                | "bat"
-                | "cmd"
-                | "ps1"
-                | "vbs"
-                | "vbe"
-                | "js"
-                | "jse"
-                | "wsf"
-                | "wsh"
-                | "lnk"
-                | "jar"
-                | "apk"
-                | "app"
-                | "dmg"
-                | "pkg"
-                | "deb"
-                | "rpm"
-                | "desktop"
-                | "sh"
-        )
-    })
-}
-
-fn double_extension(value: &str) -> bool {
-    let name = value.rsplit(['/', '\\']).next().unwrap_or(value);
-    if !executable_name(name) {
-        return false;
-    }
-    let mut pieces = name.rsplitn(3, '.');
-    let _last = pieces.next();
-    let Some(previous) = pieces.next() else {
-        return false;
-    };
-    let Some(_) = pieces.next() else {
-        return false;
-    };
-    !previous.is_empty()
-}
-
 fn archive_name(value: &str) -> bool {
     value
         .rsplit_once('.')
@@ -1454,19 +1396,6 @@ fn host_is_same_or_subdomain(host: &str, possible_ancestor: &str) -> bool {
 
 fn skeleton_string(value: &str) -> String {
     skeleton(value).flat_map(char::to_lowercase).collect()
-}
-
-fn has_invisible_or_bidi(value: &str) -> bool {
-    value.chars().any(|character| {
-        matches!(
-            character,
-            '\u{061c}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{feff}'
-        )
-    })
 }
 
 fn raw_host(destination: &str) -> Option<String> {
@@ -1608,7 +1537,7 @@ fn uninspectable_archive(
     attachment_finding(
         "uninspectable_archive",
         target_id,
-        FindingSeverity::Warning,
+        FindingSeverity::Danger,
         evidence,
     )
 }

@@ -42,6 +42,12 @@ pub(super) fn finding_explanation(finding: &HeuristicFinding) -> String {
         "confusable_popular_link_domain" | "ascii_confusable_domain" | "unicode_confusable_domain" |
         "invisible_or_bidi_domain" =>
             "A familiar-looking label can hide a different destination. Read the full address before deciding whether to use it.",
+        "bidi_filename" =>
+            "Unicode direction controls can make a filename appear to have a different extension or read in a different order. Treat the displayed name as untrusted.",
+        "double_extension" | "executable_attachment" | "executable_in_archive" =>
+            "Opening executable content gives it an opportunity to run with your user account's authority.",
+        "uninspectable_archive" =>
+            "Encrypted and unusually structured archives are commonly used to hide malicious programs from mail filters. Export only files you expected from a sender you trust.",
         _ => severity_explanation(finding.severity),
     };
     format!(
