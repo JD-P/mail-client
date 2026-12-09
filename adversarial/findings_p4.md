@@ -14,8 +14,9 @@
   Compared the locked dependency graph with the RustSec advisory database and
   ran focused existing isolation/security tests where existing artifacts and
   disk space allowed.
-- **Disposition:** **P4-A is confirmed and unremediated in the reviewed
-  worktree.** The IMAP-worker credential boundary is the most important
+- **Disposition:** **P4-A is confirmed in the reviewed worktree and was
+  subsequently remediated by
+  `dc4355ec56bc0e32a51f32dee97a97e5b48b3b2b`.** The IMAP-worker credential boundary is the most important
   architectural risk but is retained as an unscored defense-in-depth
   observation because no worker-compromise primitive was demonstrated. Other
   candidates below are likewise unscored until dynamically confirmed or
@@ -31,7 +32,7 @@
 
 | # | Finding or observation | Disposition | Class |
 |---|---|---|---|
-| **P4-A** | The GUI exports filename- or magic-identified executable attachments when their declared/detected MIME strings are not one of four blocked values. | **Confirmed and scored.** | **high authority bypass**; a sender can cross the product's explicit executable-export prohibition and place an OS-executable file where the user may launch it |
+| **P4-A** | The GUI exports filename- or magic-identified executable attachments when their declared/detected MIME strings are not one of four blocked values. | **Confirmed and scored; subsequently remediated by `dc4355ec56bc0e32a51f32dee97a97e5b48b3b2b`.** | **high authority bypass**; a sender can cross the product's explicit executable-export prohibition and place an OS-executable file where the user may launch it |
 | P4-B | The isolated IMAP worker retains the current password/OAuth token, writes the primary profile and, on Linux/macOS, has destination-unrestricted egress on allowed ports. | Confirmed architecture; **unscored** because exploitation first requires an independent worker compromise that this pass did not demonstrate. | Defense-in-depth / potential account takeover and disclosure amplifier |
 | P4-C | Full-message ingestion does not visibly apply `max_header_bytes`, although header-only onboarding does. | Static candidate; **unscored** pending an end-to-end persistent resource measurement. | Potential denial of service |
 | P4-D | Detached OpenPGP verification tries signatures across the certificate/subkey collection. | Static candidate; **unscored** pending a keyring-size benchmark and user-visible availability impact. | Potential denial of service |
@@ -113,6 +114,18 @@ them behind an explicit destination/type interstitial and save them with an
 inert suffix. Regression coverage should include benign declared MIME paired
 with `.desktop`, `.lnk`, `.sh`, Mach-O magic, bidi names and double
 extensions.
+
+### 2.3 Remediation
+
+Commit `dc4355ec56bc0e32a51f32dee97a97e5b48b3b2b` replaced the frontend MIME
+allowlist with one backend-owned attachment-export decision consumed by the
+GUI and TUI. It blocks executable filenames and detected executable magic by
+default, blocks double extensions, executable archive members and
+bidirectional/invisible filename controls regardless of the executable
+opt-in, and requires an interstitial for encrypted or otherwise uninspectable
+ZIP files. Spam attachment export now requires Rescue, after which the normal
+Blue sender-trust gate still applies where appropriate. Focused backend,
+GUI/TUI compile and TUI export-flow tests cover the shared boundary.
 
 ---
 

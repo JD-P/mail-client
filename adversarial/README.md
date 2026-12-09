@@ -19,8 +19,10 @@ availability defect in a fail-closed security control, contributing **311
 adjusted points**. The Pass-1 findings were remediated by
 `562aea7d3b29ec64c6e65851137caf557b01750b`; P2-A was remediated by
 `4d1ab6614bfcb103edb2d8cd721f63fdef0e96a4`. P3-A was confirmed at its
-reviewed commit and was not remediated there. P4-A is unremediated in its
-reviewed worktree. Confirmed historical findings remain in the yield total.
+reviewed commit and was not remediated there. P4-A was unremediated in its
+reviewed worktree and was subsequently remediated by
+`dc4355ec56bc0e32a51f32dee97a97e5b48b3b2b`. Confirmed historical findings
+remain in the yield total.
 
 | Primary family | Confirmed findings | Adjusted points |
 |---|---:|---:|

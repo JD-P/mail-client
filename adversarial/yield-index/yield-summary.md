@@ -10,10 +10,12 @@ findings. Pass-2 P2-A was remediated by
 `4d1ab6614bfcb103edb2d8cd721f63fdef0e96a4`. Pass-3 P3-A is confirmed at the
 reviewed commit and was not remediated there; a disposable-copy verification
 of the proposed fix is retained with the Pass-3 harness.
-Pass-4 P4-A is unremediated in the reviewed dirty worktree. The Pass-4
-segment begins only at the first recoverable documentation action after the
-source review, so its duration is a lower bound and its per-hour rates are
-correspondingly upper bounds.
+Pass-4 P4-A was unremediated in the reviewed dirty worktree and was
+subsequently remediated by
+`dc4355ec56bc0e32a51f32dee97a97e5b48b3b2b`. The Pass-4 segment begins only
+at the first recoverable documentation action after the source review, so its
+duration is a lower bound and its per-hour rates are correspondingly upper
+bounds.
 
 ## Formula
 
