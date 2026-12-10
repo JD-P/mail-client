@@ -35,6 +35,7 @@ for face in DejaVu{Serif,Sans,SansMono}{,-Bold}.ttf \
 done
 cp "$dejavu/LICENSE" "$fonts/LICENSE"
 install -m 0644 crates/mail-gui/assets/NotoSans-OFL.txt "$contents/Resources/"
+install -m 0644 vendor/ruzstd/LICENSE "$contents/Resources/ruzstd-LICENSE.txt"
 
 install -m 755 "$artifacts/lizard-mail-gui" "$contents/MacOS/"
 install -m 755 "$artifacts/lizard-mail-sync-worker" "$contents/MacOS/"

@@ -6,9 +6,9 @@ license = "MIT"
 description = "Bounded HTML email frontend for WebRender/SWGL"
 
 [workspace]
-members = [".", "crates/mail-backend", "crates/mail-gui", "crates/mail-tui", "crates/verified-kernel", "vendor/async-imap", "vendor/lizard-http1-kernel", "vendor/mail-auth"]
+members = [".", "crates/mail-backend", "crates/mail-gui", "crates/mail-tui", "crates/verified-kernel", "vendor/async-imap", "vendor/lizard-http1-kernel", "vendor/mail-auth", "vendor/zstd-compat"]
 default-members = ["."]
-exclude = ["tests/openpgp-conformance"]
+exclude = ["tests/openpgp-conformance", "vendor/ruzstd"]
 
 [workspace.dependencies]
 gleam = "0.16"
@@ -55,6 +55,7 @@ cc = "1"
 gl_generator = { git = "https://github.com/jamienicol/gl-rs", rev = "71c792dbfe0ec5caeb242fc90937e19098386342" }
 wr_malloc_size_of = { path = "vendor/wr/wr_malloc_size_of" }
 firefox-on-glean = { path = "vendor/wr/fog" }
+zstd = { path = "vendor/zstd-compat" }
 
 [profile.release]
 debug = 1

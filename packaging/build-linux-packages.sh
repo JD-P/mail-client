@@ -106,6 +106,7 @@ install -Dm 0644 "$script_dir/README.md" "$archive_root/PACKAGING.md"
 install -Dm 0644 "$repo_root/LICENSE" "$archive_root/LICENSE"
 install -Dm 0644 "$repo_root/LICENSE-MPL-2.0.txt" "$archive_root/LICENSE-MPL-2.0.txt"
 install -Dm 0644 "$repo_root/LICENSE-SKIA.txt" "$archive_root/LICENSE-SKIA.txt"
+install -Dm 0644 "$repo_root/vendor/ruzstd/LICENSE" "$archive_root/ruzstd-LICENSE.txt"
 install -Dm 0644 "$repo_root/THIRD-PARTY.md" "$archive_root/THIRD-PARTY.md"
 find "$archive_root" -depth -exec touch -h -d "@$source_date_epoch" -- {} +
 tar --sort=name --mtime="@$source_date_epoch" --owner=0 --group=0 --numeric-owner \
@@ -123,6 +124,8 @@ install -Dm 0644 "$repo_root/LICENSE-MPL-2.0.txt" \
     "$deb_root/usr/share/doc/lizard-mail/LICENSE-MPL-2.0.txt"
 install -Dm 0644 "$repo_root/LICENSE-SKIA.txt" \
     "$deb_root/usr/share/doc/lizard-mail/LICENSE-SKIA.txt"
+install -Dm 0644 "$repo_root/vendor/ruzstd/LICENSE" \
+    "$deb_root/usr/share/doc/lizard-mail/ruzstd-LICENSE.txt"
 install -Dm 0644 "$repo_root/THIRD-PARTY.md" \
     "$deb_root/usr/share/doc/lizard-mail/THIRD-PARTY.md"
 install -d -m 0755 "$deb_root/DEBIAN"
@@ -152,6 +155,7 @@ install -m 0644 "$repo_root/LICENSE" "$rpm_top/SOURCES/LICENSE"
 install -m 0644 "$repo_root/LICENSE-MPL-2.0.txt" "$rpm_top/SOURCES/LICENSE-MPL-2.0.txt"
 install -m 0644 "$repo_root/LICENSE-SKIA.txt" "$rpm_top/SOURCES/LICENSE-SKIA.txt"
 install -m 0644 "$repo_root/THIRD-PARTY.md" "$rpm_top/SOURCES/THIRD-PARTY.md"
+install -m 0644 "$repo_root/vendor/ruzstd/LICENSE" "$rpm_top/SOURCES/ruzstd-LICENSE.txt"
 cat >"$rpm_top/SPECS/lizard-mail.spec" <<EOF
 Name:           lizard-mail
 Version:        ${rpm_version}
@@ -169,6 +173,7 @@ Source6:        LICENSE
 Source7:        LICENSE-MPL-2.0.txt
 Source8:        LICENSE-SKIA.txt
 Source9:        THIRD-PARTY.md
+Source10:       ruzstd-LICENSE.txt
 BuildArch:      x86_64
 AutoReqProv:    no
 %global __os_install_post %{nil}
@@ -192,6 +197,7 @@ install -Dm 0644 %{SOURCE6} %{buildroot}/usr/share/licenses/lizard-mail/LICENSE
 install -Dm 0644 %{SOURCE7} %{buildroot}/usr/share/licenses/lizard-mail/LICENSE-MPL-2.0.txt
 install -Dm 0644 %{SOURCE8} %{buildroot}/usr/share/licenses/lizard-mail/LICENSE-SKIA.txt
 install -Dm 0644 %{SOURCE9} %{buildroot}/usr/share/doc/lizard-mail/THIRD-PARTY.md
+install -Dm 0644 %{SOURCE10} %{buildroot}/usr/share/licenses/lizard-mail/ruzstd-LICENSE.txt
 find %{buildroot} -depth -exec touch -h -d '@${source_date_epoch}' -- {} +
 
 %files
@@ -205,6 +211,7 @@ find %{buildroot} -depth -exec touch -h -d '@${source_date_epoch}' -- {} +
 %license /usr/share/licenses/lizard-mail/LICENSE
 %license /usr/share/licenses/lizard-mail/LICENSE-MPL-2.0.txt
 %license /usr/share/licenses/lizard-mail/LICENSE-SKIA.txt
+%license /usr/share/licenses/lizard-mail/ruzstd-LICENSE.txt
 EOF
 find "$rpm_top/SOURCES" "$rpm_top/SPECS" -depth \
     -exec touch -h -d "@$source_date_epoch" -- {} +

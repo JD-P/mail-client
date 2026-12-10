@@ -15,8 +15,13 @@ members = [
     "crates/verified-kernel",
     "vendor/async-imap",
     "vendor/mail-auth",
+    "vendor/zstd-compat",
 ]
+exclude = ["vendor/ruzstd"]
 resolver = "2"
+
+[patch.crates-io]
+zstd = { path = "vendor/zstd-compat" }
 
 [profile.release]
 debug = 1

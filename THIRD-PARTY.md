@@ -26,6 +26,10 @@ the work under `MIT OR Apache-2.0`; this vendored copy selects Apache-2.0 and
 includes the license text as `vendor/async-imap/LICENSE`. Local changes and
 provenance are recorded in `vendor/async-imap/UPSTREAM.md`.
 
+`vendor/ruzstd` contains the Rust Zstandard codec used by Tantivy. It retains
+the upstream MIT license in `vendor/ruzstd/LICENSE` and records its source
+revision and local changes in `vendor/ruzstd/UPSTREAM.md`.
+
 `crates/mail-backend/src/popular_domains.txt` contains the MISP Warning Lists
 `tranco10k` snapshot version `20261005` (10,000 domains), derived from the
 Tranco popularity ranking. MISP Warning Lists publishes the list under the

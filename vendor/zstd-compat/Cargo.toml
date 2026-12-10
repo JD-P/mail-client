@@ -1,0 +1,13 @@
+[package]
+name = "zstd"
+version = "0.13.5"
+edition = "2021"
+license = "MIT"
+description = "Pure Rust Zstandard bulk API for Tantivy's SSTable blocks"
+publish = false
+
+[features]
+experimental = []
+
+[dependencies]
+ruzstd = { path = "../ruzstd", version = "=0.9.1", default-features = false, features = ["std", "hash"] }
