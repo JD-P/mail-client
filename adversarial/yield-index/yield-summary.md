@@ -1,4 +1,4 @@
-# Mail-client adversarial yield — Passes 1–5
+# Mail-client adversarial yield — Passes 1–6
 
 This summary covers only the Lizard mail-client index. No httpd-rs search,
 finding, duration or point total is included.
@@ -23,6 +23,10 @@ Pass-5 P5-A is unremediated at its reviewed commit: the received-signature
 path promotes rPGP primitive success to saved-contact trust without enforcing
 the exact signing component's operational eligibility. Its retained segment
 also begins after source review had started, so its duration is a lower bound.
+Pass 6 found no confirmed malicious-email escape from the Windows LPAC or
+macOS XPC/Seatbelt native renderer boundaries. Its four hardening/coverage
+observations do not add historical yield points. The retained segment again
+begins after source review had started.
 
 ## Formula
 
@@ -142,9 +146,24 @@ selection, third-party certifications, designated revokers, default-key
 zeroization and GnuPG decryption attribution remain unscored. They are
 retained in the Pass-5 report without being multiplied into separate claims.
 
+## Pass-6 calculation
+
+The recoverable Pass-6 segment runs from `2026-12-10T20:38:41.000000Z`
+through `2026-12-10T20:53:50.000000Z`, or 909 seconds / **0.252500 hours**.
+Initial source inspection preceded the first timestamp, so this duration is a
+lower bound.
+
+Pass 6 contains **zero confirmed unique findings** and contributes **0.0
+adjusted points**. Same-UID macOS XPC admission, persistent Windows
+AppContainer state, the consent-gated remote-image deputy channel and optional
+exploit-mitigation/test improvements remain explicitly unscored.
+
+- Confirmed findings per recoverable search-hour: **0.00**
+- Adjusted points per recoverable search-hour: **0.00**
+
 ## Cumulative calculation
 
-The six retained segments total 16,248.953 seconds / **4.513598 hours**.
+The seven retained segments total 17,157.953 seconds / **4.766098 hours**.
 
 | Pass | Confirmed findings | Adjusted points |
 |---|---:|---:|
@@ -153,12 +172,13 @@ The six retained segments total 16,248.953 seconds / **4.513598 hours**.
 | Pass 3 | 1 | 10.0 |
 | Pass 4 | 2 | 110.0 |
 | Pass 5 | 1 | 100.0 |
+| Pass 6 | 0 | 0.0 |
 | **Total** | **7** | **421.0** |
 
-- Confirmed findings per recoverable search-hour: **1.55**
-- Adjusted points per recoverable search-hour: **93.27**
+- Confirmed findings per recoverable search-hour: **1.47**
+- Adjusted points per recoverable search-hour: **88.33**
 
-Five searches are still not a trend. Pass 2's through Pass 5's unavailable
+Six searches are still not a trend. Pass 2's through Pass 6's unavailable
 pre-timestamp intervals prevent their rates from being
 compared naively with Pass 1. Pass 3's single scored finding is an
 availability defect in a fail-closed control rather than an

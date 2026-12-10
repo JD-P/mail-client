@@ -1,0 +1,20 @@
+Pass 6 reviewed source state
+============================
+
+Branch before adversarial artifacts: main
+Reviewed commit: eaccb808944a96c1cb95a2353067fc3fe9ca0a1a
+Initial worktree state: clean
+First recoverable audit timestamp: 2026-12-10T20:38:41Z
+
+Security-relevant source hashes at the reviewed commit:
+
+598e6b2bbd19be244f068ebfa167abe48235c0c54ec150c717f0c5393fa89762  src/windows_renderer.rs
+e56aba2a4df27c536695596c2bef4ae8a05cf1034b8d4bbe296906539d4f5d6f  src/macos_renderer.rs
+da51c636ebc01f8ad3417321c1b4d31006a8967124ff6e7fa03d6ccb04876e5b  src/macos/renderer.c
+69d47d2f22ae11a0891356963b5b1e8391a51e5d79ea1cc69dd4323d186a7e23  packaging/macos/renderer-service.c
+e0402e9177d30b3117758fb36afa5cbaada76d4689bc4da37ba6bfe16f6a64e1  packaging/initialize-windows-renderer.ps1
+a2e59afa50a8175cb015b29164b0f0c8859b951df6c49fd464f2dfa2fcef83e9  src/worker.rs
+f0583b0ea9d954d2f24f955ef7f0142c57149a5c8118515d9008c2281eecc51a  src/runtime.rs
+
+The only worktree change before the Pass-6 report was written was the new
+adversarial/p6 evidence directory.

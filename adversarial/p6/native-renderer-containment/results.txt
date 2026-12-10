@@ -1,0 +1,106 @@
+Pass-6 native renderer containment evidence
+============================================
+
+Reviewed commit: eaccb808944a96c1cb95a2353067fc3fe9ca0a1a
+Captured: 2026-12-10T20:51:10Z
+
+Audit-host limitation
+---------------------
+
+The selected audit host is Linux and has no Rust toolchain installed. It
+cannot execute macOS Seatbelt/XPC or Windows LPAC/Job Object probes. The
+source-contract probe below is therefore paired with the repository's native
+CI results for the exact reviewed commit. This is not described as a bespoke
+native exploit campaign.
+
+Source contract probe
+---------------------
+
+Command:
+
+  python3 adversarial/p6/native-renderer-containment/check.py
+
+Result:
+
+PASS macOS closes ambient descriptors
+PASS macOS maps only the request input to stdin
+PASS macOS maps only the response output to stdout
+PASS macOS gives stderr only /dev/null
+PASS macOS broker requires FIFO endpoints
+PASS macOS broker rejects cross-uid clients
+PASS macOS supervisor has an eight-second wall limit
+PASS macOS supervisor kills an over-time child
+PASS macOS Seatbelt policy is deny-by-default
+PASS macOS applies an address-space limit
+PASS macOS applies a CPU limit
+PASS macOS applies a process limit
+PASS macOS probes filesystem denial after sandbox entry
+PASS macOS probes network denial after sandbox entry
+PASS macOS sets limits, preloads fixed fonts, then enters Seatbelt
+PASS native worker preparation precedes attacker-controlled job input
+PASS macOS host requires supervisor-authenticated success
+PASS Windows launches with an AppContainer token
+PASS Windows opts into LPAC rather than broad AppContainer reads
+PASS Windows uses an explicit inherited-handle allowlist
+PASS Windows joins the Job Object at process creation
+PASS Windows prohibits child-process creation
+PASS Windows disables Win32k system calls
+PASS Windows enables JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+PASS Windows enables JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+PASS Windows enables JOB_OBJECT_LIMIT_PROCESS_MEMORY
+PASS Windows enables JOB_OBJECT_LIMIT_PROCESS_TIME
+PASS Windows worker rejects any capability
+PASS Windows verifies containment before loading fonts or reading a job
+PASS Windows native probe checks private-file denial
+PASS Windows native probe checks network denial
+PASS Windows native probe checks cancellation
+PASS Windows native probe checks a stalled worker
+PASS Windows grants the renderer only read/execute on its executable
+PASS host bounds serialized jobs
+PASS host bounds pixel replies
+PASS host bounds metadata replies
+PASS host validates worker surface length
+PASS host validates selection geometry
+PASS host validates link geometry
+PASS host validates remote-image metadata
+OBSERVATION macOS broker has no code-signature/audit-token client allowlist: xpc_connection_get_audit_token, SecCodeCopyGuestWithAttributes
+OBSERVATION Windows launch does not request additional exploit mitigations: PROHIBIT_DYNAMIC_CODE, BLOCK_NON_MICROSOFT_BINARIES, EXTENSION_POINT_DISABLE, STRICT_HANDLE_CHECKS, IMAGE_LOAD_NO_REMOTE, IMAGE_LOAD_NO_LOW_LABEL
+OBSERVATION Windows fixed AppContainer profile has no cleanup or disk-I/O budget: DeleteAppContainerProfile, JobObjectIoRateControlInformation
+RESULT source containment contract satisfied; observations require native follow-up
+
+Exact-commit native CI
+----------------------
+
+Windows run:
+  https://github.com/JD-P/mail-client/actions/runs/48640411085
+  head: eaccb808944a96c1cb95a2353067fc3fe9ca0a1a
+  step: Check isolated rendering and access denials
+  result at capture: completed / success
+
+That step builds the packaged LPAC renderer, renders two disposable jobs,
+checks private-file read and write denial, checks loopback network denial,
+checks cancellation, checks termination of a stalled worker, verifies that a
+direct unsandboxed worker launch fails, and verifies that a GUI copy without
+the packaged worker fails closed.
+
+macOS run:
+  https://github.com/JD-P/mail-client/actions/runs/48640411138
+  head: eaccb808944a96c1cb95a2353067fc3fe9ca0a1a
+  step: Check bundled text and image rendering and fail-closed standalone launch
+  result at capture: completed / success
+
+That step builds and signs the app/XPC bundle, renders two disposable text and
+link jobs, renders inline and broker-supplied image bytes, runs the
+post-Seatbelt file/network self-probes on every worker, checks cancellation,
+and verifies that a standalone GUI without the bundled XPC service fails
+closed.
+
+Negative result boundary
+------------------------
+
+The evidence supports no direct malicious-email path to filesystem, network,
+display, child-process, mailbox-profile or GUI-process authority on either
+platform. It does not prove the absence of a renderer memory-safety bug, a
+kernel sandbox escape, Windows writes to the AppContainer's own profile, or
+same-UID abuse of the macOS XPC service. Those limits are preserved in
+findings_p6.md rather than being silently treated as tested.
