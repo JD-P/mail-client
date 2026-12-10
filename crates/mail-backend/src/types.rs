@@ -5,7 +5,7 @@ use crate::{
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackendConfig {
@@ -1288,6 +1288,14 @@ pub struct OpenPgpCertificate {
     pub signing_capable: bool,
     pub encryption_capable: bool,
     pub revoked: bool,
+    /// First time Lizard observed an authenticated revocation for this
+    /// certificate or one of its subkeys. This is the conservative effective
+    /// time when the revocation signature itself has no creation time.
+    #[serde(default)]
+    pub revocation_observed_at: Option<i64>,
+    /// First-observed fallback time by exact primary/subkey fingerprint.
+    #[serde(default)]
+    pub revocation_observed_at_by_key: HashMap<String, i64>,
     /// Absolute Unix time derived from the newest applicable self-signature.
     /// `None` means the certificate declares no expiration.
     pub expires_at: Option<i64>,
@@ -1331,6 +1339,18 @@ pub enum OpenPgpSignatureStatus {
     None,
     NotEvaluated,
     Valid,
+    /// The signature is mathematically valid, but the exact signing key was
+    /// revoked at or before this message was received.
+    ValidKeyRevoked,
+    /// The signature is mathematically valid, but the exact signing key had
+    /// expired before this message was received.
+    ValidKeyExpired,
+    /// The signature is mathematically valid, but its declared lifetime had
+    /// ended before this message was received.
+    ValidSignatureExpired,
+    /// The signature is mathematically valid, but the signing component's
+    /// authenticated Key Flags do not permit signing data.
+    ValidWrongKeyUsage,
     Invalid,
     MissingCertificate,
     Unsupported,
@@ -1349,6 +1369,12 @@ pub struct OpenPgpSignatureEvidence {
     pub certificate_revoked: bool,
     #[serde(default)]
     pub certificate_expired: bool,
+    #[serde(default)]
+    pub key_revoked_at: Option<i64>,
+    #[serde(default)]
+    pub key_expires_at: Option<i64>,
+    #[serde(default)]
+    pub signature_expires_at: Option<i64>,
     pub created_at: Option<i64>,
     pub detail: Option<String>,
 }
@@ -1407,6 +1433,18 @@ pub enum OpenPgpDraftMode {
     Plaintext,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenPgpSigningKeyState {
+    #[default]
+    NotRequired,
+    Eligible,
+    Revoked,
+    Expired,
+    WrongKeyUsage,
+    Unavailable,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OpenPgpDraftSecurity {
     pub draft_id: DraftId,
@@ -1415,6 +1453,10 @@ pub struct OpenPgpDraftSecurity {
     pub recipient_fingerprints: Vec<String>,
     pub missing_recipient_addresses: Vec<String>,
     pub sender_fingerprint: Option<String>,
+    #[serde(default)]
+    pub sender_key_state: OpenPgpSigningKeyState,
+    #[serde(default)]
+    pub sender_key_detail: Option<String>,
     pub conversation_requires_encryption: bool,
 }
 

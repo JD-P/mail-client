@@ -646,17 +646,29 @@ fn openpgp_identity_findings(message: &Message, collector: &mut FindingCollector
             json!({"protected_headers": message.openpgp.protected_headers}),
         ));
     }
-    if message
-        .openpgp
-        .signatures
-        .iter()
-        .any(|signature| signature.status == OpenPgpSignatureStatus::Invalid)
-    {
+    for signature in &message.openpgp.signatures {
+        let code = match signature.status {
+            OpenPgpSignatureStatus::Invalid => "invalid_openpgp_signature",
+            OpenPgpSignatureStatus::ValidKeyRevoked => "revoked_openpgp_signing_key",
+            OpenPgpSignatureStatus::ValidKeyExpired => "expired_openpgp_signing_key",
+            OpenPgpSignatureStatus::ValidSignatureExpired => "expired_openpgp_signature",
+            OpenPgpSignatureStatus::ValidWrongKeyUsage => "openpgp_wrong_key_usage",
+            OpenPgpSignatureStatus::Obsolete => "obsolete_openpgp_signature",
+            _ => continue,
+        };
         collector.push(message_finding(
-            "invalid_openpgp_signature",
+            code,
             FindingPresentation::OpenInterstitial,
             FindingSeverity::Danger,
-            json!({}),
+            json!({
+                "certificate_fingerprint": signature.certificate_fingerprint.as_deref(),
+                "signing_key_fingerprint": signature.signing_key_fingerprint.as_deref(),
+                "key_revoked_at": signature.key_revoked_at,
+                "key_expires_at": signature.key_expires_at,
+                "signature_expires_at": signature.signature_expires_at,
+                "signature_created_at": signature.created_at,
+                "detail": signature.detail.as_deref(),
+            }),
         ));
     }
 }

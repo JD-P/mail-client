@@ -645,6 +645,20 @@ impl Outbox {
         expected_revision: u32,
         limits: SendingLimits,
     ) -> Result<Submission> {
+        self.enqueue_with_openpgp_override(draft_id, expected_revision, limits, false)
+            .await
+    }
+
+    /// Queue a draft while explicitly permitting a revoked or expired
+    /// OpenPGP signing key. Callers must present a confirmation that names the
+    /// key state before invoking this method; Key Flags are never overridden.
+    pub async fn enqueue_with_openpgp_override(
+        &self,
+        draft_id: DraftId,
+        expected_revision: u32,
+        limits: SendingLimits,
+        allow_ineligible_signing_key: bool,
+    ) -> Result<Submission> {
         validate_sending_limits(&limits)?;
         let draft = self.0.drafts().get(draft_id).await?;
         if draft.revision != expected_revision || draft.status != DraftStatus::Editing {
@@ -703,7 +717,15 @@ impl Outbox {
             )));
         }
         let rfc_message_id = make_message_id(&identity.email_address)?;
-        let raw = build_message(&self.0, &draft, &identity, &rfc_message_id, &openpgp).await?;
+        let raw = build_message(
+            &self.0,
+            &draft,
+            &identity,
+            &rfc_message_id,
+            &openpgp,
+            allow_ineligible_signing_key,
+        )
+        .await?;
         if raw.len() as u64 > limits.max_message_bytes {
             return Err(BackendError::MessageTooLarge {
                 actual: raw.len(),
@@ -1182,6 +1204,7 @@ async fn build_message(
     identity: &AccountIdentity,
     rfc_message_id: &str,
     openpgp: &OpenPgpDraftSecurity,
+    allow_ineligible_signing_key: bool,
 ) -> Result<Vec<u8>> {
     let date = Utc::now().to_rfc2822();
     let mut protected_headers = Vec::new();
@@ -1241,6 +1264,7 @@ async fn build_message(
                     &draft.content.bcc_addresses,
                     &entity,
                     openpgp.effective,
+                    allow_ineligible_signing_key,
                 )
                 .await?;
             output.extend_from_slice(&protected.bytes);

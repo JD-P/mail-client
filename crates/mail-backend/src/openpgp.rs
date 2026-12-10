@@ -4,8 +4,8 @@ use crate::{
     OpenPgpCertificate, OpenPgpCertificateBinding, OpenPgpCertificateSource,
     OpenPgpDecryptedMessage, OpenPgpDraftMode, OpenPgpDraftSecurity, OpenPgpEncryptionStatus,
     OpenPgpMessageSecurity, OpenPgpSearchPolicy, OpenPgpSearchStatus, OpenPgpSecretKeyProvider,
-    OpenPgpSecretKeyProviderKind, OpenPgpSignatureEvidence, OpenPgpSignatureStatus, Result,
-    SecretValue,
+    OpenPgpSecretKeyProviderKind, OpenPgpSignatureEvidence, OpenPgpSignatureStatus,
+    OpenPgpSigningKeyState, Result, SecretValue,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Utc;
@@ -23,7 +23,7 @@ use pgp::{
     },
     packet::SignatureType,
     ser::Serialize,
-    types::{KeyDetails, KeyVersion, Password},
+    types::{KeyDetails, KeyVersion, Password, Tag},
 };
 use rand::thread_rng;
 use serde_json::json;
@@ -110,6 +110,11 @@ struct RecipientCertificate {
 struct VerificationCandidates {
     certificates: Vec<(OpenPgpCertificate, SignedPublicKey)>,
     truncated: bool,
+}
+
+struct ProviderDecryption {
+    plaintext: Vec<u8>,
+    decrypting_fingerprint: String,
 }
 
 #[derive(Default)]
@@ -270,7 +275,8 @@ impl OpenPgp {
             .query(
                 r#"SELECT certificate.fingerprint, certificate.user_ids_json,
                     certificate.signing_capable, certificate.encryption_capable,
-                    certificate.revoked, certificate.key_created_at,
+                    certificate.revoked, certificate.revocation_observed_at,
+                    certificate.revocation_observations_json, certificate.key_created_at,
                     certificate.key_expires_at, certificate.imported_at,
                     certificate.source
                 FROM openpgp_certificate_bindings target
@@ -292,10 +298,12 @@ impl OpenPgp {
                 signing_capable: row.get(2)?,
                 encryption_capable: row.get(3)?,
                 revoked: row.get(4)?,
-                created_at: row.get(5)?,
-                expires_at: row.get(6)?,
-                imported_at: row.get(7)?,
-                source: parse_source(&row.get::<String>(8)?)?,
+                revocation_observed_at: row.get(5)?,
+                revocation_observed_at_by_key: serde_json::from_str(&row.get::<String>(6)?)?,
+                created_at: row.get(7)?,
+                expires_at: row.get(8)?,
+                imported_at: row.get(9)?,
+                source: parse_source(&row.get::<String>(10)?)?,
                 bindings: Vec::new(),
             });
         }
@@ -692,6 +700,7 @@ impl OpenPgp {
         &self,
         raw: &[u8],
         from_address: Option<&str>,
+        received_at: i64,
     ) -> Result<OpenPgpMessageSecurity> {
         if crate::mime::header_block_exceeds_limit(raw, self.0.inner.config.limits.max_header_bytes)
         {
@@ -720,6 +729,7 @@ impl OpenPgp {
                         &signature,
                         &canonicalize_mime_entity(&entity),
                         from_address,
+                        received_at,
                         &candidates.certificates,
                         candidates.truncated,
                     ),
@@ -735,6 +745,9 @@ impl OpenPgp {
                     binding_state: None,
                     certificate_revoked: false,
                     certificate_expired: false,
+                    key_revoked_at: None,
+                    key_expires_at: None,
+                    signature_expires_at: None,
                     created_at: None,
                     detail: Some(error.to_string()),
                 }],
@@ -778,10 +791,10 @@ impl OpenPgp {
         let inputs = self.openpgp_message_inputs(&message_ids).await?;
         let now = Utc::now().timestamp();
         let mut evidences = Vec::with_capacity(inputs.len());
-        for (message_id, blob_hash, from_address) in inputs {
+        for (message_id, blob_hash, from_address, received_at) in inputs {
             let raw = self.0.inner.blobs.get(&blob_hash).await?;
             let mut evidence = self
-                .inspect_message_security(&raw, from_address.as_deref())
+                .inspect_message_security(&raw, from_address.as_deref(), received_at)
                 .await?;
             evidence.evaluated_at = Some(now);
             evidences.push((message_id, evidence));
@@ -796,7 +809,7 @@ impl OpenPgp {
     async fn openpgp_message_inputs(
         &self,
         message_ids: &[MessageId],
-    ) -> Result<Vec<(MessageId, String, Option<String>)>> {
+    ) -> Result<Vec<(MessageId, String, Option<String>, i64)>> {
         const INPUT_BATCH: usize = 200;
         let connection = self.0.inner.connection.lock().await;
         let mut inputs = HashMap::with_capacity(message_ids.len());
@@ -807,7 +820,7 @@ impl OpenPgp {
             let mut rows = connection
                 .query(
                     format!(
-                        "SELECT id, blob_hash, from_address, content_availability FROM messages WHERE id IN ({placeholders})"
+                        "SELECT id, blob_hash, from_address, content_availability, received_at FROM messages WHERE id IN ({placeholders})"
                     ),
                     params_from_iter(
                         chunk
@@ -830,7 +843,10 @@ impl OpenPgp {
                         state,
                     });
                 }
-                inputs.insert(message_id, (row.get::<String>(1)?, row.get(2)?));
+                inputs.insert(
+                    message_id,
+                    (row.get::<String>(1)?, row.get(2)?, row.get::<i64>(4)?),
+                );
             }
         }
         message_ids
@@ -838,7 +854,7 @@ impl OpenPgp {
             .map(|message_id| {
                 inputs
                     .remove(message_id)
-                    .map(|(hash, from)| (*message_id, hash, from))
+                    .map(|(hash, from, received_at)| (*message_id, hash, from, received_at))
                     .ok_or_else(|| not_found("message", message_id))
             })
             .collect()
@@ -1066,17 +1082,24 @@ impl OpenPgp {
         };
         let mut recipient_fingerprints = Vec::new();
         let mut missing = Vec::new();
-        let sender_fingerprint = if matches!(
+        let (sender_fingerprint, sender_key_state, sender_key_detail) = if matches!(
             effective,
             OpenPgpDraftMode::SignOnly | OpenPgpDraftMode::EncryptAndSign
         ) {
-            Some(
-                self.sender_provider(account_id, preferred_sender.as_deref())
-                    .await?
-                    .fingerprint,
+            let provider = self
+                .sender_provider(account_id, preferred_sender.as_deref())
+                .await?;
+            let stored = self.load_certificate(&provider.fingerprint).await?;
+            let certificate = parse_public_certificate(&stored.bytes)?;
+            let assessment =
+                assess_signing_key(&certificate, &stored.summary, Utc::now().timestamp());
+            (
+                Some(provider.fingerprint),
+                assessment.state,
+                assessment.detail,
             )
         } else {
-            preferred_sender
+            (preferred_sender, OpenPgpSigningKeyState::NotRequired, None)
         };
         if effective == OpenPgpDraftMode::EncryptAndSign {
             let (certificates, missing_addresses) = self
@@ -1094,6 +1117,8 @@ impl OpenPgp {
             recipient_fingerprints,
             missing_recipient_addresses: missing,
             sender_fingerprint,
+            sender_key_state,
+            sender_key_detail,
             conversation_requires_encryption: required,
         })
     }
@@ -1106,9 +1131,12 @@ impl OpenPgp {
         bcc_recipients: &[String],
         entity: &[u8],
         mode: OpenPgpDraftMode,
+        allow_ineligible_signing_key: bool,
     ) -> Result<ProtectedMimeEntity> {
         let provider = self.sender_provider(account_id, sender_fingerprint).await?;
-        let signed = self.sign_entity(&provider, entity).await?;
+        let signed = self
+            .sign_entity(&provider, entity, allow_ineligible_signing_key)
+            .await?;
         if mode == OpenPgpDraftMode::SignOnly {
             return Ok(ProtectedMimeEntity { bytes: signed });
         }
@@ -1142,7 +1170,29 @@ impl OpenPgp {
         parsed: SignedPublicKey,
         source: OpenPgpCertificateSource,
     ) -> Result<OpenPgpCertificate> {
-        parsed.verify_bindings().map_err(openpgp_error)?;
+        validate_public_certificate(&parsed)?;
+        let fingerprint = fingerprint(&parsed);
+        let (existing, prior_revocation_observed_at, mut revocation_observations) = {
+            let connection = self.0.inner.connection.lock().await;
+            let mut rows = connection
+                .query(
+                    "SELECT certificate_bytes, revocation_observed_at, revocation_observations_json FROM openpgp_certificates WHERE fingerprint = ?1",
+                    (fingerprint.clone(),),
+                )
+                .await?;
+            match rows.next().await? {
+                Some(row) => (
+                    Some(parse_public_certificate(&row.get::<Vec<u8>>(0)?)?),
+                    row.get::<Option<i64>>(1)?,
+                    serde_json::from_str::<HashMap<String, i64>>(&row.get::<String>(2)?)?,
+                ),
+                None => (None, None, HashMap::new()),
+            }
+        };
+        let parsed = match existing {
+            Some(existing) => merge_public_certificates(existing, parsed)?,
+            None => parsed,
+        };
         let verification_keys = verification_key_rows(&parsed);
         let mut bytes = Vec::new();
         parsed.to_writer(&mut bytes).map_err(openpgp_error)?;
@@ -1151,7 +1201,6 @@ impl OpenPgp {
                 "OpenPGP certificate exceeds {MAX_CERTIFICATE_BYTES} bytes"
             )));
         }
-        let fingerprint = fingerprint(&parsed);
         let user_ids = parsed
             .details
             .users
@@ -1169,9 +1218,20 @@ impl OpenPgp {
                 .iter()
                 .any(|subkey| subkey.algorithm().can_encrypt() && !subkey_revoked(subkey));
         let revoked = !parsed.details.revocation_signatures.is_empty();
+        let has_any_revocation = revoked || parsed.public_subkeys.iter().any(subkey_revoked);
         let key_created_at = i64::from(parsed.created_at().as_secs());
         let key_expires_at = certificate_expires_at(&parsed);
         let now = Utc::now().timestamp();
+        for revoked_fingerprint in revoked_component_fingerprints(&parsed) {
+            revocation_observations
+                .entry(revoked_fingerprint)
+                .or_insert(now);
+        }
+        let revocation_observed_at = if has_any_revocation {
+            prior_revocation_observed_at.or(Some(now))
+        } else {
+            prior_revocation_observed_at
+        };
         let mut connection = self.0.inner.connection.lock().await;
         let transaction = connection.transaction().await?;
         transaction
@@ -1179,14 +1239,20 @@ impl OpenPgp {
                 r#"INSERT INTO openpgp_certificates(
                     fingerprint, certificate_bytes, user_ids_json, signing_capable,
                     encryption_capable, revoked, key_created_at, key_expires_at,
+                    revocation_observed_at, revocation_observations_json,
                     source, imported_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
                 ON CONFLICT(fingerprint) DO UPDATE SET
                     certificate_bytes = excluded.certificate_bytes,
                     user_ids_json = excluded.user_ids_json,
                     signing_capable = excluded.signing_capable,
                     encryption_capable = excluded.encryption_capable,
                     revoked = excluded.revoked,
+                    revocation_observed_at = COALESCE(
+                        openpgp_certificates.revocation_observed_at,
+                        excluded.revocation_observed_at
+                    ),
+                    revocation_observations_json = excluded.revocation_observations_json,
                     key_created_at = excluded.key_created_at,
                     key_expires_at = excluded.key_expires_at,
                     updated_at = excluded.updated_at"#,
@@ -1199,6 +1265,8 @@ impl OpenPgp {
                     revoked,
                     key_created_at,
                     key_expires_at,
+                    revocation_observed_at,
+                    serde_json::to_string(&revocation_observations)?,
                     source_text(source),
                     now,
                 ],
@@ -1243,7 +1311,45 @@ impl OpenPgp {
         transaction.commit().await?;
         drop(connection);
         let _ = self.0.inner.events.send(event);
+        self.refresh_certificate_message_evidence(&fingerprint, now)
+            .await?;
         self.certificate(&fingerprint).await
+    }
+
+    async fn refresh_certificate_message_evidence(
+        &self,
+        fingerprint: &str,
+        certificate_updated_at: i64,
+    ) -> Result<()> {
+        let message_ids = {
+            let connection = self.0.inner.connection.lock().await;
+            let mut rows = connection
+                .query(
+                    r#"SELECT DISTINCT evidence.message_id
+                    FROM openpgp_message_evidence evidence,
+                         json_each(evidence.evidence_json, '$.signatures') signature
+                    WHERE json_extract(signature.value, '$.certificate_fingerprint') = ?1
+                      AND evidence.evaluated_at <= ?2"#,
+                    (fingerprint.to_owned(), certificate_updated_at),
+                )
+                .await?;
+            let mut message_ids = Vec::new();
+            while let Some(row) = rows.next().await? {
+                message_ids.push(MessageId::from_str(&row.get::<String>(0)?).map_err(|_| {
+                    BackendError::OpenPgp(
+                        "database contains invalid OpenPGP evidence message ID".into(),
+                    )
+                })?);
+            }
+            message_ids
+        };
+        for chunk in message_ids.chunks(100) {
+            self.refresh_messages(chunk).await?;
+            for message_id in chunk {
+                self.0.heuristics().evaluate_message(*message_id).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Version 35 adds a persistent issuer index so received signatures never
@@ -1522,7 +1628,7 @@ impl OpenPgp {
         let connection = self.0.inner.connection.lock().await;
         let mut rows = connection
             .query(
-                "SELECT certificate_bytes, user_ids_json, signing_capable, encryption_capable, revoked, key_created_at, key_expires_at, imported_at, source FROM openpgp_certificates WHERE fingerprint = ?1",
+                "SELECT certificate_bytes, user_ids_json, signing_capable, encryption_capable, revoked, revocation_observed_at, revocation_observations_json, key_created_at, key_expires_at, imported_at, source FROM openpgp_certificates WHERE fingerprint = ?1",
                 (fingerprint_value.clone(),),
             )
             .await?;
@@ -1535,10 +1641,12 @@ impl OpenPgp {
         let signing_capable = row.get(2)?;
         let encryption_capable = row.get(3)?;
         let revoked = row.get(4)?;
-        let created_at = row.get(5)?;
-        let expires_at = row.get(6)?;
-        let imported_at = row.get(7)?;
-        let source = parse_source(&row.get::<String>(8)?)?;
+        let revocation_observed_at = row.get(5)?;
+        let revocation_observed_at_by_key = serde_json::from_str(&row.get::<String>(6)?)?;
+        let created_at = row.get(7)?;
+        let expires_at = row.get(8)?;
+        let imported_at = row.get(9)?;
+        let source = parse_source(&row.get::<String>(10)?)?;
         drop(rows);
         let mut rows = connection
             .query(
@@ -1564,6 +1672,8 @@ impl OpenPgp {
                 signing_capable,
                 encryption_capable,
                 revoked,
+                revocation_observed_at,
+                revocation_observed_at_by_key,
                 expires_at,
                 created_at,
                 imported_at,
@@ -1729,7 +1839,7 @@ impl OpenPgp {
         for provider in providers {
             match self.decrypt_with_provider(&provider, &encrypted).await {
                 Ok(value) => {
-                    plaintext = Some((value, provider.fingerprint));
+                    plaintext = Some((value.plaintext, value.decrypting_fingerprint));
                     break;
                 }
                 Err(error @ BackendError::MessageTooLarge { .. }) => {
@@ -1816,6 +1926,7 @@ impl OpenPgp {
         match unwrap_signed_entity(
             &plaintext,
             outer.summary.from_address.as_deref(),
+            outer.summary.received_at,
             &candidates.certificates,
             candidates.truncated,
         ) {
@@ -1836,7 +1947,7 @@ impl OpenPgp {
         &self,
         provider: &OpenPgpSecretKeyProvider,
         encrypted: &[u8],
-    ) -> Result<Vec<u8>> {
+    ) -> Result<ProviderDecryption> {
         match provider.kind {
             OpenPgpSecretKeyProviderKind::Software => {
                 let reference = {
@@ -1888,10 +1999,16 @@ impl OpenPgp {
                     .min(MAX_DECRYPTED_BYTES);
                 let mut authenticated = decrypt()?;
                 match inspect_openpgp_plaintext(&mut authenticated, limit)? {
-                    InspectedPlaintext::Buffered(plaintext) => Ok(plaintext),
+                    InspectedPlaintext::Buffered(plaintext) => Ok(ProviderDecryption {
+                        plaintext,
+                        decrypting_fingerprint: provider.fingerprint.clone(),
+                    }),
                     InspectedPlaintext::Length(length) => {
                         let mut authenticated = decrypt()?;
-                        read_openpgp_plaintext_exact(&mut authenticated, length)
+                        Ok(ProviderDecryption {
+                            plaintext: read_openpgp_plaintext_exact(&mut authenticated, length)?,
+                            decrypting_fingerprint: provider.fingerprint.clone(),
+                        })
                     }
                 }
             }
@@ -1909,13 +2026,23 @@ impl OpenPgp {
                 )
                 .await?;
                 let status = String::from_utf8_lossy(&result.stderr);
-                if !status.contains("DECRYPTION_OKAY") {
+                if !gpg_has_status(&status, "DECRYPTION_OKAY") {
                     return Err(BackendError::OpenPgp(format!(
                         "GnuPG did not authenticate decrypted data: {}",
                         sanitize_gpg_diagnostic(&status)
                     )));
                 }
-                Ok(result.stdout)
+                let decrypting_fingerprint =
+                    gpg_decryption_fingerprint(&status).ok_or_else(|| {
+                        BackendError::OpenPgp(
+                        "GnuPG authenticated decrypted data but did not identify the key it used"
+                            .into(),
+                    )
+                    })?;
+                Ok(ProviderDecryption {
+                    plaintext: result.stdout,
+                    decrypting_fingerprint,
+                })
             }
         }
     }
@@ -1924,18 +2051,29 @@ impl OpenPgp {
         &self,
         provider: &OpenPgpSecretKeyProvider,
         entity: &[u8],
+        allow_ineligible_signing_key: bool,
     ) -> Result<Vec<u8>> {
         let provider_certificate = self.load_certificate(&provider.fingerprint).await?;
-        if provider_certificate.summary.revoked {
-            return Err(BackendError::OpenPgp(
-                "the selected OpenPGP signing certificate is revoked".into(),
-            ));
+        let public = parse_public_certificate(&provider_certificate.bytes)?;
+        let assessment = assess_signing_key(
+            &public,
+            &provider_certificate.summary,
+            Utc::now().timestamp(),
+        );
+        if assessment.state != OpenPgpSigningKeyState::Eligible
+            && !(allow_ineligible_signing_key
+                && matches!(
+                    assessment.state,
+                    OpenPgpSigningKeyState::Revoked | OpenPgpSigningKeyState::Expired
+                ))
+        {
+            return Err(BackendError::OpenPgp(assessment.detail.unwrap_or_else(
+                || "the selected OpenPGP signing key is unavailable".into(),
+            )));
         }
-        if certificate_expired(&provider_certificate.summary) {
-            return Err(BackendError::OpenPgp(
-                "the selected OpenPGP signing certificate is expired".into(),
-            ));
-        }
+        let selection = assessment.selection.ok_or_else(|| {
+            BackendError::OpenPgp("the selected OpenPGP signing key is unavailable".into())
+        })?;
         let canonical = canonicalize_mime_entity(entity);
         let signature = match provider.kind {
             OpenPgpSecretKeyProviderKind::Software => {
@@ -1963,7 +2101,7 @@ impl OpenPgp {
                     .await?;
                 let secret = parse_secret_key(stored.key.as_ref())?;
                 let password = Password::from(stored.passphrase.expose());
-                let detached = if secret.primary_key.algorithm().can_sign() {
+                let detached = if selection.primary {
                     DetachedSignature::sign_binary_data(
                         thread_rng(),
                         &secret.primary_key,
@@ -1976,7 +2114,7 @@ impl OpenPgp {
                     let subkey = secret
                         .secret_subkeys
                         .iter()
-                        .find(|subkey| subkey.algorithm().can_sign())
+                        .find(|subkey| fingerprint(&subkey.key) == selection.fingerprint)
                         .ok_or_else(|| {
                             BackendError::OpenPgp(
                                 "secret key has no signing-capable component".into(),
@@ -1996,11 +2134,12 @@ impl OpenPgp {
                 bytes
             }
             OpenPgpSecretKeyProviderKind::GnuPg | OpenPgpSecretKeyProviderKind::YubiKey => {
+                let exact_signing_key = format!("{}!", selection.fingerprint);
                 run_gpg(
                     provider,
                     &[
                         "--local-user",
-                        &provider.fingerprint,
+                        &exact_signing_key,
                         "--digest-algo",
                         "SHA256",
                         "--detach-sign",
@@ -2166,8 +2305,135 @@ fn parse_public_certificate(bytes: &[u8]) -> Result<SignedPublicKey> {
         )));
     }
     let (certificate, _) = SignedPublicKey::from_reader_single(bytes).map_err(openpgp_error)?;
-    certificate.verify_bindings().map_err(openpgp_error)?;
+    validate_public_certificate(&certificate)?;
     Ok(certificate)
+}
+
+/// Validate the certificate's own statements while retaining ordinary Web of
+/// Trust certifications made by other keys. rPGP's `verify_bindings` assumes
+/// every User ID certification is a self-signature, which incorrectly rejects
+/// an otherwise valid transferable certificate containing third-party
+/// certifications.
+fn validate_public_certificate(certificate: &SignedPublicKey) -> Result<()> {
+    for signature in &certificate.details.revocation_signatures {
+        signature
+            .verify_key(&certificate.primary_key)
+            .map_err(openpgp_error)?;
+    }
+    for signature in &certificate.details.direct_signatures {
+        signature
+            .verify_key(&certificate.primary_key)
+            .map_err(openpgp_error)?;
+    }
+    for user in &certificate.details.users {
+        let has_self_signature = user.signatures.iter().any(|signature| {
+            signature
+                .verify_certification(&certificate.primary_key, Tag::UserId, &user.id)
+                .is_ok()
+        });
+        if !has_self_signature {
+            return Err(BackendError::OpenPgp(format!(
+                "OpenPGP User ID {} has no valid self-certification",
+                user.id
+            )));
+        }
+    }
+    for attribute in &certificate.details.user_attributes {
+        let has_self_signature = attribute.signatures.iter().any(|signature| {
+            signature
+                .verify_certification(
+                    &certificate.primary_key,
+                    Tag::UserAttribute,
+                    &attribute.attr,
+                )
+                .is_ok()
+        });
+        if !has_self_signature {
+            return Err(BackendError::OpenPgp(
+                "OpenPGP User Attribute has no valid self-certification".into(),
+            ));
+        }
+    }
+    for subkey in &certificate.public_subkeys {
+        subkey
+            .verify_bindings(&certificate.primary_key)
+            .map_err(openpgp_error)?;
+    }
+    Ok(())
+}
+
+/// OpenPGP certificate updates are additive. In particular, an older copy of
+/// a certificate must never be able to erase a revocation already observed in
+/// a newer copy.
+fn merge_public_certificates(
+    mut stored: SignedPublicKey,
+    incoming: SignedPublicKey,
+) -> Result<SignedPublicKey> {
+    if fingerprint(&stored) != fingerprint(&incoming) {
+        return Err(BackendError::OpenPgp(
+            "cannot merge OpenPGP certificates with different fingerprints".into(),
+        ));
+    }
+    merge_signatures(
+        &mut stored.details.revocation_signatures,
+        incoming.details.revocation_signatures,
+    );
+    merge_signatures(
+        &mut stored.details.direct_signatures,
+        incoming.details.direct_signatures,
+    );
+    for incoming_user in incoming.details.users {
+        if let Some(stored_user) = stored
+            .details
+            .users
+            .iter_mut()
+            .find(|stored_user| stored_user.id == incoming_user.id)
+        {
+            merge_signatures(&mut stored_user.signatures, incoming_user.signatures);
+        } else {
+            stored.details.users.push(incoming_user);
+        }
+    }
+    for incoming_attribute in incoming.details.user_attributes {
+        if let Some(stored_attribute) = stored
+            .details
+            .user_attributes
+            .iter_mut()
+            .find(|stored_attribute| stored_attribute.attr == incoming_attribute.attr)
+        {
+            merge_signatures(
+                &mut stored_attribute.signatures,
+                incoming_attribute.signatures,
+            );
+        } else {
+            stored.details.user_attributes.push(incoming_attribute);
+        }
+    }
+    for incoming_subkey in incoming.public_subkeys {
+        let incoming_fingerprint = fingerprint(&incoming_subkey);
+        if let Some(stored_subkey) = stored
+            .public_subkeys
+            .iter_mut()
+            .find(|stored_subkey| fingerprint(&stored_subkey.key) == incoming_fingerprint)
+        {
+            merge_signatures(&mut stored_subkey.signatures, incoming_subkey.signatures);
+        } else {
+            stored.public_subkeys.push(incoming_subkey);
+        }
+    }
+    validate_public_certificate(&stored)?;
+    Ok(stored)
+}
+
+fn merge_signatures(
+    stored: &mut Vec<pgp::packet::Signature>,
+    incoming: Vec<pgp::packet::Signature>,
+) {
+    for signature in incoming {
+        if !stored.contains(&signature) {
+            stored.push(signature);
+        }
+    }
 }
 
 fn parse_secret_key(bytes: &[u8]) -> Result<SignedSecretKey> {
@@ -2201,39 +2467,49 @@ fn subkey_revoked(key: &pgp::composed::SignedPublicSubKey) -> bool {
         .any(|signature| signature.typ() == Some(SignatureType::SubkeyRevocation))
 }
 
+fn revoked_component_fingerprints(key: &SignedPublicKey) -> Vec<String> {
+    let mut fingerprints = Vec::new();
+    if !key.details.revocation_signatures.is_empty() {
+        fingerprints.push(fingerprint(key));
+    }
+    fingerprints.extend(
+        key.public_subkeys
+            .iter()
+            .filter(|subkey| subkey_revoked(subkey))
+            .map(fingerprint),
+    );
+    fingerprints
+}
+
 fn certificate_expires_at(key: &SignedPublicKey) -> Option<i64> {
+    primary_expires_at_at(key, i64::MAX)
+}
+
+fn primary_expires_at_at(key: &SignedPublicKey, at: i64) -> Option<i64> {
     if let Some(days) = key.legacy_v3_expiration_days() {
         return i64::from(key.created_at().as_secs())
             .checked_add(i64::from(days).checked_mul(24 * 60 * 60)?);
     }
-    expiration_from_signatures(
-        key.created_at().as_secs(),
-        key.details
-            .direct_signatures
-            .iter()
-            .chain(key.details.users.iter().flat_map(|user| &user.signatures)),
-    )
+    let signature = newest_primary_self_signature_at(key, at)?;
+    expiration_from_signature(key.created_at().as_secs(), signature)
 }
 
 fn subkey_expires_at(key: &pgp::composed::SignedPublicSubKey) -> Option<i64> {
-    expiration_from_signatures(key.created_at().as_secs(), key.signatures.iter())
+    subkey_expires_at_at(key, i64::MAX)
 }
 
-fn expiration_from_signatures<'a>(
-    created_at: u32,
-    signatures: impl Iterator<Item = &'a pgp::packet::Signature>,
-) -> Option<i64> {
-    let latest = signatures.max_by_key(|signature| {
-        signature
-            .created()
-            .map(|value| value.as_secs())
-            .unwrap_or_default()
-    })?;
-    let duration = latest.key_expiration_time()?;
-    if duration.as_secs() == 0 {
+fn subkey_expires_at_at(key: &pgp::composed::SignedPublicSubKey, at: i64) -> Option<i64> {
+    let signature = newest_subkey_binding_at(key, at)?;
+    expiration_from_signature(key.created_at().as_secs(), signature)
+}
+
+fn expiration_from_signature(created_at: u32, signature: &pgp::packet::Signature) -> Option<i64> {
+    let duration = signature.key_expiration_time()?;
+    let duration = duration.as_secs()?;
+    if duration == 0 {
         return None;
     }
-    i64::from(created_at).checked_add(i64::from(duration.as_secs()))
+    i64::from(created_at).checked_add(i64::from(duration))
 }
 
 fn certificate_expired(certificate: &OpenPgpCertificate) -> bool {
@@ -2507,6 +2783,7 @@ fn verify_detached_signatures(
     bytes: &[u8],
     entity: &[u8],
     from_address: Option<&str>,
+    received_at: i64,
     certificates: &[(OpenPgpCertificate, SignedPublicKey)],
     candidates_truncated: bool,
 ) -> Vec<OpenPgpSignatureEvidence> {
@@ -2518,6 +2795,9 @@ fn verify_detached_signatures(
             binding_state: None,
             certificate_revoked: false,
             certificate_expired: false,
+            key_revoked_at: None,
+            key_expires_at: None,
+            signature_expires_at: None,
             created_at: None,
             detail: Some("OpenPGP detached signature packets could not be parsed".into()),
         }];
@@ -2533,6 +2813,9 @@ fn verify_detached_signatures(
                 binding_state: None,
                 certificate_revoked: false,
                 certificate_expired: false,
+                key_revoked_at: None,
+                key_expires_at: None,
+                signature_expires_at: None,
                 created_at: None,
                 detail: Some(format!(
                     "additional OpenPGP signatures were not evaluated because the message exceeds the {MAX_SIGNATURES}-signature limit"
@@ -2548,6 +2831,9 @@ fn verify_detached_signatures(
                 binding_state: None,
                 certificate_revoked: false,
                 certificate_expired: false,
+                key_revoked_at: None,
+                key_expires_at: None,
+                signature_expires_at: None,
                 created_at: None,
                 detail: Some("OpenPGP signature packet is malformed".into()),
             });
@@ -2578,6 +2864,9 @@ fn verify_detached_signatures(
                 binding_state: None,
                 certificate_revoked: false,
                 certificate_expired: false,
+                key_revoked_at: None,
+                key_expires_at: None,
+                signature_expires_at: None,
                 created_at: signature
                     .signature
                     .created()
@@ -2610,7 +2899,13 @@ fn verify_detached_signatures(
                 signature_attempts += 1;
                 total_attempts += 1;
                 if signature.verify(&certificate.primary_key, entity).is_ok() {
-                    matched = Some((summary, primary_fingerprint));
+                    matched = Some(VerifiedSigningComponent {
+                        summary,
+                        signing_fingerprint: primary_fingerprint,
+                        revoked_at: primary_revoked_at(certificate, summary),
+                        expires_at: primary_expires_at_at(certificate, received_at),
+                        permits_signing: primary_permits_signing_at(certificate, received_at),
+                    });
                     break;
                 }
             }
@@ -2627,7 +2922,19 @@ fn verify_detached_signatures(
                     signature_attempts += 1;
                     total_attempts += 1;
                     if signature.verify(&subkey.key, entity).is_ok() {
-                        matched = Some((summary, subkey_fingerprint));
+                        matched = Some(VerifiedSigningComponent {
+                            summary,
+                            signing_fingerprint: subkey_fingerprint,
+                            revoked_at: earliest_time(
+                                primary_revoked_at(certificate, summary),
+                                subkey_revoked_at(subkey, summary),
+                            ),
+                            expires_at: earliest_time(
+                                primary_expires_at_at(certificate, received_at),
+                                subkey_expires_at_at(subkey, received_at),
+                            ),
+                            permits_signing: subkey_permits_signing_at(subkey, received_at),
+                        });
                         break;
                     }
                 }
@@ -2636,7 +2943,8 @@ fn verify_detached_signatures(
                 break;
             }
         }
-        if let Some((summary, signing_fingerprint)) = matched {
+        if let Some(matched) = matched {
+            let summary = matched.summary;
             let binding_state = from_address.and_then(|address| {
                 summary
                     .bindings
@@ -2644,15 +2952,65 @@ fn verify_detached_signatures(
                     .find(|binding| binding.address.eq_ignore_ascii_case(address))
                     .map(|binding| binding.state)
             });
+            let signature_expires_at = created_at.and_then(|created_at| {
+                signature
+                    .signature
+                    .signature_expiration_time()
+                    .and_then(|duration| {
+                        duration
+                            .as_secs()
+                            .and_then(|duration| created_at.checked_add(i64::from(duration)))
+                    })
+            });
+            let (status, detail) = if matched
+                .revoked_at
+                .is_some_and(|revoked_at| revoked_at <= received_at)
+            {
+                (
+                    OpenPgpSignatureStatus::ValidKeyRevoked,
+                    Some("the signature is mathematically valid, but the signing key was revoked before this message was received".into()),
+                )
+            } else if matched
+                .expires_at
+                .is_some_and(|expires_at| expires_at <= received_at)
+            {
+                (
+                    OpenPgpSignatureStatus::ValidKeyExpired,
+                    Some("the signature is mathematically valid, but the signing key had expired before this message was received".into()),
+                )
+            } else if signature_expires_at.is_some_and(|expires_at| expires_at <= received_at) {
+                (
+                    OpenPgpSignatureStatus::ValidSignatureExpired,
+                    Some("the signature is mathematically valid, but its declared lifetime ended before this message was received".into()),
+                )
+            } else if !matched.permits_signing {
+                (
+                    OpenPgpSignatureStatus::ValidWrongKeyUsage,
+                    Some("the signature is mathematically valid, but the authenticated Key Flags do not permit this key to sign data".into()),
+                )
+            } else if matches!(
+                signature.signature.hash_alg(),
+                Some(HashAlgorithm::Md5 | HashAlgorithm::Sha1 | HashAlgorithm::Ripemd160)
+            ) {
+                (
+                    OpenPgpSignatureStatus::Obsolete,
+                    Some("the signature is mathematically valid, but uses an obsolete digest algorithm".into()),
+                )
+            } else {
+                (OpenPgpSignatureStatus::Valid, None)
+            };
             output.push(OpenPgpSignatureEvidence {
-                status: OpenPgpSignatureStatus::Valid,
+                status,
                 certificate_fingerprint: Some(summary.fingerprint.clone()),
-                signing_key_fingerprint: Some(signing_fingerprint),
+                signing_key_fingerprint: Some(matched.signing_fingerprint),
                 binding_state,
-                certificate_revoked: summary.revoked,
-                certificate_expired: certificate_expired(summary),
+                certificate_revoked: matched.revoked_at.is_some(),
+                certificate_expired: matched.expires_at.is_some_and(|time| time <= received_at),
+                key_revoked_at: matched.revoked_at,
+                key_expires_at: matched.expires_at,
+                signature_expires_at,
                 created_at,
-                detail: None,
+                detail,
             });
         } else {
             output.push(OpenPgpSignatureEvidence {
@@ -2668,6 +3026,9 @@ fn verify_detached_signatures(
                 binding_state: None,
                 certificate_revoked: false,
                 certificate_expired: false,
+                key_revoked_at: None,
+                key_expires_at: None,
+                signature_expires_at: None,
                 created_at,
                 detail: Some(
                     if verification_limited || candidates_truncated {
@@ -2690,11 +3051,257 @@ fn verify_detached_signatures(
             binding_state: None,
             certificate_revoked: false,
             certificate_expired: false,
+            key_revoked_at: None,
+            key_expires_at: None,
+            signature_expires_at: None,
             created_at: None,
             detail: Some("OpenPGP signature part contained no signatures".into()),
         });
     }
     output
+}
+
+struct VerifiedSigningComponent<'a> {
+    summary: &'a OpenPgpCertificate,
+    signing_fingerprint: String,
+    revoked_at: Option<i64>,
+    expires_at: Option<i64>,
+    permits_signing: bool,
+}
+
+fn primary_revoked_at(certificate: &SignedPublicKey, summary: &OpenPgpCertificate) -> Option<i64> {
+    revocation_effective_at(
+        certificate.details.revocation_signatures.iter(),
+        summary
+            .revocation_observed_at_by_key
+            .get(&fingerprint(certificate))
+            .copied()
+            .or(summary.revocation_observed_at),
+    )
+}
+
+fn subkey_revoked_at(
+    subkey: &pgp::composed::SignedPublicSubKey,
+    summary: &OpenPgpCertificate,
+) -> Option<i64> {
+    revocation_effective_at(
+        subkey
+            .signatures
+            .iter()
+            .filter(|signature| signature.typ() == Some(SignatureType::SubkeyRevocation)),
+        summary
+            .revocation_observed_at_by_key
+            .get(&fingerprint(subkey))
+            .copied()
+            .or(summary.revocation_observed_at),
+    )
+}
+
+fn revocation_effective_at<'a>(
+    signatures: impl Iterator<Item = &'a pgp::packet::Signature>,
+    observed_at: Option<i64>,
+) -> Option<i64> {
+    let mut found = false;
+    let mut earliest = None;
+    for signature in signatures {
+        found = true;
+        if let Some(created_at) = signature
+            .created()
+            .map(|created_at| i64::from(created_at.as_secs()))
+        {
+            earliest = earliest_time(earliest, Some(created_at));
+        }
+    }
+    if found {
+        earliest.or(observed_at)
+    } else {
+        None
+    }
+}
+
+fn earliest_time(left: Option<i64>, right: Option<i64>) -> Option<i64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    }
+}
+
+fn primary_permits_signing_at(certificate: &SignedPublicKey, at: i64) -> bool {
+    newest_primary_self_signature_at(certificate, at)
+        .map(|signature| key_flags_permit_signing(&signature.key_flags()))
+        .unwrap_or(true)
+}
+
+fn subkey_permits_signing_at(subkey: &pgp::composed::SignedPublicSubKey, at: i64) -> bool {
+    newest_subkey_binding_at(subkey, at)
+        .map(|signature| key_flags_permit_signing(&signature.key_flags()))
+        .unwrap_or(true)
+}
+
+fn key_flags_permit_signing(flags: &pgp::packet::KeyFlags) -> bool {
+    let declares_usage = flags.certify()
+        || flags.sign()
+        || flags.encrypt_comms()
+        || flags.encrypt_storage()
+        || flags.authentication()
+        || flags.shared()
+        || flags.group()
+        || flags.timestamping();
+    !declares_usage || flags.sign()
+}
+
+fn newest_primary_self_signature_at<'a>(
+    certificate: &'a SignedPublicKey,
+    at: i64,
+) -> Option<&'a pgp::packet::Signature> {
+    let direct = certificate
+        .details
+        .direct_signatures
+        .iter()
+        .filter(|signature| signature.verify_key(&certificate.primary_key).is_ok());
+    let users = certificate.details.users.iter().flat_map(|user| {
+        user.signatures.iter().filter(|signature| {
+            signature
+                .verify_certification(&certificate.primary_key, Tag::UserId, &user.id)
+                .is_ok()
+        })
+    });
+    direct
+        .chain(users)
+        .filter(|signature| signature_created_at(signature) <= at)
+        .max_by_key(|signature| signature_created_at(signature))
+}
+
+fn newest_subkey_binding_at(
+    subkey: &pgp::composed::SignedPublicSubKey,
+    at: i64,
+) -> Option<&pgp::packet::Signature> {
+    subkey
+        .signatures
+        .iter()
+        .filter(|signature| signature.typ() == Some(SignatureType::SubkeyBinding))
+        .filter(|signature| signature_created_at(signature) <= at)
+        .max_by_key(|signature| signature_created_at(signature))
+}
+
+fn signature_created_at(signature: &pgp::packet::Signature) -> i64 {
+    signature
+        .created()
+        .map(|created_at| i64::from(created_at.as_secs()))
+        .unwrap_or_default()
+}
+
+struct SigningKeyAssessment {
+    state: OpenPgpSigningKeyState,
+    detail: Option<String>,
+    selection: Option<SigningComponent>,
+}
+
+struct SigningComponent {
+    fingerprint: String,
+    primary: bool,
+}
+
+fn assess_signing_key(
+    certificate: &SignedPublicKey,
+    summary: &OpenPgpCertificate,
+    at: i64,
+) -> SigningKeyAssessment {
+    let primary_revoked =
+        primary_revoked_at(certificate, summary).is_some_and(|revoked_at| revoked_at <= at);
+    let primary_expired =
+        primary_expires_at_at(certificate, at).is_some_and(|expires_at| expires_at <= at);
+    let mut candidates = certificate
+        .public_subkeys
+        .iter()
+        .filter(|subkey| subkey.algorithm().can_sign())
+        .map(|subkey| {
+            let revoked = primary_revoked
+                || subkey_revoked_at(subkey, summary).is_some_and(|revoked_at| revoked_at <= at);
+            let expired = primary_expired
+                || subkey_expires_at_at(subkey, at).is_some_and(|expires_at| expires_at <= at);
+            let state =
+                signing_component_state(subkey_permits_signing_at(subkey, at), revoked, expired);
+            (
+                subkey.created_at().as_secs(),
+                state,
+                SigningComponent {
+                    fingerprint: fingerprint(subkey),
+                    primary: false,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    if certificate.primary_key.algorithm().can_sign() {
+        candidates.push((
+            certificate.created_at().as_secs(),
+            signing_component_state(
+                primary_permits_signing_at(certificate, at),
+                primary_revoked,
+                primary_expired,
+            ),
+            SigningComponent {
+                fingerprint: fingerprint(certificate),
+                primary: true,
+            },
+        ));
+    }
+    candidates.sort_by_key(|(created_at, _, _)| *created_at);
+    for desired in [
+        OpenPgpSigningKeyState::Eligible,
+        OpenPgpSigningKeyState::Revoked,
+        OpenPgpSigningKeyState::Expired,
+        OpenPgpSigningKeyState::WrongKeyUsage,
+    ] {
+        if let Some((_, state, selection)) = candidates
+            .iter()
+            .rev()
+            .find(|(_, state, _)| *state == desired)
+        {
+            let detail = match state {
+                OpenPgpSigningKeyState::Revoked => {
+                    "the selected OpenPGP signing key is revoked"
+                }
+                OpenPgpSigningKeyState::Expired => {
+                    "the selected OpenPGP signing key is expired"
+                }
+                OpenPgpSigningKeyState::WrongKeyUsage => {
+                    "the selected OpenPGP key's authenticated Key Flags do not permit message signing"
+                }
+                _ => "",
+            };
+            return SigningKeyAssessment {
+                state: *state,
+                detail: (!detail.is_empty()).then(|| detail.into()),
+                selection: Some(SigningComponent {
+                    fingerprint: selection.fingerprint.clone(),
+                    primary: selection.primary,
+                }),
+            };
+        }
+    }
+    SigningKeyAssessment {
+        state: OpenPgpSigningKeyState::Unavailable,
+        detail: Some("the selected OpenPGP certificate has no signing-capable component".into()),
+        selection: None,
+    }
+}
+
+fn signing_component_state(
+    permits_signing: bool,
+    revoked: bool,
+    expired: bool,
+) -> OpenPgpSigningKeyState {
+    if !permits_signing {
+        OpenPgpSigningKeyState::WrongKeyUsage
+    } else if revoked {
+        OpenPgpSigningKeyState::Revoked
+    } else if expired {
+        OpenPgpSigningKeyState::Expired
+    } else {
+        OpenPgpSigningKeyState::Eligible
+    }
 }
 
 fn signing_key_matches_issuer(
@@ -2711,6 +3318,7 @@ fn signing_key_matches_issuer(
 fn unwrap_signed_entity(
     bytes: &[u8],
     from_address: Option<&str>,
+    received_at: i64,
     certificates: &[(OpenPgpCertificate, SignedPublicKey)],
     candidates_truncated: bool,
 ) -> Result<(Vec<u8>, Vec<OpenPgpSignatureEvidence>)> {
@@ -2721,6 +3329,7 @@ fn unwrap_signed_entity(
                 &signature,
                 &canonical,
                 from_address,
+                received_at,
                 certificates,
                 candidates_truncated,
             );
@@ -3091,6 +3700,39 @@ fn sanitize_gpg_diagnostic(value: &str) -> String {
         .map(|line| line.chars().take(512).collect::<String>())
         .collect::<Vec<_>>()
         .join(" | ")
+}
+
+fn gpg_status_payloads(status: &str) -> impl Iterator<Item = &str> {
+    status
+        .lines()
+        .filter_map(|line| line.strip_prefix("[GNUPG:] "))
+}
+
+fn gpg_has_status(status: &str, expected: &str) -> bool {
+    gpg_status_payloads(status).any(|payload| {
+        payload == expected
+            || payload
+                .strip_prefix(expected)
+                .is_some_and(|remainder| remainder.starts_with(' '))
+    })
+}
+
+fn gpg_decryption_fingerprint(status: &str) -> Option<String> {
+    gpg_status_payloads(status).find_map(|payload| {
+        let mut fields = payload.split_ascii_whitespace();
+        if fields.next()? != "DECRYPTION_KEY" {
+            return None;
+        }
+        let component_fingerprint = fields.next()?;
+        if component_fingerprint.len() < 40
+            || !component_fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        Some(component_fingerprint.to_ascii_uppercase())
+    })
 }
 
 fn gnupg_listing_has_card(listing: &str, serial: Option<&str>) -> bool {
@@ -3543,6 +4185,165 @@ mod tests {
     }
 
     #[test]
+    fn gnupg_decryption_attribution_uses_the_reported_component() {
+        let component = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let primary = "89ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        let status = format!(
+            "noise DECRYPTION_OKAY\n[GNUPG:] DECRYPTION_KEY {component} {primary} u\n[GNUPG:] DECRYPTION_OKAY\n"
+        );
+        assert!(gpg_has_status(&status, "DECRYPTION_OKAY"));
+        assert_eq!(
+            gpg_decryption_fingerprint(&status).as_deref(),
+            Some(component)
+        );
+        assert!(!gpg_has_status("DECRYPTION_OKAY", "DECRYPTION_OKAY"));
+    }
+
+    #[test]
+    fn transferable_certificate_retains_third_party_certifications() {
+        let alice = SecretKeyParamsBuilder::default()
+            .version(KeyVersion::V4)
+            .key_type(KeyType::Ed25519)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("Alice <alice@example.test>".into())
+            .build()
+            .unwrap()
+            .generate(thread_rng())
+            .unwrap();
+        let bob = SecretKeyParamsBuilder::default()
+            .version(KeyVersion::V4)
+            .key_type(KeyType::Ed25519)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("Bob <bob@example.test>".into())
+            .build()
+            .unwrap()
+            .generate(thread_rng())
+            .unwrap();
+        let mut certificate = SignedPublicKey::from(alice);
+        let user_id = certificate.details.users[0].id.clone();
+        let certification = pgp::packet::SignatureConfig::v4(
+            SignatureType::CertGeneric,
+            bob.primary_key.algorithm(),
+            HashAlgorithm::Sha256,
+        )
+        .sign_certification_third_party(
+            &bob.primary_key,
+            &Password::empty(),
+            &certificate.primary_key,
+            Tag::UserId,
+            &user_id,
+        )
+        .unwrap();
+        certificate.details.users[0].signatures.push(certification);
+
+        assert!(certificate.verify_bindings().is_err());
+        validate_public_certificate(&certificate).unwrap();
+        parse_public_certificate(&certificate.to_bytes().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn revocation_only_rejects_messages_received_after_it_took_effect() {
+        let secret = SecretKeyParamsBuilder::default()
+            .version(KeyVersion::V4)
+            .key_type(KeyType::Ed25519)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("Historical Signer <historical@example.test>".into())
+            .build()
+            .unwrap()
+            .generate(thread_rng())
+            .unwrap();
+        let entity = canonicalize_mime_entity(b"Content-Type: text/plain\r\n\r\nhistorical\r\n");
+        let detached = DetachedSignature::sign_binary_data(
+            thread_rng(),
+            &secret.primary_key,
+            &Password::empty(),
+            HashAlgorithm::Sha256,
+            entity.as_slice(),
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+        let received_before_revocation = Utc::now().timestamp();
+        let revocation_time = received_before_revocation + 3_600;
+        let mut revocation = pgp::packet::SignatureConfig::v4(
+            SignatureType::KeyRevocation,
+            secret.primary_key.algorithm(),
+            HashAlgorithm::Sha256,
+        );
+        revocation.hashed_subpackets = vec![
+            pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::SignatureCreationTime(
+                pgp::types::Timestamp::from_secs(revocation_time as u32),
+            ))
+            .unwrap(),
+            pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::IssuerFingerprint(
+                secret.fingerprint(),
+            ))
+            .unwrap(),
+        ];
+        revocation.unhashed_subpackets =
+            vec![
+                pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::IssuerKeyId(
+                    secret.primary_key.legacy_key_id(),
+                ))
+                .unwrap(),
+            ];
+        let mut certificate = SignedPublicKey::from(secret.clone());
+        certificate.details.revocation_signatures.push(
+            revocation
+                .sign_key(
+                    &secret.primary_key,
+                    &Password::empty(),
+                    &certificate.primary_key,
+                )
+                .unwrap(),
+        );
+        let summary = OpenPgpCertificate {
+            fingerprint: fingerprint(&certificate),
+            user_ids: vec!["Historical Signer <historical@example.test>".into()],
+            signing_capable: true,
+            encryption_capable: false,
+            revoked: true,
+            revocation_observed_at: Some(received_before_revocation),
+            revocation_observed_at_by_key: HashMap::from([(
+                fingerprint(&certificate),
+                received_before_revocation,
+            )]),
+            expires_at: None,
+            created_at: i64::from(certificate.created_at().as_secs()),
+            imported_at: received_before_revocation,
+            source: OpenPgpCertificateSource::Manual,
+            bindings: vec![],
+        };
+        let certificates = vec![(summary, certificate)];
+
+        let historical = verify_detached_signatures(
+            &detached,
+            &entity,
+            Some("historical@example.test"),
+            received_before_revocation,
+            &certificates,
+            false,
+        );
+        assert_eq!(historical.len(), 1);
+        assert_eq!(historical[0].status, OpenPgpSignatureStatus::Valid);
+        assert_eq!(historical[0].key_revoked_at, Some(revocation_time));
+
+        let later = verify_detached_signatures(
+            &detached,
+            &entity,
+            Some("historical@example.test"),
+            revocation_time + 1,
+            &certificates,
+            false,
+        );
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].status, OpenPgpSignatureStatus::ValidKeyRevoked);
+    }
+
+    #[test]
     fn wraps_and_recovers_openpgp_mime_payload() {
         let bytes = b"OpenPGP ciphertext bytes";
         let wrapped = wrap_encrypted_entity(bytes);
@@ -3606,7 +4407,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 35);
+        assert_eq!(row.get::<i64>(0).unwrap(), 36);
         assert_eq!(row.get::<i64>(1).unwrap(), expected_rows);
         assert_eq!(row.get::<i64>(2).unwrap(), 0);
     }
@@ -3675,6 +4476,7 @@ mod tests {
             &signature_bytes,
             &entity,
             Some("signer@example.test"),
+            Utc::now().timestamp(),
             &candidates.certificates,
             candidates.truncated,
         );
@@ -3706,6 +4508,7 @@ mod tests {
             &repeated,
             &entity,
             Some("signer@example.test"),
+            Utc::now().timestamp(),
             &repeated_candidates.certificates,
             repeated_candidates.truncated,
         );
@@ -3832,6 +4635,7 @@ mod tests {
                 &[],
                 entity,
                 OpenPgpDraftMode::EncryptAndSign,
+                false,
             )
             .await
             .unwrap();
@@ -3841,7 +4645,8 @@ mod tests {
                 .decrypt_with_provider(&provider, &ciphertext)
                 .await
                 .unwrap();
-            let signature = signed_entity(&decrypted).unwrap().unwrap().1;
+            assert_eq!(decrypted.decrypting_fingerprint, provider.fingerprint);
+            let signature = signed_entity(&decrypted.plaintext).unwrap().unwrap().1;
             let candidates = openpgp
                 .load_verification_candidates(&signature, Some("sender@example.test"))
                 .await
@@ -3853,8 +4658,9 @@ mod tests {
                 sender_key.fingerprint
             );
             let (recovered, signatures) = unwrap_signed_entity(
-                &decrypted,
+                &decrypted.plaintext,
                 Some("sender@example.test"),
+                Utc::now().timestamp(),
                 &candidates.certificates,
                 candidates.truncated,
             )

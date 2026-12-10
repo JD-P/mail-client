@@ -1,4 +1,4 @@
-# Mail-client adversarial yield — Passes 1–4
+# Mail-client adversarial yield — Passes 1–5
 
 This summary covers only the Lizard mail-client index. No httpd-rs search,
 finding, duration or point total is included.
@@ -19,6 +19,10 @@ only at the first recoverable documentation action after the source review,
 and the continuation begins at the first retained benchmark-source timestamp,
 so its duration is still a lower bound and its per-hour rates are
 correspondingly upper bounds.
+Pass-5 P5-A is unremediated at its reviewed commit: the received-signature
+path promotes rPGP primitive success to saved-contact trust without enforcing
+the exact signing component's operational eligibility. Its retained segment
+also begins after source review had started, so its duration is a lower bound.
 
 ## Formula
 
@@ -118,9 +122,29 @@ The OpenPGP candidate was proactively bounded and the optional GnuPG adapter
 was hardened in the 2026-12-10 follow-up; remediation does not retroactively
 turn an unconfirmed observation into a scored finding.
 
+## Pass-5 calculation
+
+The recoverable Pass-5 segment runs from `2026-12-10T10:26:43.000000Z`
+through `2026-12-10T11:00:02.186350Z`, or 1,999.186 seconds / **0.555330
+hours**. Initial source review preceded the first recoverable timestamp, so
+this duration is a lower bound and its rates are upper bounds.
+
+| Claim | Severity | Behaviors | Factor | Adjusted points |
+|---|---:|---:|---:|---:|
+| P5-A | high (100) | 1 | 1.0 | 100.0 |
+| **Pass-5 total** |  |  |  | **100.0** |
+
+- Confirmed findings per recoverable search-hour: **1.80**
+- Adjusted points per recoverable search-hour: **180.07**
+
+Certificate subset rollback, stale OpenPGP evidence, outbound component-role
+selection, third-party certifications, designated revokers, default-key
+zeroization and GnuPG decryption attribution remain unscored. They are
+retained in the Pass-5 report without being multiplied into separate claims.
+
 ## Cumulative calculation
 
-The five retained segments total 14,249.767 seconds / **3.958269 hours**.
+The six retained segments total 16,248.953 seconds / **4.513598 hours**.
 
 | Pass | Confirmed findings | Adjusted points |
 |---|---:|---:|
@@ -128,13 +152,14 @@ The five retained segments total 14,249.767 seconds / **3.958269 hours**.
 | Pass 2 | 1 | 100.0 |
 | Pass 3 | 1 | 10.0 |
 | Pass 4 | 2 | 110.0 |
-| **Total** | **6** | **321.0** |
+| Pass 5 | 1 | 100.0 |
+| **Total** | **7** | **421.0** |
 
-- Confirmed findings per recoverable search-hour: **1.52**
-- Adjusted points per recoverable search-hour: **81.10**
+- Confirmed findings per recoverable search-hour: **1.55**
+- Adjusted points per recoverable search-hour: **93.27**
 
-Four searches are still not a trend. Pass 2's, Pass 3's and especially Pass
-4's unavailable pre-timestamp intervals prevent their rates from being
+Five searches are still not a trend. Pass 2's through Pass 5's unavailable
+pre-timestamp intervals prevent their rates from being
 compared naively with Pass 1. Pass 3's single scored finding is an
 availability defect in a fail-closed control rather than an
 attacker-triggered primitive.

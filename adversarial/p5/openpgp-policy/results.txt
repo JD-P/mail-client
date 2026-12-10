@@ -1,0 +1,21 @@
+Reviewed commit: 486b36b510e6e6103e5e55b3ebd0175e847fe0c3
+Command: cargo run --manifest-path adversarial/p5/openpgp-policy/Cargo.toml --locked
+
+case=existing-evidence-after-revocation status=Valid binding=Some(Accepted) certificate_revoked=false certificate_expired=false created_at=Some(1796898119) findings=["missing_aligned_dkim"]
+case=revoked-accepted-key status=Valid binding=Some(Accepted) certificate_revoked=true certificate_expired=false created_at=Some(1796898119) findings=["missing_aligned_dkim"]
+case=revocation-rollback-by-stale-import status=Valid binding=Some(Accepted) certificate_revoked=false certificate_expired=false created_at=Some(1796898119) findings=["missing_aligned_dkim"]
+case=sha1-classical-signature status=Valid binding=Some(Accepted) certificate_revoked=false certificate_expired=false created_at=Some(1796900134) findings=["missing_aligned_dkim"]
+case=expired-signature status=Valid binding=Some(Accepted) certificate_revoked=false certificate_expired=false created_at=Some(1796896538) findings=["missing_aligned_dkim"]
+case=certification-only-primary status=Valid binding=Some(Accepted) certificate_revoked=false certificate_expired=false created_at=Some(1796900151) findings=["missing_aligned_dkim"]
+case=revoked-signing-subkey status=Valid binding=Some(Accepted) certificate_revoked=false certificate_expired=false created_at=Some(1796900160) findings=["missing_aligned_dkim"]
+
+The harness first imports and accepts the unrevoked form of the embedded
+certificate. It then imports the revocation update before the
+revoked-accepted-key message is ingested. The existing-evidence case reads a
+message verified before the update without explicitly refreshing it. The
+rollback case reimports the earlier, packet-subset certificate after the
+revocation update. The revoked-signing-subkey case places the subkey
+revocation one hour before the data signature.
+
+The only finding emitted by these locally ingested fixtures is the unrelated
+absence of aligned DKIM evidence. No OpenPGP finding is emitted.

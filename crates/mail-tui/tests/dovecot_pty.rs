@@ -1147,6 +1147,9 @@ fn openpgp_signature(status: OpenPgpSignatureStatus) -> OpenPgpSignatureEvidence
         binding_state: None,
         certificate_revoked: false,
         certificate_expired: false,
+        key_revoked_at: None,
+        key_expires_at: None,
+        signature_expires_at: None,
         created_at: Some(1_796_000_000),
         detail: Some("deterministic policy-matrix verifier result".into()),
     }

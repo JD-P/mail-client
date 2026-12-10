@@ -16,7 +16,7 @@ use lizard_mail_backend::{
     CalendarMoment, FindingSeverity, FindingTargetKind, FolderKind, HeuristicFinding,
     ImapOrganizationSync, ImapSecurity, InboxClass, LocalSpamVerdict, Message,
     MessageContentAvailability, MessageLink, MessageSummary, MetaContactKind, MimeDecodeState,
-    OpenPgpBindingState, OpenPgpEncryptionStatus, OpenPgpSignatureStatus,
+    OpenPgpBindingState, OpenPgpEncryptionStatus, OpenPgpSignatureStatus, OpenPgpSigningKeyState,
     ProviderSpamEvidenceSource, ProviderSpamVerdict, RelationshipKind, RemoteContentPolicy,
     SpamEvidenceVerdict, ThreadWorkStatus, UserClassification, WarmRoute, WorkflowView,
 };
@@ -1557,7 +1557,7 @@ fn draw_compose_review(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         .iter()
         .map(|attachment| attachment.size_bytes)
         .sum::<u64>();
-    let lines = vec![
+    let mut lines = vec![
         Line::styled(
             "Confirm the actual envelope recipients before this message enters the durable outbox.",
             Style::default().add_modifier(Modifier::BOLD),
@@ -1582,6 +1582,28 @@ fn draw_compose_review(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             Style::default().fg(WARM).add_modifier(Modifier::BOLD),
         ),
     ];
+    if let Some(security) = app
+        .compose_draft_security
+        .as_ref()
+        .filter(|security| security.draft_id == editor.draft.id)
+    {
+        if matches!(
+            security.sender_key_state,
+            OpenPgpSigningKeyState::Revoked | OpenPgpSigningKeyState::Expired
+        ) {
+            let warning = security
+                .sender_key_detail
+                .as_deref()
+                .unwrap_or("The selected OpenPGP signing key is revoked or expired");
+            let prompt = lines.pop().expect("compose review always has a prompt");
+            lines.push(Line::styled(
+                format!("WARNING: {warning}. Sending will sign with it anyway."),
+                Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
+            ));
+            lines.push(Line::raw(""));
+            lines.push(prompt);
+        }
+    }
     frame.render_widget(
         Paragraph::new(Text::from(lines))
             .block(
@@ -2656,6 +2678,18 @@ fn openpgp_summary(app: &MailApp, message: &Message) -> Option<String> {
             "valid signature from unassociated key {}",
             abbreviated_fingerprint(signature.certificate_fingerprint.as_deref())
         ),
+        OpenPgpSignatureStatus::ValidKeyRevoked => {
+            "VALID SIGNATURE — SIGNING KEY WAS REVOKED BEFORE RECEIPT".into()
+        }
+        OpenPgpSignatureStatus::ValidKeyExpired => {
+            "VALID SIGNATURE — SIGNING KEY WAS EXPIRED AT RECEIPT".into()
+        }
+        OpenPgpSignatureStatus::ValidSignatureExpired => {
+            "VALID SIGNATURE — SIGNATURE LIFETIME EXPIRED BEFORE RECEIPT".into()
+        }
+        OpenPgpSignatureStatus::ValidWrongKeyUsage => {
+            "VALID SIGNATURE — KEY FLAGS DO NOT PERMIT MESSAGE SIGNING".into()
+        }
         OpenPgpSignatureStatus::Invalid => "INVALID SIGNATURE".into(),
         OpenPgpSignatureStatus::NotEvaluated => "signature not evaluated".into(),
         OpenPgpSignatureStatus::MissingCertificate => "signature key unavailable".into(),

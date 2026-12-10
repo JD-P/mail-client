@@ -1,0 +1,16 @@
+[package]
+name = "lizard-openpgp-policy-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+lizard-mail-backend = { path = "../../../crates/mail-backend" }
+pgp = { version = "=0.22.0", default-features = false, features = ["pqc"] }
+rand = "0.8.5"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+

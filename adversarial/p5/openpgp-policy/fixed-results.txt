@@ -1,0 +1,16 @@
+Command: cargo run --manifest-path adversarial/p5/openpgp-policy/Cargo.toml --locked
+Date: 2026-12-10
+
+case=existing-evidence-after-revocation status=ValidKeyRevoked findings=["revoked_openpgp_signing_key", "missing_aligned_dkim"]
+case=revoked-accepted-key status=ValidKeyRevoked findings=["revoked_openpgp_signing_key", "missing_aligned_dkim"]
+case=revocation-rollback-by-stale-import status=ValidKeyRevoked findings=["revoked_openpgp_signing_key", "missing_aligned_dkim"]
+case=sha1-classical-signature status=Obsolete findings=["obsolete_openpgp_signature", "missing_aligned_dkim"]
+case=expired-signature status=ValidSignatureExpired findings=["expired_openpgp_signature", "missing_aligned_dkim"]
+case=certification-only-primary status=ValidWrongKeyUsage findings=["openpgp_wrong_key_usage", "missing_aligned_dkim"]
+case=revoked-signing-subkey status=ValidKeyRevoked findings=["revoked_openpgp_signing_key", "missing_aligned_dkim"]
+
+The exact signature and key timestamps are omitted because the generated
+fixtures vary by run. All seven operational-policy cases that previously
+returned Valid now have distinct, persisted policy states and open-interstitial
+findings. Reimporting the older packet subset no longer removes the stored
+revocation, and importing the revocation refreshes existing evidence.

@@ -41,12 +41,13 @@ use lizard_mail_backend::{
     NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic, NewMailTask, NewMetaContact,
     NewSavedSearch, NewUserTag, OfflineDownloadPolicy, OpenPgpBindingState, OpenPgpCertificate,
     OpenPgpCertificateSource, OpenPgpDraftMode, OpenPgpDraftSecurity, OpenPgpSearchStatus,
-    OpenPgpSecretKeyProvider, OpenPgpSigningProfile, Page, ProfileRestoreReport, QueryExpr,
-    RelationshipKind, RemoteContentPolicy, ReplyAudience, SavedSearch, SavedSearchId,
-    SearchRequest, SendingLimits, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
-    SmtpSettings, StorageUsage, Submission, SubmissionId, SubmissionStatus, TagId, ThreadId,
-    ThreadWorkStatus, UninspectableArchiveWarning, UserClassification, UserTag, WarmRoute,
-    WorkflowView, ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE, MAX_TASK_DESCRIPTION_BYTES,
+    OpenPgpSecretKeyProvider, OpenPgpSigningKeyState, OpenPgpSigningProfile, Page,
+    ProfileRestoreReport, QueryExpr, RelationshipKind, RemoteContentPolicy, ReplyAudience,
+    SavedSearch, SavedSearchId, SearchRequest, SendingLimits, SmtpAccount, SmtpAuthMethod,
+    SmtpEngineConfig, SmtpSecurity, SmtpSettings, StorageUsage, Submission, SubmissionId,
+    SubmissionStatus, TagId, ThreadId, ThreadWorkStatus, UninspectableArchiveWarning,
+    UserClassification, UserTag, WarmRoute, WorkflowView, ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE,
+    MAX_TASK_DESCRIPTION_BYTES,
 };
 use std::{
     cell::OnceCell,
@@ -4343,9 +4344,19 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             composer.busy = true;
             let id = composer.draft.id;
             let revision = composer.draft.revision;
+            let allow_ineligible_signing_key = app
+                .draft_security
+                .as_ref()
+                .filter(|security| security.draft_id == id)
+                .is_some_and(|security| {
+                    matches!(
+                        security.sender_key_state,
+                        OpenPgpSigningKeyState::Revoked | OpenPgpSigningKeyState::Expired
+                    )
+                });
             app.status = "Building a durable MIME snapshot…".into();
             Task::perform(
-                enqueue_draft(backend, id, revision),
+                enqueue_draft(backend, id, revision, allow_ineligible_signing_key),
                 UiMessage::ComposeEnqueued,
             )
         }
@@ -8174,9 +8185,21 @@ fn compose_review_view(app: &App) -> Element<'_, UiMessage> {
     let smtp_ready = app
         .smtp_accounts
         .contains_key(&composer.draft.content.account_id);
+    let ineligible_signing_key = app
+        .draft_security
+        .as_ref()
+        .filter(|security| security.draft_id == composer.draft.id)
+        .filter(|security| {
+            matches!(
+                security.sender_key_state,
+                OpenPgpSigningKeyState::Revoked | OpenPgpSigningKeyState::Expired
+            )
+        });
     let mut send = button(
         text(if composer.busy {
             "Queueing…"
+        } else if ineligible_signing_key.is_some() {
+            "Sign anyway and send"
         } else {
             "Send message"
         })
@@ -8187,7 +8210,11 @@ fn compose_review_view(app: &App) -> Element<'_, UiMessage> {
     if !composer.busy && smtp_ready {
         send = send.on_press(UiMessage::ComposeSend);
     }
-    let warning = if smtp_ready {
+    let warning = if let Some(security) = ineligible_signing_key {
+        security.sender_key_detail.as_deref().unwrap_or(
+            "The selected OpenPGP signing key is revoked or expired. Sending confirms that you want to sign with it anyway.",
+        )
+    } else if smtp_ready {
         "A durable MIME snapshot will enter the outbox. The SMTP worker retries transient failures without duplicating successful delivery."
     } else {
         "Sending is disabled because this account has no SMTP server. Go to Accounts to configure one."
@@ -8216,7 +8243,7 @@ fn compose_review_view(app: &App) -> Element<'_, UiMessage> {
         container(
             row![
                 button(text("← Edit").size(12)).padding([10, 14]).style(nav_button(false, MUTED)).on_press(UiMessage::ComposeBack),
-                text(warning).size(10).color(if smtp_ready { MUTED } else { DANGER }),
+                text(warning).size(10).color(if smtp_ready && ineligible_signing_key.is_none() { MUTED } else { DANGER }),
                 Space::with_width(Length::Fill),
                 send,
             ]
@@ -13727,10 +13754,20 @@ async fn add_draft_attachment(
         .map_err(|error| error.to_string())
 }
 
-async fn enqueue_draft(backend: Backend, id: DraftId, revision: u32) -> Result<Submission, String> {
+async fn enqueue_draft(
+    backend: Backend,
+    id: DraftId,
+    revision: u32,
+    allow_ineligible_signing_key: bool,
+) -> Result<Submission, String> {
     backend
         .outbox()
-        .enqueue(id, revision, SendingLimits::default())
+        .enqueue_with_openpgp_override(
+            id,
+            revision,
+            SendingLimits::default(),
+            allow_ineligible_signing_key,
+        )
         .await
         .map_err(|error| error.to_string())
 }

@@ -1,0 +1,10 @@
+Pass 5 reviewed state
+
+Branch: main
+Commit: 486b36b510e6e6103e5e55b3ebd0175e847fe0c3
+Pre-artifact worktree: clean (`git status --short` produced no output)
+Product-source changes made by Pass 5: none
+
+The untracked `adversarial/p5/` tree and edits to the adversarial index were
+created only after the reviewed state was recorded. They are evidence and
+reporting artifacts, not changes to the reviewed mail client implementation.

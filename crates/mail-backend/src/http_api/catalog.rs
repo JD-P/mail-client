@@ -103,6 +103,7 @@ mail_operations! {
     }
     outbox Outbox {
         Write enqueue(draft_id: DraftId, expected_revision: u32, limits: SendingLimits) -> Submission;
+        Write enqueue_with_openpgp_override(draft_id: DraftId, expected_revision: u32, limits: SendingLimits, allow_ineligible_signing_key: bool) -> Submission;
         Read get(id: SubmissionId) -> Submission;
         Read list() -> Vec<Submission>;
         Write cancel(id: SubmissionId) -> Submission;

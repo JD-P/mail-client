@@ -7,16 +7,18 @@ mail-client-only. They must never be combined with the httpd-rs yield index.
 
 ## Current snapshot
 
-The index currently covers **four passes**. Pass 1 reviewed commit
+The index currently covers **five passes**. Pass 1 reviewed commit
 `4d04393b2fcd9f8cee25029279cc2fe3bd4a3b5c`; Pass 2's malicious-mail-server
 review covered commit `47eb6b29fde5807dd9204aee2c4049eb7dd0ddb2`; Pass 3
 reviewed commit `7c1a6683fbb7cd24e8779fc9b2c9c9b711e1e525`; Pass 4 reviewed
 the security-relevant contents of a dirty worktree based on
 `d4bfc6ca050573800b1bba615cf823e2b433311f`, with exact file hashes retained
-under `p4/`. Together they contain two high and one medium denial-of-service
-findings, one high authority-bypass finding, one low integrity finding and one
-medium availability defect in a fail-closed security control, contributing **321
-adjusted points**. The Pass-1 findings were remediated by
+under `p4/`; Pass 5 reviewed clean `main` commit
+`486b36b510e6e6103e5e55b3ebd0175e847fe0c3`. Together they contain two high
+and one medium denial-of-service findings, one high authority-bypass finding,
+one low integrity finding and one medium availability defect in a fail-closed
+security control, plus one high OpenPGP cryptographic-trust failure,
+contributing **421 adjusted points**. The Pass-1 findings were remediated by
 `562aea7d3b29ec64c6e65851137caf557b01750b`; P2-A was remediated by
 `4d1ab6614bfcb103edb2d8cd721f63fdef0e96a4`. P3-A was confirmed at its
 reviewed commit and was not remediated there. P4-A was unremediated in its
@@ -26,13 +28,16 @@ remain in the yield total. P4-C was dynamically confirmed and remediated in a
 2026-12-10 follow-up. That follow-up also proactively replaced P4-D's
 whole-keyring OpenPGP verification with indexed, budgeted candidate selection
 and hardened the optional GnuPG adapter; neither unconfirmed observation adds
-yield points.
+yield points. Pass 5 confirmed that mathematically valid signatures from
+operationally ineligible key components are promoted to saved-contact trust;
+it remains unremediated at the reviewed commit.
 
 | Primary family | Confirmed findings | Adjusted points |
 |---|---:|---:|
 | `denial_of_service` | 3 | 210.0 |
 | `authority_bypass` | 1 | 100.0 |
 | `integrity_violation` | 1 | 1.0 |
+| `cryptographic_trust_failure` | 1 | 100.0 |
 | `unclassified` | 1 | 10.0 |
 | all other fixed families | 0 | 0.0 |
 
@@ -50,6 +55,7 @@ zero-finding search, contributes its active duration.
 | `findings_p2.md` | Pass-2 malicious-server/RCE analysis and confirmed IMAP resource finding |
 | `findings_p3.md` | Pass-3 isolated-worker Landlock misclassification, default worker-discovery observation and negative evidence |
 | `findings_p4.md` | Pass-4 malicious-message account/host takeover review, confirmed attachment-export policy bypass and unscored containment candidates |
+| `findings_p5.md` | Pass-5 OpenPGP operational-policy review, confirmed revoked/ineligible signing-key trust and certificate/provider boundary observations |
 | `p1/openpgp-compression-bomb/` | End-to-end received-message OpenPGP expansion harness |
 | `p1/tui-bidi-queue/` | Real Ratatui/Crossterm queue-output harness |
 | `p1/results_openpgp.txt`, `p1/results_tui_bidi.txt` | Retained measurements from the reviewed commit |
@@ -62,6 +68,8 @@ zero-finding search, contributes its active duration.
 | `p3/worker-discovery/` | Retained cargo-layout worker-discovery failure and explicit-path contrast |
 | `p4/reviewed-state.txt` | Base commit and content hashes identifying the dirty worktree reviewed by Pass 4 |
 | `p4/header-limit-results.txt` | P4-C full-message header amplification and remediation measurements |
+| `p5/openpgp-policy/` | Real-backend operational-policy probe, exact results and GnuPG revocation oracle |
+| `p5/boundary-results.txt` | Primitive conformance, third-party certification, authenticated-decryption and coverage evidence |
 | `vulnerability-families.md` | Fixed classification/scoring contract and mail-client yield table |
 | `yield-index/searches.jsonl` | Mail-client logical searches and active segments |
 | `yield-index/findings.jsonl` | Mail-client claims, evidence, severity and composition |

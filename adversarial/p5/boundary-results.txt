@@ -1,0 +1,63 @@
+Pass 5 boundary checks at 486b36b510e6e6103e5e55b3ebd0175e847fe0c3
+
+1. Primitive conformance
+
+Command:
+  cargo test --manifest-path tests/openpgp-conformance/Cargo.toml --locked
+
+Result:
+  2 passed; deterministic GnuPG and two SOP tests ignored by the ordinary
+  suite as documented.
+
+Command:
+  cargo test --manifest-path tests/openpgp-conformance/Cargo.toml --locked \
+    --test differential -- --ignored --nocapture
+
+Result:
+  deterministic_gnupg_rpgp_matrix ... ok
+  1 passed in 27.91 seconds.
+
+The matrix covers exact RSA/SHA-256 signatures, RSA session-key wrapping and
+SEIPDv1 encryption. It does not cover revocation, expiration, key flags,
+third-party certifications, designated revokers or application acceptance
+policy.
+
+2. Third-party certifications
+
+GnuPG 2.4.7 generated an RSA certificate, which Lizard accepted before a
+second RSA key certified its user ID. GnuPG then listed both certification
+issuers:
+
+  Alice: F6F8B9A1AF1E444ECFD6BEA76BA0B4BABCB46C41
+  Bob:   2A1FEE0E0917B0DF5CE8E978592CAECE44C1D6D6
+  certification_issuer=6BA0B4BABCB46C41
+  certification_issuer=592CAECE44C1D6D6
+
+Passing the resulting transferable public certificate to the retained probe:
+
+  import=rejected error=OpenPGP error: verify_certification: No matching
+  issuer_key_id or issuer_fingerprint for Key ID: KeyId(6ba0b4babcb46c41)
+
+The baseline certificate without Bob's certification was accepted. rPGP's
+SignedKeyDetails::verify_bindings verifies every user-ID certification using
+the primary key; Lizard calls it for the entire transferable certificate.
+This rejects ordinary Web-of-Trust material rather than validating only the
+self-certification needed to establish the certificate's own structure.
+
+3. Authenticated decryption boundaries
+
+rPGP's normal Message::decrypt path checks SEIPD integrity before Lizard
+releases the collected plaintext and does not use the explicit legacy SED
+opt-in. The GnuPG 2.4.7 negative control for legacy non-MDC ciphertext wrote
+tentative plaintext internally but exited 2 with DECRYPTION_FAILED/FAILURE and
+no DECRYPTION_OKAY. Lizard rejects the nonzero result before examining the
+success status. No unauthenticated-plaintext release was demonstrated.
+
+4. Test-build limitation
+
+The focused Pass-5 harness exercises the real backend and completed. A fresh
+target for `cargo test -p lizard-mail-backend openpgp --locked` exhausted the
+32 GiB workspace filesystem while compiling dependencies and also triggered
+an lld bus error; no backend test failure was observed because the test binary
+was not produced. The disposable target was cleaned. This environmental limit
+does not affect the successful real-backend harness or conformance results.

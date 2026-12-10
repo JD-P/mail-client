@@ -374,6 +374,16 @@ pub fn finding_summary(finding: &HeuristicFinding) -> String {
         "openpgp_protected_header_mismatch" =>
             "The outer headers disagree with the integrity-protected OpenPGP headers".into(),
         "invalid_openpgp_signature" => "The OpenPGP signature is invalid".into(),
+        "revoked_openpgp_signing_key" =>
+            "The OpenPGP signature is mathematically valid, but the signing key was revoked before this message was received. Treat the sender identity and message contents as unsafe".into(),
+        "expired_openpgp_signing_key" =>
+            "The OpenPGP signature is mathematically valid, but the signing key had expired before this message was received".into(),
+        "expired_openpgp_signature" =>
+            "The OpenPGP signature is mathematically valid, but its signer-declared lifetime had ended before this message was received".into(),
+        "openpgp_wrong_key_usage" =>
+            "The OpenPGP signature is mathematically valid, but the key's authenticated Key Flags do not permit it to sign message data".into(),
+        "obsolete_openpgp_signature" =>
+            "The OpenPGP signature is mathematically valid, but it uses an obsolete digest such as SHA-1 and is not accepted as authentication".into(),
         _ => finding
             .text
             .as_deref()

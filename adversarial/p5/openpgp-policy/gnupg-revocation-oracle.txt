@@ -1,0 +1,24 @@
+Independent oracle: GnuPG 2.4.7
+Fixture fingerprint: 2C73E43939C8E6927B74E51E1E4E9E221CB9EA73
+Command: gpg --batch --status-fd 1 --verify entity.sig entity.txt
+Exit: 0
+
+[GNUPG:] NEWSIG
+[GNUPG:] KEY_CONSIDERED 2C73E43939C8E6927B74E51E1E4E9E221CB9EA73 0
+[GNUPG:] SIG_ID 7APyqu9eiHD3AdQsMlDHpzkLci0 2026-12-10 1796898119
+[GNUPG:] REVKEYSIG 1E4E9E221CB9EA73 Revoked Test <revoked@example.test>
+[GNUPG:] VALIDSIG 2C73E43939C8E6927B74E51E1E4E9E221CB9EA73 2026-12-10 1796898119 0 4 0 22 8 00 2C73E43939C8E6927B74E51E1E4E9E221CB9EA73
+[GNUPG:] KEYREVOKED
+[GNUPG:] KEY_CONSIDERED 2C73E43939C8E6927B74E51E1E4E9E221CB9EA73 0
+[GNUPG:] TRUST_UNDEFINED 0 pgp
+
+gpg: Good signature from "Revoked Test <revoked@example.test>" [unknown]
+gpg: WARNING: This key has been revoked by its owner!
+gpg:          This could mean that the signature is forged.
+gpg: reason for revocation: Key has been compromised
+gpg: revocation comment: review fixture
+
+GnuPG deliberately reports both the mathematical result (VALIDSIG) and the
+operational result (REVKEYSIG/KEYREVOKED). Lizard retains the first concept as
+Valid but does not turn the second into a security finding or trusted-status
+restriction.

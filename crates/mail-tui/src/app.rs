@@ -20,14 +20,15 @@ use lizard_mail_backend::{
     MetaContactMessageGroupFilter, MimeStructure, NewAccount, NewCalendarAccount, NewContact,
     NewContactRelationship, NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic,
     NewMailTask, NewMetaContact, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
-    OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource, OpenPgpSearchPolicy,
-    OpenPgpSearchStatus, OpenPgpSecretKeyProvider, OpenPgpSigningProfile, QueryExpr, QueryTerm,
-    RelationshipKind, RemoteContentPolicy, ReplyAudience, Result, SavedSearch, SavedSearchId,
-    SearchRequest, SecretValue, SendingLimits, SimilarityPreview, SimilarityRule, SmtpAccount,
-    SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity, SmtpSettings, Submission, SubmissionId,
-    SubmissionStatus, TagId, Thread, ThreadFilter, ThreadId, ThreadSummary, ThreadWorkStatus,
-    UninspectableArchiveWarning, UserClassification, UserTag, WarmRoute, WorkflowView,
-    ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE, DEFAULT_SIMILARITY_CUTOFF_MILLIS,
+    OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource, OpenPgpDraftSecurity,
+    OpenPgpSearchPolicy, OpenPgpSearchStatus, OpenPgpSecretKeyProvider, OpenPgpSigningKeyState,
+    OpenPgpSigningProfile, QueryExpr, QueryTerm, RelationshipKind, RemoteContentPolicy,
+    ReplyAudience, Result, SavedSearch, SavedSearchId, SearchRequest, SecretValue, SendingLimits,
+    SimilarityPreview, SimilarityRule, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
+    SmtpSettings, Submission, SubmissionId, SubmissionStatus, TagId, Thread, ThreadFilter,
+    ThreadId, ThreadSummary, ThreadWorkStatus, UninspectableArchiveWarning, UserClassification,
+    UserTag, WarmRoute, WorkflowView, ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE,
+    DEFAULT_SIMILARITY_CUTOFF_MILLIS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1192,6 +1193,7 @@ pub struct MailApp {
     pub smtp_accounts: HashMap<AccountId, SmtpAccount>,
     pub account_editor: Option<AccountEditor>,
     pub compose_editor: Option<ComposeEditor>,
+    pub compose_draft_security: Option<OpenPgpDraftSecurity>,
     pub compose_account_candidates: Vec<AccountId>,
     pub compose_attachment_path: Option<String>,
     pub compose_attachment_selected: usize,
@@ -1415,6 +1417,7 @@ impl MailApp {
             pending_account_delete_impact: None,
             pending_local_delete: None,
             compose_editor: None,
+            compose_draft_security: None,
             compose_account_candidates: Vec::new(),
             compose_attachment_path: None,
             compose_attachment_selected: 0,
@@ -5380,6 +5383,12 @@ impl MailApp {
             self.status = Some("Add at least one recipient before reviewing the send".into());
             return Ok(());
         }
+        self.compose_draft_security = Some(
+            self.backend
+                .openpgp()
+                .draft_security(editor.draft.id)
+                .await?,
+        );
         self.screen = Screen::ComposeReview;
         Ok(())
     }
@@ -5442,13 +5451,24 @@ impl MailApp {
         let Some(editor) = self.compose_editor.take() else {
             return Ok(());
         };
+        let allow_ineligible_signing_key = self
+            .compose_draft_security
+            .as_ref()
+            .filter(|security| security.draft_id == editor.draft.id)
+            .is_some_and(|security| {
+                matches!(
+                    security.sender_key_state,
+                    OpenPgpSigningKeyState::Revoked | OpenPgpSigningKeyState::Expired
+                )
+            });
         let submission = match self
             .backend
             .outbox()
-            .enqueue(
+            .enqueue_with_openpgp_override(
                 editor.draft.id,
                 editor.draft.revision,
                 SendingLimits::default(),
+                allow_ineligible_signing_key,
             )
             .await
         {
@@ -5459,6 +5479,7 @@ impl MailApp {
             }
         };
         self.pending_submission = Some(submission.id);
+        self.compose_draft_security = None;
         self.last_submission_refresh = None;
         self.screen = self.compose_return_screen;
         self.selected = self.compose_return_selected;

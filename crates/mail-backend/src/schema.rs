@@ -12,7 +12,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 version INTEGER NOT NULL
             );
             INSERT INTO schema_meta(version)
-                SELECT 35 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
+                SELECT 36 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
 
             CREATE TABLE IF NOT EXISTS maintenance_jobs (
                 name TEXT PRIMARY KEY,
@@ -581,6 +581,8 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 signing_capable INTEGER NOT NULL,
                 encryption_capable INTEGER NOT NULL,
                 revoked INTEGER NOT NULL,
+                revocation_observed_at INTEGER,
+                revocation_observations_json TEXT NOT NULL DEFAULT '{}',
                 key_created_at INTEGER NOT NULL,
                 key_expires_at INTEGER,
                 source TEXT NOT NULL,
@@ -1517,6 +1519,8 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                     signing_capable INTEGER NOT NULL,
                     encryption_capable INTEGER NOT NULL,
                     revoked INTEGER NOT NULL,
+                    revocation_observed_at INTEGER,
+                    revocation_observations_json TEXT NOT NULL DEFAULT '{}',
                     key_created_at INTEGER NOT NULL,
                     key_expires_at INTEGER,
                     source TEXT NOT NULL,
@@ -1994,7 +1998,47 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             .await?;
         version = 35;
     }
-    if version != 35 {
+    if version == 35 {
+        let mut rows = connection
+            .query("PRAGMA table_info(openpgp_certificates)", ())
+            .await?;
+        let mut has_observed_at = false;
+        let mut has_observations = false;
+        while let Some(row) = rows.next().await? {
+            let name = row.get::<String>(1)?;
+            has_observed_at |= name == "revocation_observed_at";
+            has_observations |= name == "revocation_observations_json";
+        }
+        drop(rows);
+        if !has_observed_at {
+            connection
+                .execute(
+                    "ALTER TABLE openpgp_certificates ADD COLUMN revocation_observed_at INTEGER",
+                    (),
+                )
+                .await?;
+        }
+        if !has_observations {
+            connection
+                .execute(
+                    "ALTER TABLE openpgp_certificates ADD COLUMN revocation_observations_json TEXT NOT NULL DEFAULT '{}'",
+                    (),
+                )
+                .await?;
+        }
+        connection
+            .execute_batch(
+                r#"
+                UPDATE openpgp_certificates
+                    SET revocation_observed_at = updated_at
+                    WHERE revoked = 1 AND revocation_observed_at IS NULL;
+                UPDATE schema_meta SET version = 36;
+                "#,
+            )
+            .await?;
+        version = 36;
+    }
+    if version != 36 {
         return Err(crate::BackendError::InvalidInput(format!(
             "unsupported database schema version {version}"
         )));
@@ -2383,7 +2427,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 35);
+        assert_eq!(row.get::<i64>(0).unwrap(), 36);
         assert_eq!(row.get::<String>(1).unwrap(), r#"{"received_at":123}"#);
         drop(rows);
 
@@ -2563,7 +2607,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 35);
+        assert_eq!(row.get::<i64>(0).unwrap(), 36);
         assert_eq!(row.get::<String>(1).unwrap(), "CaseSensitive@example.test");
         assert!(row.get::<bool>(2).unwrap());
         assert!(row.get::<bool>(3).unwrap());
@@ -2612,7 +2656,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 35);
+        assert_eq!(row.get::<i64>(0).unwrap(), 36);
         assert_eq!(row.get::<String>(1).unwrap(), "action");
         assert_eq!(row.get::<String>(2).unwrap(), "manual");
         assert_eq!(row.get::<Option<String>>(3).unwrap(), None);
@@ -2730,7 +2774,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 35);
+        assert_eq!(row.get::<i64>(0).unwrap(), 36);
         assert_eq!(row.get::<String>(1).unwrap(), "folder-one");
     }
 
@@ -2788,7 +2832,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 35);
+        assert_eq!(row.get::<i64>(0).unwrap(), 36);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
     }
 
@@ -2983,7 +3027,7 @@ mod tests {
         let row = rows.next().await.unwrap().unwrap();
         assert!(row.get::<i64>(0).unwrap() >= migration_started_at);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
-        assert_eq!(row.get::<i64>(2).unwrap(), 35);
+        assert_eq!(row.get::<i64>(2).unwrap(), 36);
     }
 
     #[tokio::test]

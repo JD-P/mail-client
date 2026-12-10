@@ -1067,6 +1067,10 @@ impl Runtime<'_> {
                     matches!(
                         signature.status,
                         crate::OpenPgpSignatureStatus::Invalid
+                            | crate::OpenPgpSignatureStatus::ValidKeyRevoked
+                            | crate::OpenPgpSignatureStatus::ValidKeyExpired
+                            | crate::OpenPgpSignatureStatus::ValidSignatureExpired
+                            | crate::OpenPgpSignatureStatus::ValidWrongKeyUsage
                             | crate::OpenPgpSignatureStatus::Obsolete
                     )
                 }))
