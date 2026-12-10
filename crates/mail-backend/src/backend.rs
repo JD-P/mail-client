@@ -3108,6 +3108,178 @@ impl Accounts {
         }
     }
 
+    /// Consume a local desktop OAuth sign-in and switch both mail protocols to
+    /// its credential in one account transaction.
+    pub async fn finish_oauth_mail(
+        &self,
+        attempt: Uuid,
+        mut setup: crate::OAuthAccountSetup,
+    ) -> Result<crate::OAuthConnectedAccount> {
+        require_nonempty("account name", &setup.name)?;
+        setup.trusted_authserv_ids =
+            crate::delivery_auth::normalize_trusted_authserv_ids(setup.trusted_authserv_ids)?;
+        let accounts = self.clone();
+        tokio::spawn(async move {
+            let (reference, imap, smtp) =
+                accounts.0.credentials().finish_oauth_mail(attempt).await?;
+            let result = accounts
+                .attach_oauth_mail(setup, &reference, imap, smtp)
+                .await;
+            if result.is_err() {
+                let queued = {
+                    let connection = accounts.0.inner.connection.lock().await;
+                    accounts
+                        .0
+                        .queue_managed_credential_cleanup_on(
+                            &connection,
+                            &reference,
+                            Utc::now().timestamp(),
+                        )
+                        .await
+                };
+                if matches!(queued, Ok(true)) {
+                    let _ = accounts.0.drain_credential_cleanup(16).await;
+                }
+            }
+            result
+        })
+        .await
+        .map_err(|_| BackendError::OAuthUnavailable("account connection stopped"))?
+    }
+
+    async fn attach_oauth_mail(
+        &self,
+        setup: crate::OAuthAccountSetup,
+        reference: &str,
+        imap: ImapSettings,
+        smtp: Option<crate::SmtpSettings>,
+    ) -> Result<crate::OAuthConnectedAccount> {
+        validate_imap_settings(&imap)?;
+        if let Some(settings) = &smtp {
+            crate::sending::validate_smtp_settings(settings)?;
+        }
+        let now = Utc::now().timestamp();
+        let id = setup.account_id.unwrap_or_else(AccountId::new);
+        let mut connection = self.0.inner.connection.lock().await;
+        let transaction = connection.transaction().await?;
+        let mut account = Account {
+            id,
+            name: setup.name,
+            kind: AccountKind::Imap,
+            credential_ref: Some(reference.into()),
+            imap: Some(imap.clone()),
+            trusted_authserv_ids: setup.trusted_authserv_ids,
+            created_at: now,
+        };
+        let trusted_json = serde_json::to_string(&account.trusted_authserv_ids)?;
+        let imap_json = serde_json::to_string(&imap)?;
+        let (previous_smtp, auth_policy_changed) = if setup.account_id.is_some() {
+            let mut rows = transaction.query(
+                "SELECT kind, credential_ref, created_at, trusted_authserv_ids_json FROM accounts WHERE id = ?1",
+                (id.to_string(),),
+            ).await?;
+            let row = rows.next().await?.ok_or_else(|| not_found("account", id))?;
+            if row.get::<String>(0)? != "imap"
+                || row.get::<Option<String>>(1)? != setup.previous_reference
+            {
+                return Err(BackendError::Conflict(
+                    "account changed during browser sign-in".into(),
+                ));
+            }
+            account.created_at = row.get(2)?;
+            let previous_authserv: Vec<String> = serde_json::from_str(&row.get::<String>(3)?)?;
+            drop(rows);
+            let mut smtp_rows = transaction
+                .query(
+                    "SELECT credential_ref FROM smtp_accounts WHERE account_id = ?1",
+                    (id.to_string(),),
+                )
+                .await?;
+            let previous_smtp = smtp_rows
+                .next()
+                .await?
+                .map(|row| row.get::<String>(0))
+                .transpose()?;
+            drop(smtp_rows);
+            transaction.execute(
+                "UPDATE accounts SET name = ?1, credential_ref = ?2, settings_json = ?3, trusted_authserv_ids_json = ?4 WHERE id = ?5",
+                (account.name.as_str(), reference, imap_json, trusted_json, id.to_string()),
+            ).await?;
+            (
+                previous_smtp,
+                previous_authserv != account.trusted_authserv_ids,
+            )
+        } else {
+            transaction.execute(
+                "INSERT INTO accounts(id, name, kind, credential_ref, settings_json, trusted_authserv_ids_json, created_at) VALUES (?1, ?2, 'imap', ?3, ?4, ?5, ?6)",
+                (id.to_string(), account.name.as_str(), reference, imap_json, trusted_json, now),
+            ).await?;
+            (None, false)
+        };
+        let smtp = match smtp {
+            Some(settings) => {
+                crate::sending::store_smtp_settings_on(&transaction, id, &settings, reference, now)
+                    .await?;
+                Some(crate::SmtpAccount {
+                    account_id: id,
+                    settings,
+                    credential_ref: reference.into(),
+                    updated_at: now,
+                })
+            }
+            None => {
+                transaction
+                    .execute(
+                        "DELETE FROM smtp_accounts WHERE account_id = ?1",
+                        (id.to_string(),),
+                    )
+                    .await?;
+                None
+            }
+        };
+        crate::identity::ensure_default_identity_on(
+            &transaction,
+            id,
+            &account.name,
+            &imap.username,
+            now,
+        )
+        .await?;
+        for previous in [setup.previous_reference, previous_smtp]
+            .into_iter()
+            .flatten()
+        {
+            self.0
+                .queue_managed_credential_cleanup_on(&transaction, &previous, now)
+                .await?;
+        }
+        if auth_policy_changed {
+            crate::spam::queue_receiving_policy_update_on(&transaction, id, now).await?;
+        }
+        let event = insert_event(
+            &transaction,
+            now,
+            if setup.account_id.is_some() {
+                "account_updated"
+            } else {
+                "account_added"
+            },
+            id.to_string(),
+            json!({"account_id": id}),
+        )
+        .await?;
+        transaction.commit().await?;
+        drop(connection);
+        let _ = self.0.inner.events.send(event);
+        if auth_policy_changed {
+            self.0.schedule_heuristic_reevaluation();
+            self.0.schedule_spam_reclassification();
+        }
+        // The attachment already committed. Cleanup runs from its durable queue.
+        let _ = self.0.drain_credential_cleanup(16).await;
+        Ok(crate::OAuthConnectedAccount { account, smtp })
+    }
+
     pub async fn set_credential(
         &self,
         id: AccountId,

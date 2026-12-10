@@ -39,7 +39,8 @@ use lizard_mail_backend::{
     MailTransferLimits, MailingListSuggestion, Message, MessageFilter, MessageId, MessageSummary,
     MetaContact, MetaContactId, MetaContactKind, NewAccount, NewCalendarAccount, NewContact,
     NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic, NewMailTask, NewMetaContact,
-    NewSavedSearch, NewUserTag, OfflineDownloadPolicy, OpenPgpBindingState, OpenPgpCertificate,
+    NewSavedSearch, NewUserTag, OAuthAccountSetup, OAuthMailConfig, OAuthMailRegistration,
+    OAuthProvider, OfflineDownloadPolicy, OpenPgpBindingState, OpenPgpCertificate,
     OpenPgpCertificateSource, OpenPgpDraftMode, OpenPgpDraftSecurity, OpenPgpSearchStatus,
     OpenPgpSecretKeyProvider, OpenPgpSigningKeyState, OpenPgpSigningProfile, Page,
     ProfileRestoreReport, QueryExpr, RelationshipKind, RemoteContentPolicy, ReplyAudience,
@@ -345,6 +346,10 @@ struct AccountEditor {
     imap_security: ImapSecurity,
     authentication: AccountAuthentication,
     original_authentication: Option<AccountAuthentication>,
+    oauth_provider: Option<OAuthProvider>,
+    oauth_client_id: String,
+    oauth_reconnect: bool,
+    had_managed_oauth: bool,
     secret: Zeroizing<String>,
     credential_ref: Option<String>,
     trusted_authserv_ids: String,
@@ -365,6 +370,10 @@ impl AccountEditor {
             imap_security: ImapSecurity::ImplicitTls,
             authentication: AccountAuthentication::Password,
             original_authentication: None,
+            oauth_provider: None,
+            oauth_client_id: String::new(),
+            oauth_reconnect: false,
+            had_managed_oauth: false,
             secret: Zeroizing::new(String::new()),
             credential_ref: None,
             trusted_authserv_ids: String::new(),
@@ -390,6 +399,10 @@ impl AccountEditor {
             imap_security: imap.security,
             authentication,
             original_authentication: Some(authentication),
+            oauth_provider: None,
+            oauth_client_id: String::new(),
+            oauth_reconnect: false,
+            had_managed_oauth: false,
             secret: Zeroizing::new(String::new()),
             credential_ref: account.credential_ref.clone(),
             trusted_authserv_ids: account.trusted_authserv_ids.join(", "),
@@ -417,6 +430,7 @@ enum AccountField {
     TrustedAuthservIds,
     SmtpHost,
     SmtpPort,
+    OAuthClientId,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1227,6 +1241,7 @@ struct App {
     last_auto_sync: Instant,
     account_editor: Option<AccountEditor>,
     account_saving: bool,
+    account_oauth_cancel: Option<CancellationToken>,
     account_delete_pending: Option<AccountId>,
     account_delete_text: String,
     account_delete_impact: Option<AccountRemovalImpact>,
@@ -1372,6 +1387,7 @@ impl App {
             last_auto_sync: Instant::now(),
             account_editor: None,
             account_saving: false,
+            account_oauth_cancel: None,
             account_delete_pending: None,
             account_delete_text: String::new(),
             account_delete_impact: None,
@@ -1696,6 +1712,7 @@ enum UiMessage {
     AccountToggleImapSecurity,
     AccountToggleSmtpSecurity,
     AccountToggleAuthentication,
+    AccountSelectOAuth(OAuthProvider),
     AccountSave,
     AccountSaved(Result<AccountSaveOutput, String>),
     AccountSync(AccountId),
@@ -2251,11 +2268,17 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::AccountNew => {
+            if app.account_saving {
+                return Task::none();
+            }
             app.account_editor = Some(AccountEditor::new());
             app.screen = Screen::AccountEdit;
             Task::none()
         }
         UiMessage::AccountEdit(id) => {
+            if app.account_saving {
+                return Task::none();
+            }
             if app.syncing_accounts.contains(&id) || app.sync_queue.contains(&id) {
                 app.status =
                     "Wait for synchronization to finish before editing this account".into();
@@ -2290,6 +2313,13 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::AccountCancel => {
+            if app.account_saving {
+                if let Some(cancel) = &app.account_oauth_cancel {
+                    cancel.cancel();
+                    app.status = "Cancelling browser sign-in…".into();
+                }
+                return Task::none();
+            }
             app.account_editor = None;
             app.screen = if app.accounts.is_empty() {
                 Screen::AccountEdit
@@ -2313,6 +2343,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     AccountField::TrustedAuthservIds => editor.trusted_authserv_ids = value,
                     AccountField::SmtpHost => editor.smtp_host = value,
                     AccountField::SmtpPort => editor.smtp_port = value,
+                    AccountField::OAuthClientId => editor.oauth_client_id = value,
                 }
             }
             Task::none()
@@ -2345,15 +2376,41 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         }
         UiMessage::AccountToggleAuthentication => {
             if let Some(editor) = app.account_editor.as_mut() {
-                editor.authentication = match editor.authentication {
-                    AccountAuthentication::Password => AccountAuthentication::OAuthAccessToken,
-                    AccountAuthentication::OAuthAccessToken => AccountAuthentication::Password,
+                editor.authentication = if editor.oauth_provider.take().is_some()
+                    || editor.authentication == AccountAuthentication::OAuthAccessToken
+                {
+                    AccountAuthentication::Password
+                } else {
+                    AccountAuthentication::OAuthAccessToken
                 };
                 editor.secret.clear();
             }
             Task::none()
         }
+        UiMessage::AccountSelectOAuth(provider) => {
+            if let Some(editor) = app.account_editor.as_mut() {
+                if editor.oauth_provider == Some(provider) {
+                    return Task::none();
+                }
+                let imap = provider.imap_settings(editor.username.trim().to_owned());
+                let smtp = provider.smtp_settings(imap.username.clone());
+                editor.imap_host = imap.host;
+                editor.imap_port = imap.port.to_string();
+                editor.imap_security = imap.security;
+                editor.smtp_host = smtp.host;
+                editor.smtp_port = smtp.port.to_string();
+                editor.smtp_security = smtp.security;
+                editor.oauth_provider = Some(provider);
+                editor.oauth_client_id.clear();
+                editor.oauth_reconnect = false;
+                editor.secret.clear();
+            }
+            Task::none()
+        }
         UiMessage::AccountSave => {
+            if app.account_saving {
+                return Task::none();
+            }
             let (Some(backend), Some(editor)) = (app.backend.clone(), app.account_editor.clone())
             else {
                 return Task::none();
@@ -2365,14 +2422,25 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             }
             app.account_saving = true;
-            app.status = "Saving account credentials securely…".into();
-            Task::perform(save_account(backend, editor), UiMessage::AccountSaved)
+            let cancel = CancellationToken::new();
+            app.status = if editor.oauth_provider.is_some() {
+                app.account_oauth_cancel = Some(cancel.clone());
+                "Complete sign-in in your browser…".into()
+            } else {
+                "Saving account credentials securely…".into()
+            };
+            Task::perform(
+                save_account(backend, editor, cancel),
+                UiMessage::AccountSaved,
+            )
         }
         UiMessage::AccountSaved(result) => {
             app.account_saving = false;
+            app.account_oauth_cancel = None;
             match result {
                 Ok(output) => {
                     let id = output.account.id;
+                    app.account_sync_errors.remove(&id);
                     app.accounts.retain(|account| account.id != id);
                     app.accounts.push(output.account);
                     app.accounts
@@ -7594,6 +7662,11 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
             })
             .unwrap_or_else(|| "Local storage".into());
         let state = app.account_states.get(&account.id);
+        let reconnect = app
+            .account_sync_errors
+            .get(&account.id)
+            .or_else(|| state.and_then(|state| state.last_error.as_ref()))
+            .is_some_and(|error| error.contains("Reconnect account:"));
         let state_copy = account_sync_label(app, account.id);
         let sync_failed = !app.syncing_accounts.contains(&account.id)
             && !app.sync_queue.contains(&account.id)
@@ -7669,10 +7742,17 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
                     .color(if sync_failed { DANGER } else { MUTED }),
                 Space::with_width(Length::Fill),
                 sync,
-                button(text("Edit").size(11))
-                    .padding([7, 10])
-                    .style(nav_button(false, FYI))
-                    .on_press(UiMessage::AccountEdit(account.id)),
+                button(
+                    text(if reconnect {
+                        "Reconnect account"
+                    } else {
+                        "Edit"
+                    })
+                    .size(11)
+                )
+                .padding([7, 10])
+                .style(nav_button(false, FYI))
+                .on_press(UiMessage::AccountEdit(account.id)),
                 button(text("Remove").size(11))
                     .padding([7, 10])
                     .style(nav_button(false, DANGER))
@@ -7757,7 +7837,25 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
             "Return to Accounts and choose an account.",
         );
     };
-    let title = if editor.account_id.is_some() {
+    if app.account_oauth_cancel.is_some() {
+        return column![
+            management_header(
+                "Browser sign-in",
+                "Complete sign-in in your default browser."
+            ),
+            container(
+                button(text("Cancel sign-in").size(12))
+                    .padding([10, 14])
+                    .style(nav_button(false, MUTED))
+                    .on_press(UiMessage::AccountCancel)
+            )
+            .padding(24),
+        ]
+        .into();
+    }
+    let title = if editor.oauth_reconnect && editor.oauth_provider.is_some() {
+        "Reconnect account"
+    } else if editor.account_id.is_some() {
         "Edit account"
     } else {
         "Connect mail account"
@@ -7769,6 +7867,64 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
             AccountAuthentication::Password => "Password or provider app password",
             AccountAuthentication::OAuthAccessToken => "OAuth access token",
         }
+    };
+    let local = app
+        .backend
+        .as_ref()
+        .is_some_and(|backend| !backend.is_remote());
+    let browser_choices = row![
+        setting_button(
+            "Google sign-in".into(),
+            UiMessage::AccountSelectOAuth(OAuthProvider::Google),
+            if editor.oauth_provider == Some(OAuthProvider::Google) {
+                SUCCESS
+            } else {
+                MUTED
+            },
+        ),
+        setting_button(
+            "Microsoft sign-in".into(),
+            UiMessage::AccountSelectOAuth(OAuthProvider::Microsoft),
+            if editor.oauth_provider == Some(OAuthProvider::Microsoft) {
+                SUCCESS
+            } else {
+                MUTED
+            },
+        )
+    ]
+    .spacing(10);
+    let browser_authentication: Element<'_, UiMessage> = if local {
+        browser_choices.into()
+    } else {
+        Space::with_height(0).into()
+    };
+    let credential_fields: Element<'_, UiMessage> = if let Some(provider) = editor.oauth_provider {
+        let mut fields = column![form_field(
+            "Desktop OAuth client ID",
+            "Client ID from your provider's desktop app registration",
+            &editor.oauth_client_id,
+            AccountField::OAuthClientId,
+            false,
+        )]
+        .spacing(10);
+        if provider == OAuthProvider::Google {
+            fields = fields.push(form_field(
+                "Google desktop client secret",
+                "Enter it if your registration requires one",
+                editor.secret.as_str(),
+                AccountField::Secret,
+                true,
+            ));
+        }
+        fields.into()
+    } else {
+        form_field(
+            "Credential",
+            secret_placeholder,
+            editor.secret.as_str(),
+            AccountField::Secret,
+            true,
+        )
     };
     let form = column![
         form_field(
@@ -7785,6 +7941,7 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
             AccountField::Username,
             false
         ),
+        browser_authentication,
         row![
             form_field(
                 "IMAP server",
@@ -7812,19 +7969,17 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
                 COLD,
             ),
             setting_button(
-                format!("Authentication · {}", editor.authentication.label()),
+                if editor.oauth_provider.is_some() {
+                    "Use password instead".into()
+                } else {
+                    format!("Authentication · {}", editor.authentication.label())
+                },
                 UiMessage::AccountToggleAuthentication,
                 FYI,
             ),
         ]
         .spacing(10),
-        form_field(
-            "Credential",
-            secret_placeholder,
-            editor.secret.as_str(),
-            AccountField::Secret,
-            true
-        ),
+        credential_fields,
         form_field(
             "Trusted delivery authentication services (optional, comma separated)",
             "mx.example.com",
@@ -7866,7 +8021,13 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
     .spacing(11);
     let mut save = button(
         text(if app.account_saving {
-            "Saving…"
+            if editor.oauth_provider.is_some() {
+                "Waiting for browser…"
+            } else {
+                "Saving…"
+            }
+        } else if editor.oauth_provider.is_some() {
+            "Sign in and synchronize"
         } else {
             "Save and synchronize"
         })
@@ -7881,7 +8042,7 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
         button(text("Cancel").size(12))
             .padding([10, 14])
             .style(nav_button(false, MUTED))
-            .on_press(UiMessage::AccountCancel),
+            .on_press_maybe((!app.account_saving).then_some(UiMessage::AccountCancel)),
         Space::with_width(Length::Fill),
         save,
     ];
@@ -8299,7 +8460,11 @@ fn outgoing_view(app: &App, view: OutgoingView) -> Element<'_, UiMessage> {
                 .filter(|submission| submission.status != SubmissionStatus::Sent)
             {
                 has_rows = true;
-                rows = rows.push(submission_row(submission, false));
+                let can_reconnect = app
+                    .backend
+                    .as_ref()
+                    .is_some_and(|backend| !backend.is_remote());
+                rows = rows.push(submission_row(submission, false, can_reconnect));
             }
         }
         OutgoingView::Sent => {
@@ -8309,7 +8474,7 @@ fn outgoing_view(app: &App, view: OutgoingView) -> Element<'_, UiMessage> {
                 .filter(|submission| submission.status == SubmissionStatus::Sent)
             {
                 has_rows = true;
-                rows = rows.push(submission_row(submission, true));
+                rows = rows.push(submission_row(submission, true, false));
             }
         }
     }
@@ -9860,14 +10025,30 @@ fn draft_row(draft: &Draft) -> Element<'_, UiMessage> {
     .into()
 }
 
-fn submission_row(submission: &Submission, sent: bool) -> Element<'_, UiMessage> {
-    let status = format!("{:?}", submission.status).replace('_', " ");
+fn submission_row(
+    submission: &Submission,
+    sent: bool,
+    can_reconnect: bool,
+) -> Element<'_, UiMessage> {
+    let reconnect = submission.awaits_oauth_reconnect();
+    let status = if reconnect {
+        "Waiting for sign-in".into()
+    } else {
+        format!("{:?}", submission.status).replace('_', " ")
+    };
     let detail = submission
         .last_error
         .as_deref()
         .or(submission.smtp_response.as_deref())
         .unwrap_or("Awaiting the SMTP worker");
     let mut controls = row![].spacing(6);
+    if reconnect && can_reconnect {
+        controls = controls.push(small_button(
+            "Reconnect account",
+            FYI,
+            UiMessage::AccountEdit(submission.account_id),
+        ));
+    }
     if !sent
         && matches!(
             submission.status,
@@ -13390,6 +13571,7 @@ fn begin_save_compose(app: &mut App, intent: DraftSaveIntent) -> Task<UiMessage>
 async fn save_account(
     backend: Backend,
     mut editor: AccountEditor,
+    cancel: CancellationToken,
 ) -> Result<AccountSaveOutput, String> {
     let name = editor.name.trim().to_owned();
     let username = editor.username.trim().to_owned();
@@ -13405,9 +13587,51 @@ async fn save_account(
         Some(parse_port(&editor.smtp_port, "SMTP")?)
     };
     let trusted_authserv_ids = parse_trusted_authserv_ids(&editor.trusted_authserv_ids)?;
+    if let Some(provider) = editor.oauth_provider {
+        let config = OAuthMailConfig {
+            registration: OAuthMailRegistration {
+                provider,
+                client_id: editor.oauth_client_id.trim().to_owned(),
+                client_secret: (!editor.secret.is_empty())
+                    .then(|| std::mem::take(&mut *editor.secret)),
+            },
+            imap: ImapSettings {
+                host,
+                port: imap_port,
+                username: username.clone(),
+                security: editor.imap_security,
+            },
+            smtp: smtp_port.map(|port| SmtpSettings {
+                host: smtp_host,
+                port,
+                username,
+                security: editor.smtp_security,
+                auth: SmtpAuthMethod::XOAuth2,
+            }),
+        };
+        let connected = backend
+            .connect_oauth_mail(
+                config,
+                OAuthAccountSetup {
+                    account_id: editor.account_id,
+                    previous_reference: editor.credential_ref,
+                    name,
+                    trusted_authserv_ids,
+                },
+                cancel,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(AccountSaveOutput {
+            account: connected.account,
+            smtp: connected.smtp,
+            warning: None,
+        });
+    }
     let authentication_changed = editor
         .original_authentication
-        .is_some_and(|original| original != editor.authentication);
+        .is_some_and(|original| original != editor.authentication)
+        || editor.had_managed_oauth;
     if (editor.account_id.is_none() || authentication_changed) && editor.secret.is_empty() {
         return Err(format!(
             "Enter the {}",
@@ -13533,8 +13757,16 @@ fn record_warning(warning: &mut Option<String>, message: impl Into<String>) {
 async fn load_account_editor(
     backend: Backend,
     account: Account,
-    smtp: Option<SmtpAccount>,
+    mut smtp: Option<SmtpAccount>,
 ) -> Result<AccountEditor, String> {
+    let managed = match account.credential_ref.as_deref() {
+        Some(reference) if !backend.is_remote() => backend
+            .credentials()
+            .oauth_mail_status(reference)
+            .await
+            .map_err(|error| error.to_string())?,
+        _ => None,
+    };
     let authentication = match account.credential_ref.as_deref() {
         Some(reference) => {
             if backend
@@ -13549,8 +13781,22 @@ async fn load_account_editor(
         }
         None => AccountAuthentication::Password,
     };
-    AccountEditor::from_account(&account, authentication, smtp.as_ref())
-        .ok_or_else(|| "account is missing IMAP settings".into())
+    if managed.is_some() {
+        smtp = match backend.sending().smtp_account(account.id).await {
+            Ok(settings) => Some(settings),
+            Err(error) if error.code() == lizard_mail_backend::ErrorCode::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+    }
+    let mut editor = AccountEditor::from_account(&account, authentication, smtp.as_ref())
+        .ok_or_else(|| "account is missing IMAP settings".to_owned())?;
+    if let Some(managed) = managed {
+        editor.oauth_provider = Some(managed.provider);
+        editor.oauth_client_id = managed.client_id;
+        editor.oauth_reconnect = managed.reconnect_required;
+        editor.had_managed_oauth = true;
+    }
+    Ok(editor)
 }
 
 async fn load_account_states(
@@ -18501,7 +18747,7 @@ mod tests {
             editor.imap_host = "imap.example.com".into();
             editor.smtp_host = "smtp.example.com".into();
             editor.secret = Zeroizing::new("correct horse battery staple".into());
-            let saved = save_account(backend.clone(), editor)
+            let saved = save_account(backend.clone(), editor, CancellationToken::new())
                 .await
                 .expect("save account");
             assert_eq!(saved.account.name, "Test account");
@@ -18517,7 +18763,7 @@ mod tests {
             draft = save_draft(backend.clone(), draft.id, draft.revision, content)
                 .await
                 .expect("save draft");
-            let submission = enqueue_draft(backend.clone(), draft.id, draft.revision)
+            let submission = enqueue_draft(backend.clone(), draft.id, draft.revision, false)
                 .await
                 .expect("queue draft");
             assert_eq!(submission.status, SubmissionStatus::Pending);

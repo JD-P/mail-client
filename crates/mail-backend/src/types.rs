@@ -1641,6 +1641,16 @@ pub struct Submission {
     pub completed_at: Option<i64>,
 }
 
+impl Submission {
+    pub fn awaits_oauth_reconnect(&self) -> bool {
+        matches!(
+            self.status,
+            SubmissionStatus::Pending | SubmissionStatus::RetryScheduled
+        ) && self.next_attempt_at.is_none()
+            && self.last_error.as_deref() == Some(crate::error::OAUTH_RECONNECT_DETAIL)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SendingLimits {
     pub max_attachments: usize,

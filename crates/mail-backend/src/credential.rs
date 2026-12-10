@@ -1,5 +1,9 @@
 use crate::imap_engine::{CredentialProvider, ImapCredential, SecretValue};
-use crate::{BackendError, CredentialStoragePolicy, Result};
+use crate::oauth::{MailDestination, OAuthAccessState, OAuthBroker, OAuthGrant};
+use crate::{
+    BackendError, CredentialStoragePolicy, ImapSettings, OAuthAccountStatus, OAuthAuthorization,
+    OAuthMailConfig, OAuthProvider, Result, SmtpSettings,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
@@ -11,7 +15,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -42,6 +48,11 @@ impl Credentials {
         Self { manager }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_oauth_token_endpoint(&self, endpoint: String) {
+        self.manager.oauth.test_token_endpoint(endpoint);
+    }
+
     /// Save an account password and return an opaque reference suitable for
     /// `NewAccount::credential_ref` or `Sending::configure_smtp`.
     pub async fn store_password(&self, password: SecretValue) -> Result<String> {
@@ -59,9 +70,7 @@ impl Credentials {
         }
     }
 
-    /// Save an OAuth access token. Refresh-token exchange remains the
-    /// responsibility of the OAuth broker supplying credentials to the mail
-    /// engines.
+    /// Save a manually supplied OAuth access token.
     pub async fn store_oauth2_access_token(&self, token: SecretValue) -> Result<String> {
         self.manager
             .store(CredentialToStore::OAuth2AccessToken(token))
@@ -70,6 +79,71 @@ impl Credentials {
 
     pub async fn resolve(&self, reference: &str) -> Result<ImapCredential> {
         self.manager.resolve(reference).await
+    }
+
+    /// Start a desktop sign-in. Open the returned URL in the system browser,
+    /// then call `finish_oauth_mail` while the listener waits on loopback.
+    pub async fn begin_oauth_mail(
+        &self,
+        mut config: OAuthMailConfig,
+        previous_reference: Option<String>,
+    ) -> Result<OAuthAuthorization> {
+        if config.registration.provider == OAuthProvider::Google
+            && config.registration.client_secret.is_none()
+        {
+            if let Some(reference) = previous_reference.as_deref() {
+                if let Ok(StoredCredential::OAuthGrant { ref grant }) =
+                    self.manager.load(reference).await
+                {
+                    let previous = &grant.config.registration;
+                    if previous.provider == config.registration.provider
+                        && previous.client_id == config.registration.client_id
+                    {
+                        config.registration.client_secret = previous.client_secret.clone();
+                    }
+                }
+            }
+        }
+        self.manager.oauth.begin(config).await
+    }
+
+    pub(crate) async fn finish_oauth_mail(
+        &self,
+        attempt: Uuid,
+    ) -> Result<(String, ImapSettings, Option<SmtpSettings>)> {
+        let (grant, token) = self.manager.oauth.finish(attempt).await?;
+        let imap = grant.config.imap.clone();
+        let smtp = grant.config.smtp.clone();
+        let reference = self
+            .manager
+            .store(CredentialToStore::OAuthGrant(grant))
+            .await?;
+        self.manager
+            .access_state(&reference)
+            .await
+            .lock()
+            .await
+            .token = Some(token);
+        Ok((reference, imap, smtp))
+    }
+
+    pub async fn cancel_oauth_mail(&self, attempt: Uuid) -> Result<()> {
+        self.manager.oauth.cancel(attempt).await;
+        Ok(())
+    }
+
+    pub async fn oauth_mail_status(&self, reference: &str) -> Result<Option<OAuthAccountStatus>> {
+        match self.manager.load(reference).await? {
+            StoredCredential::OAuthGrant { ref grant } => Ok(Some(grant.status())),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) async fn uses_oauth(&self, reference: &str) -> Result<bool> {
+        Ok(matches!(
+            self.manager.load(reference).await?,
+            StoredCredential::OAuth2AccessToken { .. } | StoredCredential::OAuthGrant { .. }
+        ))
     }
 
     /// Delete a Lizard-managed credential. External provider references are
@@ -95,12 +169,64 @@ impl CredentialProvider for Credentials {
     fn resolve<'a>(&'a self, reference: &'a str) -> BoxFuture<'a, Result<ImapCredential>> {
         Box::pin(async move { self.manager.resolve(reference).await })
     }
+
+    fn resolve_for_imap<'a>(
+        &'a self,
+        reference: &'a str,
+        settings: &'a ImapSettings,
+    ) -> BoxFuture<'a, Result<ImapCredential>> {
+        Box::pin(
+            self.manager
+                .resolve_for(reference, MailDestination::Imap(settings)),
+        )
+    }
+
+    fn resolve_for_smtp<'a>(
+        &'a self,
+        reference: &'a str,
+        settings: &'a SmtpSettings,
+    ) -> BoxFuture<'a, Result<ImapCredential>> {
+        Box::pin(
+            self.manager
+                .resolve_for(reference, MailDestination::Smtp(settings)),
+        )
+    }
+
+    fn invalidate_oauth_access<'a>(
+        &'a self,
+        reference: &'a str,
+        rejected_token: &'a SecretValue,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let state = self
+                .manager
+                .oauth
+                .access
+                .lock()
+                .await
+                .get(reference)
+                .cloned();
+            let Some(state) = state else {
+                return false;
+            };
+            let mut state = state.lock().await;
+            if state
+                .token
+                .as_ref()
+                .is_some_and(|token| token.value.expose() == rejected_token.expose())
+            {
+                state.token = None;
+            }
+            true
+        })
+    }
 }
 
 pub(crate) struct CredentialManager {
     policy: CredentialStoragePolicy,
     fallback_dir: PathBuf,
     fallback_lock: Mutex<()>,
+    oauth: OAuthBroker,
 }
 
 impl CredentialManager {
@@ -109,6 +235,7 @@ impl CredentialManager {
             policy,
             fallback_dir: profile_dir.join("credentials"),
             fallback_lock: Mutex::new(()),
+            oauth: OAuthBroker::default(),
         })
     }
 
@@ -171,7 +298,7 @@ impl CredentialManager {
         Ok(reference)
     }
 
-    async fn resolve(&self, reference: &str) -> Result<ImapCredential> {
+    async fn load(&self, reference: &str) -> Result<StoredCredential> {
         let (kind, id) = parse_reference(reference)?.ok_or_else(|| {
             BackendError::CredentialStore(
                 "credential reference belongs to an external provider".into(),
@@ -186,20 +313,134 @@ impl CredentialManager {
                 "stored credential exceeds the configured size limit".into(),
             ));
         }
-        let mut decoded: StoredCredential =
-            serde_json::from_slice(payload.as_ref()).map_err(|_| {
-                BackendError::CredentialStore("stored credential has an invalid format".into())
-            })?;
-        decoded.take()
+        serde_json::from_slice(payload.as_ref()).map_err(|_| {
+            BackendError::CredentialStore("stored credential has an invalid format".into())
+        })
+    }
+
+    async fn resolve(&self, reference: &str) -> Result<ImapCredential> {
+        self.load(reference).await?.take()
+    }
+
+    async fn access_state(&self, reference: &str) -> Arc<Mutex<OAuthAccessState>> {
+        self.oauth
+            .access
+            .lock()
+            .await
+            .entry(reference.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    async fn resolve_for(
+        self: &Arc<Self>,
+        reference: &str,
+        destination: MailDestination<'_>,
+    ) -> Result<ImapCredential> {
+        let state = self.oauth.access.lock().await.get(reference).cloned();
+        let state = match state {
+            Some(state) => state,
+            None => {
+                let mut stored = self.load(reference).await?;
+                if !matches!(stored, StoredCredential::OAuthGrant { .. }) {
+                    return stored.take();
+                }
+                self.access_state(reference).await
+            }
+        };
+        let mut state = state.lock_owned().await;
+        // Reload under the per-grant lock in case a different engine rotated
+        // or deleted the credential while this caller was waiting.
+        let mut current = self.load(reference).await?;
+        let StoredCredential::OAuthGrant { grant } = &mut current else {
+            return Err(BackendError::CredentialStore(
+                "OAuth grant changed during lookup".into(),
+            ));
+        };
+        destination.check(&grant.config)?;
+        if grant.reconnect_required {
+            return Err(BackendError::OAuthReconnectRequired);
+        }
+        if let Some(token) = &state.token {
+            if token.refresh_at > Instant::now() {
+                return Ok(ImapCredential::OAuth2 {
+                    access_token: SecretValue::new(token.value.expose()),
+                });
+            }
+        }
+        let manager = self.clone();
+        let reference = reference.to_owned();
+        // Complete refresh and persist a rotated token even if a mail worker
+        // stops waiting for its access token.
+        tokio::spawn(async move {
+            let StoredCredential::OAuthGrant { grant } = &mut current else {
+                return Err(BackendError::CredentialStore(
+                    "OAuth grant changed during lookup".into(),
+                ));
+            };
+            if state.retry_after.is_some_and(|when| when > Instant::now()) {
+                return Err(BackendError::OAuthUnavailable(
+                    "waiting to retry the provider",
+                ));
+            }
+            let mut response = match manager.oauth.refresh(grant).await {
+                Ok(response) => response,
+                Err(BackendError::OAuthReconnectRequired) => {
+                    grant.reconnect_required = true;
+                    manager.replace_oauth_grant(&reference, grant).await?;
+                    return Err(BackendError::OAuthReconnectRequired);
+                }
+                Err(error) => {
+                    state.retry_after = Some(Instant::now() + Duration::from_secs(15));
+                    return Err(error);
+                }
+            };
+            if let Some(rotated) = response.refresh_token.take() {
+                grant.refresh_token.zeroize();
+                grant.refresh_token = rotated;
+                manager.replace_oauth_grant(&reference, grant).await?;
+            }
+            let token = response.access_token();
+            let access_token = SecretValue::new(token.value.expose());
+            state.token = Some(token);
+            state.retry_after = None;
+            Ok(ImapCredential::OAuth2 { access_token })
+        })
+        .await
+        .map_err(task_error)?
+    }
+
+    async fn replace_oauth_grant(&self, reference: &str, grant: &OAuthGrant) -> Result<()> {
+        let (kind, id) = parse_reference(reference)?.ok_or_else(|| {
+            BackendError::CredentialStore("missing managed OAuth credential reference".into())
+        })?;
+        let payload = Zeroizing::new(serde_json::to_vec(&CredentialBorrowed::OAuthGrant {
+            grant,
+        })?);
+        match kind {
+            CredentialStorageKind::Native => store_native(id, payload).await,
+            CredentialStorageKind::ProfileFallback => {
+                self.store_fallback(&id, reference, &payload).await
+            }
+        }
     }
 
     pub(crate) async fn delete_if_managed(&self, reference: &str) -> Result<bool> {
         let Some((kind, id)) = parse_reference(reference)? else {
             return Ok(false);
         };
+        let state = self.oauth.access.lock().await.get(reference).cloned();
+        let mut guard = match state.as_ref() {
+            Some(state) => Some(state.lock().await),
+            None => None,
+        };
         match kind {
             CredentialStorageKind::Native => delete_native(id).await?,
             CredentialStorageKind::ProfileFallback => self.delete_fallback(&id).await?,
+        }
+        if let Some(state) = guard.as_mut() {
+            **state = OAuthAccessState::default();
+            self.oauth.access.lock().await.remove(reference);
         }
         Ok(true)
     }
@@ -329,6 +570,7 @@ impl CredentialManager {
 enum CredentialToStore {
     Password(SecretValue),
     OAuth2AccessToken(SecretValue),
+    OAuthGrant(OAuthGrant),
     OpenPgpSecretKey {
         key: Zeroizing<Vec<u8>>,
         passphrase: SecretValue,
@@ -340,6 +582,7 @@ enum CredentialToStore {
 enum CredentialBorrowed<'a> {
     Password { value: &'a str },
     OAuth2AccessToken { value: &'a str },
+    OAuthGrant { grant: &'a OAuthGrant },
 }
 
 #[derive(Deserialize)]
@@ -347,6 +590,7 @@ enum CredentialBorrowed<'a> {
 enum StoredCredential {
     Password { value: String },
     OAuth2AccessToken { value: String },
+    OAuthGrant { grant: OAuthGrant },
     OpenPgpSecretKey { key: String, passphrase: String },
 }
 
@@ -364,6 +608,9 @@ impl StoredCredential {
             Self::OAuth2AccessToken { value } => Ok(ImapCredential::OAuth2 {
                 access_token: SecretValue::new(std::mem::take(value)),
             }),
+            Self::OAuthGrant { .. } => Err(BackendError::CredentialStore(
+                "OAuth mail grants require a matching mail connection".into(),
+            )),
             Self::OpenPgpSecretKey { .. } => Err(BackendError::CredentialStore(
                 "credential reference contains an OpenPGP key, not an account credential".into(),
             )),
@@ -391,6 +638,7 @@ impl Drop for StoredCredential {
     fn drop(&mut self) {
         match self {
             Self::Password { value } | Self::OAuth2AccessToken { value } => value.zeroize(),
+            Self::OAuthGrant { .. } => {}
             Self::OpenPgpSecretKey { key, passphrase } => {
                 key.zeroize();
                 passphrase.zeroize();
@@ -415,6 +663,9 @@ fn serialize_credential(credential: &CredentialToStore) -> Result<Zeroizing<Vec<
             serde_json::to_vec(&CredentialBorrowed::OAuth2AccessToken {
                 value: value.expose(),
             })?
+        }
+        CredentialToStore::OAuthGrant(grant) => {
+            serde_json::to_vec(&CredentialBorrowed::OAuthGrant { grant })?
         }
         CredentialToStore::OpenPgpSecretKey { key, passphrase } => {
             #[derive(Serialize)]

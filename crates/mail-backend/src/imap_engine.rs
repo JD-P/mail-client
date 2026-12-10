@@ -98,6 +98,32 @@ impl fmt::Debug for ImapCredential {
 /// secret store, or test adapter.
 pub trait CredentialProvider: Send + Sync {
     fn resolve<'a>(&'a self, reference: &'a str) -> BoxFuture<'a, Result<ImapCredential>>;
+
+    fn resolve_for_imap<'a>(
+        &'a self,
+        reference: &'a str,
+        _settings: &'a crate::ImapSettings,
+    ) -> BoxFuture<'a, Result<ImapCredential>> {
+        self.resolve(reference)
+    }
+
+    fn resolve_for_smtp<'a>(
+        &'a self,
+        reference: &'a str,
+        _settings: &'a crate::SmtpSettings,
+    ) -> BoxFuture<'a, Result<ImapCredential>> {
+        self.resolve(reference)
+    }
+
+    /// Invalidate a rejected short-lived token. Returns true when the
+    /// provider can obtain a fresh token for this reference.
+    fn invalidate_oauth_access<'a>(
+        &'a self,
+        _reference: &'a str,
+        _rejected_token: &'a SecretValue,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -977,7 +1003,8 @@ impl ImapAccountEngine {
         })?;
         let credential = timeout(
             self.config.command_timeout,
-            self.credentials.resolve(credential_reference),
+            self.credentials
+                .resolve_for_imap(credential_reference, settings),
         )
         .await
         .map_err(|_| BackendError::Imap("credential lookup timed out".into()))??;
@@ -1046,6 +1073,7 @@ impl ImapAccountEngine {
                     command_timeout_auth(
                         self.config.command_timeout,
                         "SASL PLAIN authentication",
+                        false,
                         client.authenticate(
                             "PLAIN",
                             PlainAuthenticator {
@@ -1060,6 +1088,7 @@ impl ImapAccountEngine {
                     command_timeout_auth(
                         self.config.command_timeout,
                         "IMAP LOGIN authentication",
+                        false,
                         client.login(&settings.username, secret.expose()),
                     )
                     .await?
@@ -1075,10 +1104,11 @@ impl ImapAccountEngine {
                         "OAuth access token contains a protocol control character".into(),
                     ));
                 }
-                if pre_auth_capabilities.has_str("AUTH=OAUTHBEARER") {
+                let result = if pre_auth_capabilities.has_str("AUTH=OAUTHBEARER") {
                     command_timeout_auth(
                         self.config.command_timeout,
                         "OAUTHBEARER authentication",
+                        true,
                         client.authenticate(
                             "OAUTHBEARER",
                             OAuthBearerAuthenticator {
@@ -1090,11 +1120,12 @@ impl ImapAccountEngine {
                             },
                         ),
                     )
-                    .await?
+                    .await
                 } else if pre_auth_capabilities.has_str("AUTH=XOAUTH2") {
                     command_timeout_auth(
                         self.config.command_timeout,
                         "XOAUTH2 authentication",
+                        true,
                         client.authenticate(
                             "XOAUTH2",
                             XOAuth2Authenticator {
@@ -1104,12 +1135,18 @@ impl ImapAccountEngine {
                             },
                         ),
                     )
-                    .await?
+                    .await
                 } else {
                     return Err(BackendError::Imap(
                         "server does not advertise OAUTHBEARER or XOAUTH2".into(),
                     ));
+                };
+                if matches!(result, Err(BackendError::OAuthAccessRejected)) {
+                    self.credentials
+                        .invalidate_oauth_access(credential_reference, &access_token)
+                        .await;
                 }
+                result?
             }
         };
         let capabilities = command_timeout(
@@ -3099,14 +3136,23 @@ where
         .map_err(|error| BackendError::Imap(format!("{operation} failed: {error}")))
 }
 
-async fn command_timeout_auth<T, F, C>(duration: Duration, operation: &str, future: F) -> Result<T>
+async fn command_timeout_auth<T, F, C>(
+    duration: Duration,
+    operation: &str,
+    oauth: bool,
+    future: F,
+) -> Result<T>
 where
     F: Future<Output = std::result::Result<T, (async_imap::error::Error, C)>>,
 {
     timeout(duration, future)
         .await
         .map_err(|_| BackendError::Imap(format!("{operation} timed out")))?
-        .map_err(|(error, _)| BackendError::Imap(format!("{operation} failed: {error}")))
+        .map_err(|(error, _)| match (oauth, error) {
+            (true, async_imap::error::Error::No(_)) => BackendError::OAuthAccessRejected,
+            (true, _) => BackendError::Imap(format!("{operation} did not complete")),
+            (false, error) => BackendError::Imap(format!("{operation} failed: {error}")),
+        })
 }
 
 fn imap_error(error: async_imap::error::Error) -> BackendError {

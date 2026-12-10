@@ -124,9 +124,27 @@ impl SmtpEngine {
                 _ = cancellation.cancelled() => break,
                 result = timeout(
                     self.config.command_timeout,
-                    self.credentials.resolve(&account.credential_ref),
+                    self.credentials.resolve_for_smtp(&account.credential_ref, &account.settings),
                 ) => result
-                    .map_err(|_| BackendError::InvalidInput("SMTP credential resolution timed out".into()))??,
+                    .unwrap_or_else(|_| Err(BackendError::CredentialStore("SMTP credential resolution timed out".into()))),
+            };
+            let credential = match credential {
+                Ok(credential) => credential,
+                Err(error) => {
+                    let delay = (error.code() != crate::ErrorCode::OAuthReconnectRequired)
+                        .then_some(
+                            self.config
+                                .retry_initial
+                                .as_secs()
+                                .clamp(1, i64::MAX as u64) as i64,
+                        );
+                    self.backend
+                        .outbox()
+                        .defer_credentials(id, &account.credential_ref, error, delay)
+                        .await?;
+                    completed.push(self.backend.outbox().get(id).await?);
+                    continue;
+                }
             };
             let (submission, raw, recipients, envelope_from) =
                 match self.backend.outbox().begin(id).await {
@@ -203,6 +221,33 @@ impl SmtpEngine {
                                 error.response,
                             )
                             .await?;
+                    }
+                    DeliveryErrorKind::OAuthAccessRejected => {
+                        let renewable = match &credential {
+                            ImapCredential::OAuth2 { access_token } => {
+                                self.credentials
+                                    .invalidate_oauth_access(&account.credential_ref, access_token)
+                                    .await
+                            }
+                            ImapCredential::Password(_) => false,
+                        };
+                        if renewable {
+                            let delay = retry_delay(&self.config, submission.attempts);
+                            self.backend
+                                .outbox()
+                                .mark_retry(
+                                    id,
+                                    error.message,
+                                    delay.as_secs().min(i64::MAX as u64) as i64,
+                                    None,
+                                )
+                                .await?;
+                        } else {
+                            self.backend
+                                .outbox()
+                                .mark_failed(id, SubmissionStatus::Failed, error.message, None)
+                                .await?;
+                        }
                     }
                     DeliveryErrorKind::Ambiguous => {
                         self.backend
@@ -491,8 +536,21 @@ async fn authenticate(
         STANDARD.encode(cleartext.as_bytes())
     ));
     send_command(stream, payload.as_str()).await?;
-    expect_success(stream, false).await?;
-    Ok(())
+    let mut response = read_response(stream, false).await?;
+    if response.code / 100 == 2 {
+        return Ok(());
+    }
+    if account.settings.auth != SmtpAuthMethod::Password {
+        if matches!(response.code, 334 | 535) {
+            return Err(DeliveryError {
+                kind: DeliveryErrorKind::OAuthAccessRejected,
+                message: BackendError::OAuthAccessRejected.to_string(),
+                response: None,
+            });
+        }
+        response.text = "OAuth authentication failed".into();
+    }
+    Err(DeliveryError::from_response(response, false))
 }
 
 async fn send_command(
@@ -664,6 +722,7 @@ enum DeliveryErrorKind {
     Transient,
     Permanent,
     Ambiguous,
+    OAuthAccessRejected,
 }
 
 struct DeliveryError {

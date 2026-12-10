@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub type Result<T, E = BackendError> = std::result::Result<T, E>;
+pub(crate) const OAUTH_RECONNECT_DETAIL: &str =
+    "Reconnect account: the mail provider revoked or expired its sign-in grant";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,6 +20,9 @@ pub enum ErrorCode {
     Imap,
     CalDav,
     CredentialStore,
+    OAuthReconnectRequired,
+    OAuthUnavailable,
+    OAuthAccessRejected,
     OpenPgp,
     SearchIndex,
     NotFound,
@@ -63,6 +68,12 @@ pub enum BackendError {
     CalDav(String),
     #[error("credential store error: {0}")]
     CredentialStore(String),
+    #[error("{OAUTH_RECONNECT_DETAIL}")]
+    OAuthReconnectRequired,
+    #[error("OAuth sign-in: {0}")]
+    OAuthUnavailable(&'static str),
+    #[error("the mail server rejected the OAuth access token")]
+    OAuthAccessRejected,
     #[error("OpenPGP error: {0}")]
     OpenPgp(String),
     #[error("search index error: {0}")]
@@ -95,6 +106,9 @@ impl BackendError {
             Self::Imap(_) => ErrorCode::Imap,
             Self::CalDav(_) => ErrorCode::CalDav,
             Self::CredentialStore(_) => ErrorCode::CredentialStore,
+            Self::OAuthReconnectRequired => ErrorCode::OAuthReconnectRequired,
+            Self::OAuthUnavailable(_) => ErrorCode::OAuthUnavailable,
+            Self::OAuthAccessRejected => ErrorCode::OAuthAccessRejected,
             Self::OpenPgp(_) => ErrorCode::OpenPgp,
             Self::SearchIndex(_) => ErrorCode::SearchIndex,
             Self::NotFound { .. } => ErrorCode::NotFound,

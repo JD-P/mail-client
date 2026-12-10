@@ -710,8 +710,9 @@ OAuth broker; secrets are debug-redacted, zeroized on drop and never written to
 the account database. TLS certificate exceptions are not an account setting.
 
 The concrete built-in provider implements the deliberate version-one storage
-policy. Each new password or OAuth access token is first written to macOS
-Keychain, Windows Credential Manager or the freedesktop Secret Service. If that
+policy. Each new password, managed OAuth grant or manually supplied access
+token is first written to macOS Keychain, Windows Credential Manager or the
+freedesktop Secret Service. If that
 write does not succeed, it is stored in a bounded profile-local vault encrypted
 with XChaCha20-Poly1305 and authenticated against its opaque reference. The
 fallback key is an owner-only file in the same profile. This is intentionally
@@ -730,6 +731,39 @@ references remain the responsibility of their provider. Failed native-store
 deletions remain in a durable cleanup queue and are retried when the profile is
 opened and after later credential changes, so removing an account cannot leave
 an untracked secret or make the profile undeletable while a keyring is offline.
+
+### Browser sign-in for mail
+
+The desktop GUI and TUI support Google and Microsoft browser sign-in for IMAP
+and SMTP. In the GUI, select the provider in the account editor. In the TUI,
+cycle the Authentication field with Space and press Ctrl-S to begin sign-in.
+Enter the client ID of your provider-issued desktop OAuth registration.
+
+- For Google, create a **Desktop app** OAuth client and provide its desktop
+  client secret if the registration requires one. Authorize the
+  `https://mail.google.com/` scope and allow the mailbox in the consent screen
+  configuration. This is Google's full mail scope for IMAP and SMTP.
+  [Google installed-app OAuth](https://developers.google.com/identity/protocols/oauth2/native-app)
+- For Microsoft, register a **public client** that supports your personal
+  account or a multitenant registration for work and school accounts. Allow the
+  `http://127.0.0.1/oauth/callback` loopback redirect with a dynamic port. Use the
+  application manifest to add the HTTP loopback URI when the portal rejects
+  the entry. Enter the application client ID. Grant delegated IMAP access and
+  SMTP Send if using SMTP. The mailbox and tenant must permit the protocols.
+  [Microsoft IMAP and SMTP OAuth](https://learn.microsoft.com/en-us/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth)
+  [Microsoft redirect URI requirements](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url#localhost-exceptions)
+
+The backend verifies state and exchanges the authorization code using PKCE.
+It keeps refresh tokens in the credential store and refreshes the in-memory
+access token before expiry. It releases tokens only for the configured
+mailbox and approved TLS server settings. The isolated IMAP worker receives
+the access token through its private request pipe. Browser sign-in runs on
+the machine hosting the backend.
+
+When the provider rejects the refresh grant, the account shows **Reconnect
+account**. Unsent submissions stay in the Outbox with their existing message
+and attempt count. A successful reconnection updates IMAP and SMTP together
+and makes the held submissions eligible for delivery again.
 
 Locally requested flag/copy/move/trash/delete mutations are represented by a
 durable outbox. Every row captures the exact source UIDVALIDITY epoch, UID,

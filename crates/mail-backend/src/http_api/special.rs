@@ -236,10 +236,7 @@ impl WireCredential {
 }
 
 async fn uses_oauth(backend: &Backend, reference: &str) -> Result<bool> {
-    Ok(matches!(
-        backend.credentials().resolve(reference).await?,
-        ImapCredential::OAuth2 { .. }
-    ))
+    backend.credentials().uses_oauth(reference).await
 }
 
 type Reader = (Message, bool, RemoteImagePreference);
@@ -329,6 +326,46 @@ impl MailClient {
         match self {
             Self::Embedded(backend) => uses_oauth(backend, reference).await,
             Self::Http(http) => http.call("local/credential_kind", &(reference,)).await,
+        }
+    }
+
+    /// Connect or reconnect mail on this machine using the system browser.
+    pub async fn connect_oauth_mail(
+        &self,
+        config: OAuthMailConfig,
+        setup: OAuthAccountSetup,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<OAuthConnectedAccount> {
+        if self.is_remote() {
+            return Err(BackendError::InvalidInput(
+                "connect this OAuth account on the machine running the backend".into(),
+            ));
+        }
+        let authorization = self
+            .credentials()
+            .begin_oauth_mail(config, setup.previous_reference.clone())
+            .await?;
+        let browser = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(BackendError::OAuthUnavailable("browser sign-in was cancelled")),
+            result = authorization.open_browser() => result,
+        };
+        if let Err(error) = browser {
+            let _ = self
+                .credentials()
+                .cancel_oauth_mail(authorization.attempt)
+                .await;
+            return Err(error);
+        }
+        let accounts = self.accounts();
+        let finish = accounts.finish_oauth_mail(authorization.attempt, setup);
+        tokio::pin!(finish);
+        tokio::select! {
+            result = &mut finish => result,
+            _ = cancel.cancelled() => {
+                let _ = self.credentials().cancel_oauth_mail(authorization.attempt).await;
+                finish.await
+            }
         }
     }
 

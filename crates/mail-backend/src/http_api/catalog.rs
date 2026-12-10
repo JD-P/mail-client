@@ -9,6 +9,12 @@ mail_operations! {
         Admin remove(id: AccountId) -> ();
         Admin remove_with_unsent(id: AccountId) -> ();
         Admin set_trusted_authserv_ids(id: AccountId, values: Vec<String>) -> Account;
+        Local finish_oauth_mail(attempt: uuid::Uuid, setup: OAuthAccountSetup) -> OAuthConnectedAccount;
+    }
+    credentials CredentialClient {
+        Local begin_oauth_mail(config: OAuthMailConfig, previous_reference: Option<String>) -> OAuthAuthorization;
+        Local cancel_oauth_mail(attempt: uuid::Uuid) -> ();
+        Local oauth_mail_status(reference: &str => String) -> Option<OAuthAccountStatus>;
     }
     folders Folders {
         Write add(folder: NewFolder) -> Folder;

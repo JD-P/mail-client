@@ -19,16 +19,17 @@ use lizard_mail_backend::{
     MessagePriority, MessageSummary, MetaContact, MetaContactId, MetaContactKind,
     MetaContactMessageGroupFilter, MimeStructure, NewAccount, NewCalendarAccount, NewContact,
     NewContactRelationship, NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic,
-    NewMailTask, NewMetaContact, NewSavedSearch, NewUserTag, OfflineDownloadPolicy,
-    OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource, OpenPgpDraftSecurity,
-    OpenPgpSearchPolicy, OpenPgpSearchStatus, OpenPgpSecretKeyProvider, OpenPgpSigningKeyState,
-    OpenPgpSigningProfile, QueryExpr, QueryTerm, RelationshipKind, RemoteContentPolicy,
-    ReplyAudience, Result, SavedSearch, SavedSearchId, SearchRequest, SecretValue, SendingLimits,
-    SimilarityPreview, SimilarityRule, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
-    SmtpSettings, Submission, SubmissionId, SubmissionStatus, TagId, Thread, ThreadFilter,
-    ThreadId, ThreadSummary, ThreadWorkStatus, UninspectableArchiveWarning, UserClassification,
-    UserTag, WarmRoute, WorkflowView, ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE,
-    DEFAULT_SIMILARITY_CUTOFF_MILLIS,
+    NewMailTask, NewMetaContact, NewSavedSearch, NewUserTag, OAuthAccountSetup,
+    OAuthConnectedAccount, OAuthMailConfig, OAuthMailRegistration, OAuthProvider,
+    OfflineDownloadPolicy, OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource,
+    OpenPgpDraftSecurity, OpenPgpSearchPolicy, OpenPgpSearchStatus, OpenPgpSecretKeyProvider,
+    OpenPgpSigningKeyState, OpenPgpSigningProfile, QueryExpr, QueryTerm, RelationshipKind,
+    RemoteContentPolicy, ReplyAudience, Result, SavedSearch, SavedSearchId, SearchRequest,
+    SecretValue, SendingLimits, SimilarityPreview, SimilarityRule, SmtpAccount, SmtpAuthMethod,
+    SmtpEngineConfig, SmtpSecurity, SmtpSettings, Submission, SubmissionId, SubmissionStatus,
+    TagId, Thread, ThreadFilter, ThreadId, ThreadSummary, ThreadWorkStatus,
+    UninspectableArchiveWarning, UserClassification, UserTag, WarmRoute, WorkflowView,
+    ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE, DEFAULT_SIMILARITY_CUTOFF_MILLIS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -158,6 +159,7 @@ pub enum AccountField {
     Port,
     Security,
     Authentication,
+    OAuthClientId,
     Secret,
     AuthservIds,
     SmtpHost,
@@ -166,13 +168,14 @@ pub enum AccountField {
 }
 
 impl AccountField {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Name,
         Self::Username,
         Self::Host,
         Self::Port,
         Self::Security,
         Self::Authentication,
+        Self::OAuthClientId,
         Self::Secret,
         Self::AuthservIds,
         Self::SmtpHost,
@@ -189,6 +192,10 @@ pub struct AccountEditor {
     pub port: String,
     pub security: ImapSecurity,
     pub authentication: AccountAuthentication,
+    pub oauth_provider: Option<OAuthProvider>,
+    pub oauth_client_id: String,
+    pub oauth_reconnect: bool,
+    had_managed_oauth: bool,
     pub trusted_authserv_ids: String,
     pub smtp_host: String,
     pub smtp_port: String,
@@ -212,6 +219,10 @@ impl AccountEditor {
             port: "993".into(),
             security: ImapSecurity::ImplicitTls,
             authentication: AccountAuthentication::Password,
+            oauth_provider: None,
+            oauth_client_id: String::new(),
+            oauth_reconnect: false,
+            had_managed_oauth: false,
             trusted_authserv_ids: String::new(),
             smtp_host: String::new(),
             smtp_port: "465".into(),
@@ -243,6 +254,10 @@ impl AccountEditor {
             port: settings.port.to_string(),
             security: settings.security,
             authentication,
+            oauth_provider: None,
+            oauth_client_id: String::new(),
+            oauth_reconnect: false,
+            had_managed_oauth: false,
             trusted_authserv_ids: account.trusted_authserv_ids.join(", "),
             smtp_host: smtp
                 .map(|smtp| smtp.settings.host.clone())
@@ -266,11 +281,21 @@ impl AccountEditor {
     pub fn secret_label(&self) -> &'static str {
         if self.secret_entered {
             "entered — hidden"
+        } else if self.oauth_provider == Some(OAuthProvider::Google) {
+            "enter if required by your desktop OAuth registration"
         } else if self.account_id.is_some() {
             "unchanged"
         } else {
             "required"
         }
+    }
+
+    pub(crate) fn fields(&self) -> impl Iterator<Item = AccountField> + '_ {
+        AccountField::ALL.into_iter().filter(|field| match field {
+            AccountField::OAuthClientId => self.oauth_provider.is_some(),
+            AccountField::Secret => self.oauth_provider != Some(OAuthProvider::Microsoft),
+            _ => true,
+        })
     }
 }
 
@@ -799,6 +824,11 @@ struct AccountSyncTask {
     handle: JoinHandle<Result<ImapAccountSyncReport>>,
 }
 
+struct OAuthAccountTask {
+    handle: JoinHandle<Result<OAuthConnectedAccount>>,
+    cancel: CancellationToken,
+}
+
 enum CalendarTaskOutput {
     Discovery {
         account_id: CalendarAccountId,
@@ -993,6 +1023,7 @@ pub enum AppCommand {
     OutgoingResume,
     OutgoingDeleteDraft,
     OutgoingRetry,
+    OutgoingReconnect,
     OutgoingCancel,
     SearchStart,
     SearchSubmit,
@@ -1294,6 +1325,7 @@ pub struct MailApp {
     reader_target_message_id: Option<MessageId>,
     html_renderer: IsolatedHtmlRenderer,
     account_sync_task: Option<AccountSyncTask>,
+    oauth_account_task: Option<OAuthAccountTask>,
     sync_queue: VecDeque<QueuedSync>,
     auto_sync: bool,
     auto_sync_interval: StdDuration,
@@ -1517,6 +1549,7 @@ impl MailApp {
             reader_target_message_id: None,
             html_renderer: IsolatedHtmlRenderer::default(),
             account_sync_task: None,
+            oauth_account_task: None,
             sync_queue: VecDeque::new(),
             auto_sync: false,
             auto_sync_interval: DEFAULT_AUTO_SYNC_INTERVAL,
@@ -1694,6 +1727,12 @@ impl MailApp {
     }
 
     pub async fn dispatch(&mut self, command: AppCommand) -> Result<()> {
+        if self.screen == Screen::AccountEdit
+            && self.account_signing_in()
+            && !matches!(command, AppCommand::Back | AppCommand::Quit)
+        {
+            return Ok(());
+        }
         self.status = None;
         match command {
             AppCommand::Quit => {
@@ -1702,6 +1741,9 @@ impl MailApp {
                 }
                 if let Some(task) = &self.calendar_task {
                     task.handle.abort();
+                }
+                if let Some(task) = &self.oauth_account_task {
+                    task.cancel.cancel();
                 }
                 self.quit = true;
             }
@@ -1745,6 +1787,21 @@ impl MailApp {
             AppCommand::OutgoingResume => self.resume_selected_draft().await?,
             AppCommand::OutgoingDeleteDraft => self.delete_selected_draft().await?,
             AppCommand::OutgoingRetry => self.retry_selected_submission().await?,
+            AppCommand::OutgoingReconnect => {
+                if self.backend.is_remote() {
+                    self.status =
+                        Some("Reconnect this account on the machine running the backend".into());
+                    return Ok(());
+                }
+                if let Some(id) = self
+                    .visible_submissions(false)
+                    .get(self.selected)
+                    .filter(|submission| submission.awaits_oauth_reconnect())
+                    .map(|submission| submission.account_id)
+                {
+                    self.begin_account_edit(id).await?;
+                }
+            }
             AppCommand::OutgoingCancel => self.cancel_selected_submission().await?,
             AppCommand::SearchStart => self.begin_search(),
             AppCommand::SearchSubmit => self.submit_search().await?,
@@ -2048,6 +2105,7 @@ impl MailApp {
         self.refresh_pending_submission(Instant::now()).await?;
         self.refresh_running_sync_progress(Instant::now()).await?;
         self.collect_finished_sync().await?;
+        self.collect_oauth_account().await?;
         self.collect_finished_calendar_task().await?;
         self.collect_spam_retention().await?;
         self.schedule_spam_retention(Instant::now());
@@ -7548,13 +7606,18 @@ impl MailApp {
     }
 
     async fn begin_selected_account_edit(&mut self) -> Result<()> {
+        let Some(id) = self.selected_account().map(|account| account.id) else {
+            return Ok(());
+        };
+        self.begin_account_edit(id).await
+    }
+
+    async fn begin_account_edit(&mut self, id: AccountId) -> Result<()> {
         if self.account_sync_task.is_some() {
             self.status = Some("Wait for the current account synchronization to finish".into());
             return Ok(());
         }
-        let Some(account) = self.selected_account().cloned() else {
-            return Ok(());
-        };
+        let account = self.backend.accounts().get(id).await?;
         let authentication = match account.credential_ref.as_deref() {
             Some(reference) => {
                 if self.backend.credential_uses_oauth(reference).await? {
@@ -7565,16 +7628,36 @@ impl MailApp {
             }
             None => AccountAuthentication::Password,
         };
-        self.account_editor = Some(AccountEditor::from_account(
-            &account,
-            authentication,
-            self.smtp_accounts.get(&account.id),
-        )?);
+        let smtp = match self.backend.sending().smtp_account(id).await {
+            Ok(smtp) => Some(smtp),
+            Err(error) if error.code() == lizard_mail_backend::ErrorCode::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let mut editor = AccountEditor::from_account(&account, authentication, smtp.as_ref())?;
+        if let Some(reference) = account.credential_ref.as_deref() {
+            if !self.backend.is_remote() {
+                if let Some(status) = self
+                    .backend
+                    .credentials()
+                    .oauth_mail_status(reference)
+                    .await?
+                {
+                    editor.oauth_provider = Some(status.provider);
+                    editor.oauth_client_id = status.client_id;
+                    editor.oauth_reconnect = status.reconnect_required;
+                    editor.had_managed_oauth = true;
+                }
+            }
+        }
+        self.account_editor = Some(editor);
         self.screen = Screen::AccountEdit;
         Ok(())
     }
 
     async fn save_account(&mut self) -> Result<()> {
+        if self.oauth_account_task.is_some() {
+            return Ok(());
+        }
         if self.account_sync_task.is_some() {
             self.status = Some("Wait for the current account synchronization to finish".into());
             return Ok(());
@@ -7615,9 +7698,12 @@ impl MailApp {
                 port: smtp_port,
                 username: username.clone(),
                 security: editor.smtp_security,
-                auth: match editor.authentication {
-                    AccountAuthentication::Password => SmtpAuthMethod::Password,
-                    AccountAuthentication::OAuthAccessToken => SmtpAuthMethod::XOAuth2,
+                auth: if editor.oauth_provider.is_some()
+                    || editor.authentication == AccountAuthentication::OAuthAccessToken
+                {
+                    SmtpAuthMethod::XOAuth2
+                } else {
+                    SmtpAuthMethod::Password
                 },
             })
         };
@@ -7629,9 +7715,48 @@ impl MailApp {
                 return Ok(());
             }
         };
+        if let Some(provider) = editor.oauth_provider {
+            let config = OAuthMailConfig {
+                registration: OAuthMailRegistration {
+                    provider,
+                    client_id: editor.oauth_client_id.trim().to_owned(),
+                    client_secret: (!editor.secret.is_empty())
+                        .then(|| std::mem::take(&mut *editor.secret)),
+                },
+                imap: lizard_mail_backend::ImapSettings {
+                    host,
+                    port,
+                    username,
+                    security: editor.security,
+                },
+                smtp: smtp_settings,
+            };
+            let setup = OAuthAccountSetup {
+                account_id: editor.account_id,
+                previous_reference: editor.credential_ref.clone(),
+                name,
+                trusted_authserv_ids,
+            };
+            editor.secret_entered = false;
+            self.account_editor = Some(editor);
+            self.status = Some("Complete sign-in in your browser…".into());
+            let backend = self.backend.clone();
+            let cancel = CancellationToken::new();
+            let cancel_sign_in = cancel.clone();
+            self.oauth_account_task = Some(OAuthAccountTask {
+                handle: tokio::spawn(async move {
+                    backend
+                        .connect_oauth_mail(config, setup, cancel_sign_in)
+                        .await
+                }),
+                cancel,
+            });
+            return Ok(());
+        }
         let authentication_changed = editor
             .original_authentication
-            .is_some_and(|original| original != editor.authentication);
+            .is_some_and(|original| original != editor.authentication)
+            || editor.had_managed_oauth;
         let needs_credential = editor.account_id.is_none()
             || editor.credential_ref.is_none()
             || authentication_changed;
@@ -7754,18 +7879,49 @@ impl MailApp {
             self.account_editor = Some(editor);
             return Err(error);
         }
+        self.finish_account_save(saved.id, new_account).await
+    }
+
+    async fn collect_oauth_account(&mut self) -> Result<()> {
+        let Some(task) = self.oauth_account_task.take() else {
+            return Ok(());
+        };
+        if !task.handle.is_finished() {
+            self.oauth_account_task = Some(task);
+            return Ok(());
+        }
+        match task.handle.await {
+            Ok(Ok(connected)) => {
+                let new = self
+                    .account_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.account_id.is_none());
+                self.finish_account_save(connected.account.id, new).await
+            }
+            Ok(Err(error)) => {
+                self.status = Some(format!("Could not connect account: {error}"));
+                Ok(())
+            }
+            Err(_) => {
+                self.status = Some("Browser sign-in stopped".into());
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn account_signing_in(&self) -> bool {
+        self.oauth_account_task.is_some()
+    }
+
+    async fn finish_account_save(&mut self, id: AccountId, new_account: bool) -> Result<()> {
         self.screen = Screen::Accounts;
         self.account_editor = None;
         self.refresh_accounts().await?;
-        if let Some(index) = self
-            .accounts
-            .iter()
-            .position(|account| account.id == saved.id)
-        {
+        if let Some(index) = self.accounts.iter().position(|account| account.id == id) {
             self.selected = index;
         }
         self.status = Some("Account saved; starting isolated synchronization…".into());
-        self.enqueue_sync(saved.id, true, new_account);
+        self.enqueue_sync(id, true, new_account);
         if let Err(error) = self.start_next_queued_sync() {
             self.status = Some(format!(
                 "Account saved, but synchronization could not start: {error}"
@@ -7961,16 +8117,16 @@ impl MailApp {
         let Some(editor) = &mut self.account_editor else {
             return;
         };
-        let index = AccountField::ALL
+        let fields = editor.fields().collect::<Vec<_>>();
+        let index = fields
             .iter()
             .position(|field| *field == editor.selected_field)
             .unwrap_or(0);
-        let last = AccountField::ALL.len().saturating_sub(1);
-        let next = index.saturating_add_signed(delta).min(last);
-        editor.selected_field = AccountField::ALL[next];
+        editor.selected_field = fields[index.saturating_add_signed(delta).min(fields.len() - 1)];
     }
 
     fn toggle_account_choice(&mut self) {
+        let browser_sign_in = !self.backend.is_remote();
         let Some(editor) = &mut self.account_editor else {
             return;
         };
@@ -7992,10 +8148,35 @@ impl MailApp {
                 };
             }
             AccountField::Authentication => {
-                editor.authentication = match editor.authentication {
-                    AccountAuthentication::Password => AccountAuthentication::OAuthAccessToken,
-                    AccountAuthentication::OAuthAccessToken => AccountAuthentication::Password,
-                };
+                match (editor.oauth_provider, editor.authentication) {
+                    (None, AccountAuthentication::Password) => {
+                        editor.authentication = AccountAuthentication::OAuthAccessToken;
+                    }
+                    (None, _) if browser_sign_in => {
+                        editor.oauth_provider = Some(OAuthProvider::Google)
+                    }
+                    (Some(OAuthProvider::Google), _) => {
+                        editor.oauth_provider = Some(OAuthProvider::Microsoft)
+                    }
+                    _ => {
+                        editor.oauth_provider = None;
+                        editor.authentication = AccountAuthentication::Password;
+                    }
+                }
+                editor.secret.clear();
+                editor.secret_entered = false;
+                if let Some(provider) = editor.oauth_provider {
+                    editor.oauth_client_id.clear();
+                    editor.oauth_reconnect = false;
+                    let imap = provider.imap_settings(editor.username.trim().to_owned());
+                    let smtp = provider.smtp_settings(imap.username.clone());
+                    editor.host = imap.host;
+                    editor.port = imap.port.to_string();
+                    editor.security = imap.security;
+                    editor.smtp_host = smtp.host;
+                    editor.smtp_port = smtp.port.to_string();
+                    editor.smtp_security = smtp.security;
+                }
             }
             AccountField::SmtpSecurity => {
                 editor.smtp_security = match editor.smtp_security {
@@ -8399,6 +8580,9 @@ impl MailApp {
             AccountField::Port => {
                 editor.port.pop();
             }
+            AccountField::OAuthClientId => {
+                editor.oauth_client_id.pop();
+            }
             AccountField::AuthservIds => {
                 editor.trusted_authserv_ids.pop();
             }
@@ -8696,6 +8880,11 @@ impl MailApp {
             AccountField::Port if editor.port.len() < 5 && character.is_ascii_digit() => {
                 editor.port.push(character)
             }
+            AccountField::OAuthClientId
+                if editor.oauth_client_id.len() < 1024 && character.is_ascii_graphic() =>
+            {
+                editor.oauth_client_id.push(character);
+            }
             AccountField::AuthservIds
                 if editor.trusted_authserv_ids.len() < 8 * 1024
                     && !matches!(character, '\r' | '\n' | '\t') =>
@@ -8720,6 +8909,7 @@ impl MailApp {
             | AccountField::Port
             | AccountField::Security
             | AccountField::Authentication
+            | AccountField::OAuthClientId
             | AccountField::AuthservIds
             | AccountField::SmtpHost
             | AccountField::SmtpPort
@@ -9202,6 +9392,11 @@ impl MailApp {
                 self.refresh().await?;
             }
             Screen::AccountEdit => {
+                if let Some(task) = &self.oauth_account_task {
+                    task.cancel.cancel();
+                    self.status = Some("Cancelling browser sign-in…".into());
+                    return Ok(());
+                }
                 self.account_editor = None;
                 self.screen = Screen::Accounts;
                 self.refresh_accounts().await?;
@@ -10443,6 +10638,10 @@ impl Drop for MailApp {
             task.handle.abort();
         }
         if let Some(task) = self.calendar_task.take() {
+            task.handle.abort();
+        }
+        if let Some(task) = self.oauth_account_task.take() {
+            task.cancel.cancel();
             task.handle.abort();
         }
         if let Some(task) = self.spam_retention_task.take() {

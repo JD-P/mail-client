@@ -10,9 +10,9 @@
 
 use crate::{
     backend::DownloadAttemptGuard, AccountId, Backend, BackendConfig, BackendError,
-    CredentialProvider, DkimDnsResolver, Folder, FolderDeleteDisposition, FolderId,
+    CredentialProvider, DkimDnsResolver, ErrorCode, Folder, FolderDeleteDisposition, FolderId,
     ImapAccountEngine, ImapAccountEngineConfig, ImapAccountSyncReport, ImapAccountSyncState,
-    ImapAccountSyncStatus, ImapCredential, ImapMailboxSyncState, InitialImportReport,
+    ImapAccountSyncStatus, ImapCredential, ImapMailboxSyncState, ImapSettings, InitialImportReport,
     InitialImportStep, MessageContentStatus, MessageId, Result, SecretValue, StorageUsage,
 };
 use futures_util::future::BoxFuture;
@@ -38,7 +38,7 @@ mod macos;
 #[cfg(windows)]
 pub(crate) mod windows;
 
-const WORKER_PROTOCOL_VERSION: u32 = 4;
+const WORKER_PROTOCOL_VERSION: u32 = 5;
 const MAX_WORKER_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORKER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORKER_ERROR_CHARS: usize = 4 * 1024;
@@ -382,7 +382,7 @@ impl IsolatedImapAccountEngine {
                             .wait_backoff(
                                 account_id,
                                 consecutive_failures,
-                                &BackendError::Imap(error.detail),
+                                &error.into_backend_error(),
                                 true,
                                 &cancellation,
                             )
@@ -452,11 +452,24 @@ impl IsolatedImapAccountEngine {
         })?;
         let credential = timeout(
             self.engine_config.command_timeout,
-            self.credentials.resolve(reference),
+            self.credentials.resolve_for_imap(reference, settings),
         )
         .await
-        .map_err(|_| WorkerFailure::infrastructure("credential lookup timed out"))?
-        .map_err(WorkerFailure::operation)?;
+        .map_err(|_| WorkerFailure::infrastructure("credential lookup timed out"))?;
+        let credential = match credential {
+            Ok(credential) => credential,
+            Err(error) => {
+                if matches!(
+                    error.code(),
+                    ErrorCode::OAuthReconnectRequired | ErrorCode::OAuthUnavailable
+                ) {
+                    self.record_infrastructure_failure(account_id, &error.to_string())
+                        .await
+                        .map_err(WorkerFailure::operation)?;
+                }
+                return Err(WorkerFailure::operation(error));
+            }
+        };
         let mut addresses = timeout(
             self.engine_config.connect_timeout,
             lookup_host((settings.host.as_str(), settings.port)),
@@ -514,9 +527,8 @@ impl IsolatedImapAccountEngine {
             engine: self.engine_config.clone(),
             account_id,
             credential_reference: reference.to_owned(),
-            credential: WireCredential::from(credential),
-            imap_host: settings.host.clone(),
-            imap_port: settings.port,
+            credential: WireCredential::from(&credential),
+            imap_settings: settings.clone(),
             resolved_addresses: addresses,
             operation,
             limits: WorkerLimits {
@@ -527,7 +539,15 @@ impl IsolatedImapAccountEngine {
             },
             observed_storage,
         };
-        self.spawn_worker(&worker_path, request, wall_timeout).await
+        let result = self.spawn_worker(&worker_path, request, wall_timeout).await;
+        if let (Err(error), ImapCredential::OAuth2 { access_token }) = (&result, &credential) {
+            if error.oauth_error == Some(ErrorCode::OAuthAccessRejected) {
+                self.credentials
+                    .invalidate_oauth_access(reference, access_token)
+                    .await;
+            }
+        }
+        result
     }
 
     async fn spawn_worker(
@@ -712,6 +732,7 @@ struct WorkerFailure {
     detail: String,
     infrastructure: bool,
     database_error: Option<WireDatabaseError>,
+    oauth_error: Option<ErrorCode>,
 }
 
 impl WorkerFailure {
@@ -720,6 +741,7 @@ impl WorkerFailure {
             detail: bounded_error(&detail.into()),
             infrastructure: true,
             database_error: None,
+            oauth_error: None,
         }
     }
 
@@ -732,6 +754,7 @@ impl WorkerFailure {
             detail: bounded_error(&detail.into()),
             infrastructure: false,
             database_error: None,
+            oauth_error: None,
         }
     }
 
@@ -740,10 +763,22 @@ impl WorkerFailure {
             detail: bounded_error(&error.detail),
             infrastructure: error.sandbox_setup_failed,
             database_error: error.database_error,
+            oauth_error: error.oauth_error,
         }
     }
 
     fn into_backend_error(self) -> BackendError {
+        match self.oauth_error {
+            Some(ErrorCode::OAuthAccessRejected) => return BackendError::OAuthAccessRejected,
+            Some(ErrorCode::OAuthReconnectRequired) => return BackendError::OAuthReconnectRequired,
+            Some(ErrorCode::OAuthUnavailable) => {
+                return BackendError::Transport {
+                    code: ErrorCode::OAuthUnavailable,
+                    message: self.detail,
+                }
+            }
+            _ => {}
+        }
         match self.database_error {
             Some(WireDatabaseError::Busy) => {
                 BackendError::Database(turso::Error::Busy(self.detail))
@@ -781,8 +816,7 @@ struct WorkerRequest {
     account_id: AccountId,
     credential_reference: String,
     credential: WireCredential,
-    imap_host: String,
-    imap_port: u16,
+    imap_settings: ImapSettings,
     resolved_addresses: Vec<SocketAddr>,
     operation: WorkerOperation,
     limits: WorkerLimits,
@@ -843,6 +877,8 @@ struct WireWorkerError {
     detail: String,
     database_error: Option<WireDatabaseError>,
     #[serde(default)]
+    oauth_error: Option<ErrorCode>,
+    #[serde(default)]
     sandbox_setup_failed: bool,
 }
 
@@ -862,6 +898,12 @@ impl WireWorkerError {
         Self {
             detail: bounded_error(&detail),
             database_error,
+            oauth_error: match error.code() {
+                code @ (ErrorCode::OAuthAccessRejected
+                | ErrorCode::OAuthReconnectRequired
+                | ErrorCode::OAuthUnavailable) => Some(code),
+                _ => None,
+            },
             sandbox_setup_failed: false,
         }
     }
@@ -886,8 +928,8 @@ struct WireCredential {
     secret: String,
 }
 
-impl From<ImapCredential> for WireCredential {
-    fn from(credential: ImapCredential) -> Self {
+impl From<&ImapCredential> for WireCredential {
+    fn from(credential: &ImapCredential) -> Self {
         match credential {
             ImapCredential::Password(secret) => Self {
                 kind: WireCredentialKind::Password,
@@ -909,6 +951,7 @@ impl Drop for WireCredential {
 
 struct WorkerCredentialProvider {
     reference: String,
+    settings: ImapSettings,
     kind: WireCredentialKind,
     secret: Zeroizing<String>,
 }
@@ -929,6 +972,21 @@ impl CredentialProvider for WorkerCredentialProvider {
                     access_token: SecretValue::new(self.secret.to_string()),
                 },
             })
+        })
+    }
+
+    fn resolve_for_imap<'a>(
+        &'a self,
+        reference: &'a str,
+        settings: &'a ImapSettings,
+    ) -> BoxFuture<'a, Result<ImapCredential>> {
+        Box::pin(async move {
+            if settings != &self.settings {
+                return Err(BackendError::Conflict(
+                    "IMAP account settings changed while the isolated worker was starting".into(),
+                ));
+            }
+            self.resolve(reference).await
         })
     }
 }
@@ -1005,6 +1063,7 @@ pub(crate) fn run_worker_process() -> std::result::Result<(), String> {
         Err(error) => Err(WireWorkerError {
             detail: bounded_error(&format!("Could not isolate the IMAP worker: {error}")),
             database_error: None,
+            oauth_error: None,
             sandbox_setup_failed: true,
         }),
     };
@@ -1135,7 +1194,7 @@ fn validate_worker_request(request: &WorkerRequest) -> std::result::Result<(), S
         .resolved_addresses
         .iter()
         .any(|address| address.port() != account.port())
-        || account.port() != request.imap_port
+        || account.port() != request.imap_settings.port
         || !request.limits.tcp_ports.contains(&account.port())
     {
         return Err("worker received an address outside its TCP-port policy".into());
@@ -1152,6 +1211,7 @@ async fn run_worker_request(
 ) -> Result<WorkerResult> {
     let credential = Arc::new(WorkerCredentialProvider {
         reference: request.credential_reference.clone(),
+        settings: request.imap_settings.clone(),
         kind: request.credential.kind,
         secret: Zeroizing::new(std::mem::take(&mut request.credential.secret)),
     });
@@ -1168,9 +1228,9 @@ async fn run_worker_request(
     let current = account.imap.as_ref().ok_or_else(|| {
         BackendError::InvalidInput("isolated worker account is no longer IMAP".into())
     })?;
-    if current.host != request.imap_host || current.port != request.imap_port {
+    if current != &request.imap_settings {
         return Err(BackendError::Conflict(
-            "IMAP account endpoint changed while the isolated worker was starting".into(),
+            "IMAP account settings changed while the isolated worker was starting".into(),
         ));
     }
     let engine = ImapAccountEngine::new(backend, credential, request.engine)?

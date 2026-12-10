@@ -495,6 +495,9 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::Char('r') if screen == Screen::OutgoingOutbox => {
                 Some(AppCommand::OutgoingRetry)
             }
+            KeyCode::Enter if screen == Screen::OutgoingOutbox => {
+                Some(AppCommand::OutgoingReconnect)
+            }
             KeyCode::Char('c') if screen == Screen::OutgoingOutbox => {
                 Some(AppCommand::OutgoingCancel)
             }

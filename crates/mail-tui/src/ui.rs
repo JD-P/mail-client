@@ -1,7 +1,7 @@
 use crate::app::{
-    AccountAuthentication, AccountField, CalendarAccountField, CalendarEventField, ComposeField,
-    ComposeMode, ContactField, ExportTarget, FolderEditorMode, MailApp, OpenPgpKeyEditorMode,
-    PaletteChoice, Screen, StorageTransferMode, WarmListMode,
+    AccountAuthentication, CalendarAccountField, CalendarEventField, ComposeField, ComposeMode,
+    ContactField, ExportTarget, FolderEditorMode, MailApp, OpenPgpKeyEditorMode, PaletteChoice,
+    Screen, StorageTransferMode, WarmListMode,
 };
 use crate::{LinkKind, LinkReference, RenderedPage};
 use chrono::{DateTime, Datelike, Local, Utc};
@@ -16,9 +16,10 @@ use lizard_mail_backend::{
     CalendarMoment, FindingSeverity, FindingTargetKind, FolderKind, HeuristicFinding,
     ImapOrganizationSync, ImapSecurity, InboxClass, LocalSpamVerdict, Message,
     MessageContentAvailability, MessageLink, MessageSummary, MetaContactKind, MimeDecodeState,
-    OpenPgpBindingState, OpenPgpEncryptionStatus, OpenPgpSignatureStatus, OpenPgpSigningKeyState,
-    ProviderSpamEvidenceSource, ProviderSpamVerdict, RelationshipKind, RemoteContentPolicy,
-    SpamEvidenceVerdict, ThreadWorkStatus, UserClassification, WarmRoute, WorkflowView,
+    OAuthProvider, OpenPgpBindingState, OpenPgpEncryptionStatus, OpenPgpSignatureStatus,
+    OpenPgpSigningKeyState, ProviderSpamEvidenceSource, ProviderSpamVerdict, RelationshipKind,
+    RemoteContentPolicy, SpamEvidenceVerdict, ThreadWorkStatus, UserClassification, WarmRoute,
+    WorkflowView,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -275,7 +276,11 @@ fn draw_accounts(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                     detail.push_str(" · never synchronized");
                 }
                 if let Some(error) = &state.last_error {
-                    detail.push_str(&format!(" · {}", safe_single_line_text(error)));
+                    if error.contains("Reconnect account:") {
+                        detail = "  Reconnect account · Enter to open sign-in settings".into();
+                    } else {
+                        detail.push_str(&format!(" · {}", safe_single_line_text(error)));
+                    }
                 }
                 lines.push(Line::raw(detail));
                 let (organization, style) = match state.organization_sync {
@@ -347,7 +352,11 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(7), Constraint::Min(7)])
         .split(area);
-    let introduction = if editor.account_id.is_none() {
+    let introduction = if app.account_signing_in() {
+        "Complete sign-in in your browser, or press Esc to cancel."
+    } else if editor.oauth_provider.is_some() {
+        "Use your provider's desktop OAuth client ID. Ctrl-S opens the system browser. Leave the SMTP server blank for a receive-only account."
+    } else if editor.account_id.is_none() {
         "Connect an existing mailbox. IMAP receives mail; optional SMTP settings send replies using the same username and credential. Lizard only permits encrypted TLS or STARTTLS connections."
     } else {
         "Update receiving and sending. Leave the secret unchanged to retain the stored credential. Leave SMTP server blank for a receive-only account."
@@ -356,17 +365,21 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Paragraph::new(introduction)
             .block(
                 Block::default()
-                    .title(if editor.account_id.is_none() {
-                        "Connect an IMAP account"
-                    } else {
-                        "Edit IMAP account"
-                    })
+                    .title(
+                        if editor.oauth_reconnect && editor.oauth_provider.is_some() {
+                            "Reconnect account"
+                        } else if editor.account_id.is_none() {
+                            "Connect an IMAP account"
+                        } else {
+                            "Edit IMAP account"
+                        },
+                    )
                     .borders(Borders::ALL),
             )
             .wrap(Wrap { trim: false }),
         chunks[0],
     );
-    let fields = vec![
+    let mut fields = vec![
         ("Account name", safe_single_line_text(&editor.name)),
         ("Email / username", safe_single_line_text(&editor.username)),
         ("IMAP server", safe_single_line_text(&editor.host)),
@@ -381,21 +394,32 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         ),
         (
             "Authentication",
-            match editor.authentication {
-                AccountAuthentication::Password => "Password or app password",
-                AccountAuthentication::OAuthAccessToken => {
-                    "OAuth access token (advanced; automatic refresh is not wired yet)"
+            match (editor.oauth_provider, editor.authentication) {
+                (Some(OAuthProvider::Google), _) => "Google browser sign-in",
+                (Some(OAuthProvider::Microsoft), _) => "Microsoft browser sign-in",
+                (None, AccountAuthentication::Password) => "Password or app password",
+                (None, AccountAuthentication::OAuthAccessToken) => {
+                    "Manually supplied OAuth access token"
                 }
             }
             .into(),
         ),
-        (
-            match editor.authentication {
-                AccountAuthentication::Password => "Password",
-                AccountAuthentication::OAuthAccessToken => "OAuth access token",
-            },
-            editor.secret_label().into(),
-        ),
+    ];
+    if editor.oauth_provider.is_some() {
+        fields.push((
+            "Desktop OAuth client ID",
+            safe_single_line_text(&editor.oauth_client_id),
+        ));
+    }
+    if editor.oauth_provider != Some(OAuthProvider::Microsoft) {
+        let label = match (editor.oauth_provider, editor.authentication) {
+            (Some(_), _) => "Google desktop client secret",
+            (None, AccountAuthentication::Password) => "Password",
+            (None, AccountAuthentication::OAuthAccessToken) => "OAuth access token",
+        };
+        fields.push((label, editor.secret_label().into()));
+    }
+    fields.extend([
         (
             "Trusted authserv-ids (advanced)",
             if editor.trusted_authserv_ids.trim().is_empty() {
@@ -425,7 +449,7 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             }
             .into(),
         ),
-    ];
+    ]);
     let items = fields
         .into_iter()
         .map(|(label, value)| {
@@ -438,20 +462,10 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             ]))
         })
         .collect::<Vec<_>>();
-    let selected = match editor.selected_field {
-        AccountField::Name => 0,
-        AccountField::Username => 1,
-        AccountField::Host => 2,
-        AccountField::Port => 3,
-        AccountField::Security => 4,
-        AccountField::Authentication => 5,
-        AccountField::Secret => 6,
-        AccountField::AuthservIds => 7,
-        AccountField::SmtpHost => 8,
-        AccountField::SmtpPort => 9,
-        AccountField::SmtpSecurity => 10,
-    };
-    let mut state = ListState::default().with_selected(Some(selected));
+    let selected = editor
+        .fields()
+        .position(|field| field == editor.selected_field);
+    let mut state = ListState::default().with_selected(selected);
     frame.render_stateful_widget(
         List::new(items)
             .block(
@@ -4932,7 +4946,7 @@ fn draw_outgoing(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                 .filter(|submission| {
                     submission.status == lizard_mail_backend::SubmissionStatus::Sent
                 })
-                .map(submission_item)
+                .map(|submission| submission_item(submission, false))
                 .collect::<Vec<_>>(),
         ),
         _ => (
@@ -4943,7 +4957,7 @@ fn draw_outgoing(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                 .filter(|submission| {
                     submission.status != lizard_mail_backend::SubmissionStatus::Sent
                 })
-                .map(submission_item)
+                .map(|submission| submission_item(submission, !app.backend.is_remote()))
                 .collect::<Vec<_>>(),
         ),
     };
@@ -4962,12 +4976,27 @@ fn draw_outgoing(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     );
 }
 
-fn submission_item(submission: &lizard_mail_backend::Submission) -> ListItem<'static> {
+fn submission_item(
+    submission: &lizard_mail_backend::Submission,
+    can_reconnect: bool,
+) -> ListItem<'static> {
+    let (status, detail_style) = if submission.awaits_oauth_reconnect() {
+        let label = if can_reconnect {
+            "Waiting for sign-in · Enter to reconnect"
+        } else {
+            "Waiting for sign-in at the backend"
+        };
+        (label.into(), Style::default().fg(DANGER))
+    } else {
+        (
+            format!("{:?}", submission.status),
+            Style::default().fg(Color::DarkGray),
+        )
+    };
     ListItem::new(Text::from(vec![
         Line::styled(
             format!(
-                "{:?} · {}",
-                submission.status,
+                "{status} · {}",
                 safe_single_line_text(&submission.rfc_message_id)
             ),
             Style::default().add_modifier(Modifier::BOLD),
@@ -4982,7 +5011,7 @@ fn submission_item(submission: &lizard_mail_backend::Submission) -> ListItem<'st
                     .map(|error| format!(" · {}", safe_single_line_text(error)))
                     .unwrap_or_default()
             ),
-            Style::default().fg(Color::DarkGray),
+            detail_style,
         ),
     ]))
 }
@@ -5969,6 +5998,7 @@ fn format_calendar_moment_ui(moment: &CalendarMoment) -> String {
 fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     let commands = match app.screen {
         Screen::Accounts => "j/k move · n new · Enter/e edit · S sync · d remove · Esc back",
+        Screen::AccountEdit if app.account_signing_in() => "Esc cancel browser sign-in",
         Screen::AccountEdit => {
             "↑/↓ or Tab fields · type value · Space toggle · Ctrl-S save · Esc cancel"
         }

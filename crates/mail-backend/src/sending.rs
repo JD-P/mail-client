@@ -91,17 +91,7 @@ impl Sending {
             .transpose()?;
         drop(rows);
         let transaction = connection.transaction().await?;
-        transaction
-            .execute(
-                "INSERT INTO smtp_accounts(account_id, settings_json, credential_ref, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(account_id) DO UPDATE SET settings_json = excluded.settings_json, credential_ref = excluded.credential_ref, updated_at = excluded.updated_at",
-                (
-                    account_id.to_string(),
-                    serde_json::to_string(&settings)?,
-                    credential_ref.clone(),
-                    now,
-                ),
-            )
-            .await?;
+        store_smtp_settings_on(&transaction, account_id, &settings, &credential_ref, now).await?;
         crate::identity::ensure_default_identity_on(
             &transaction,
             account_id,
@@ -183,6 +173,24 @@ impl Sending {
         let _ = self.0.inner.events.send(event);
         Ok(())
     }
+}
+
+pub(crate) async fn store_smtp_settings_on(
+    connection: &Connection,
+    id: AccountId,
+    settings: &SmtpSettings,
+    reference: &str,
+    now: i64,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO smtp_accounts(account_id, settings_json, credential_ref, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(account_id) DO UPDATE SET settings_json = excluded.settings_json, credential_ref = excluded.credential_ref, updated_at = excluded.updated_at",
+        (id.to_string(), serde_json::to_string(settings)?, reference, now),
+    ).await?;
+    connection.execute(
+        "UPDATE submissions SET next_attempt_at = ?1, last_error = NULL, updated_at = ?1 WHERE account_id = ?2 AND status IN ('pending', 'retry_scheduled') AND last_error = ?3",
+        (now, id.to_string(), crate::error::OAUTH_RECONNECT_DETAIL),
+    ).await?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -927,6 +935,44 @@ impl Outbox {
         Ok(ids)
     }
 
+    pub(crate) async fn defer_credentials(
+        &self,
+        id: SubmissionId,
+        reference: &str,
+        error: BackendError,
+        delay: Option<i64>,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let mut connection = self.0.inner.connection.lock().await;
+        let transaction = connection.transaction().await?;
+        let next = delay.map(|seconds| now.saturating_add(seconds));
+        let changed = transaction
+            .execute(
+                "UPDATE submissions SET next_attempt_at = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4 AND status IN ('pending', 'retry_scheduled') AND EXISTS (SELECT 1 FROM smtp_accounts WHERE account_id = submissions.account_id AND credential_ref = ?5)",
+                (next, error.to_string(), now, id.to_string(), reference),
+            )
+            .await?;
+        let event = if changed != 0 {
+            Some(
+                insert_event(
+                    &transaction,
+                    now,
+                    "submission_credentials_deferred",
+                    id.to_string(),
+                    json!({"submission_id": id, "next_attempt_at": next}),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        transaction.commit().await?;
+        if let Some(event) = event {
+            let _ = self.0.inner.events.send(event);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn begin(
         &self,
         id: SubmissionId,
@@ -1624,7 +1670,7 @@ fn validate_attachment(value: &NewDraftAttachment) -> Result<()> {
     Ok(())
 }
 
-fn validate_smtp_settings(settings: &SmtpSettings) -> Result<()> {
+pub(crate) fn validate_smtp_settings(settings: &SmtpSettings) -> Result<()> {
     if settings.host.trim().is_empty()
         || settings.host.chars().any(char::is_whitespace)
         || settings.port == 0

@@ -32,6 +32,7 @@ mod lifecycle;
 mod meta_contact;
 mod mime;
 mod mime_api;
+mod oauth;
 mod onboarding;
 mod openpgp;
 mod organization;
@@ -88,6 +89,10 @@ pub use imap_worker::{ImapSyncIsolationConfig, IsolatedImapAccountEngine};
 pub use lifecycle::{restore_profile_backup, DataLifecycle};
 pub use meta_contact::MetaContacts;
 pub use mime_api::{Mime, SandboxedDocumentExtractor};
+pub use oauth::{
+    OAuthAccountSetup, OAuthAccountStatus, OAuthAuthorization, OAuthConnectedAccount,
+    OAuthMailConfig, OAuthMailRegistration, OAuthProvider,
+};
 pub use onboarding::Onboarding;
 pub use openpgp::{OpenPgp, OpenPgpSigningProfile};
 pub use organization::SavedSearches;
