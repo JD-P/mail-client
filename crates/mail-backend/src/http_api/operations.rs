@@ -1,10 +1,9 @@
 use super::{
-    server::{outcome, reply},
+    server::{outcome, reply, Reply},
     Access, MailClient,
 };
 use crate::*;
-use http_body_util::Full;
-use hyper::{body::Bytes, Response, StatusCode};
+use hyper::StatusCode;
 use std::path::{Path, PathBuf};
 
 macro_rules! wire_type {
@@ -65,7 +64,7 @@ macro_rules! mail_operations {
         })*
         pub(super) async fn dispatch(
             backend: &Backend, operation: &str, access: Access, local: bool, args: &[u8],
-        ) -> Response<Full<Bytes>> {
+        ) -> Reply {
             match operation {
                 $($(concat!(stringify!($service), "/", stringify!($method)) => {
                     if !Permission::$permission.allowed(access, local) {

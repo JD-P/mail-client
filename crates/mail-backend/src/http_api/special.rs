@@ -1,13 +1,12 @@
 use super::{
     operations,
-    server::{outcome, reply},
+    server::{outcome, reply, Reply},
     Access, MailClient,
 };
 use crate::remote_images::{RemoteImagePreference, RemoteImagePrompt, RemoteImagePromptAnswer};
 use crate::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use http_body_util::Full;
-use hyper::{body::Bytes, Response, StatusCode};
+use hyper::StatusCode;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -20,7 +19,7 @@ pub(super) async fn dispatch(
     access: Access,
     local: bool,
     args: &[u8],
-) -> Response<Full<Bytes>> {
+) -> Reply {
     if operation.starts_with("imap/") || operation.starts_with("caldav/") {
         return super::engines::dispatch(backend, operation, access, args).await;
     }

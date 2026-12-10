@@ -36,6 +36,17 @@ That kernel reports **16 verified, 0 errors**. Together both commands report
 **26 verified obligations across sixteen executable functions**. This does not
 mean 26 independently verified modules or a verified application.
 
+`vendor/lizard-http1-kernel/src/lib.rs` is a separately packaged, portable
+subset extracted from the reviewed `httpd-rs` revision recorded in its NOTICE.
+It contains the single-source executable definitions for strict HTTP/1 request
+head parsing, unambiguous message framing, chunk sizes/extensions/trailers, and
+their byte budgets. Verus reports **76 verified, 0 errors** for this package.
+Lizard uses it as both an independent differential oracle for Hyper and the
+live request-head admission boundary before Hyper. Hyper still owns connection
+serving and body framing after the kernel has accepted an exact raw head. The
+three commands therefore report **102 verified obligations**, not 102 verified
+modules and not a verified HTTP service or application.
+
 The heuristic proof boundary is deliberately precise: all structural and text
 work counters use verified fail-closed arithmetic, static loop multiplication
 is verified, and runtime structural execution is capped by the compiler's
@@ -55,7 +66,8 @@ remain necessary backstops.
 Unverified or trusted boundaries include Verus/vstd specifications and solver,
 Rust and C++ compilation, HTML5ever/cssparser/color parsing, Rustybuzz/Unicode
 algorithms, approved local font parsing and FreeType, raster codecs,
-WebRender/SWGL, serde, the kernel, and the small unsafe syscall/graphics adapters.
+WebRender/SWGL, serde, Hyper/Tokio, the operating-system socket layer, the
+kernel, and the small unsafe syscall/graphics adapters.
 The system FreeType development package is required at build time to prevent
 freetype-sys silently choosing its bundled fallback source.
 

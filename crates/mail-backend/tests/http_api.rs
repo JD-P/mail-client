@@ -5,8 +5,64 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
+
+const STRICT_REJECTIONS: &[(&str, &[u8])] = &[
+    (
+        "leading empty line",
+        b"\r\nGET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    ),
+    (
+        "duplicate content length",
+        b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    ),
+    (
+        "content length and transfer encoding",
+        b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+    ),
+    (
+        "duplicate transfer encoding",
+        b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+    ),
+    (
+        "bare LF",
+        b"GET / HTTP/1.1\nHost: localhost\nConnection: close\n\n",
+    ),
+    (
+        "proxy connection",
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nProxy-Connection: close\r\n\r\n",
+    ),
+    (
+        "duplicate connection",
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n",
+    ),
+    (
+        "unknown connection nomination",
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: x-hop, close\r\nX-Hop: value\r\n\r\n",
+    ),
+    (
+        "unnominated TE trailers",
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nTE: trailers\r\nConnection: close\r\n\r\n",
+    ),
+    (
+        "unsupported expectation",
+        b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nExpect: other\r\nConnection: close\r\n\r\n{}",
+    ),
+    (
+        "duplicate host",
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nHost: example.test\r\nConnection: close\r\n\r\n",
+    ),
+    (
+        "missing HTTP/1.1 host",
+        b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n",
+    ),
+    (
+        "fragment in target",
+        b"GET /path#fragment HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    ),
+];
 
 fn command(profile: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lizard-mail-server"));
@@ -69,6 +125,38 @@ async fn remote(profile: &Path) -> (Child, String) {
 
 async fn body<T: serde::de::DeserializeOwned>(response: Response) -> T {
     serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+}
+
+async fn raw_request(origin: &str, request: &[u8]) -> Vec<u8> {
+    let address = origin.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+        .await
+        .expect("strict rejection deadline")
+        .unwrap();
+    response
+}
+
+#[tokio::test]
+async fn live_server_rejects_every_frozen_hyper_differential() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    drop(backend);
+    let (mut server, origin) = remote(profile.path()).await;
+    for (name, raw) in STRICT_REJECTIONS {
+        let response = raw_request(&origin, raw).await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+            "live server did not reject {name}: {}",
+            String::from_utf8_lossy(&response)
+        );
+    }
+    server.kill().await.unwrap();
 }
 
 #[tokio::test]

@@ -10,7 +10,9 @@ separate native Tantivy search projection rather than Turso's experimental FTS
 index. It keeps exact RFC 5322 bytes in a hash-checked blob store and exposes
 typed async services for accounts, folders, ingestion, messages, contacts,
 search and sequenced changes. It deliberately has no dependency on this
-renderer.
+renderer. Local frontends launch its authenticated loopback HTTP service
+automatically; see [remote backend deployment](docs/remote-backend.md) for the
+explicit pairing and reverse-proxy model.
 
 This is a working initial engine, **not a finished implementation of the entire
 requested profile**. All 155 requested Support/Bounded entries are mapped in
@@ -194,6 +196,7 @@ rustup toolchain install 1.99.1 --profile minimal
 python3 tools/bootstrap.py --only verus
 .tools/verus-x86-linux/verus --crate-type lib src/verified.rs
 .tools/verus-x86-linux/verus --crate-type lib crates/verified-kernel/src/lib.rs
+.tools/verus-x86-linux/verus --crate-type lib vendor/lizard-http1-kernel/src/lib.rs
 cargo test --locked --release
 cargo fmt --package lizard --check
 python3 tools/check_upstream.py
@@ -204,9 +207,11 @@ mail-security functions in `crates/verified-kernel/src/lib.rs` pass Verus
 0.2026.11.02.8bf68ee. They cover the original geometry/raster/table invariants
 plus exact resource charging, OpenPGP read windows, heuristic cost arithmetic,
 storage reservations, thread trust admission and SMTP/IMAP transition graphs.
-The verifier reports 26 obligations and zero errors. Cargo erases contracts
-from those same definitions; no duplicate model bodies, `assume`, `admit` or
-`external_body` are used. See [verification boundaries](docs/verification.md).
+The verifier reports 26 obligations in those application kernels and another
+76 in the vendored strict HTTP/1 parser and framing kernel, all with zero
+errors. Cargo erases contracts from those same definitions; no duplicate model
+bodies, `assume`, `admit` or `external_body` are used. See
+[verification boundaries](docs/verification.md).
 
 The remainder is ordinary Rust, arranged around indexed owned arenas, explicit
 budgets, typed lengths and fixed-point geometry for later contracts. Parsing,

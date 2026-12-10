@@ -1,0 +1,13 @@
+[package]
+name = "lizard-http1-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Portable executable Verus kernels for strict HTTP/1 message admission"
+publish = false
+
+[dependencies]
+vstd = "=0.0.0-2026-11-01-0251"
+
+[lints.rust]
+unsafe_code = "forbid"

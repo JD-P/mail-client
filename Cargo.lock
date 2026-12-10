@@ -5412,6 +5412,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lizard-http1-kernel"
+version = "0.1.0"
+dependencies = [
+ "vstd",
+]
+
+[[package]]
 name = "lizard-mail-backend"
 version = "0.1.0"
 dependencies = [
@@ -5435,6 +5442,7 @@ dependencies = [
  "landlock",
  "libc",
  "linkify",
+ "lizard-http1-kernel",
  "lizard-verified-kernel",
  "mail-auth",
  "mail-parser",

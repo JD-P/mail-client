@@ -3,8 +3,7 @@ use super::{
     Access, HttpClient, MailClient,
 };
 use crate::*;
-use http_body_util::Full;
-use hyper::{body::Bytes, Response, StatusCode};
+use hyper::StatusCode;
 use tokio_util::sync::CancellationToken;
 
 pub enum ImapClient {
@@ -110,7 +109,7 @@ macro_rules! engine_operations {
             })*
         })*
 
-        pub(super) async fn dispatch(backend: &Backend, operation: &str, access: Access, args: &[u8]) -> Response<Full<Bytes>> {
+        pub(super) async fn dispatch(backend: &Backend, operation: &str, access: Access, args: &[u8]) -> super::server::Reply {
             if access == Access::ReadOnly && !matches!(operation, "imap/state" | "imap/mailbox_states") {
                 return reply(StatusCode::FORBIDDEN, &"Write permission required");
             }

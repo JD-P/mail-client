@@ -1,0 +1,12 @@
+lizard-http1-kernel contains code extracted from httpd-rs:
+https://github.com/JD-P/httpd-rs
+
+Source revision: 3a61f6e7907ad0bfd58f0b7624fd8e2785328e78
+Source file: crates/verified/src/lib.rs
+Source file SHA-256: 23381bd61817fb797062b4224ea1b7d781de89c01a1c5e09d9f681be3263aa1e
+Original author: John David Pressman and httpd-rs contributors
+License: Apache License 2.0
+
+The extraction removes unrelated Apache-compatible server functionality and
+renames the generic header-field admission helper. The remaining executable
+Verus bodies and their contracts retain their source provenance.

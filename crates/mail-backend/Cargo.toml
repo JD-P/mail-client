@@ -21,6 +21,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 html5ever = "=0.40.1"
 icalendar = "=0.17.17"
 linkify = "0.10"
+lizard-http1-kernel = { path = "../../vendor/lizard-http1-kernel" }
 lizard-verified-kernel = { path = "../verified-kernel" }
 keyring = "4.2"
 mail-parser = { version = "=1.0.1", features = ["full_encoding"] }

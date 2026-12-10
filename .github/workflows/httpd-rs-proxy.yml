@@ -1,0 +1,64 @@
+name: httpd-rs reverse proxy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/httpd-rs-proxy.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'crates/mail-backend/**'
+      - 'vendor/lizard-http1-kernel/**'
+  pull_request:
+    paths:
+      - '.github/workflows/httpd-rs-proxy.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'crates/mail-backend/**'
+      - 'vendor/lizard-http1-kernel/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  HTTPD_RS_REVISION: 3a61f6e7907ad0bfd58f0b7624fd8e2785328e78
+
+jobs:
+  proxy-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out Lizard Mail
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install pinned Rust toolchains
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup toolchain install 1.99.1 --profile minimal
+
+      - name: Check out the reviewed httpd-rs revision
+        run: |
+          git clone --filter=blob:none https://github.com/JD-P/httpd-rs.git "$RUNNER_TEMP/httpd-rs"
+          git -C "$RUNNER_TEMP/httpd-rs" checkout --detach "$HTTPD_RS_REVISION"
+
+      - name: Build httpd-rs
+        working-directory: ${{ runner.temp }}/httpd-rs
+        run: cargo +1.99.1 build --release --locked -p httpd-rs
+
+      - name: Check strict HTTP/1 admission
+        run: |
+          cargo +1.100.0 test --locked -p lizard-mail-backend --test http1_conformance
+          cargo +1.100.0 test --locked -p lizard-mail-backend --test http_api
+
+      - name: Exercise pairing and RPC through httpd-rs
+        env:
+          LIZARD_HTTPD_RS_BIN: ${{ runner.temp }}/httpd-rs/target/release/httpd-rs
+        run: >-
+          cargo +1.100.0 test --locked -p lizard-mail-backend
+          --test httpd_rs_proxy -- --ignored --nocapture
