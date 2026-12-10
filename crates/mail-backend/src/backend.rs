@@ -431,6 +431,7 @@ impl Backend {
         backend.drain_credential_cleanup(64).await?;
         backend.recover_interrupted_downloads().await?;
         backend.repair_legacy_imap_copies().await?;
+        backend.openpgp().backfill_verification_key_index().await?;
         backend.backfill_sender_projection().await?;
         backend.backfill_delivery_authentication().await?;
         backend.backfill_thread_projection().await?;
@@ -588,7 +589,7 @@ impl Backend {
             let mut projected = Vec::with_capacity(missing.len());
             for (message_id, blob_hash) in missing {
                 let raw = self.inner.blobs.get(&blob_hash).await?;
-                let parsed = mime::parse_thread_headers(&raw)?;
+                let parsed = mime::parse_thread_headers(&raw, &self.inner.config.limits)?;
                 projected.push((message_id, serde_json::to_string(&parsed.sender_addresses)?));
             }
             let mut connection = self.inner.connection.lock().await;
@@ -688,6 +689,26 @@ impl Backend {
                     serde_json::from_str(&row.get::<String>(0)?)?,
                 ));
             }
+        }
+        if mime::header_block_exceeds_limit(raw, self.inner.config.limits.max_header_bytes) {
+            let account_ids = if sources.is_empty() {
+                vec![None]
+            } else {
+                sources
+                    .into_iter()
+                    .map(|(account_id, _)| account_id)
+                    .collect()
+            };
+            return Ok(crate::DeliveryAuthentication {
+                observations: account_ids
+                    .into_iter()
+                    .map(|account_id| crate::DeliveryAuthenticationObservation {
+                        account_id,
+                        headers: Vec::new(),
+                        limited: true,
+                    })
+                    .collect(),
+            });
         }
         Ok(crate::delivery_auth::parse(raw, &sources))
     }
@@ -1484,6 +1505,10 @@ impl Backend {
         prior_message: Option<MessageId>,
     ) -> Result<PreparedIngest> {
         let size_bytes = request.raw.len() as i64;
+        let oversized_header = mime::header_block_exceeds_limit(
+            &request.raw,
+            self.inner.config.limits.max_header_bytes,
+        );
         let parsed = mime::parse(&request.raw, &self.inner.config.limits)?;
         let source_accounts = request
             .remote
@@ -1513,6 +1538,12 @@ impl Backend {
         };
         let dkim_json = match recorded {
             Some(recorded) => recorded,
+            None if oversized_header => serde_json::to_string(&crate::DkimAuthentication {
+                status: crate::DkimAuthenticationStatus::NotEvaluated,
+                signatures: Vec::new(),
+                evaluated_at: now,
+                detail: Some("DKIM was not evaluated because the RFC 5322 header block exceeds the configured limit".into()),
+            })?,
             None => {
                 let inner = Arc::clone(&self.inner);
                 let runtime = tokio::runtime::Handle::current();
@@ -1664,12 +1695,6 @@ impl Backend {
         message: ImapFetchedHeaders,
         server_object_id: Option<String>,
     ) -> Result<PreparedIngest> {
-        if message.headers.len() > self.inner.config.limits.max_header_bytes {
-            return Err(BackendError::MessageTooLarge {
-                actual: message.headers.len(),
-                limit: self.inner.config.limits.max_header_bytes,
-            });
-        }
         let parsed = mime::parse(&message.headers, &self.inner.config.limits)?;
         let delivery_auth_json = serde_json::to_string(
             &self
@@ -1747,9 +1772,9 @@ impl Backend {
             dkim_json,
             delivery_auth_json,
             mime_state: mime_parse_state_text(crate::MimeParseState::Limited).to_owned(),
-            mime_detail: Some(
-                "MIME tree is unavailable until message content is downloaded".into(),
-            ),
+            mime_detail: parsed.mime_detail.or_else(|| {
+                Some("MIME tree is unavailable until message content is downloaded".into())
+            }),
             content_availability: content_availability_text(
                 MessageContentAvailability::HeadersOnly,
             )
@@ -2746,7 +2771,7 @@ impl Backend {
             let mut projected = Vec::with_capacity(missing.len());
             for (message_id, blob_hash, received_at) in missing {
                 let raw = self.inner.blobs.get(&blob_hash).await?;
-                let parsed = mime::parse_thread_headers(&raw)?;
+                let parsed = mime::parse_thread_headers(&raw, &self.inner.config.limits)?;
                 let threading = crate::thread::ThreadInput::new(
                     parsed.rfc_message_id.as_deref(),
                     &parsed.in_reply_to,

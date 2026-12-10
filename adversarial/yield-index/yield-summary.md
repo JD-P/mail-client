@@ -12,10 +12,13 @@ reviewed commit and was not remediated there; a disposable-copy verification
 of the proposed fix is retained with the Pass-3 harness.
 Pass-4 P4-A was unremediated in the reviewed dirty worktree and was
 subsequently remediated by
-`dc4355ec56bc0e32a51f32dee97a97e5b48b3b2b`. The Pass-4 segment begins only
-at the first recoverable documentation action after the source review, so its
-duration is a lower bound and its per-hour rates are correspondingly upper
-bounds.
+`dc4355ec56bc0e32a51f32dee97a97e5b48b3b2b`. P4-C was retained as an
+unscored candidate during the same search, then dynamically confirmed and
+remediated in the 2026-12-10 continuation. The initial Pass-4 segment begins
+only at the first recoverable documentation action after the source review,
+and the continuation begins at the first retained benchmark-source timestamp,
+so its duration is still a lower bound and its per-hour rates are
+correspondingly upper bounds.
 
 ## Formula
 
@@ -91,39 +94,44 @@ authoritative.
 
 ## Pass-4 calculation
 
-The recoverable Pass-4 segment runs from `2026-12-09T00:13:07.287828Z`
-(first retained documentation timestamp; the prompt and source audit were
-earlier but unavailable) through `2026-12-09T00:16:58.110263Z`, or 230.822
-seconds / **0.064117 hours**. This is a particularly incomplete time bound;
-the rates below must not be compared naively with earlier passes.
+The two recoverable Pass-4 segments total 6,218.001 seconds / **1.727222
+hours**. The first runs from `2026-12-09T00:13:07.287828Z` (first retained
+documentation timestamp; the prompt and source audit were earlier but
+unavailable) through `2026-12-09T00:16:58.110263Z`, or 230.822 seconds. The
+measurement/remediation continuation runs from
+`2026-12-10T07:45:08.483777Z` (first retained benchmark-source timestamp)
+through `2026-12-10T09:24:55.662574Z`, or 5,987.179 seconds. Both are lower
+bounds; the rates below must not be compared naively with earlier passes.
 
 | Claim | Severity | Behaviors | Factor | Adjusted points |
 |---|---:|---:|---:|---:|
 | P4-A | high (100) | 1 | 1.0 | 100.0 |
-| **Pass-4 total** |  |  |  | **100.0** |
+| P4-C | medium (10) | 1 | 1.0 | 10.0 |
+| **Pass-4 total** |  |  |  | **110.0** |
 
-- Confirmed findings per recoverable search-hour: **15.60**
-- Adjusted points per recoverable search-hour: **1,559.64**
+- Confirmed findings per recoverable search-hour: **1.16**
+- Adjusted points per recoverable search-hour: **63.69**
 
-The IMAP-worker credential/profile boundary, header accounting, OpenPGP work
-scaling, GnuPG containment, Reply-To confirmation and dependency advisories
-are retained as unscored observations. None contributes to the finding or
-point totals.
+The IMAP-worker credential/profile boundary, OpenPGP work scaling, GnuPG
+containment, Reply-To confirmation and dependency advisories remain unscored.
+The OpenPGP candidate was proactively bounded and the optional GnuPG adapter
+was hardened in the 2026-12-10 follow-up; remediation does not retroactively
+turn an unconfirmed observation into a scored finding.
 
 ## Cumulative calculation
 
-The four retained segments total 8,262.588 seconds / **2.295163 hours**.
+The five retained segments total 14,249.767 seconds / **3.958269 hours**.
 
 | Pass | Confirmed findings | Adjusted points |
 |---|---:|---:|
 | Pass 1 | 2 | 101.0 |
 | Pass 2 | 1 | 100.0 |
 | Pass 3 | 1 | 10.0 |
-| Pass 4 | 1 | 100.0 |
-| **Total** | **5** | **311.0** |
+| Pass 4 | 2 | 110.0 |
+| **Total** | **6** | **321.0** |
 
-- Confirmed findings per recoverable search-hour: **2.18**
-- Adjusted points per recoverable search-hour: **135.50**
+- Confirmed findings per recoverable search-hour: **1.52**
+- Adjusted points per recoverable search-hour: **81.10**
 
 Four searches are still not a trend. Pass 2's, Pass 3's and especially Pass
 4's unavailable pre-timestamp intervals prevent their rates from being

@@ -52,6 +52,7 @@ pub(crate) struct ParsedResource {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Default)]
 pub(crate) struct ParsedThreadHeaders {
     pub subject: Option<String>,
     pub from_address: Option<String>,
@@ -68,7 +69,13 @@ pub(crate) struct ParsedThreadHeaders {
 
 /// Parse only the RFC 5322 header block when rebuilding the thread projection.
 /// This avoids decoding MIME bodies during a one-time profile upgrade.
-pub(crate) fn parse_thread_headers(raw: &[u8]) -> Result<ParsedThreadHeaders> {
+pub(crate) fn parse_thread_headers(
+    raw: &[u8],
+    limits: &IngestLimits,
+) -> Result<ParsedThreadHeaders> {
+    if header_block_exceeds_limit(raw, limits.max_header_bytes) {
+        return Ok(ParsedThreadHeaders::default());
+    }
     let message = MessageParser::new()
         .parse_headers(raw)
         .ok_or(BackendError::Parse)?;
@@ -94,12 +101,89 @@ pub(crate) fn parse_thread_headers(raw: &[u8]) -> Result<ParsedThreadHeaders> {
     })
 }
 
+/// Return true without scanning beyond the configured header budget. A
+/// complete message is bounded at its first empty line; header-only IMAP
+/// projections are bounded by their complete byte length.
+pub(crate) fn header_block_exceeds_limit(raw: &[u8], limit: usize) -> bool {
+    let scan_length = raw.len().min(limit.saturating_add(4));
+    let prefix = &raw[..scan_length];
+    let separator_end = [
+        prefix
+            .windows(4)
+            .position(|value| value == b"\r\n\r\n")
+            .map(|value| value + 4),
+        prefix
+            .windows(2)
+            .position(|value| value == b"\n\n")
+            .map(|value| value + 2),
+        prefix
+            .windows(2)
+            .position(|value| value == b"\r\r")
+            .map(|value| value + 2),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    separator_end.map_or(raw.len() > limit, |length| length > limit)
+}
+
+fn oversized_header_projection(raw: &[u8], limit: usize) -> ParsedMessage {
+    let detail = format!("RFC 5322 header block exceeds the configured {limit}-byte limit");
+    ParsedMessage {
+        subject: None,
+        from_address: None,
+        from_name: None,
+        to_addresses: Vec::new(),
+        cc_addresses: Vec::new(),
+        bcc_addresses: Vec::new(),
+        sender_addresses: Vec::new(),
+        reply_to_addresses: Vec::new(),
+        delivered_to_addresses: Vec::new(),
+        list_id: None,
+        rfc_message_id: None,
+        in_reply_to: Vec::new(),
+        references: Vec::new(),
+        sent_at: None,
+        body_text: String::new(),
+        body_html: None,
+        preview: String::new(),
+        attachments: Vec::new(),
+        resources: Vec::new(),
+        mime_parts: vec![MimePart {
+            id: 0,
+            parent_id: None,
+            child_ids: Vec::new(),
+            kind: MimePartKind::Binary,
+            role: MimePartRole::Dropped,
+            declared_media_type: None,
+            name: None,
+            content_id: None,
+            content_location: None,
+            inline: false,
+            attachment: false,
+            in_plain_body: false,
+            in_html_body: false,
+            decoded_size: raw.len() as u64,
+            decode_state: MimeDecodeState::Limited,
+            parse_flags: vec!["header_limit_reached".into()],
+            decode_problems: vec![detail.clone()],
+        }],
+        mime_state: MimeParseState::Limited,
+        mime_detail: Some(detail),
+        links: Vec::new(),
+        content_state: ContentState::Limited,
+    }
+}
+
 pub(crate) fn parse(raw: &[u8], limits: &IngestLimits) -> Result<ParsedMessage> {
     if raw.len() > limits.max_message_bytes {
         return Err(BackendError::MessageTooLarge {
             actual: raw.len(),
             limit: limits.max_message_bytes,
         });
+    }
+    if header_block_exceeds_limit(raw, limits.max_header_bytes) {
+        return Ok(oversized_header_projection(raw, limits.max_header_bytes));
     }
     let Some(message) = MessageParser::new()
         .max_depth(limits.max_mime_depth as usize)
@@ -624,6 +708,23 @@ fn make_preview(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_budget_stops_at_the_body_separator() {
+        let mut body_heavy = b"Subject: ordinary\r\n\r\n".to_vec();
+        body_heavy.extend(std::iter::repeat_n(b'x', 4_096));
+        assert!(!header_block_exceeds_limit(&body_heavy, 64));
+
+        let mut exact = vec![b'x'; 60];
+        exact.extend_from_slice(b"\r\n\r\n");
+        assert!(!header_block_exceeds_limit(&exact, 64));
+
+        let mut oversized = vec![b'x'; 61];
+        oversized.extend_from_slice(b"\r\n\r\n");
+        assert!(header_block_exceeds_limit(&oversized, 64));
+        assert!(!header_block_exceeds_limit(&vec![b'x'; 64], 64));
+        assert!(header_block_exceeds_limit(&vec![b'x'; 65], 64));
+    }
 
     #[test]
     fn extracts_security_relevant_html_destinations() {

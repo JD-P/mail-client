@@ -14,9 +14,10 @@
   Compared the locked dependency graph with the RustSec advisory database and
   ran focused existing isolation/security tests where existing artifacts and
   disk space allowed.
-- **Disposition:** **P4-A is confirmed in the reviewed worktree and was
+- **Disposition:** **P4-A and P4-C are confirmed in the reviewed worktree. P4-A was
   subsequently remediated by
-  `dc4355ec56bc0e32a51f32dee97a97e5b48b3b2b`.** The IMAP-worker credential boundary is the most important
+  `dc4355ec56bc0e32a51f32dee97a97e5b48b3b2b`; P4-C was dynamically confirmed
+  and remediated in the 2026-12-10 follow-up worktree.** The IMAP-worker credential boundary is the most important
   architectural risk but is retained as an unscored defense-in-depth
   observation because no worker-compromise primitive was demonstrated. Other
   candidates below are likewise unscored until dynamically confirmed or
@@ -34,9 +35,9 @@
 |---|---|---|---|
 | **P4-A** | The GUI exports filename- or magic-identified executable attachments when their declared/detected MIME strings are not one of four blocked values. | **Confirmed and scored; subsequently remediated by `dc4355ec56bc0e32a51f32dee97a97e5b48b3b2b`.** | **high authority bypass**; a sender can cross the product's explicit executable-export prohibition and place an OS-executable file where the user may launch it |
 | P4-B | The isolated IMAP worker retains the current password/OAuth token, writes the primary profile and, on Linux/macOS, has destination-unrestricted egress on allowed ports. | Confirmed architecture; **unscored** because exploitation first requires an independent worker compromise that this pass did not demonstrate. | Defense-in-depth / potential account takeover and disclosure amplifier |
-| P4-C | Full-message ingestion does not visibly apply `max_header_bytes`, although header-only onboarding does. | Static candidate; **unscored** pending an end-to-end persistent resource measurement. | Potential denial of service |
-| P4-D | Detached OpenPGP verification tries signatures across the certificate/subkey collection. | Static candidate; **unscored** pending a keyring-size benchmark and user-visible availability impact. | Potential denial of service |
-| P4-E | External GnuPG runs from the backend without the disposable worker restrictions. | Previously documented boundary, not a new unique claim. | Dependency containment risk |
+| **P4-C** | Full-message ingestion bypasses `max_header_bytes` and persists attacker-sized Subject/address projections. | **Confirmed and scored; dynamically measured and remediated in the 2026-12-10 follow-up worktree.** | **medium denial of service** |
+| P4-D | Detached OpenPGP verification tries signatures across the certificate/subkey collection. | Static candidate; **unscored and proactively remediated** in the 2026-12-10 follow-up without assigning historical yield. | Potential denial of service |
+| P4-E | External GnuPG runs from the backend without the disposable worker restrictions. | Previously documented boundary, not a new unique claim; the optional in-process adapter was hardened without adding another installed worker binary. | Dependency containment risk |
 | P4-F | An ordinary cross-domain `Reply-To` mismatch warns but does not require recipient confirmation. | Hardening observation; the composer exposes recipients and dangerous/confusable cases receive stronger findings. | Phishing/data-redirection risk |
 
 No direct zero-click path from normal HTML/MIME rendering to host code
@@ -129,9 +130,43 @@ GUI/TUI compile and TUI export-flow tests cover the shared boundary.
 
 ---
 
-## 3. Unscored high-value observations
+## 3. P4-C — full-message headers bypass the configured resource boundary
 
-### 3.1 An IMAP-worker exploit would expose the current mailbox credential
+`IngestLimits` defines a 512 KiB `max_header_bytes`, but the reviewed
+full-message path checked only the 64 MiB message limit before MIME parsing.
+Header-only onboarding enforced the smaller limit. A sender could therefore
+place nearly the entire permitted message in a folded Subject or address field
+and make the backend parse, store, index, serialize and repeatedly return it.
+
+The retained fresh-process benchmark in
+`adversarial/p4/header-limit-results.txt` used standards-shaped folded lines
+below 900 bytes. A 32 MiB Subject peaked at 703752 KiB RSS during ingestion
+and produced a 33442867-byte list-row JSON object. A 60 MiB Subject—still
+below the 64 MiB raw limit—took 12.5 seconds, peaked at 1170900 KiB RSS,
+expanded the profile to 449766963 bytes and remained a 62705123-byte ordinary
+list response after restart. A separate 16 MiB recipient case materialized
+393978 addresses. Batch preparation permits 16 concurrent messages, so the
+single-message figures are not a process-wide maximum.
+
+This is one missing aggregate header boundary and is scored as medium denial
+of service. Common hosted providers narrow reach by rejecting enormous headers;
+Gmail documents a roughly 500 KiB ceiling. Lizard nevertheless accepts local
+imports and arbitrary IMAP providers, and the measured amplification occurs
+before any UI action once such a message reaches synchronization.
+
+The remediation applies the configured limit before every structured parser
+that could revisit the raw header: MIME, delivery authentication, DKIM,
+OpenPGP, sender diagnostics and thread backfills. It preserves the exact raw
+blob rather than losing mail, emits a bounded Limited projection and an
+`oversized_header_block` interstitial finding, and does not index attacker-sized
+fields. Full-message and header-first IMAP regression tests plus 125 selected
+backend tests passed.
+
+---
+
+## 4. Unscored high-value observations
+
+### 4.1 An IMAP-worker exploit would expose the current mailbox credential
 
 The worker request carries one resolved password or OAuth token as a String,
 then retains it in `WorkerCredentialProvider` for the engine lifetime
@@ -154,28 +189,42 @@ with supervisor-owned exact-destination network relays on every platform.
 The worker should not write authentication/device tables or the primary
 profile.
 
-### 3.2 Full-message header accounting is inconsistent
+### 4.2 OpenPGP and GnuPG containment
 
-`IngestLimits` defines a 512 KiB `max_header_bytes`. Header-only onboarding
-checks it before parsing (`backend.rs:1625-1638`), while the full-message path
-passes the raw message directly to MIME parsing (`backend.rs:1446-1452`). A
-message below the 64 MiB raw limit may therefore persist very large subjects,
-address sets or filenames and amplify later UI/search/JSON work. This needs a
-retained end-to-end memory/reopen measurement before being scored.
+Detached-signature verification iterated imported certificates/subkeys for
+each accepted signature (`openpgp.rs::verify_detached_signatures`). Candidate
+lookup by issuer, a per-message cryptographic work budget and isolation of
+unusually ambiguous signatures would prevent keyring-size amplification.
 
-### 3.3 OpenPGP and GnuPG containment
-
-Detached-signature verification iterates imported certificates/subkeys for
-each accepted signature (`openpgp.rs:2259-2331`). Candidate lookup by issuer,
-a per-message cryptographic work budget and isolation of unusually ambiguous
-signatures would prevent keyring-size amplification.
+The 2026-12-10 follow-up implements the bounded design without a verification
+cache. Schema version 35 indexes every primary/subkey fingerprint and legacy
+key ID at certificate import and performs a streaming, one-certificate-at-a-
+time backfill for existing profiles. Full fingerprints are selected before
+collision-prone key IDs. A signature with no issuer identifier can consider
+only non-rejected keys already associated with its claimed sender; it never
+falls back to a whole-keyring scan. Limits cover 16 signatures, eight issuer
+identifiers and eight candidate keys per signature, 32 public-key operations
+and 16 loaded certificates per message. A process-wide fair semaphore permits
+two concurrent verification jobs. Hitting any limit records `not_evaluated`
+rather than falsely classifying the signature as invalid. A regression signs
+with one of two locally stored certificates, proves that only the indexed
+issuer is loaded, and verifies that a seventeenth signature is not evaluated.
 
 The optional GnuPG provider invokes `gpg` from the backend with inherited
-environment/filesystem/network authority (`openpgp.rs:2567-2644`). Pass 2
+filesystem authority (`openpgp.rs::run_gpg_blocking`). Pass 2
 already documented this RCE-capable dependency boundary, so it is not a new
-finding. A disposable no-network crypto worker remains appropriate.
+finding. Routine received-signature verification remains in rPGP; GnuPG is
+used only for explicitly configured external-key operations. The follow-up
+keeps the single backend process and adds one-at-a-time execution, a 64 MiB
+input ceiling, bounded output/diagnostics, a ten-minute wall-clock limit on
+every platform, CPU limiting and process-group cleanup on Linux/macOS, an
+option-file-free batch invocation, disabled automatic key import/retrieval,
+cleared proxy/helper environment variables and no shell. GnuPG and its agent
+retain the filesystem authority required for the user's selected key store,
+so this is hardening of an optional external trust boundary rather than a
+claim of complete isolation.
 
-### 3.4 Reply redirection
+### 4.3 Reply redirection
 
 The security layer records `reply_to_mismatch` as a warning, while reply
 composition correctly follows `Reply-To`. Confusable and embedded popular
@@ -183,7 +232,7 @@ domains receive stronger interstitials. A mandatory recipient confirmation
 when normalized `Reply-To` crosses the From registrable domain would better
 protect replies containing credentials or recovery information.
 
-### 3.5 Dependency advisories
+### 4.4 Dependency advisories
 
 A manual comparison of the reviewed `Cargo.lock` with the current RustSec
 database found relevant updates for `serde_json 1.0.154` and `url 2.5.8`, plus
@@ -196,7 +245,7 @@ findings. Add `cargo audit` to CI and upgrade or document reviewed exceptions.
 
 ---
 
-## 4. Positive boundary evidence and test limits
+## 5. Positive boundary evidence and test limits
 
 - HTML rendering is disposable and deny-by-default, without ambient file or
   network authority. Email CSS/images and webfonts cannot fetch directly.
@@ -217,5 +266,7 @@ findings. Add `cargo audit` to CI and upgrade or document reviewed exceptions.
   integration target stopped with `ENOSPC` on a workspace filesystem that
   had less than 400 MiB free; this was not an assertion failure.
 
-Product source was not changed by Pass 4. Only this adversarial record and
-its yield-index entries were added afterward.
+Product source was not changed by the original Pass 4. P4-C was dynamically
+confirmed and remediated during the 2026-12-10 follow-up described above; the
+same follow-up proactively bounded P4-D and hardened P4-E without scoring
+either observation.

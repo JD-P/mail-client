@@ -192,6 +192,71 @@ async fn header_projection_is_searchable_but_never_claims_to_be_complete() {
 }
 
 #[tokio::test]
+async fn oversized_imap_headers_are_retained_as_a_bounded_projection() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut config = BackendConfig::new(profile.path());
+    config.limits.max_header_bytes = 1_024;
+    let backend = Backend::open(config).await.unwrap();
+    let account = backend
+        .accounts()
+        .add(NewAccount {
+            name: "Oversized header fixture".into(),
+            kind: AccountKind::Imap,
+            credential_ref: Some("test-only:oversized-header".into()),
+            imap: Some(ImapSettings {
+                host: "mail.example.test".into(),
+                port: 993,
+                username: "reader@example.test".into(),
+                security: ImapSecurity::ImplicitTls,
+            }),
+        })
+        .await
+        .unwrap();
+    let folder = backend
+        .folders()
+        .add(NewFolder {
+            account_id: Some(account.id),
+            name: "Inbox".into(),
+            kind: FolderKind::Remote,
+            remote_name: Some("INBOX".into()),
+        })
+        .await
+        .unwrap();
+    let mut headers = b"From: sender@example.test\r\nSubject: bounded".to_vec();
+    while headers.len() <= 2_048 {
+        headers.extend_from_slice(b"\r\n folded subject content");
+    }
+    headers.extend_from_slice(b"\r\n\r\n");
+
+    let result = backend
+        .sync()
+        .ingest_imap_header_batch(
+            account.id,
+            folder.id,
+            42,
+            vec![ImapFetchedHeaders {
+                uid: 99,
+                mod_sequence: None,
+                flags: Vec::new(),
+                internal_date: Some(1_795_000_000),
+                size_bytes: 4_096,
+                has_attachment: false,
+                headers,
+            }],
+        )
+        .await
+        .unwrap();
+    let message = backend.messages().get(result.message_ids[0]).await.unwrap();
+    assert_eq!(
+        message.summary.content_availability,
+        MessageContentAvailability::HeadersOnly
+    );
+    assert!(message.summary.subject.is_none());
+    assert!(message.summary.from_address.is_none());
+    assert!(message.delivery_authentication.observations[0].limited);
+}
+
+#[tokio::test]
 async fn reopening_turns_an_interrupted_download_into_resumable_failure_state() {
     let profile = tempfile::tempdir().unwrap();
     let backend = Backend::open(BackendConfig::new(profile.path()))

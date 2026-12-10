@@ -197,6 +197,10 @@ pub fn finding_summary(finding: &HeuristicFinding) -> String {
             "The message does not contain exactly one unambiguous From mailbox; no sender identity was accepted".into(),
         "malformed_sender_header" =>
             "The sender headers are malformed; no sender identity was accepted".into(),
+        "oversized_header_block" => format!(
+            "The message header exceeds Lizard's {}-byte safety limit; sender, content, and authentication fields were not processed",
+            number("limit_bytes").unwrap_or(512 * 1024),
+        ),
         "embedded_popular_sender_domain" => format!(
             "This address is controlled by {}, not {}; it places the popular domain before its real domain",
             string("actual_registrable_domain").unwrap_or_else(|| "another domain".into()),

@@ -13,20 +13,24 @@ review covered commit `47eb6b29fde5807dd9204aee2c4049eb7dd0ddb2`; Pass 3
 reviewed commit `7c1a6683fbb7cd24e8779fc9b2c9c9b711e1e525`; Pass 4 reviewed
 the security-relevant contents of a dirty worktree based on
 `d4bfc6ca050573800b1bba615cf823e2b433311f`, with exact file hashes retained
-under `p4/`. Together they contain two high denial-of-service findings, one
-high authority-bypass finding, one low integrity finding and one medium
-availability defect in a fail-closed security control, contributing **311
+under `p4/`. Together they contain two high and one medium denial-of-service
+findings, one high authority-bypass finding, one low integrity finding and one
+medium availability defect in a fail-closed security control, contributing **321
 adjusted points**. The Pass-1 findings were remediated by
 `562aea7d3b29ec64c6e65851137caf557b01750b`; P2-A was remediated by
 `4d1ab6614bfcb103edb2d8cd721f63fdef0e96a4`. P3-A was confirmed at its
 reviewed commit and was not remediated there. P4-A was unremediated in its
 reviewed worktree and was subsequently remediated by
 `dc4355ec56bc0e32a51f32dee97a97e5b48b3b2b`. Confirmed historical findings
-remain in the yield total.
+remain in the yield total. P4-C was dynamically confirmed and remediated in a
+2026-12-10 follow-up. That follow-up also proactively replaced P4-D's
+whole-keyring OpenPGP verification with indexed, budgeted candidate selection
+and hardened the optional GnuPG adapter; neither unconfirmed observation adds
+yield points.
 
 | Primary family | Confirmed findings | Adjusted points |
 |---|---:|---:|
-| `denial_of_service` | 2 | 200.0 |
+| `denial_of_service` | 3 | 210.0 |
 | `authority_bypass` | 1 | 100.0 |
 | `integrity_violation` | 1 | 1.0 |
 | `unclassified` | 1 | 10.0 |
@@ -57,6 +61,7 @@ zero-finding search, contributes its active duration.
 | `p3/imap-worker-landlock/` | Isolated IMAP worker Landlock reproduction, bisection and corrected-policy verification |
 | `p3/worker-discovery/` | Retained cargo-layout worker-discovery failure and explicit-path contrast |
 | `p4/reviewed-state.txt` | Base commit and content hashes identifying the dirty worktree reviewed by Pass 4 |
+| `p4/header-limit-results.txt` | P4-C full-message header amplification and remediation measurements |
 | `vulnerability-families.md` | Fixed classification/scoring contract and mail-client yield table |
 | `yield-index/searches.jsonl` | Mail-client logical searches and active segments |
 | `yield-index/findings.jsonl` | Mail-client claims, evidence, severity and composition |

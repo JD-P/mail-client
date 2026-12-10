@@ -29,7 +29,7 @@ const BUILTIN_ID: Uuid = Uuid::from_u128(0x5f01da21_0f79_5f3e_b210_0d96438890ac)
 // Increment whenever native detector semantics change. Stored findings are
 // joined through this version, so a bump hides obsolete evidence immediately
 // and schedules existing messages for background re-evaluation.
-const BUILTIN_VERSION: u32 = 10;
+const BUILTIN_VERSION: u32 = 11;
 const BUILTIN_SOURCE: &str = "native:security-evidence";
 const MAX_FINDINGS: usize = 256;
 const MAX_HTML_TOKENS: usize = 100_000;
@@ -217,6 +217,15 @@ async fn sender_header_findings(
         return Ok(());
     };
     let raw = backend.inner.blobs.get(&blob_hash).await?;
+    if crate::mime::header_block_exceeds_limit(&raw, backend.inner.config.limits.max_header_bytes) {
+        collector.push(message_finding(
+            "oversized_header_block",
+            FindingPresentation::OpenInterstitial,
+            FindingSeverity::Danger,
+            json!({"limit_bytes": backend.inner.config.limits.max_header_bytes}),
+        ));
+        return Ok(());
+    }
     let Some(parsed) = mail_parser::MessageParser::new().parse_headers(&raw) else {
         collector.push(message_finding(
             "malformed_sender_header",

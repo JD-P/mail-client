@@ -1329,6 +1329,7 @@ pub struct OpenPgpSecretKeyProvider {
 pub enum OpenPgpSignatureStatus {
     #[default]
     None,
+    NotEvaluated,
     Valid,
     Invalid,
     MissingCertificate,

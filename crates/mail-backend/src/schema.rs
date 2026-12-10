@@ -12,7 +12,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 version INTEGER NOT NULL
             );
             INSERT INTO schema_meta(version)
-                SELECT 34 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
+                SELECT 35 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
 
             CREATE TABLE IF NOT EXISTS maintenance_jobs (
                 name TEXT PRIMARY KEY,
@@ -597,6 +597,14 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY(address, fingerprint)
+            );
+
+            CREATE TABLE IF NOT EXISTS openpgp_verification_keys (
+                certificate_fingerprint TEXT NOT NULL
+                    REFERENCES openpgp_certificates(fingerprint) ON DELETE CASCADE,
+                key_fingerprint TEXT NOT NULL,
+                legacy_key_id TEXT NOT NULL,
+                PRIMARY KEY(certificate_fingerprint, key_fingerprint)
             );
 
             CREATE TABLE IF NOT EXISTS openpgp_secret_key_providers (
@@ -1967,7 +1975,26 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             .await?;
         version = 34;
     }
-    if version != 34 {
+    if version == 34 {
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS openpgp_verification_keys (
+                    certificate_fingerprint TEXT NOT NULL
+                        REFERENCES openpgp_certificates(fingerprint) ON DELETE CASCADE,
+                    key_fingerprint TEXT NOT NULL,
+                    legacy_key_id TEXT NOT NULL,
+                    PRIMARY KEY(certificate_fingerprint, key_fingerprint)
+                );
+                INSERT OR IGNORE INTO maintenance_jobs(name, created_at)
+                    VALUES ('backfill_openpgp_verification_keys_v1', unixepoch());
+                UPDATE schema_meta SET version = 35;
+                "#,
+            )
+            .await?;
+        version = 35;
+    }
+    if version != 35 {
         return Err(crate::BackendError::InvalidInput(format!(
             "unsupported database schema version {version}"
         )));
@@ -2023,6 +2050,10 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 ON account_storage_reservations(message_id, account_id);
             CREATE INDEX IF NOT EXISTS openpgp_bindings_address
                 ON openpgp_certificate_bindings(address COLLATE NOCASE, state, fingerprint);
+            CREATE INDEX IF NOT EXISTS openpgp_verification_keys_fingerprint
+                ON openpgp_verification_keys(key_fingerprint, certificate_fingerprint);
+            CREATE INDEX IF NOT EXISTS openpgp_verification_keys_key_id
+                ON openpgp_verification_keys(legacy_key_id, certificate_fingerprint);
             CREATE INDEX IF NOT EXISTS openpgp_providers_account
                 ON openpgp_secret_key_providers(account_id, kind, fingerprint);
             CREATE INDEX IF NOT EXISTS account_identities_account
@@ -2352,7 +2383,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 34);
+        assert_eq!(row.get::<i64>(0).unwrap(), 35);
         assert_eq!(row.get::<String>(1).unwrap(), r#"{"received_at":123}"#);
         drop(rows);
 
@@ -2395,7 +2426,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            34
+            35
         );
         drop(rows);
 
@@ -2532,7 +2563,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 34);
+        assert_eq!(row.get::<i64>(0).unwrap(), 35);
         assert_eq!(row.get::<String>(1).unwrap(), "CaseSensitive@example.test");
         assert!(row.get::<bool>(2).unwrap());
         assert!(row.get::<bool>(3).unwrap());
@@ -2581,7 +2612,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 34);
+        assert_eq!(row.get::<i64>(0).unwrap(), 35);
         assert_eq!(row.get::<String>(1).unwrap(), "action");
         assert_eq!(row.get::<String>(2).unwrap(), "manual");
         assert_eq!(row.get::<Option<String>>(3).unwrap(), None);
@@ -2637,7 +2668,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            34
+            35
         );
         drop(rows);
         let mut rows = connection
@@ -2699,7 +2730,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 34);
+        assert_eq!(row.get::<i64>(0).unwrap(), 35);
         assert_eq!(row.get::<String>(1).unwrap(), "folder-one");
     }
 
@@ -2757,7 +2788,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 34);
+        assert_eq!(row.get::<i64>(0).unwrap(), 35);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
     }
 
@@ -2811,7 +2842,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            34
+            35
         );
     }
 
@@ -2952,7 +2983,7 @@ mod tests {
         let row = rows.next().await.unwrap().unwrap();
         assert!(row.get::<i64>(0).unwrap() >= migration_started_at);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
-        assert_eq!(row.get::<i64>(2).unwrap(), 34);
+        assert_eq!(row.get::<i64>(2).unwrap(), 35);
     }
 
     #[tokio::test]
@@ -3045,7 +3076,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            34
+            35
         );
     }
 }

@@ -2657,6 +2657,7 @@ fn openpgp_summary(app: &MailApp, message: &Message) -> Option<String> {
             abbreviated_fingerprint(signature.certificate_fingerprint.as_deref())
         ),
         OpenPgpSignatureStatus::Invalid => "INVALID SIGNATURE".into(),
+        OpenPgpSignatureStatus::NotEvaluated => "signature not evaluated".into(),
         OpenPgpSignatureStatus::MissingCertificate => "signature key unavailable".into(),
         OpenPgpSignatureStatus::Unsupported => "unsupported signature".into(),
         OpenPgpSignatureStatus::Obsolete => "obsolete signature algorithm".into(),

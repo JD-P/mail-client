@@ -2,9 +2,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::future::BoxFuture;
 use lizard_mail_backend::{
     ArchiveInspectionState, ArchiveIsolationConfig, ArchiveLimits, Backend, BackendConfig,
-    BackendError, DocumentExtractionLimits, DocumentExtractionRequest, DocumentExtractionResult,
-    IngestMessage, MimeDecodeState, MimeParseState, MimePartKind, SandboxedDocumentExtractor,
-    ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE,
+    BackendError, DkimAuthenticationStatus, DocumentExtractionLimits, DocumentExtractionRequest,
+    DocumentExtractionResult, IngestMessage, MimeDecodeState, MimeParseState, MimePartKind,
+    SandboxedDocumentExtractor, ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE,
 };
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
@@ -496,4 +496,65 @@ async fn keeps_unparseable_bytes_with_an_explicit_failed_projection() {
         .parse_flags
         .iter()
         .any(|flag| flag == "parse_failed"));
+}
+
+#[tokio::test]
+async fn preserves_oversized_headers_without_parsing_or_indexing_them() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut config = BackendConfig::new(profile.path());
+    config.limits.max_header_bytes = 1_024;
+    let backend = Backend::open(config).await.unwrap();
+    let mut raw = concat!(
+        "From: Sender <sender@example.test>\r\n",
+        "To: reader@example.test\r\n",
+        "Subject: bounded"
+    )
+    .as_bytes()
+    .to_vec();
+    while raw.len() <= 2_048 {
+        raw.extend_from_slice(b"\r\n continuation text that remains a valid folded subject");
+    }
+    raw.extend_from_slice(b"\r\n\r\nThe body must not be projected.\r\n");
+
+    let id = backend
+        .messages()
+        .ingest(IngestMessage::local(raw.clone()))
+        .await
+        .unwrap();
+    assert_eq!(backend.messages().raw(id).await.unwrap(), raw);
+
+    let stored = backend.messages().get(id).await.unwrap();
+    assert!(stored.summary.subject.is_none());
+    assert!(stored.summary.from_address.is_none());
+    assert!(stored.body_text.is_empty());
+    assert!(serde_json::to_vec(&stored.summary).unwrap().len() < 4_096);
+    assert_eq!(stored.dkim.status, DkimAuthenticationStatus::NotEvaluated);
+    assert!(stored
+        .dkim
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("header block exceeds"));
+    assert_eq!(stored.delivery_authentication.observations.len(), 1);
+    assert!(stored.delivery_authentication.observations[0].limited);
+    assert!(stored
+        .openpgp
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("header block exceeds"));
+    assert!(stored
+        .findings
+        .iter()
+        .any(|finding| finding.code == "oversized_header_block"));
+
+    let structure = backend.mime().structure(id).await.unwrap();
+    assert_eq!(structure.state, MimeParseState::Limited);
+    assert!(structure.detail.unwrap().contains("1024-byte limit"));
+    assert_eq!(structure.parts.len(), 1);
+    assert_eq!(structure.parts[0].decode_state, MimeDecodeState::Limited);
+    assert!(structure.parts[0]
+        .parse_flags
+        .iter()
+        .any(|flag| flag == "header_limit_reached"));
 }

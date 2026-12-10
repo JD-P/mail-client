@@ -1,0 +1,61 @@
+P4-C full-message header resource measurement
+Date: 2026-12-10
+Reviewed product commit before remediation: 421c1479fa3f8aaee926d533c6a841ddfb741144
+
+Method
+------
+The release benchmark used the real Backend::open and Messages::ingest paths.
+Each case ran in a fresh process and profile. The configured max_header_bytes
+was deliberately reduced to 4096 bytes; every adversarial case above that
+limit was nevertheless accepted before remediation. Header fields were folded
+below 900 bytes per physical line. VmHWM supplied peak RSS. Fresh-process
+reopen/list/get/search measurements used each retained profile.
+
+Folded Subject results
+----------------------
+Header input  Ingest       Peak RSS   Profile bytes  List-row JSON  Fresh reopen/list/search
+4 MiB         772.866 ms   217228 KiB 31978232       4180587 bytes  29.883/11.046/6.230 ms
+8 MiB         1483.028 ms  318468 KiB 61800993       8360929 bytes  28.503/26.211/24.417 ms
+16 MiB        2303.437 ms  369764 KiB 121450563      16721568 bytes 43.096/125.837/90.669 ms
+32 MiB        4382.008 ms  703752 KiB 240831646      33442867 bytes 62.111/162.988/120.782 ms
+60 MiB        12514.440 ms 1170900 KiB 449766963      62705123 bytes 109.974/320.643/346.220 ms
+
+The 60 MiB case is below the configured 64 MiB message limit. Its fresh
+reopen/list/get/search process still peaked at 473556 KiB RSS.
+
+Folded recipient results
+------------------------
+Header input  Parsed addresses  Ingest       Peak RSS   Message JSON
+4 MiB         102369            243.124 ms   88552 KiB  2756938 bytes
+8 MiB         199572            496.341 ms   177444 KiB 5478622 bytes
+16 MiB        393978            1328.112 ms  222276 KiB 10921991 bytes
+
+Conclusion
+----------
+The full-message path bypassed max_header_bytes and produced persistent
+memory, storage, search and API-response amplification. One 60 MiB folded
+Subject consumed 1.12 GiB peak RSS during ingestion and expanded to a
+59.8 MiB list-row JSON projection. Batch preparation permits 16 concurrent
+messages, so the one-message result is not a global upper bound.
+
+Remediation verification
+------------------------
+The remediation worktree enforces one bounded header scan before MIME,
+delivery-authentication, DKIM, OpenPGP, sender-diagnostic and thread-backfill
+parsing. Exact raw bytes remain stored; structured projection and indexing are
+replaced with a bounded Limited record and an oversized_header_block security
+finding. A 1024-byte test limit was exercised through both local/full-message
+ingestion and header-first IMAP ingestion.
+
+Focused tests:
+- mime::tests::header_budget_stops_at_the_body_separator: pass
+- preserves_oversized_headers_without_parsing_or_indexing_them: pass
+- oversized_imap_headers_are_retained_as_a_bounded_projection: pass
+
+Broader verification:
+- lizard-mail-backend library tests: 101 passed
+- delivery_authentication integration: 2 passed
+- imap_headers integration: 8 passed
+- mime_api integration: 6 passed
+- security_evidence integration: 8 passed
+- Total selected: 125 passed, 0 failed
