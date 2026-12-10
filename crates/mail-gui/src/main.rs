@@ -3,9 +3,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(any(target_os = "macos", windows))]
         Some("--renderer-self-test") => {
             renderer_self_test()?;
+            native_image_self_test()?;
             #[cfg(target_os = "macos")]
             {
-                macos_image_self_test()?;
                 lizard::runtime::renderer_cancellation_probe()?;
             }
             #[cfg(windows)]
@@ -52,8 +52,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn macos_image_self_test() -> Result<(), Box<dyn std::error::Error>> {
+#[cfg(any(target_os = "macos", windows))]
+fn native_image_self_test() -> Result<(), Box<dyn std::error::Error>> {
     use lizard::runtime::{render_gui_isolated, EncodedRemoteImage, RenderJob};
 
     // A 1×1 PNG with the opaque color #255ad3. The remote case supplies
@@ -84,7 +84,7 @@ fn macos_image_self_test() -> Result<(), Box<dyn std::error::Error>> {
                 .any(|pixel| pixel == [37, 90, 211, 255])
         {
             return Err(format!(
-                "macOS renderer did not paint the {} image",
+                "native renderer did not paint the {} image",
                 if remote { "supplied remote" } else { "inline" }
             )
             .into());
