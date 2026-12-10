@@ -149,15 +149,18 @@ icacls.exe .\lizard-mail-windows-render-worker.exe '/grant:r' "*$($sid):(RX)"
 The GUI passes only the job's two pipe handles to a new Less Privileged
 AppContainer with no capabilities. Windows registers a dedicated per-user
 profile for the renderer, separate from Lizard's mail profile. Windows
-applies Win32k lockdown and a child-process restriction at launch. A Job
-Object limits the process count, CPU time, and memory. It kills the worker
+applies Win32k lockdown, prohibits dynamic executable code, and restricts
+child-process creation at launch. A Job Object limits the process count, CPU
+time, and memory. It kills the worker
 if the GUI exits or the render reaches its eight-second deadline.
 
-The worker verifies its token, Win32k policy, and Job Object membership
-before it reads a job. Rendering uses embedded fonts and DirectWrite.
+The worker verifies its token, Win32k and dynamic-code policies, and Job
+Object membership before it reads a job. Rendering uses embedded fonts and
+DirectWrite.
 The GUI validates each reply and falls back to plaintext if isolation or
-rendering fails. Native CI checks two renders, private file and network
-denials, cancellation, and termination of a stalled worker.
+rendering fails. Native CI checks text, links, inline and broker-supplied
+images, private file and network denials, cancellation, and termination of a
+stalled worker.
 
 The package includes a separate IMAP worker. The supervisor grants its
 per-profile AppContainer access to the mail database and downloaded-message

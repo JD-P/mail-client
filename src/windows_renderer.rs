@@ -47,8 +47,8 @@ use windows_sys::Win32::{
         Threading::{
             CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentThreadId,
             GetExitCodeProcess, GetProcessMitigationPolicy, InitializeProcThreadAttributeList,
-            OpenProcessToken, OpenThread, ProcessSystemCallDisablePolicy, ResumeThread,
-            UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
+            OpenProcessToken, OpenThread, ProcessDynamicCodePolicy, ProcessSystemCallDisablePolicy,
+            ResumeThread, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
             CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT,
             LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
             PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
@@ -68,6 +68,7 @@ use windows_sys::Win32::{
 const WORKER: &str = "lizard-mail-windows-render-worker.exe";
 const CONTAINER: &str = "Lizard.Mail.Renderer";
 const WIN32K_LOCKDOWN: u64 = 1 << 28; // PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON
+const PROHIBIT_DYNAMIC_CODE: u64 = 1 << 36; // PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON
 const MAX_PROBE: u64 = 16_384;
 
 fn native_error(operation: &str) -> Error {
@@ -308,7 +309,7 @@ fn spawn(
     let packages = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     let child_process = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
     let job_handles = [job.as_raw_handle()];
-    let mitigation = WIN32K_LOCKDOWN;
+    let mitigation = WIN32K_LOCKDOWN | PROHIBIT_DYNAMIC_CODE;
     let mut attributes = Attributes::new(6)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
     attributes.set(
@@ -595,6 +596,7 @@ pub(crate) fn verify_sandbox() -> Result<()> {
     }
     verify_lpac(&token)?;
     let mut lockdown = 0u32;
+    let mut dynamic_code = 0u32;
     let mut in_job = 0;
     if unsafe {
         GetProcessMitigationPolicy(
@@ -602,11 +604,18 @@ pub(crate) fn verify_sandbox() -> Result<()> {
             size_of_val(&lockdown),
         ) == 0
             || lockdown & 1 == 0 // DisallowWin32kSystemCalls
+            || GetProcessMitigationPolicy(
+                current,
+                ProcessDynamicCodePolicy,
+                (&mut dynamic_code as *mut u32).cast(),
+                size_of_val(&dynamic_code),
+            ) == 0
+            || dynamic_code & 1 == 0 // ProhibitDynamicCode
             || IsProcessInJob(current, null_mut(), &mut in_job) == 0
             || in_job == 0
     } {
         return Err(Error::Resource(
-            "renderer requires Win32k lockdown and a Job Object".into(),
+            "renderer requires Win32k lockdown, dynamic-code prohibition and a Job Object".into(),
         ));
     }
     Ok(())
