@@ -55,9 +55,13 @@ jobs:
         run: |
           set -o pipefail
           {
-            cargo test --locked -p lizard-mail-backend --lib attachment_policy::tests -- --nocapture
-            cargo test --locked -p lizard-mail-backend --lib archive_worker::tests::inspection_preserves_active_unix_modes_and_links -- --nocapture
-            cargo test --locked -p lizard-mail-backend --test mime_api backend_export_enforces_opt_in_and_unconditional_filename_blocks -- --nocapture
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              cargo test --locked -p lizard-mail-backend --test mime_api backend_export_enforces_opt_in_and_unconditional_filename_blocks -- --nocapture
+            else
+              cargo test --locked -p lizard-mail-backend --lib attachment_policy::tests -- --nocapture
+              cargo test --locked -p lizard-mail-backend --lib archive_worker::tests::inspection_preserves_active_unix_modes_and_links -- --nocapture
+              cargo test --locked -p lizard-mail-backend --test mime_api backend_export_enforces_opt_in_and_unconditional_filename_blocks -- --nocapture
+            fi
           } 2>&1 | tee "$RUNNER_TEMP/attachment-filesystem-regression.txt"
       - name: Upload probe evidence
         if: always()
