@@ -1,0 +1,33 @@
+name: adversarial-filesystem-probe
+
+on:
+  push:
+    branches:
+      - 'adversarial/pass9-filesystem-probe'
+    paths:
+      - '.github/workflows/adversarial-filesystem-probe.yml'
+      - 'adversarial/p9/filesystem-probe/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            script: bash adversarial/p9/filesystem-probe/linux.sh
+          - os: macos-15
+            script: bash adversarial/p9/filesystem-probe/macos.sh
+          - os: windows-2025
+            script: pwsh -File adversarial/p9/filesystem-probe/windows.ps1
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Probe filesystem and launch semantics
+        shell: bash
+        run: ${{ matrix.script }}
