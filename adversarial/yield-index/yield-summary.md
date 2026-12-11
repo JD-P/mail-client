@@ -1,4 +1,4 @@
-# Mail-client adversarial yield — Passes 1–9
+# Mail-client adversarial yield — Passes 1–10
 
 This summary covers only the Lizard mail-client index. No httpd-rs search,
 finding, duration or point total is included.
@@ -42,6 +42,15 @@ exports omitted Windows/macOS Internet-origin provenance. Both were
 remediated and exercised on native Linux, macOS and Windows runners. Its
 retained segment begins after initial source review, so its duration is a
 lower bound.
+Pass 10 confirmed a medium information-disclosure defect: editing an
+account's IMAP endpoint or a calendar account's CalDAV origin preserves and
+reuses the stored credential, so the next synchronization presents the old
+secret to the new server. It also confirmed a low integrity residual: the
+reader's HTML sanitizer and wire validator omit directional marks that the
+client-wide `safe_text` predicate removes. Neither finding was remediated in
+this pass, and the reviewed checkout was not modified. Its retained segment
+begins at harness session creation after the prompt, so its duration is a
+lower bound and its per-hour rates are upper bounds.
 
 ## Formula
 
@@ -240,9 +249,45 @@ not separately scored vulnerabilities. Linux's non-executable export mode,
 macOS normalization/case behavior and local export-directory manipulation did
 not produce additional malicious-email findings.
 
+## Pass-10 calculation
+
+The recoverable Pass-10 segment runs from
+`2026-12-11T05:55:28.806000Z` (harness session creation; the user prompt
+preceded it) through `2026-12-11T06:28:41.067875Z`, or 1,992.262 seconds /
+**0.553406 hours**. Initial prompt handling preceded the first retained
+timestamp, so this duration is a lower bound and its rates are upper bounds.
+
+| Claim | Severity | Behaviors | Factor | Adjusted points |
+|---|---:|---:|---:|---:|
+| P10-A | medium (10) | 1 | 1.0 | 10.0 |
+| P10-B | low (1) | 1 | 1.0 | 1.0 |
+| **Pass-10 total** |  |  |  | **11.0** |
+
+- Confirmed findings per recoverable search-hour: **3.61**
+- Adjusted points per recoverable search-hour: **19.88**
+
+The account-removal destruction of managed software OpenPGP private keys, the
+two retained failing guard tests and the reviewed negative results are recorded
+in the Pass-10 report without adding points.
+
+Pass-10 resource accounting (harness session_v2 counters frozen when the
+index records were written; the same budget covers both scored findings, the
+unscored observations and every zero-finding probe): 357,539 input tokens,
+35,307 output tokens, 53,786 reasoning tokens, 54,351,168 cache-read tokens,
+0 cache-write tokens — 446,632 billed tokens in total. The harness-recorded
+session cost is **$1.039125**; a recomputation at the listed model prices
+($0.15 per million input, $0.60 per million output, $0.003 per million cache
+read) is **$0.237869**, and the harness value is authoritative. The harness
+exposes only session totals, so per-finding attribution is estimated by the
+fraction of active wall time elapsed when each finding was first confirmed:
+P10-A at the credential-scope probe (about 418,000 tokens / $0.973 of the
+session) and P10-B marginally at the reader-bidi probe (about 5,200 tokens /
+$0.012). Those two figures are estimates, not measured counters, and the
+whole-search totals above remain the authoritative record.
+
 ## Cumulative calculation
 
-The ten retained segments total 25,931.045 seconds / **7.203068 hours**.
+The eleven retained segments total 27,923.307 seconds / **7.756474 hours**.
 
 | Pass | Confirmed findings | Adjusted points |
 |---|---:|---:|
@@ -255,12 +300,13 @@ The ten retained segments total 25,931.045 seconds / **7.203068 hours**.
 | Pass 7 | 2 | 110.0 |
 | Pass 8 | 2 | 20.0 |
 | Pass 9 | 2 | 200.0 |
-| **Total** | **13** | **751.0** |
+| Pass 10 | 2 | 11.0 |
+| **Total** | **15** | **762.0** |
 
-- Confirmed findings per recoverable search-hour: **1.80**
-- Adjusted points per recoverable search-hour: **104.26**
+- Confirmed findings per recoverable search-hour: **1.93**
+- Adjusted points per recoverable search-hour: **98.24**
 
-Nine searches are still not a trend. Pass 2's through Pass 9's unavailable
+Ten searches are still not a trend. Pass 2's through Pass 10's unavailable
 pre-timestamp intervals prevent their rates from being
 compared naively with Pass 1. Pass 3's single scored finding is an
 availability defect in a fail-closed control rather than an

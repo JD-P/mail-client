@@ -1,0 +1,40 @@
+Pass 10 baseline
+===============
+
+Branch: main
+Commit: 8ef81a49e6cd12185f526a42a49e049f304e8407
+Worktree: clean except for three pre-existing untracked artifacts that were
+already present before Pass 10 began (lizard-wait-traces.tar.gz, profile.json.gz,
+reader-trace.log); no product source was modified.
+Harness session: ses_d9c544472ffeM8X9buotMMoi7L
+Session created (UTC): 2026-12-11T05:55:28.806000Z (the user prompt preceded it)
+Documentation frozen (UTC): 2026-12-11T06:27:21Z
+
+Baseline source SHA-256
+-----------------------
+
+bccdba44eedfc9a0a4fac5bce80561c831644a98f83b199958ae590dace9452e  crates/mail-backend/src/backend.rs
+b3d2e3dc9427890612c44537ebb846a87fc8f07a06af8641304c75e4929e1294  crates/mail-backend/src/caldav.rs
+a5e8ae344a28e2f200e07c5e56c67830de56992aeeed8686a26c6af879b827e2  crates/mail-backend/src/credential.rs
+cc7a440a60a810c25711f01437285cc173740265fdb85a3a7c8df924c66f7a1f  crates/mail-tui/src/app.rs
+5022d1c0339973ea9f6d656c60766637823eaed2c351897c682863f9dcae61f9  crates/mail-tui/src/isolation.rs
+a4015fb5353c31209e9bb9156070206695e5b80fa607513206c5552f5c8ee4a9  crates/mail-tui/src/render.rs
+abaa3951e9e9f31bb126003f5bfca81393b5067302c09a9d5ba79d6b9cf5b771  crates/mail-tui/src/ui.rs
+974477261233c2f7049bd96f14582fde0b7c8ae2e44b5c7ccef6b7f6e71be540  crates/mail-tui/src/main.rs
+
+Probe retention
+---------------
+
+adversarial/p10/credential-scope-probe.rs is the exact source of a temporary
+lizard-mail-backend integration test (run as tests/zz_p10_probe.rs and removed
+after the run). adversarial/p10/credential-scope-probe-results.txt retains the
+complete passing output.
+
+adversarial/p10/reader-bidi-probe.rs is the exact source of a temporary
+lizard-mail-tui integration test (run as tests/zz_p10_bidi_probe.rs and removed
+after the run). adversarial/p10/reader-bidi-probe-results.txt retains the
+complete passing output.
+
+adversarial/p10/async-imap-upstream-diff.txt retains the diff between the
+vendored async-imap tree and upstream commit
+31fde98fceb5b9bde726807419992f8d84b1f193, reviewed for a hidden local channel.

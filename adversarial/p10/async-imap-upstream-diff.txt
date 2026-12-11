@@ -1,0 +1,2770 @@
+diff -ru async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/client.rs /home/user/mail-client/vendor/async-imap/src/client.rs
+--- async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/client.rs	2026-09-30 11:47:06.000000000 -0700
++++ /home/user/mail-client/vendor/async-imap/src/client.rs	2026-11-20 15:11:19.275107789 -0800
+@@ -4,7 +4,7 @@
+ use std::pin::Pin;
+ use std::str;
+ 
+-use async_channel::{self as channel, bounded};
++use async_channel as channel;
+ #[cfg(feature = "runtime-async-std")]
+ use async_std::io::{Read, Write, WriteExt};
+ use base64::Engine as _;
+@@ -41,7 +41,7 @@
+ #[derive(Debug)]
+ pub struct Session<T: Read + Write + Unpin + fmt::Debug> {
+     pub(crate) conn: Connection<T>,
+-    pub(crate) unsolicited_responses_tx: channel::Sender<UnsolicitedResponse>,
++    pub(crate) unsolicited_responses_tx: UnsolicitedSender,
+ 
+     /// Server responses that are not related to the current command. See also the note on
+     /// [unilateral server responses in RFC 3501](https://tools.ietf.org/html/rfc3501#section-7).
+@@ -80,6 +80,12 @@
+ 
+     /// Manages the request ids.
+     pub(crate) request_ids: IdGenerator,
++
++    /// A streaming command whose tagged completion has not been consumed yet.
++    pub(crate) pending_command: Option<RequestId>,
++
++    /// Destination for responses encountered while recovering a dropped stream.
++    pub(crate) unsolicited_responses_tx: Option<UnsolicitedSender>,
+ }
+ 
+ // `Deref` instances are so we can make use of the same underlying primitives in `Client` and
+@@ -140,6 +146,8 @@
+             conn: Connection {
+                 stream,
+                 request_ids: IdGenerator::new(),
++                pending_command: None,
++                unsolicited_responses_tx: None,
+             },
+         }
+     }
+@@ -150,6 +158,23 @@
+         conn.into_inner()
+     }
+ 
++    /// Request capabilities before authentication.
++    ///
++    /// STARTTLS and authentication mechanism selection must be based on the
++    /// capabilities advertised in the current connection state.  Callers must
++    /// request them again after STARTTLS because the advertised set is allowed
++    /// to change after the security layer is installed.
++    pub async fn capabilities(&mut self) -> Result<Capabilities> {
++        let id = self.run_command("CAPABILITY").await?;
++        parse_capabilities(
++            &mut self.conn.stream,
++            &mut self.conn.pending_command,
++            UnsolicitedSender::bounded(1).0,
++            id,
++        )
++        .await
++    }
++
+     /// Log in to the IMAP server. Upon success a [`Session`](struct.Session.html) instance is
+     /// returned; on error the original `Client` instance is returned in addition to the error.
+     /// This is because `login` takes ownership of `self`, so in order to try again (e.g. after
+@@ -216,6 +241,7 @@
+             } = res.parsed()
+                 && *tag == id
+             {
++                self.conn.pending_command = None;
+                 ok_or_unauth_client_err!(
+                     self.check_status_ok(
+                         status,
+@@ -344,15 +370,15 @@
+ }
+ 
+ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
+-    unsafe_pinned!(conn: Connection<T>);
+-
+     pub(crate) fn get_stream(self: Pin<&mut Self>) -> Pin<&mut ImapStream<T>> {
+-        self.conn().stream()
++        Pin::new(&mut self.get_mut().conn.stream)
+     }
+ 
+     // not public, just to avoid duplicating the channel creation code
+     fn new(conn: Connection<T>) -> Self {
+-        let (tx, rx) = bounded(100);
++        let (tx, rx) = UnsolicitedSender::bounded(100);
++        let mut conn = conn;
++        conn.unsolicited_responses_tx = Some(tx.clone());
+         Session {
+             conn,
+             unsolicited_responses: rx,
+@@ -384,6 +410,7 @@
+             .await?;
+         let mbox = parse_mailbox(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         )
+@@ -403,6 +430,7 @@
+             .await?;
+         let mbox = parse_mailbox(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         )
+@@ -411,6 +439,60 @@
+         Ok(mbox)
+     }
+ 
++    /// Examines a mailbox read-only with the RFC 7162 CONDSTORE parameter.
++    pub async fn examine_condstore<S: AsRef<str>>(&mut self, mailbox_name: S) -> Result<Mailbox> {
++        let id = self
++            .run_command(&format!(
++                "EXAMINE {} (CONDSTORE)",
++                validate_str(mailbox_name.as_ref())?
++            ))
++            .await?;
++        parse_mailbox(
++            &mut self.conn.stream,
++            &mut self.conn.pending_command,
++            self.unsolicited_responses_tx.clone(),
++            id,
++        )
++        .await
++    }
++
++    /// Enable QRESYNC for this authenticated connection.
++    pub async fn enable_qresync(&mut self) -> Result<()> {
++        let unsolicited = self.unsolicited_responses_tx.clone();
++        self.run_session_command_and_check_ok("ENABLE QRESYNC", Some(unsolicited))
++            .await
++    }
++
++    /// Examine a mailbox and request changes since a known modification
++    /// sequence as defined by RFC 7162. The mailbox remains read-only.
++    pub async fn examine_qresync<S: AsRef<str>>(
++        &mut self,
++        mailbox_name: S,
++        uid_validity: u32,
++        mod_sequence: u64,
++        known_uids: Option<&str>,
++    ) -> Result<QresyncSelect> {
++        let known_uids = known_uids
++            .filter(|uids| !uids.is_empty())
++            .map(validate_uid_set)
++            .transpose()?
++            .map(|uids| format!(" {uids}"))
++            .unwrap_or_default();
++        let id = self
++            .run_command(&format!(
++                "EXAMINE {} (QRESYNC ({uid_validity} {mod_sequence}{known_uids}))",
++                validate_str(mailbox_name.as_ref())?
++            ))
++            .await?;
++        parse_qresync_select(
++            &mut self.conn.stream,
++            &mut self.conn.pending_command,
++            self.unsolicited_responses_tx.clone(),
++            id,
++        )
++        .await
++    }
++
+     /// The `EXAMINE` command is identical to [`Session::select`] and returns the same output;
+     /// however, the selected mailbox is identified as read-only. No changes to the permanent state
+     /// of the mailbox, including per-user state, will happen in a mailbox opened with `examine`;
+@@ -421,6 +503,7 @@
+             .await?;
+         let mbox = parse_mailbox(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         )
+@@ -505,6 +588,7 @@
+             .await?;
+         let res = parse_fetches(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         );
+@@ -532,17 +616,163 @@
+             .await?;
+         let res = parse_fetches(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         );
+         Ok(res)
+     }
+ 
++    /// Stream one complete message body to `destination` using bounded partial
++    /// `UID FETCH` requests.
++    ///
++    /// The message size is read first with `RFC822.SIZE`; the body is then
++    /// fetched with `BODY.PEEK[]<offset.count>` so no single response body is
++    /// larger than `chunk_size` (apart from protocol metadata). This avoids
++    /// retaining the complete message in memory and does not set `\Seen`.
++    ///
++    /// IMAP messages are immutable, so using a UID keeps all partial requests
++    /// attached to the same message. The destination may contain a prefix if
++    /// the caller is resuming an application-level write, but this method
++    /// always fetches from offset zero.
++    pub async fn uid_fetch_body_to<W: Write + Unpin>(
++        &mut self,
++        uid: Uid,
++        destination: &mut W,
++        chunk_size: usize,
++    ) -> Result<u32> {
++        self.uid_fetch_body_to_from(uid, destination, 0, chunk_size)
++            .await
++    }
++
++    /// Resume streaming one complete message body at `offset` using bounded
++    /// partial `UID FETCH` requests.
++    ///
++    /// The caller owns and validates the already-written prefix. IMAP message
++    /// bodies are immutable within a UIDVALIDITY epoch, so a persisted prefix
++    /// can be resumed without downloading it again. The returned value is the
++    /// server's complete `RFC822.SIZE`.
++    pub async fn uid_fetch_body_to_from<W: Write + Unpin>(
++        &mut self,
++        uid: Uid,
++        destination: &mut W,
++        offset: u32,
++        chunk_size: usize,
++    ) -> Result<u32> {
++        let chunk_size = u32::try_from(chunk_size).map_err(|_| {
++            Error::Io(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "FETCH body chunk size exceeds the IMAP size range",
++            ))
++        })?;
++        if chunk_size == 0 {
++            return Err(Error::Io(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "FETCH body chunk size must be non-zero",
++            )));
++        }
++
++        let size = self.uid_fetch_body_size(uid).await?;
++
++        if offset > size {
++            return Err(Error::Io(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                format!("resume offset {offset} exceeds message size {size}"),
++            )));
++        }
++
++        let mut offset = offset;
++        while offset < size {
++            let requested = chunk_size.min(size - offset);
++            self.uid_fetch_body_range_to(uid, destination, offset, requested as usize)
++                .await?;
++            offset += requested;
++        }
++        destination.flush().await?;
++        Ok(size)
++    }
++
++    /// Fetch the immutable RFC 5322 size for one UID.
++    pub async fn uid_fetch_body_size(&mut self, uid: Uid) -> Result<u32> {
++        let mut metadata = self.uid_fetch(uid.to_string(), "(UID RFC822.SIZE)").await?;
++        let mut size = None;
++        let mut found = false;
++        while let Some(fetch) = metadata.try_next().await? {
++            if fetch.uid != Some(uid) {
++                continue;
++            }
++            if found {
++                return Err(Error::Parse(ParseError::Unexpected(format!(
++                    "duplicate RFC822.SIZE response for UID {uid}"
++                ))));
++            }
++            found = true;
++            size = fetch.size;
++        }
++        size.ok_or_else(|| {
++            Error::Parse(ParseError::ExpectedResponseNotFound(format!(
++                "RFC822.SIZE for UID {uid}"
++            )))
++        })
++    }
++
++    /// Fetch exactly one bounded `BODY.PEEK[]<offset.count>` range.
++    pub async fn uid_fetch_body_range_to<W: Write + Unpin>(
++        &mut self,
++        uid: Uid,
++        destination: &mut W,
++        offset: u32,
++        count: usize,
++    ) -> Result<u32> {
++        let count = u32::try_from(count).map_err(|_| {
++            Error::Io(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "FETCH body range exceeds the IMAP size range",
++            ))
++        })?;
++        if count == 0 || offset.checked_add(count).is_none() {
++            return Err(Error::Io(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "FETCH body range must be non-empty and fit the IMAP size range",
++            )));
++        }
++        let query = format!("(UID BODY.PEEK[]<{offset}.{count}>)");
++        let mut responses = self.uid_fetch(uid.to_string(), query).await?;
++        let mut body = None;
++        let mut found = false;
++        while let Some(fetch) = responses.try_next().await? {
++            if fetch.uid != Some(uid) {
++                continue;
++            }
++            if found {
++                return Err(Error::Parse(ParseError::Unexpected(format!(
++                    "duplicate BODY[] partial response for UID {uid} at offset {offset}"
++                ))));
++            }
++            found = true;
++            body = fetch.body().map(<[u8]>::to_vec);
++        }
++        let body = body.ok_or_else(|| {
++            Error::Parse(ParseError::ExpectedResponseNotFound(format!(
++                "BODY[] partial for UID {uid} at offset {offset}"
++            )))
++        })?;
++        if body.len() != count as usize {
++            return Err(Error::Parse(ParseError::Unexpected(format!(
++                "BODY[] partial for UID {uid} at offset {offset} contained {} bytes, expected {count}",
++                body.len()
++            ))));
++        }
++        destination.write_all(&body).await?;
++        Ok(count)
++    }
++
+     /// Noop always succeeds, and it does nothing.
+     pub async fn noop(&mut self) -> Result<()> {
+         let id = self.run_command("NOOP").await?;
+         parse_noop(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         )
+@@ -678,6 +908,7 @@
+         let id = self.run_command("CAPABILITY").await?;
+         let c = parse_capabilities(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         )
+@@ -692,6 +923,7 @@
+         let id = self.run_command("EXPUNGE").await?;
+         let res = parse_expunge(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         );
+@@ -729,6 +961,7 @@
+             .await?;
+         let res = parse_expunge(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         );
+@@ -837,6 +1070,7 @@
+             .await?;
+         let res = parse_fetches(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         );
+@@ -863,6 +1097,7 @@
+             .await?;
+         let res = parse_fetches(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         );
+@@ -908,6 +1143,29 @@
+         Ok(())
+     }
+ 
++    /// Copy UIDs and retain the source-to-destination UIDPLUS mapping.
++    pub async fn uid_copy_with_mapping<S1: AsRef<str>, S2: AsRef<str>>(
++        &mut self,
++        uid_set: S1,
++        mailbox_name: S2,
++    ) -> Result<Option<CopyUid>> {
++        let uid_set = validate_uid_set(uid_set.as_ref())?;
++        let id = self
++            .run_command(&format!(
++                "UID COPY {} {}",
++                uid_set,
++                validate_str(mailbox_name.as_ref())?
++            ))
++            .await?;
++        parse_copy_uid(
++            &mut self.conn.stream,
++            &mut self.conn.pending_command,
++            self.unsolicited_responses_tx.clone(),
++            id,
++        )
++        .await
++    }
++
+     /// The [`MOVE` command](https://tools.ietf.org/html/rfc6851#section-3.1) takes two
+     /// arguments: a sequence set and a named mailbox. Each message included in the set is moved,
+     /// rather than copied, from the selected (source) mailbox to the named (target) mailbox.
+@@ -972,6 +1230,29 @@
+         Ok(())
+     }
+ 
++    /// Move UIDs and retain the source-to-destination UIDPLUS mapping.
++    pub async fn uid_move_with_mapping<S1: AsRef<str>, S2: AsRef<str>>(
++        &mut self,
++        uid_set: S1,
++        mailbox_name: S2,
++    ) -> Result<Option<CopyUid>> {
++        let uid_set = validate_uid_set(uid_set.as_ref())?;
++        let id = self
++            .run_command(&format!(
++                "UID MOVE {} {}",
++                uid_set,
++                validate_str(mailbox_name.as_ref())?
++            ))
++            .await?;
++        parse_copy_uid(
++            &mut self.conn.stream,
++            &mut self.conn.pending_command,
++            self.unsolicited_responses_tx.clone(),
++            id,
++        )
++        .await
++    }
++
+     /// The [`LIST` command](https://tools.ietf.org/html/rfc3501#section-6.3.8) returns a subset of
+     /// names from the complete set of all names available to the client.  It returns the name
+     /// attributes, hierarchy delimiter, and name of each such name; see [`Name`] for more detail.
+@@ -1017,6 +1298,7 @@
+             .await?;
+         let names = parse_names(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         );
+@@ -1053,6 +1335,7 @@
+             .await?;
+         let names = parse_names(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         );
+@@ -1108,6 +1391,7 @@
+             .await?;
+         let mbox = parse_status(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             mailbox_name.as_ref(),
+             self.unsolicited_responses_tx.clone(),
+             id,
+@@ -1177,18 +1461,30 @@
+             ))
+             .await?;
+ 
+-        let Some(res) = self.read_response().await? else {
+-            return Err(Error::Append);
+-        };
+-        let Response::Continue { .. } = res.parsed() else {
+-            return Err(Error::Append);
+-        };
++        loop {
++            let Some(res) = self.read_response().await? else {
++                return Err(Error::ConnectionLost);
++            };
++            if matches!(res.parsed(), Response::Continue { .. }) {
++                break;
++            }
++            if let Some(result) = command_completion(&res, &id) {
++                result?;
++                return Err(Error::Append);
++            }
++            handle_unilateral(res, self.unsolicited_responses_tx.clone());
++        }
+ 
+         self.stream.as_mut().write_all(content).await?;
+         self.stream.as_mut().write_all(b"\r\n").await?;
+         self.stream.flush().await?;
+         self.conn
+-            .check_done_ok(&id, Some(self.unsolicited_responses_tx.clone()))
++            .check_done_ok(
++                &id,
++                Some(UnsolicitedSink::Bounded(
++                    self.unsolicited_responses_tx.clone(),
++                )),
++            )
+             .await?;
+         Ok(())
+     }
+@@ -1243,6 +1539,7 @@
+             .await?;
+         let seqs = parse_ids(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         )
+@@ -1260,6 +1557,7 @@
+             .await?;
+         let uids = parse_ids(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         )
+@@ -1275,6 +1573,7 @@
+             .await?;
+         let c = parse_get_quota(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         )
+@@ -1292,6 +1591,7 @@
+             .await?;
+         let c = parse_get_quota_root(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         )
+@@ -1321,6 +1621,7 @@
+             .await?;
+         let metadata = parse_metadata(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             mailbox_name,
+             self.unsolicited_responses_tx.clone(),
+             id,
+@@ -1341,6 +1642,7 @@
+             .await?;
+         let server_identification = parse_id(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         )
+@@ -1355,6 +1657,7 @@
+         let id = self.run_command("ID NIL").await?;
+         let server_identification = parse_id(
+             &mut self.conn.stream,
++            &mut self.conn.pending_command,
+             self.unsolicited_responses_tx.clone(),
+             id,
+         )
+@@ -1366,7 +1669,7 @@
+     /// Runs a command and checks if it returns OK.
+     pub async fn run_command_and_check_ok<S: AsRef<str>>(&mut self, command: S) -> Result<()> {
+         self.conn
+-            .run_command_and_check_ok(
++            .run_session_command_and_check_ok(
+                 command.as_ref(),
+                 Some(self.unsolicited_responses_tx.clone()),
+             )
+@@ -1396,8 +1699,6 @@
+ }
+ 
+ impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
+-    unsafe_pinned!(stream: ImapStream<T>);
+-
+     /// Gets a reference to the underlying stream.
+     pub fn get_ref(&self) -> &T {
+         self.stream.get_ref()
+@@ -1408,6 +1709,35 @@
+         self.stream.get_mut()
+     }
+ 
++    /// Set the largest server response that may be buffered.
++    ///
++    /// The default is 64 MiB. A lower application-specific limit is strongly
++    /// recommended when large message bodies are not fetched through this
++    /// connection.
++    pub fn set_max_response_size(&mut self, bytes: usize) -> Result<()> {
++        self.stream.set_max_response_size(bytes)?;
++        Ok(())
++    }
++
++    /// Set the maximum parenthesis nesting accepted from the server.
++    ///
++    /// The default is 128. This check runs before the recursive `imap-proto`
++    /// parser and protects against stack exhaustion by hostile responses.
++    pub fn set_max_response_nesting(&mut self, depth: usize) -> Result<()> {
++        self.stream.set_max_nesting(depth)?;
++        Ok(())
++    }
++
++    /// Set aggregate resource limits for one tagged command.
++    ///
++    /// `responses` includes untagged responses and the final tagged
++    /// completion. `bytes` is the sum of their parsed wire lengths. These
++    /// limits complement the individual response-size and nesting limits.
++    pub fn set_command_limits(&mut self, responses: usize, bytes: usize) -> Result<()> {
++        self.stream.set_command_limits(responses, bytes)?;
++        Ok(())
++    }
++
+     /// Convert this connection into the raw underlying stream.
+     pub fn into_inner(self) -> T {
+         let Self { stream, .. } = self;
+@@ -1416,10 +1746,17 @@
+ 
+     /// Read the next response on the connection.
+     pub async fn read_response(&mut self) -> io::Result<Option<ResponseData>> {
+-        self.stream.try_next().await
++        let response = self.stream.try_next().await?;
++        if let (Some(command_tag), Some(response)) = (&self.pending_command, &response)
++            && command_completion(response, command_tag).is_some()
++        {
++            self.pending_command = None;
++        }
++        Ok(response)
+     }
+ 
+     pub(crate) async fn run_command_untagged(&mut self, command: &str) -> Result<()> {
++        validate_command(command)?;
+         self.stream
+             .encode(Request(None, command.as_bytes().into()))
+             .await?;
+@@ -1428,14 +1765,48 @@
+     }
+ 
+     pub(crate) async fn run_command(&mut self, command: &str) -> Result<RequestId> {
++        self.recover_pending_command().await?;
++        validate_command(command)?;
+         let request_id = self.request_ids.next().unwrap(); // safe: never returns Err
++        self.stream.begin_command();
+         self.stream
+             .encode(Request(Some(request_id.clone()), command.as_bytes().into()))
+             .await?;
+         self.stream.flush().await?;
++        self.pending_command = Some(request_id.clone());
+         Ok(request_id)
+     }
+ 
++    /// Drain a streaming command which the caller dropped before its tagged
++    /// completion.  IMAP is sequential here: writing another command first
++    /// would cause the abandoned responses to be parsed as the new command.
++    async fn recover_pending_command(&mut self) -> Result<()> {
++        let Some(command_tag) = self.pending_command.clone() else {
++            return Ok(());
++        };
++
++        loop {
++            let response = match self.stream.try_next().await {
++                Ok(Some(response)) => response,
++                Ok(None) => {
++                    self.pending_command = None;
++                    return Err(Error::ConnectionLost);
++                }
++                Err(error) => {
++                    self.pending_command = None;
++                    return Err(error.into());
++                }
++            };
++            if let Some(result) = command_completion(&response, &command_tag) {
++                self.pending_command = None;
++                return result;
++            }
++            if let Some(unsolicited) = self.unsolicited_responses_tx.clone() {
++                handle_unilateral(response, unsolicited);
++            }
++        }
++    }
++
+     /// Execute a command and check that the next response is a matching done.
+     pub async fn run_command_and_check_ok(
+         &mut self,
+@@ -1443,7 +1814,20 @@
+         unsolicited: Option<channel::Sender<UnsolicitedResponse>>,
+     ) -> Result<()> {
+         let id = self.run_command(command).await?;
+-        self.check_done_ok(&id, unsolicited).await?;
++        self.check_done_ok(&id, unsolicited.map(UnsolicitedSink::External))
++            .await?;
++
++        Ok(())
++    }
++
++    pub(crate) async fn run_session_command_and_check_ok(
++        &mut self,
++        command: &str,
++        unsolicited: Option<UnsolicitedSender>,
++    ) -> Result<()> {
++        let id = self.run_command(command).await?;
++        self.check_done_ok(&id, unsolicited.map(UnsolicitedSink::Bounded))
++            .await?;
+ 
+         Ok(())
+     }
+@@ -1451,18 +1835,25 @@
+     pub(crate) async fn check_done_ok(
+         &mut self,
+         id: &RequestId,
+-        unsolicited: Option<channel::Sender<UnsolicitedResponse>>,
++        unsolicited: Option<UnsolicitedSink>,
+     ) -> Result<()> {
+-        match self.stream.try_next().await? {
+-            Some(first_res) => self.check_done_ok_from(id, unsolicited, first_res).await,
+-            _ => Err(Error::ConnectionLost),
++        match self.stream.try_next().await {
++            Ok(Some(first_res)) => self.check_done_ok_from(id, unsolicited, first_res).await,
++            Ok(None) => {
++                self.pending_command = None;
++                Err(Error::ConnectionLost)
++            }
++            Err(error) => {
++                self.pending_command = None;
++                Err(error.into())
++            }
+         }
+     }
+ 
+     pub(crate) async fn check_done_ok_from(
+         &mut self,
+         id: &RequestId,
+-        unsolicited: Option<channel::Sender<UnsolicitedResponse>>,
++        unsolicited: Option<UnsolicitedSink>,
+         mut response: ResponseData,
+     ) -> Result<()> {
+         loop {
+@@ -1471,24 +1862,31 @@
+                 status,
+                 outcome,
+             } = response.parsed()
++                && tag == id
+             {
++                self.pending_command = None;
+                 self.check_status_ok(
+                     status,
+                     outcome.code.as_ref(),
+                     outcome.information.as_deref(),
+                 )?;
+-
+-                if tag == id {
+-                    return Ok(());
+-                }
++                return Ok(());
+             }
+ 
+             if let Some(unsolicited) = unsolicited.clone() {
+-                handle_unilateral(response, unsolicited);
++                unsolicited.send(response);
+             }
+ 
+-            let Some(res) = self.stream.try_next().await? else {
+-                return Err(Error::ConnectionLost);
++            let res = match self.stream.try_next().await {
++                Ok(Some(response)) => response,
++                Ok(None) => {
++                    self.pending_command = None;
++                    return Err(Error::ConnectionLost);
++                }
++                Err(error) => {
++                    self.pending_command = None;
++                    return Err(error.into());
++                }
+             };
+             response = res;
+         }
+@@ -1512,6 +1910,39 @@
+     }
+ }
+ 
++#[derive(Clone)]
++pub(crate) enum UnsolicitedSink {
++    External(channel::Sender<UnsolicitedResponse>),
++    Bounded(UnsolicitedSender),
++}
++
++impl UnsolicitedSink {
++    fn send(self, response: ResponseData) {
++        match self {
++            Self::External(sender) => {
++                let response = match response.parsed() {
++                    Response::MailboxData(imap_proto::MailboxDatum::Status { mailbox, status }) => {
++                        UnsolicitedResponse::Status {
++                            mailbox: mailbox.as_ref().into(),
++                            attributes: status.to_vec(),
++                        }
++                    }
++                    Response::MailboxData(imap_proto::MailboxDatum::Recent(n)) => {
++                        UnsolicitedResponse::Recent(*n)
++                    }
++                    Response::MailboxData(imap_proto::MailboxDatum::Exists(n)) => {
++                        UnsolicitedResponse::Exists(*n)
++                    }
++                    Response::Expunge(n) => UnsolicitedResponse::Expunge(*n),
++                    _ => UnsolicitedResponse::Other(response),
++                };
++                let _ = sender.try_send(response);
++            }
++            Self::Bounded(sender) => handle_unilateral(response, sender),
++        }
++    }
++}
++
+ fn validate_str(value: &str) -> Result<String> {
+     let quoted = quote!(value);
+     if quoted.find('\n').is_some() {
+@@ -1523,6 +1954,26 @@
+     Ok(quoted)
+ }
+ 
++fn validate_command(value: &str) -> Result<()> {
++    if value.contains('\n') {
++        return Err(Error::Validate(ValidateError('\n')));
++    }
++    if value.contains('\r') {
++        return Err(Error::Validate(ValidateError('\r')));
++    }
++    Ok(())
++}
++
++fn validate_uid_set(value: &str) -> Result<&str> {
++    if let Some(invalid) = value
++        .chars()
++        .find(|character| !character.is_ascii_digit() && !matches!(character, ':' | ',' | '*'))
++    {
++        return Err(Error::Validate(ValidateError(invalid)));
++    }
++    Ok(value)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use pretty_assertions::assert_eq;
+@@ -1534,7 +1985,7 @@
+     use std::future::Future;
+ 
+     use async_std::sync::{Arc, Mutex};
+-    use futures_util::StreamExt;
++    use futures_util::{StreamExt, TryStreamExt};
+     use imap_proto::Status;
+ 
+     macro_rules! mock_client {
+@@ -1572,6 +2023,61 @@
+ 
+     #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+     #[cfg_attr(feature = "runtime-async-std", async_std::test)]
++    async fn command_response_count_limit_precedes_collection() {
++        let response = b"* LIST () \"/\" \"one\"\r\n\
++                         * LIST () \"/\" \"two\"\r\n\
++                         A0001 OK LIST complete\r\n"
++            .to_vec();
++        let mut session = mock_session!(MockStream::new(response));
++        session.set_command_limits(2, 1024).unwrap();
++
++        let error = session
++            .list(None, Some("\"*\""))
++            .await
++            .unwrap()
++            .try_collect::<Vec<_>>()
++            .await
++            .unwrap_err();
++        assert!(error.to_string().contains("response-count limit"));
++    }
++
++    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
++    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
++    async fn command_aggregate_byte_limit_includes_completion() {
++        let list = b"* LIST () \"/\" \"one\"\r\n";
++        let completion = b"A0001 OK LIST complete\r\n";
++        let mut response = list.to_vec();
++        response.extend_from_slice(completion);
++        let mut session = mock_session!(MockStream::new(response));
++        session
++            .set_command_limits(10, list.len() + completion.len() - 1)
++            .unwrap();
++
++        let error = session
++            .list(None, Some("\"*\""))
++            .await
++            .unwrap()
++            .try_collect::<Vec<_>>()
++            .await
++            .unwrap_err();
++        assert!(error.to_string().contains("aggregate byte limit"));
++    }
++
++    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
++    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
++    async fn body_size_rejects_duplicate_requested_uid() {
++        let response = b"* 1 FETCH (UID 7 RFC822.SIZE 10)\r\n\
++                         * 1 FETCH (UID 7 RFC822.SIZE 10)\r\n\
++                         A0001 OK FETCH complete\r\n"
++            .to_vec();
++        let mut session = mock_session!(MockStream::new(response));
++
++        let error = session.uid_fetch_body_size(7).await.unwrap_err();
++        assert!(error.to_string().contains("duplicate RFC822.SIZE"));
++    }
++
++    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
++    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+     async fn readline_delay_read() {
+         let greeting = "* OK Dovecot ready.\r\n";
+         let mock_stream = MockStream::default()
+@@ -2232,6 +2738,27 @@
+ 
+     #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+     #[cfg_attr(feature = "runtime-async-std", async_std::test)]
++    async fn uid_copy_with_mapping_preserves_tagged_copyuid() {
++        let response = b"A0001 OK [COPYUID 1511554416 41 92] Copy completed\r\n".to_vec();
++        let mailbox_name = "Archive";
++        let command = format!("A0001 UID COPY 41 {}\r\n", quote!(mailbox_name));
++        let mock_stream = MockStream::new(response);
++        let mut session = mock_session!(mock_stream);
++
++        let mapping = session
++            .uid_copy_with_mapping("41", mailbox_name)
++            .await
++            .unwrap()
++            .unwrap();
++
++        assert_eq!(mapping.uid_validity, 1_511_554_416);
++        assert_eq!(mapping.source, vec![41..=41]);
++        assert_eq!(mapping.destination, vec![92..=92]);
++        assert_eq!(session.stream.inner.written_buf, command.as_bytes());
++    }
++
++    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
++    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+     async fn fetch() {
+         generic_fetch(" ", |c, seq, query| async move {
+             c.lock()
+@@ -2351,10 +2878,10 @@
+     #[test]
+     fn validate_newline() {
+         if let Err(ref e) = validate_str("test\nstring") {
+-            if let Error::Validate(ve) = e {
+-                if ve.0 == '\n' {
+-                    return;
+-                }
++            if let Error::Validate(ve) = e
++                && ve.0 == '\n'
++            {
++                return;
+             }
+             panic!("Wrong error: {e:?}");
+         }
+@@ -2365,16 +2892,26 @@
+     #[allow(unreachable_patterns)]
+     fn validate_carriage_return() {
+         if let Err(ref e) = validate_str("test\rstring") {
+-            if let Error::Validate(ve) = e {
+-                if ve.0 == '\r' {
+-                    return;
+-                }
++            if let Error::Validate(ve) = e
++                && ve.0 == '\r'
++            {
++                return;
+             }
+             panic!("Wrong error: {e:?}");
+         }
+         panic!("No error");
+     }
+ 
++    #[test]
++    fn validate_qresync_uid_set_rejects_command_injection() {
++        assert_eq!(
++            validate_uid_set("1:4,7,9:* ").unwrap_err().to_string(),
++            "validate: invalid character in input: ' '"
++        );
++        assert!(validate_uid_set("1:4,7,9:*").is_ok());
++        assert!(validate_uid_set("1)\r\nA999 LOGOUT").is_err());
++    }
++
+     /// Emulates a server responding to `FETCH` requests
+     /// with a body of 76 bytes of headers and N 74-byte lines,
+     /// where N is the requested message sequence number.
+@@ -2779,14 +3316,9 @@
+         let command = "A0001 NOOP\r\n";
+         let mock_stream = MockStream::new(response);
+         let mut session = mock_session!(mock_stream);
+-        assert!(
+-            session
+-                .noop()
+-                .await
+-                .unwrap_err()
+-                .to_string()
+-                .contains("220 mail.example.org ESMTP Postcow")
+-        );
++        let error = session.noop().await.unwrap_err().to_string();
++        assert!(error.contains("during parsing"));
++        assert!(!error.contains("mail.example.org"));
+         assert!(
+             session.stream.inner.written_buf == command.as_bytes().to_vec(),
+             "Invalid NOOP command"
+diff -ru async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/extensions/compress.rs /home/user/mail-client/vendor/async-imap/src/extensions/compress.rs
+--- async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/extensions/compress.rs	2026-09-30 11:47:06.000000000 -0700
++++ /home/user/mail-client/vendor/async-imap/src/extensions/compress.rs	2026-11-20 15:11:19.275107789 -0800
+@@ -173,8 +173,11 @@
+             unsolicited_responses_tx,
+             unsolicited_responses,
+         } = self;
+-        conn.run_command_and_check_ok("COMPRESS DEFLATE", Some(unsolicited_responses_tx.clone()))
+-            .await?;
++        conn.run_session_command_and_check_ok(
++            "COMPRESS DEFLATE",
++            Some(unsolicited_responses_tx.clone()),
++        )
++        .await?;
+ 
+         let stream = conn.into_inner();
+         let deflate_stream = DeflateStream::new(stream);
+@@ -182,6 +185,8 @@
+         let conn = Connection {
+             stream,
+             request_ids: IdGenerator::new(),
++            pending_command: None,
++            unsolicited_responses_tx: Some(unsolicited_responses_tx.clone()),
+         };
+         let session = Session {
+             conn,
+diff -ru async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/extensions/idle.rs /home/user/mail-client/vendor/async-imap/src/extensions/idle.rs
+--- async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/extensions/idle.rs	2026-09-30 11:47:06.000000000 -0700
++++ /home/user/mail-client/vendor/async-imap/src/extensions/idle.rs	2026-11-20 15:11:19.275107789 -0800
+@@ -21,8 +21,8 @@
+     time::timeout,
+ };
+ 
+-use crate::client::Session;
+-use crate::error::Result;
++use crate::client::{Session, UnsolicitedSink};
++use crate::error::{Error, ParseError, Result};
+ use crate::parse::handle_unilateral;
+ use crate::types::ResponseData;
+ 
+@@ -52,8 +52,10 @@
+ impl<T: Read + Write + Unpin + fmt::Debug + Send> Stream for Handle<T> {
+     type Item = std::io::Result<ResponseData>;
+ 
+-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+-        self.as_mut().session().get_stream().poll_next(cx)
++    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
++        Pin::new(&mut self.get_mut().session)
++            .get_stream()
++            .poll_next(cx)
+     }
+ }
+ 
+@@ -67,8 +69,6 @@
+ impl<St: Unpin> Unpin for IdleStream<'_, St> {}
+ 
+ impl<'a, St: Stream + Unpin> IdleStream<'a, St> {
+-    unsafe_pinned!(stream: &'a mut St);
+-
+     pub(crate) fn new(stream: &'a mut St) -> Self {
+         IdleStream { stream }
+     }
+@@ -86,7 +86,7 @@
+     type Item = St::Item;
+ 
+     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+-        self.stream().poll_next(cx)
++        Pin::new(&mut *self.get_mut().stream).poll_next(cx)
+     }
+ }
+ 
+@@ -110,8 +110,6 @@
+ }
+ 
+ impl<T: Read + Write + Unpin + fmt::Debug + Send> Handle<T> {
+-    unsafe_pinned!(session: Session<T>);
+-
+     pub(crate) fn new(session: Session<T>) -> Handle<T> {
+         Handle { session, id: None }
+     }
+@@ -157,11 +155,12 @@
+                     return Ok(IdleResponse::Timeout);
+                 };
+ 
+-                let Some(Ok(resp)) = res else {
+-                    return Ok(IdleResponse::ManualInterrupt);
++                let resp = match res {
++                    Some(Err(_stopped)) => return Ok(IdleResponse::ManualInterrupt),
++                    Some(Ok(Ok(resp))) => resp,
++                    Some(Ok(Err(error))) => return Err(error.into()),
++                    None => return Err(Error::ConnectionLost),
+                 };
+-
+-                let resp = resp?;
+                 match resp.parsed() {
+                     Response::Data {
+                         status: Status::Ok, ..
+@@ -185,7 +184,7 @@
+     /// Initialise the idle connection by sending the `IDLE` command to the server.
+     pub async fn init(&mut self) -> Result<()> {
+         let id = self.session.run_command("IDLE").await?;
+-        self.id = Some(id);
++        self.id = Some(id.clone());
+         while let Some(res) = self.session.stream.try_next().await? {
+             match res.parsed() {
+                 Response::Continue { .. } => {
+@@ -197,14 +196,17 @@
+                     outcome,
+                     ..
+                 } => {
+-                    if tag == self.id.as_ref().unwrap()
+-                        && let Status::Bad = status
+-                    {
+-                        return Err(std::io::Error::new(
+-                            std::io::ErrorKind::ConnectionRefused,
+-                            outcome.information.as_ref().unwrap().to_string(),
+-                        )
+-                        .into());
++                    if tag == &id {
++                        self.id = None;
++                        self.session.conn.pending_command = None;
++                        self.session.check_status_ok(
++                            status,
++                            outcome.code.as_ref(),
++                            outcome.information.as_deref(),
++                        )?;
++                        return Err(Error::Parse(ParseError::Unexpected(
++                            "IDLE completed without a continuation response".to_string(),
++                        )));
+                     }
+                     handle_unilateral(res, self.session.unsolicited_responses_tx.clone());
+                 }
+@@ -227,7 +229,10 @@
+         self.session.run_command_untagged("DONE").await?;
+         let sender = self.session.unsolicited_responses_tx.clone();
+         self.session
+-            .check_done_ok(&self.id.expect("invalid setup"), Some(sender))
++            .check_done_ok(
++                &self.id.expect("invalid setup"),
++                Some(UnsolicitedSink::Bounded(sender)),
++            )
+             .await?;
+ 
+         Ok(self.session)
+diff -ru async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/extensions/id.rs /home/user/mail-client/vendor/async-imap/src/extensions/id.rs
+--- async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/extensions/id.rs	2026-09-30 11:47:06.000000000 -0700
++++ /home/user/mail-client/vendor/async-imap/src/extensions/id.rs	2026-11-20 15:11:19.275107789 -0800
+@@ -1,7 +1,6 @@
+ //! IMAP ID extension specified in [RFC2971](https://datatracker.ietf.org/doc/html/rfc2971)
+ 
+-use async_channel as channel;
+-use futures_util::{Stream, StreamExt as _, TryStreamExt as _, io};
++use futures_util::{Stream, io};
+ use imap_proto::{self, RequestId, Response};
+ use std::collections::HashMap;
+ 
+@@ -9,7 +8,7 @@
+ use crate::types::*;
+ use crate::{
+     error::Result,
+-    parse::{filter, handle_unilateral},
++    parse::{handle_unilateral, next_command_response},
+ };
+ 
+ fn escape(s: &str) -> String {
+@@ -36,15 +35,15 @@
+ 
+ pub(crate) async fn parse_id<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
+     stream: &mut T,
+-    unsolicited: channel::Sender<UnsolicitedResponse>,
++    pending_command: &mut Option<RequestId>,
++    unsolicited: UnsolicitedSender,
+     command_tag: RequestId,
+ ) -> Result<Option<HashMap<String, String>>> {
+     let mut id = None;
+-    while let Some(resp) = stream
+-        .take_while(|res| filter(res, &command_tag))
+-        .try_next()
+-        .await?
+-    {
++    loop {
++        let Some(resp) = next_command_response(stream, pending_command, &command_tag).await? else {
++            break;
++        };
+         match resp.parsed() {
+             Response::Id(res) => {
+                 id = res.as_ref().map(|m| {
+diff -ru async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/extensions/quota.rs /home/user/mail-client/vendor/async-imap/src/extensions/quota.rs
+--- async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/extensions/quota.rs	2026-09-30 11:47:06.000000000 -0700
++++ /home/user/mail-client/vendor/async-imap/src/extensions/quota.rs	2026-11-20 15:11:19.275107789 -0800
+@@ -1,13 +1,12 @@
+ //! Adds support for the GETQUOTA and GETQUOTAROOT commands specificed in [RFC2087](https://tools.ietf.org/html/rfc2087).
+ 
+-use async_channel as channel;
+-use futures_util::{Stream, StreamExt as _, TryStreamExt as _, io};
++use futures_util::{Stream, io};
+ use imap_proto::{self, RequestId, Response};
+ 
+ use crate::types::*;
+ use crate::{
+     error::Result,
+-    parse::{filter, handle_unilateral},
++    parse::{handle_unilateral, next_command_response},
+ };
+ use crate::{
+     error::{Error, ParseError},
+@@ -16,15 +15,15 @@
+ 
+ pub(crate) async fn parse_get_quota<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
+     stream: &mut T,
+-    unsolicited: channel::Sender<UnsolicitedResponse>,
++    pending_command: &mut Option<RequestId>,
++    unsolicited: UnsolicitedSender,
+     command_tag: RequestId,
+ ) -> Result<Quota> {
+     let mut quota = None;
+-    while let Some(resp) = stream
+-        .take_while(|res| filter(res, &command_tag))
+-        .try_next()
+-        .await?
+-    {
++    loop {
++        let Some(resp) = next_command_response(stream, pending_command, &command_tag).await? else {
++            break;
++        };
+         match resp.parsed() {
+             Response::Quota(q) => quota = Some(q.clone().into()),
+             _ => {
+@@ -43,17 +42,17 @@
+ 
+ pub(crate) async fn parse_get_quota_root<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
+     stream: &mut T,
+-    unsolicited: channel::Sender<UnsolicitedResponse>,
++    pending_command: &mut Option<RequestId>,
++    unsolicited: UnsolicitedSender,
+     command_tag: RequestId,
+ ) -> Result<(Vec<QuotaRoot>, Vec<Quota>)> {
+     let mut roots: Vec<QuotaRoot> = Vec::new();
+     let mut quotas: Vec<Quota> = Vec::new();
+ 
+-    while let Some(resp) = stream
+-        .take_while(|res| filter(res, &command_tag))
+-        .try_next()
+-        .await?
+-    {
++    loop {
++        let Some(resp) = next_command_response(stream, pending_command, &command_tag).await? else {
++            break;
++        };
+         match resp.parsed() {
+             Response::QuotaRoot(qr) => {
+                 roots.push(qr.clone().into());
+diff -ru async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/imap_stream.rs /home/user/mail-client/vendor/async-imap/src/imap_stream.rs
+--- async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/imap_stream.rs	2026-09-30 11:47:06.000000000 -0700
++++ /home/user/mail-client/vendor/async-imap/src/imap_stream.rs	2026-11-20 15:11:19.275107789 -0800
+@@ -7,6 +7,7 @@
+ use futures_util::stream::Stream;
+ use futures_util::task::{Context, Poll};
+ use futures_util::{io, ready};
++use lizard_verified_kernel::charge_usize;
+ use nom::Needed;
+ #[cfg(feature = "runtime-tokio")]
+ use tokio::io::{AsyncRead as Read, AsyncWrite as Write, AsyncWriteExt};
+@@ -34,9 +35,28 @@
+     /// and `poll_next()` does not read
+     /// from the underlying stream.
+     read_closed: bool,
++
++    /// Maximum bytes buffered for one server response.
++    max_response_size: usize,
++
++    /// Incremental structural depth checker, run before the recursive parser.
++    nesting: NestingValidator,
++
++    /// Aggregate limits and counters for the current tagged command. A
++    /// response remains individually subject to `max_response_size`.
++    max_command_responses: usize,
++    max_command_bytes: usize,
++    command_responses: usize,
++    command_bytes: usize,
++    command_budget_active: bool,
+ }
+ 
+ impl<R: Read + Write + Unpin> ImapStream<R> {
++    pub(crate) const DEFAULT_MAX_RESPONSE_SIZE: usize = 64 * 1024 * 1024;
++    pub(crate) const DEFAULT_MAX_NESTING: usize = 128;
++    pub(crate) const DEFAULT_MAX_COMMAND_RESPONSES: usize = 1024;
++    pub(crate) const DEFAULT_MAX_COMMAND_BYTES: usize = 128 * 1024 * 1024;
++
+     /// Creates a new `ImapStream` based on the given `Read`er.
+     pub fn new(inner: R) -> Self {
+         ImapStream {
+@@ -44,15 +64,20 @@
+             buffer: Buffer::new(),
+             decode_needs: 0,
+             read_closed: false,
++            max_response_size: Self::DEFAULT_MAX_RESPONSE_SIZE,
++            nesting: NestingValidator::new(Self::DEFAULT_MAX_NESTING),
++            max_command_responses: Self::DEFAULT_MAX_COMMAND_RESPONSES,
++            max_command_bytes: Self::DEFAULT_MAX_COMMAND_BYTES,
++            command_responses: 0,
++            command_bytes: 0,
++            command_budget_active: false,
+         }
+     }
+ 
+     pub async fn encode(&mut self, msg: Request) -> Result<(), io::Error> {
+-        log::trace!(
+-            "encode: input: {:?}, {:?}",
+-            msg.0,
+-            std::str::from_utf8(&msg.1)
+-        );
++        // Commands routinely contain passwords, bearer tokens and mailbox
++        // names.  Never put protocol payloads in logs, even at TRACE.
++        log::trace!("encode: tag: {:?}, bytes: {}", msg.0, msg.1.len());
+ 
+         if let Some(tag) = msg.0 {
+             self.inner.write_all(tag.as_bytes()).await?;
+@@ -88,6 +113,66 @@
+         &mut self.inner
+     }
+ 
++    pub(crate) fn set_max_response_size(&mut self, bytes: usize) -> io::Result<()> {
++        if bytes == 0 || bytes < self.buffer.used() {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "response limit is smaller than buffered data",
++            ));
++        }
++        self.max_response_size = bytes;
++        Ok(())
++    }
++
++    pub(crate) fn set_max_nesting(&mut self, depth: usize) -> io::Result<()> {
++        if depth == 0 || depth < self.nesting.depth {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "nesting limit is smaller than current response depth",
++            ));
++        }
++        self.nesting.max_depth = depth;
++        Ok(())
++    }
++
++    pub(crate) fn set_command_limits(&mut self, responses: usize, bytes: usize) -> io::Result<()> {
++        if responses == 0 || bytes == 0 {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "command response and byte limits must be non-zero",
++            ));
++        }
++        self.max_command_responses = responses;
++        self.max_command_bytes = bytes;
++        Ok(())
++    }
++
++    /// Start accounting for a newly-written tagged command. Callers drain an
++    /// abandoned prior command before invoking this, so dropping a response
++    /// stream cannot reset the old command's budget.
++    pub(crate) fn begin_command(&mut self) {
++        self.command_responses = 0;
++        self.command_bytes = 0;
++        self.command_budget_active = true;
++    }
++
++    fn observe_command_response(&mut self, bytes: usize) -> io::Result<()> {
++        if !self.command_budget_active {
++            return Ok(());
++        }
++        let responses = charge_usize(self.command_responses, 1, self.max_command_responses)
++            .ok_or_else(|| {
++                io::Error::other("incoming command exceeds configured response-count limit")
++            })?;
++        let aggregate_bytes = charge_usize(self.command_bytes, bytes, self.max_command_bytes)
++            .ok_or_else(|| {
++                io::Error::other("incoming command exceeds configured aggregate byte limit")
++            })?;
++        self.command_responses = responses;
++        self.command_bytes = aggregate_bytes;
++        Ok(())
++    }
++
+     /// Attempts to decode a single response from the buffer.
+     ///
+     /// Returns `None` if the buffer does not contain enough data.
+@@ -103,9 +188,13 @@
+ 
+         let res = ResponseData::try_new_or_recover(block, |buf| {
+             let buf = &buf[..self.buffer.used()];
+-            log::trace!("decode: input: {:?}", std::str::from_utf8(buf));
++            log::trace!("decode: buffered bytes: {}", buf.len());
+             match imap_proto::Response::parse(buf) {
+                 Ok((remaining, response)) => {
++                    let response_bytes = buf.len() - remaining.len();
++                    if let Err(error) = self.observe_command_response(response_bytes) {
++                        return Err(Some(error));
++                    }
+                     // TODO: figure out if we can use a minimum required size for a response.
+                     self.decode_needs = 0;
+                     self.buffer.reset_with_data(remaining);
+@@ -113,7 +202,15 @@
+                 }
+                 Err(nom::Err::Incomplete(Needed::Size(min))) => {
+                     log::trace!("decode: incomplete data, need minimum {min} bytes");
+-                    self.decode_needs = self.buffer.used() + usize::from(min);
++                    let Some(needed) = self.buffer.used().checked_add(usize::from(min)) else {
++                        return Err(Some(io::Error::other("incoming data too large")));
++                    };
++                    if needed > self.max_response_size {
++                        return Err(Some(io::Error::other(
++                            "incoming response exceeds configured size limit",
++                        )));
++                    }
++                    self.decode_needs = needed;
+                     Err(None)
+                 }
+                 Err(nom::Err::Incomplete(_)) => {
+@@ -123,16 +220,19 @@
+                 }
+                 Err(other) => {
+                     self.decode_needs = 0;
+-                    Err(Some(io::Error::other(format!(
+-                        "{:?} during parsing of {:?}",
+-                        other,
+-                        String::from_utf8_lossy(buf)
+-                    ))))
++                    Err(Some(io::Error::other(format!("{other:?} during parsing"))))
+                 }
+             }
+         });
+         match res {
+-            Ok(response) => Ok(Some(response)),
++            Ok(response) => {
++                self.nesting.reset();
++                // The bytes have already passed this check. Rebuilding the
++                // incremental state is required because a parsed response may
++                // leave the start of the next response in the buffer.
++                self.nesting.scan(self.buffer.used_slice())?;
++                Ok(Some(response))
++            }
+             Err((heads, err)) => {
+                 self.buffer.return_block(heads);
+                 match err {
+@@ -152,8 +252,18 @@
+             return Poll::Ready(Some(Ok(response)));
+         }
+         loop {
+-            this.buffer.ensure_capacity(this.decode_needs)?;
++            if this.decode_needs > this.max_response_size
++                || this.buffer.used() >= this.max_response_size
++            {
++                return Poll::Ready(Some(Err(io::Error::other(
++                    "incoming response exceeds configured size limit",
++                ))));
++            }
++            this.buffer.ensure_capacity(this.max_response_size)?;
++            let remaining_budget = this.max_response_size - this.buffer.used();
+             let buf = this.buffer.free_as_mut_slice();
++            let read_len = buf.len().min(remaining_budget);
++            let buf = &mut buf[..read_len];
+ 
+             // The buffer should have at least one byte free
+             // before we try reading into it
+@@ -182,6 +292,7 @@
+                 }
+                 return Poll::Ready(None);
+             }
++            this.nesting.scan(&buf[..num_bytes_read])?;
+             this.buffer.extend_used(num_bytes_read);
+             if let Some(response) = this.decode()? {
+                 return Poll::Ready(Some(Ok(response)));
+@@ -200,7 +311,6 @@
+ 
+ impl Buffer {
+     const BLOCK_SIZE: usize = 1024 * 4;
+-    const MAX_CAPACITY: usize = 512 * 1024 * 1024; // 512 MiB
+ 
+     fn new() -> Self {
+         Self {
+@@ -214,6 +324,10 @@
+         self.offset
+     }
+ 
++    fn used_slice(&self) -> &[u8] {
++        &self.block[..self.offset]
++    }
++
+     /// Returns the unused part of the buffer to which new data can be written.
+     fn free_as_mut_slice(&mut self) -> &mut [u8] {
+         &mut self.block[self.offset..]
+@@ -237,19 +351,15 @@
+     }
+ 
+     /// Ensure the buffer has free capacity, optionally ensuring minimum buffer size.
+-    fn ensure_capacity(&mut self, required: usize) -> io::Result<()> {
++    fn ensure_capacity(&mut self, max_capacity: usize) -> io::Result<()> {
+         let free_bytes: usize = self.block.len() - self.offset;
+-        let extra_bytes_needed: usize = required.saturating_sub(self.block.len());
+-        if free_bytes == 0 || extra_bytes_needed > 0 {
+-            let increase = std::cmp::max(Buffer::BLOCK_SIZE, extra_bytes_needed);
+-            self.grow(increase)?;
++        if free_bytes == 0 {
++            self.grow(Buffer::BLOCK_SIZE, max_capacity)?;
+         }
+ 
+         // Assert that the buffer at least one free byte.
+         debug_assert!(self.offset < self.block.len());
+ 
+-        // Assert that the buffer has at least the required capacity.
+-        debug_assert!(self.block.len() >= required);
+         Ok(())
+     }
+ 
+@@ -262,13 +372,14 @@
+     ///
+     /// [`BLOCK_SIZE`]: Self::BLOCK_SIZE
+     /// [`MAX_CAPACITY`]: Self::MAX_CAPACITY
+-    fn grow(&mut self, num_bytes: usize) -> io::Result<()> {
++    fn grow(&mut self, num_bytes: usize, max_capacity: usize) -> io::Result<()> {
+         let min_size = self.block.len() + num_bytes;
+-        let new_size = match min_size % Self::BLOCK_SIZE {
++        let rounded_size = match min_size % Self::BLOCK_SIZE {
+             0 => min_size,
+             n => min_size + (Self::BLOCK_SIZE - n),
+         };
+-        if new_size > Self::MAX_CAPACITY {
++        let new_size = rounded_size.min(max_capacity);
++        if new_size <= self.block.len() {
+             Err(io::Error::other("incoming data too large"))
+         } else {
+             self.block.resize(new_size, 0);
+@@ -316,6 +427,120 @@
+     }
+ }
+ 
++#[derive(Debug)]
++struct NestingValidator {
++    depth: usize,
++    max_depth: usize,
++    state: ScanState,
++}
++
++#[derive(Debug)]
++enum ScanState {
++    Normal,
++    Quoted { escaped: bool },
++    LiteralLength { value: usize, saw_digit: bool },
++    LiteralCr { value: usize },
++    LiteralLf { value: usize },
++    LiteralData { remaining: usize },
++}
++
++impl NestingValidator {
++    fn new(max_depth: usize) -> Self {
++        Self {
++            depth: 0,
++            max_depth,
++            state: ScanState::Normal,
++        }
++    }
++
++    fn reset(&mut self) {
++        self.depth = 0;
++        self.state = ScanState::Normal;
++    }
++
++    fn scan(&mut self, bytes: &[u8]) -> io::Result<()> {
++        let mut index = 0;
++        while index < bytes.len() {
++            if let ScanState::LiteralData { remaining: 0 } = self.state {
++                self.state = ScanState::Normal;
++                continue;
++            }
++
++            let byte = bytes[index];
++            let mut consume = true;
++            match &mut self.state {
++                ScanState::Normal => match byte {
++                    b'"' => self.state = ScanState::Quoted { escaped: false },
++                    b'(' => {
++                        self.depth += 1;
++                        if self.depth > self.max_depth {
++                            return Err(io::Error::new(
++                                io::ErrorKind::InvalidData,
++                                "incoming response exceeds configured nesting limit",
++                            ));
++                        }
++                    }
++                    b')' => self.depth = self.depth.saturating_sub(1),
++                    b'{' => {
++                        self.state = ScanState::LiteralLength {
++                            value: 0,
++                            saw_digit: false,
++                        }
++                    }
++                    _ => {}
++                },
++                ScanState::Quoted { escaped } => {
++                    if *escaped {
++                        *escaped = false;
++                    } else if byte == b'\\' {
++                        *escaped = true;
++                    } else if byte == b'"' {
++                        self.state = ScanState::Normal;
++                    }
++                }
++                ScanState::LiteralLength { value, saw_digit } => match byte {
++                    b'0'..=b'9' => {
++                        *saw_digit = true;
++                        *value = value
++                            .checked_mul(10)
++                            .and_then(|n| n.checked_add(usize::from(byte - b'0')))
++                            .ok_or_else(|| io::Error::other("literal length overflow"))?;
++                    }
++                    b'+' => {}
++                    b'}' if *saw_digit => {
++                        self.state = ScanState::LiteralCr { value: *value };
++                    }
++                    _ => {
++                        self.state = ScanState::Normal;
++                        consume = false;
++                    }
++                },
++                ScanState::LiteralCr { value } => {
++                    if byte == b'\r' {
++                        self.state = ScanState::LiteralLf { value: *value };
++                    } else {
++                        self.state = ScanState::Normal;
++                        consume = false;
++                    }
++                }
++                ScanState::LiteralLf { value } => {
++                    if byte == b'\n' {
++                        self.state = ScanState::LiteralData { remaining: *value };
++                    } else {
++                        self.state = ScanState::Normal;
++                        consume = false;
++                    }
++                }
++                ScanState::LiteralData { remaining } => *remaining -= 1,
++            }
++            if consume {
++                index += 1;
++            }
++        }
++        Ok(())
++    }
++}
++
+ impl fmt::Debug for Buffer {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.debug_struct("Buffer")
+@@ -520,13 +745,14 @@
+     fn test_buffer_grow() {
+         let mut buf = Buffer::new();
+         assert_eq!(buf.block.len(), Buffer::BLOCK_SIZE);
+-        buf.grow(1).unwrap();
++        buf.grow(1, 4 * Buffer::BLOCK_SIZE).unwrap();
+         assert_eq!(buf.block.len(), 2 * Buffer::BLOCK_SIZE);
+ 
+-        buf.grow(Buffer::BLOCK_SIZE + 1).unwrap();
++        buf.grow(Buffer::BLOCK_SIZE + 1, 4 * Buffer::BLOCK_SIZE)
++            .unwrap();
+         assert_eq!(buf.block.len(), 4 * Buffer::BLOCK_SIZE);
+ 
+-        let ret = buf.grow(Buffer::MAX_CAPACITY);
++        let ret = buf.grow(1, 4 * Buffer::BLOCK_SIZE);
+         assert!(ret.is_err());
+     }
+ 
+@@ -538,8 +764,8 @@
+         assert_eq!(buf.free_as_mut_slice().len(), 1);
+         assert_eq!(buf.block.len(), Buffer::BLOCK_SIZE);
+ 
+-        // Still has capacity, no size request.
+-        buf.ensure_capacity(0).unwrap();
++        // Still has capacity.
++        buf.ensure_capacity(3 * Buffer::BLOCK_SIZE).unwrap();
+         assert_eq!(buf.free_as_mut_slice().len(), 1);
+         assert_eq!(buf.block.len(), Buffer::BLOCK_SIZE);
+ 
+@@ -548,17 +774,17 @@
+         assert_eq!(buf.free_as_mut_slice().len(), 0);
+         assert_eq!(buf.block.len(), Buffer::BLOCK_SIZE);
+ 
+-        // No capacity, no size request.
+-        buf.ensure_capacity(0).unwrap();
++        // No capacity: grow by one block, rather than to an advertised literal.
++        buf.ensure_capacity(3 * Buffer::BLOCK_SIZE).unwrap();
+         assert_eq!(buf.free_as_mut_slice().len(), Buffer::BLOCK_SIZE);
+         assert_eq!(buf.block.len(), 2 * Buffer::BLOCK_SIZE);
+ 
+-        // Some capacity, size request.
++        // Existing free capacity does not trigger speculative allocation.
+         buf.extend_used(5);
+         assert_eq!(buf.offset, Buffer::BLOCK_SIZE + 5);
+-        buf.ensure_capacity(3 * Buffer::BLOCK_SIZE - 6).unwrap();
+-        assert_eq!(buf.free_as_mut_slice().len(), 2 * Buffer::BLOCK_SIZE - 5);
+-        assert_eq!(buf.block.len(), 3 * Buffer::BLOCK_SIZE);
++        buf.ensure_capacity(3 * Buffer::BLOCK_SIZE).unwrap();
++        assert_eq!(buf.free_as_mut_slice().len(), Buffer::BLOCK_SIZE - 5);
++        assert_eq!(buf.block.len(), 2 * Buffer::BLOCK_SIZE);
+     }
+ 
+     /// Regression test for a bug in ensure_capacity() caused
+@@ -575,9 +801,8 @@
+     fn test_ensure_capacity_loop() {
+         let mut buf = Buffer::new();
+ 
+-        for i in 1..500 {
+-            // Ask for `i` bytes.
+-            buf.ensure_capacity(i).unwrap();
++        for _ in 1..500 {
++            buf.ensure_capacity(500 * Buffer::BLOCK_SIZE).unwrap();
+ 
+             // Test that we can read at least 1 byte.
+             let free = buf.free_as_mut_slice();
+@@ -587,9 +812,9 @@
+             // Use as much as allowed.
+             buf.extend_used(used);
+ 
+-            // Test that we can read at least as much as requested.
++            // Return the allocation and continue growing one block at a time.
+             let block = buf.take_block();
+-            assert!(block.len() >= i);
++            assert!(block.len() >= Buffer::BLOCK_SIZE);
+             buf.return_block(block);
+         }
+     }
+@@ -598,7 +823,7 @@
+     fn test_buffer_take_and_return_block() {
+         // This test identifies blocks by their size.
+         let mut buf = Buffer::new();
+-        buf.grow(1).unwrap();
++        buf.grow(1, 2 * Buffer::BLOCK_SIZE).unwrap();
+         let block_size = buf.block.len();
+ 
+         let block = buf.take_block();
+diff -ru async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/lib.rs /home/user/mail-client/vendor/async-imap/src/lib.rs
+--- async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/lib.rs	2026-09-30 11:47:06.000000000 -0700
++++ /home/user/mail-client/vendor/async-imap/src/lib.rs	2026-11-20 15:11:19.275107789 -0800
+@@ -81,9 +81,6 @@
+ 
+ #[cfg(all(feature = "runtime-tokio", feature = "runtime-async-std"))]
+ compile_error!("only one of 'runtime-async-std' or 'runtime-tokio' features must be enabled");
+-#[macro_use]
+-extern crate pin_utils;
+-
+ // Reexport imap_proto for easier access.
+ pub use imap_proto;
+ 
+diff -ru async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/mock_stream.rs /home/user/mail-client/vendor/async-imap/src/mock_stream.rs
+--- async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/mock_stream.rs	2026-09-30 11:47:06.000000000 -0700
++++ /home/user/mail-client/vendor/async-imap/src/mock_stream.rs	2026-11-20 15:11:19.275107789 -0800
+@@ -55,7 +55,7 @@
+             return Poll::Ready(Ok(()));
+         }
+         if self.err_on_read {
+-            return Poll::Ready(Err(Error::new(ErrorKind::Other, "MockStream Error")));
++            return Poll::Ready(Err(Error::other("MockStream Error")));
+         }
+         if self.read_pos >= self.read_buf.len() {
+             return Poll::Ready(Err(Error::new(ErrorKind::UnexpectedEof, "EOF")));
+diff -ru async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/parse.rs /home/user/mail-client/vendor/async-imap/src/parse.rs
+--- async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/parse.rs	2026-09-30 11:47:06.000000000 -0700
++++ /home/user/mail-client/vendor/async-imap/src/parse.rs	2026-11-20 15:11:19.275107789 -0800
+@@ -1,8 +1,9 @@
+ use std::collections::HashSet;
++use std::pin::Pin;
++use std::task::{Context, Poll};
+ 
+-use async_channel as channel;
+ use futures_util::stream::Stream;
+-use futures_util::{StreamExt as _, TryStreamExt as _, io};
++use futures_util::{TryStreamExt as _, io};
+ use imap_proto::rfc5464::Metadata;
+ use imap_proto::{self, MailboxDatum, RequestId, Response};
+ 
+@@ -10,15 +11,151 @@
+ use crate::types::ResponseData;
+ use crate::types::*;
+ 
+-pub(crate) fn parse_names<T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>(
++/// Return the result carried by a tagged completion for `command_tag`.
++///
++/// IMAP commands are not successful until their matching tagged `OK` response
++/// is received.  Untagged data before a tagged `NO`/`BAD`, or before EOF, must
++/// never be mistaken for a successful command.
++pub(crate) fn command_completion(
++    response: &ResponseData,
++    command_tag: &RequestId,
++) -> Option<Result<()>> {
++    let Response::Done {
++        tag,
++        status,
++        outcome,
++    } = response.parsed()
++    else {
++        return None;
++    };
++    if tag != command_tag {
++        return None;
++    }
++
++    use imap_proto::Status;
++    Some(match status {
++        Status::Ok => Ok(()),
++        Status::Bad => Err(Error::Bad(format!("outcome: {outcome:?}"))),
++        Status::No => Err(Error::No(format!("outcome: {outcome:?}"))),
++        _ => Err(Error::Io(io::Error::other(format!(
++            "status: {status:?}, outcome: {outcome:?}"
++        )))),
++    })
++}
++
++/// Read one non-completion response for a command.
++///
++/// `Ok(None)` means that a matching tagged `OK` was consumed.  EOF before a
++/// matching completion is a connection failure, not successful completion.
++pub(crate) async fn next_command_response<T>(
+     stream: &mut T,
+-    unsolicited: channel::Sender<UnsolicitedResponse>,
++    pending_command: &mut Option<RequestId>,
++    command_tag: &RequestId,
++) -> Result<Option<ResponseData>>
++where
++    T: Stream<Item = io::Result<ResponseData>> + Unpin,
++{
++    let response = match stream.try_next().await {
++        Ok(Some(response)) => response,
++        Ok(None) => {
++            *pending_command = None;
++            return Err(Error::ConnectionLost);
++        }
++        Err(error) => {
++            *pending_command = None;
++            return Err(error.into());
++        }
++    };
++    if let Some(result) = command_completion(&response, command_tag) {
++        *pending_command = None;
++        result?;
++        Ok(None)
++    } else {
++        Ok(Some(response))
++    }
++}
++
++/// A command response stream which consumes and validates tagged completion.
++///
++/// `pending_command` remains set if this value is dropped early.  The
++/// connection drains that command before it writes another one, preventing a
++/// cancelled or partially-consumed command from contaminating the next call.
++pub(crate) struct CommandStream<'a, T> {
++    stream: &'a mut T,
++    pending_command: &'a mut Option<RequestId>,
+     command_tag: RequestId,
+-) -> impl Stream<Item = Result<Name>> + '_ + Send + Unpin {
++    finished: bool,
++}
++
++impl<'a, T> CommandStream<'a, T> {
++    pub(crate) fn new(
++        stream: &'a mut T,
++        pending_command: &'a mut Option<RequestId>,
++        command_tag: RequestId,
++    ) -> Self {
++        *pending_command = Some(command_tag.clone());
++        Self {
++            stream,
++            pending_command,
++            command_tag,
++            finished: false,
++        }
++    }
++
++    fn finish(&mut self) {
++        self.finished = true;
++        *self.pending_command = None;
++    }
++}
++
++impl<T: Unpin> Unpin for CommandStream<'_, T> {}
++
++impl<T> Stream for CommandStream<'_, T>
++where
++    T: Stream<Item = io::Result<ResponseData>> + Unpin,
++{
++    type Item = Result<ResponseData>;
++
++    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
++        if self.finished {
++            return Poll::Ready(None);
++        }
++
++        match Pin::new(&mut *self.stream).poll_next(cx) {
++            Poll::Pending => Poll::Pending,
++            Poll::Ready(None) => {
++                self.finish();
++                Poll::Ready(Some(Err(Error::ConnectionLost)))
++            }
++            Poll::Ready(Some(Err(error))) => {
++                self.finish();
++                Poll::Ready(Some(Err(error.into())))
++            }
++            Poll::Ready(Some(Ok(response))) => {
++                if let Some(result) = command_completion(&response, &self.command_tag) {
++                    self.finish();
++                    match result {
++                        Ok(()) => Poll::Ready(None),
++                        Err(error) => Poll::Ready(Some(Err(error))),
++                    }
++                } else {
++                    Poll::Ready(Some(Ok(response)))
++                }
++            }
++        }
++    }
++}
++
++pub(crate) fn parse_names<'a, T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>(
++    stream: &'a mut T,
++    pending_command: &'a mut Option<RequestId>,
++    unsolicited: UnsolicitedSender,
++    command_tag: RequestId,
++) -> impl Stream<Item = Result<Name>> + 'a + Send + Unpin {
+     use futures_util::{FutureExt, StreamExt};
+ 
+     StreamExt::filter_map(
+-        StreamExt::take_while(stream, move |res| filter(res, &command_tag)),
++        CommandStream::new(stream, pending_command, command_tag),
+         move |resp| {
+             let unsolicited = unsolicited.clone();
+             async move {
+@@ -33,7 +170,7 @@
+                             None
+                         }
+                     },
+-                    Err(err) => Some(Err(err.into())),
++                    Err(err) => Some(Err(err)),
+                 }
+             }
+             .boxed()
+@@ -41,36 +178,16 @@
+     )
+ }
+ 
+-pub(crate) fn filter(
+-    res: &io::Result<ResponseData>,
+-    command_tag: &RequestId,
+-) -> impl Future<Output = bool> + use<> {
+-    let val = filter_sync(res, command_tag);
+-    futures_util::future::ready(val)
+-}
+-
+-pub(crate) fn filter_sync(res: &io::Result<ResponseData>, command_tag: &RequestId) -> bool {
+-    match res {
+-        Ok(res) => match res.parsed() {
+-            Response::Done { tag, .. } => tag != command_tag,
+-            _ => true,
+-        },
+-        Err(_err) => {
+-            // Do not filter out the errors such as unexpected EOF.
+-            true
+-        }
+-    }
+-}
+-
+-pub(crate) fn parse_fetches<T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>(
+-    stream: &mut T,
+-    unsolicited: channel::Sender<UnsolicitedResponse>,
++pub(crate) fn parse_fetches<'a, T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>(
++    stream: &'a mut T,
++    pending_command: &'a mut Option<RequestId>,
++    unsolicited: UnsolicitedSender,
+     command_tag: RequestId,
+-) -> impl Stream<Item = Result<Fetch>> + '_ + Send + Unpin {
++) -> impl Stream<Item = Result<Fetch>> + 'a + Send + Unpin {
+     use futures_util::{FutureExt, StreamExt};
+ 
+     StreamExt::filter_map(
+-        StreamExt::take_while(stream, move |res| filter(res, &command_tag)),
++        CommandStream::new(stream, pending_command, command_tag),
+         move |resp| {
+             let unsolicited = unsolicited.clone();
+ 
+@@ -83,7 +200,7 @@
+                             None
+                         }
+                     },
+-                    Err(err) => Some(Err(err.into())),
++                    Err(err) => Some(Err(err)),
+                 }
+             }
+             .boxed()
+@@ -93,38 +210,18 @@
+ 
+ pub(crate) async fn parse_status<T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>(
+     stream: &mut T,
++    pending_command: &mut Option<RequestId>,
+     expected_mailbox: &str,
+-    unsolicited: channel::Sender<UnsolicitedResponse>,
++    unsolicited: UnsolicitedSender,
+     command_tag: RequestId,
+ ) -> Result<Mailbox> {
+     let mut mbox = Mailbox::default();
+ 
+-    while let Some(resp) = stream.try_next().await? {
++    loop {
++        let Some(resp) = next_command_response(stream, pending_command, &command_tag).await? else {
++            break;
++        };
+         match resp.parsed() {
+-            Response::Done {
+-                tag,
+-                status,
+-                outcome,
+-                ..
+-            } if tag == &command_tag => {
+-                use imap_proto::Status;
+-                match status {
+-                    Status::Ok => {
+-                        break;
+-                    }
+-                    Status::Bad => {
+-                        return Err(Error::Bad(format!("outcome: {outcome:?}")));
+-                    }
+-                    Status::No => {
+-                        return Err(Error::No(format!("outcome: {outcome:?}")));
+-                    }
+-                    _ => {
+-                        return Err(Error::Io(io::Error::other(format!(
+-                            "status: {status:?}, outcome: {outcome:?}"
+-                        ))));
+-                    }
+-                }
+-            }
+             Response::MailboxData(MailboxDatum::Status { mailbox, status })
+                 if mailbox == expected_mailbox =>
+             {
+@@ -153,15 +250,16 @@
+     Ok(mbox)
+ }
+ 
+-pub(crate) fn parse_expunge<T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>(
+-    stream: &mut T,
+-    unsolicited: channel::Sender<UnsolicitedResponse>,
++pub(crate) fn parse_expunge<'a, T: Stream<Item = io::Result<ResponseData>> + Unpin + Send>(
++    stream: &'a mut T,
++    pending_command: &'a mut Option<RequestId>,
++    unsolicited: UnsolicitedSender,
+     command_tag: RequestId,
+-) -> impl Stream<Item = Result<u32>> + '_ + Send {
++) -> impl Stream<Item = Result<u32>> + 'a + Send {
+     use futures_util::StreamExt;
+ 
+     StreamExt::filter_map(
+-        StreamExt::take_while(stream, move |res| filter(res, &command_tag)),
++        CommandStream::new(stream, pending_command, command_tag),
+         move |resp| {
+             let unsolicited = unsolicited.clone();
+ 
+@@ -174,7 +272,7 @@
+                             None
+                         }
+                     },
+-                    Err(err) => Some(Err(err.into())),
++                    Err(err) => Some(Err(err)),
+                 }
+             }
+         },
+@@ -183,16 +281,16 @@
+ 
+ pub(crate) async fn parse_capabilities<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
+     stream: &mut T,
+-    unsolicited: channel::Sender<UnsolicitedResponse>,
++    pending_command: &mut Option<RequestId>,
++    unsolicited: UnsolicitedSender,
+     command_tag: RequestId,
+ ) -> Result<Capabilities> {
+     let mut caps: HashSet<Capability> = HashSet::new();
+ 
+-    while let Some(resp) = stream
+-        .take_while(|res| filter(res, &command_tag))
+-        .try_next()
+-        .await?
+-    {
++    loop {
++        let Some(resp) = next_command_response(stream, pending_command, &command_tag).await? else {
++            break;
++        };
+         match resp.parsed() {
+             Response::Capabilities(cs) => {
+                 for c in cs {
+@@ -210,14 +308,14 @@
+ 
+ pub(crate) async fn parse_noop<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
+     stream: &mut T,
+-    unsolicited: channel::Sender<UnsolicitedResponse>,
++    pending_command: &mut Option<RequestId>,
++    unsolicited: UnsolicitedSender,
+     command_tag: RequestId,
+ ) -> Result<()> {
+-    while let Some(resp) = stream
+-        .take_while(|res| filter(res, &command_tag))
+-        .try_next()
+-        .await?
+-    {
++    loop {
++        let Some(resp) = next_command_response(stream, pending_command, &command_tag).await? else {
++            break;
++        };
+         handle_unilateral(resp, unsolicited.clone());
+     }
+ 
+@@ -226,37 +324,17 @@
+ 
+ pub(crate) async fn parse_mailbox<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
+     stream: &mut T,
+-    unsolicited: channel::Sender<UnsolicitedResponse>,
++    pending_command: &mut Option<RequestId>,
++    unsolicited: UnsolicitedSender,
+     command_tag: RequestId,
+ ) -> Result<Mailbox> {
+     let mut mailbox = Mailbox::default();
+ 
+-    while let Some(resp) = stream.try_next().await? {
++    loop {
++        let Some(resp) = next_command_response(stream, pending_command, &command_tag).await? else {
++            break;
++        };
+         match resp.parsed() {
+-            Response::Done {
+-                tag,
+-                status,
+-                outcome,
+-                ..
+-            } if tag == &command_tag => {
+-                use imap_proto::Status;
+-                match status {
+-                    Status::Ok => {
+-                        break;
+-                    }
+-                    Status::Bad => {
+-                        return Err(Error::Bad(format!("outcome: {outcome:?}")));
+-                    }
+-                    Status::No => {
+-                        return Err(Error::No(format!("outcome: {outcome:?}")));
+-                    }
+-                    _ => {
+-                        return Err(Error::Io(io::Error::other(format!(
+-                            "status: {status:?}, outcome: {outcome:?}"
+-                        ))));
+-                    }
+-                }
+-            }
+             Response::Data { status, outcome } => {
+                 use imap_proto::Status;
+ 
+@@ -326,18 +404,171 @@
+     Ok(mailbox)
+ }
+ 
++pub(crate) async fn parse_qresync_select<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
++    stream: &mut T,
++    pending_command: &mut Option<RequestId>,
++    unsolicited: UnsolicitedSender,
++    command_tag: RequestId,
++) -> Result<QresyncSelect> {
++    let mut mailbox = Mailbox::default();
++    let mut vanished = Vec::new();
++    let mut changed = Vec::new();
++
++    loop {
++        let Some(resp) = next_command_response(stream, pending_command, &command_tag).await? else {
++            break;
++        };
++        match resp.parsed() {
++            Response::Vanished { uids, .. } => vanished.extend(uids.iter().cloned()),
++            Response::Fetch(..) => changed.push(Fetch::new(resp)),
++            Response::Data { status, outcome } => {
++                use imap_proto::Status;
++
++                match status {
++                    Status::Ok => {
++                        use imap_proto::ResponseCode;
++                        match &outcome.code {
++                            Some(ResponseCode::UidValidity(uid)) => {
++                                mailbox.uid_validity = Some(*uid);
++                            }
++                            Some(ResponseCode::UidNext(uid_next)) => {
++                                mailbox.uid_next = Some(*uid_next);
++                            }
++                            Some(ResponseCode::HighestModSeq(highest_modseq)) => {
++                                mailbox.highest_modseq = Some(*highest_modseq);
++                            }
++                            Some(ResponseCode::Unseen(sequence)) => {
++                                mailbox.unseen = Some(*sequence);
++                            }
++                            Some(ResponseCode::PermanentFlags(flags)) => {
++                                mailbox.permanent_flags.extend(
++                                    flags.iter().map(|flag| (*flag).to_string()).map(Flag::from),
++                                );
++                            }
++                            _ => {}
++                        }
++                    }
++                    Status::Bad => {
++                        return Err(Error::Bad(format!("outcome: {outcome:?}")));
++                    }
++                    Status::No => {
++                        return Err(Error::No(format!("outcome: {outcome:?}")));
++                    }
++                    _ => {
++                        return Err(Error::Io(io::Error::other(format!(
++                            "status: {status:?}, outcome: {outcome:?}"
++                        ))));
++                    }
++                }
++            }
++            Response::MailboxData(datum) => match datum {
++                MailboxDatum::Status { .. } => handle_unilateral(resp, unsolicited.clone()),
++                MailboxDatum::Exists(exists) => mailbox.exists = *exists,
++                MailboxDatum::Recent(recent) => mailbox.recent = *recent,
++                MailboxDatum::Flags(flags) => mailbox
++                    .flags
++                    .extend(flags.iter().map(|flag| (*flag).to_string()).map(Flag::from)),
++                MailboxDatum::List { .. }
++                | MailboxDatum::MetadataSolicited { .. }
++                | MailboxDatum::MetadataUnsolicited { .. }
++                | MailboxDatum::Search { .. }
++                | MailboxDatum::Sort { .. } => {}
++                _ => {}
++            },
++            _ => handle_unilateral(resp, unsolicited.clone()),
++        }
++    }
++
++    Ok(QresyncSelect {
++        mailbox,
++        vanished,
++        changed,
++    })
++}
++
++pub(crate) async fn parse_copy_uid<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
++    stream: &mut T,
++    pending_command: &mut Option<RequestId>,
++    unsolicited: UnsolicitedSender,
++    command_tag: RequestId,
++) -> Result<Option<CopyUid>> {
++    let mut mapping = None;
++    loop {
++        let response = match stream.try_next().await {
++            Ok(Some(response)) => response,
++            Ok(None) => {
++                *pending_command = None;
++                return Err(Error::ConnectionLost);
++            }
++            Err(error) => {
++                *pending_command = None;
++                return Err(error.into());
++            }
++        };
++        match response.parsed() {
++            Response::Done {
++                tag,
++                status,
++                outcome,
++            } if tag == &command_tag => {
++                *pending_command = None;
++                if let Some(value) = copy_uid_from_code(outcome.code.as_ref()) {
++                    mapping = Some(value);
++                }
++                use imap_proto::Status;
++                return match status {
++                    Status::Ok => Ok(mapping),
++                    Status::Bad => Err(Error::Bad(format!("outcome: {outcome:?}"))),
++                    Status::No => Err(Error::No(format!("outcome: {outcome:?}"))),
++                    _ => Err(Error::Io(io::Error::other(format!(
++                        "status: {status:?}, outcome: {outcome:?}"
++                    )))),
++                };
++            }
++            Response::Data { outcome, .. } => {
++                if let Some(value) = copy_uid_from_code(outcome.code.as_ref()) {
++                    mapping = Some(value);
++                } else {
++                    handle_unilateral(response, unsolicited.clone());
++                }
++            }
++            _ => handle_unilateral(response, unsolicited.clone()),
++        }
++    }
++}
++
++fn copy_uid_from_code(code: Option<&imap_proto::ResponseCode<'_>>) -> Option<CopyUid> {
++    let Some(imap_proto::ResponseCode::CopyUid(uid_validity, source, destination)) = code else {
++        return None;
++    };
++    Some(CopyUid {
++        uid_validity: *uid_validity,
++        source: source.iter().map(uid_set_member_range).collect(),
++        destination: destination.iter().map(uid_set_member_range).collect(),
++    })
++}
++
++fn uid_set_member_range(
++    member: &imap_proto::rfc4315::UidSetMember,
++) -> std::ops::RangeInclusive<Uid> {
++    match member {
++        imap_proto::rfc4315::UidSetMember::Uid(uid) => *uid..=*uid,
++        imap_proto::rfc4315::UidSetMember::UidRange(range) => range.clone(),
++    }
++}
++
+ pub(crate) async fn parse_ids<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
+     stream: &mut T,
+-    unsolicited: channel::Sender<UnsolicitedResponse>,
++    pending_command: &mut Option<RequestId>,
++    unsolicited: UnsolicitedSender,
+     command_tag: RequestId,
+ ) -> Result<HashSet<u32>> {
+     let mut ids: HashSet<u32> = HashSet::new();
+ 
+-    while let Some(resp) = stream
+-        .take_while(|res| filter(res, &command_tag))
+-        .try_next()
+-        .await?
+-    {
++    loop {
++        let Some(resp) = next_command_response(stream, pending_command, &command_tag).await? else {
++            break;
++        };
+         match resp.parsed() {
+             Response::MailboxData(MailboxDatum::Search(cs)) => {
+                 for c in cs {
+@@ -356,16 +587,16 @@
+ /// Parses [GETMETADATA](https://www.rfc-editor.org/info/rfc5464) response.
+ pub(crate) async fn parse_metadata<T: Stream<Item = io::Result<ResponseData>> + Unpin>(
+     stream: &mut T,
++    pending_command: &mut Option<RequestId>,
+     mailbox_name: &str,
+-    unsolicited: channel::Sender<UnsolicitedResponse>,
++    unsolicited: UnsolicitedSender,
+     command_tag: RequestId,
+ ) -> Result<Vec<Metadata>> {
+     let mut res_values = Vec::new();
+-    while let Some(resp) = stream
+-        .take_while(|res| filter(res, &command_tag))
+-        .try_next()
+-        .await?
+-    {
++    loop {
++        let Some(resp) = next_command_response(stream, pending_command, &command_tag).await? else {
++            break;
++        };
+         match resp.parsed() {
+             // METADATA Response with Values
+             // <https://datatracker.ietf.org/doc/html/rfc5464.html#section-4.4.1>
+@@ -393,30 +624,25 @@
+ /// If the channel is full or closed,
+ /// i.e. the responses are not being consumed,
+ /// ignores new responses.
+-pub(crate) fn handle_unilateral(
+-    res: ResponseData,
+-    unsolicited: channel::Sender<UnsolicitedResponse>,
+-) {
++pub(crate) fn handle_unilateral(res: ResponseData, unsolicited: UnsolicitedSender) {
+     match res.parsed() {
+         Response::MailboxData(MailboxDatum::Status { mailbox, status }) => {
+-            unsolicited
+-                .try_send(UnsolicitedResponse::Status {
+-                    mailbox: (mailbox.as_ref()).into(),
+-                    attributes: status.to_vec(),
+-                })
+-                .ok();
++            unsolicited.send(UnsolicitedResponse::Status {
++                mailbox: (mailbox.as_ref()).into(),
++                attributes: status.to_vec(),
++            });
+         }
+         Response::MailboxData(MailboxDatum::Recent(n)) => {
+-            unsolicited.try_send(UnsolicitedResponse::Recent(*n)).ok();
++            unsolicited.send(UnsolicitedResponse::Recent(*n));
+         }
+         Response::MailboxData(MailboxDatum::Exists(n)) => {
+-            unsolicited.try_send(UnsolicitedResponse::Exists(*n)).ok();
++            unsolicited.send(UnsolicitedResponse::Exists(*n));
+         }
+         Response::Expunge(n) => {
+-            unsolicited.try_send(UnsolicitedResponse::Expunge(*n)).ok();
++            unsolicited.send(UnsolicitedResponse::Expunge(*n));
+         }
+         _ => {
+-            unsolicited.try_send(UnsolicitedResponse::Other(res)).ok();
++            unsolicited.send(UnsolicitedResponse::Other(res));
+         }
+     }
+ }
+@@ -424,11 +650,21 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use async_channel::bounded;
+     use bytes::BytesMut;
+ 
++    fn bounded(
++        capacity: usize,
++    ) -> (
++        UnsolicitedSender,
++        async_channel::Receiver<UnsolicitedResponse>,
++    ) {
++        UnsolicitedSender::bounded(capacity)
++    }
++
+     fn input_stream(data: &[&str]) -> Vec<io::Result<ResponseData>> {
+         data.iter()
++            .copied()
++            .chain(std::iter::once("A0001 OK completed\r\n"))
+             .map(|line| {
+                 let block = BytesMut::from(line.as_bytes());
+                 ResponseData::try_new(block, |bytes| -> io::Result<_> {
+@@ -450,7 +686,10 @@
+         let mut stream = async_std::stream::from_iter(responses);
+         let (send, recv) = bounded(10);
+         let id = RequestId("A0001".into());
+-        let capabilities = parse_capabilities(&mut stream, send, id).await.unwrap();
++        let mut pending = Some(id.clone());
++        let capabilities = parse_capabilities(&mut stream, &mut pending, send, id)
++            .await
++            .unwrap();
+         // shouldn't be any unexpected responses parsed
+         assert!(recv.is_empty());
+         assert_eq!(capabilities.len(), 4);
+@@ -469,7 +708,10 @@
+ 
+         let (send, recv) = bounded(10);
+         let id = RequestId("A0001".into());
+-        let capabilities = parse_capabilities(&mut stream, send, id).await.unwrap();
++        let mut pending = Some(id.clone());
++        let capabilities = parse_capabilities(&mut stream, &mut pending, send, id)
++            .await
++            .unwrap();
+ 
+         // shouldn't be any unexpected responses parsed
+         assert!(recv.is_empty());
+@@ -481,6 +723,59 @@
+ 
+     #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+     #[cfg_attr(feature = "runtime-async-std", async_std::test)]
++    async fn parse_qresync_select_preserves_changes_and_vanished_uids() {
++        let responses = input_stream(&[
++            "* FLAGS (\\Seen \\Answered)\r\n",
++            "* 4 EXISTS\r\n",
++            "* OK [UIDVALIDITY 7] UIDs valid\r\n",
++            "* OK [UIDNEXT 12] Predicted next UID\r\n",
++            "* OK [HIGHESTMODSEQ 99] Highest\r\n",
++            "* VANISHED (EARLIER) 2:3,9\r\n",
++            "* 1 FETCH (UID 4 FLAGS (\\Seen) MODSEQ (99))\r\n",
++        ]);
++        let mut stream = async_std::stream::from_iter(responses);
++        let (send, recv) = bounded(10);
++        let id = RequestId("A0001".into());
++        let mut pending = Some(id.clone());
++
++        let selected = parse_qresync_select(&mut stream, &mut pending, send, id)
++            .await
++            .unwrap();
++
++        assert!(recv.is_empty());
++        assert_eq!(selected.mailbox.exists, 4);
++        assert_eq!(selected.mailbox.uid_validity, Some(7));
++        assert_eq!(selected.mailbox.uid_next, Some(12));
++        assert_eq!(selected.mailbox.highest_modseq, Some(99));
++        assert_eq!(selected.vanished, vec![2..=3, 9..=9]);
++        assert_eq!(selected.changed.len(), 1);
++        assert_eq!(selected.changed[0].uid, Some(4));
++        assert_eq!(selected.changed[0].modseq, Some(99));
++        assert!(selected.changed[0].flags().any(|flag| flag == Flag::Seen));
++    }
++
++    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
++    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
++    async fn parse_copy_uid_preserves_uidplus_mapping() {
++        let responses = input_stream(&["* OK [COPYUID 1511554416 142,399 41:42] Copied UIDs\r\n"]);
++        let mut stream = async_std::stream::from_iter(responses);
++        let (send, recv) = bounded(10);
++        let id = RequestId("A0001".into());
++        let mut pending = Some(id.clone());
++
++        let mapping = parse_copy_uid(&mut stream, &mut pending, send, id)
++            .await
++            .unwrap()
++            .unwrap();
++
++        assert!(recv.is_empty());
++        assert_eq!(mapping.uid_validity, 1_511_554_416);
++        assert_eq!(mapping.source, vec![142..=142, 399..=399]);
++        assert_eq!(mapping.destination, vec![41..=42]);
++    }
++
++    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
++    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+     #[should_panic]
+     async fn parse_capability_invalid_test() {
+         let (send, recv) = bounded(10);
+@@ -488,7 +783,8 @@
+         let mut stream = async_std::stream::from_iter(responses);
+ 
+         let id = RequestId("A0001".into());
+-        parse_capabilities(&mut stream, send.clone(), id)
++        let mut pending = Some(id.clone());
++        parse_capabilities(&mut stream, &mut pending, send.clone(), id)
+             .await
+             .unwrap();
+         assert!(recv.is_empty());
+@@ -502,7 +798,8 @@
+         let mut stream = async_std::stream::from_iter(responses);
+ 
+         let id = RequestId("A0001".into());
+-        let names: Vec<_> = parse_names(&mut stream, send, id)
++        let mut pending = None;
++        let names: Vec<_> = parse_names(&mut stream, &mut pending, send, id)
+             .try_collect::<Vec<Name>>()
+             .await
+             .unwrap();
+@@ -522,9 +819,10 @@
+         let (send, recv) = bounded(10);
+         let responses = input_stream(&[]);
+         let mut stream = async_std::stream::from_iter(responses);
+-        let id = RequestId("a".into());
++        let id = RequestId("A0001".into());
++        let mut pending = None;
+ 
+-        let fetches = parse_fetches(&mut stream, send, id)
++        let fetches = parse_fetches(&mut stream, &mut pending, send, id)
+             .try_collect::<Vec<_>>()
+             .await
+             .unwrap();
+@@ -541,9 +839,10 @@
+             "* 25 FETCH (FLAGS (\\Seen))\r\n",
+         ]);
+         let mut stream = async_std::stream::from_iter(responses);
+-        let id = RequestId("a".into());
++        let id = RequestId("A0001".into());
++        let mut pending = None;
+ 
+-        let fetches = parse_fetches(&mut stream, send, id)
++        let fetches = parse_fetches(&mut stream, &mut pending, send, id)
+             .try_collect::<Vec<_>>()
+             .await
+             .unwrap();
+@@ -569,9 +868,10 @@
+         let (send, recv) = bounded(10);
+         let responses = input_stream(&["* 37 FETCH (UID 74)\r\n", "* 1 RECENT\r\n"]);
+         let mut stream = async_std::stream::from_iter(responses);
+-        let id = RequestId("a".into());
++        let id = RequestId("A0001".into());
++        let mut pending = None;
+ 
+-        let fetches = parse_fetches(&mut stream, send, id)
++        let fetches = parse_fetches(&mut stream, &mut pending, send, id)
+             .try_collect::<Vec<_>>()
+             .await
+             .unwrap();
+@@ -593,7 +893,8 @@
+         let mut stream = async_std::stream::from_iter(responses);
+ 
+         let id = RequestId("A0001".into());
+-        let names = parse_names(&mut stream, send, id)
++        let mut pending = None;
++        let names = parse_names(&mut stream, &mut pending, send, id)
+             .try_collect::<Vec<_>>()
+             .await
+             .unwrap();
+@@ -623,7 +924,10 @@
+         let expected_capabilities = &["IMAP4rev1", "STARTTLS", "AUTH=GSSAPI", "LOGINDISABLED"];
+ 
+         let id = RequestId("A0001".into());
+-        let capabilities = parse_capabilities(&mut stream, send, id).await.unwrap();
++        let mut pending = Some(id.clone());
++        let capabilities = parse_capabilities(&mut stream, &mut pending, send, id)
++            .await
++            .unwrap();
+ 
+         assert_eq!(capabilities.len(), 4);
+         for e in expected_capabilities {
+@@ -657,7 +961,10 @@
+         let mut stream = async_std::stream::from_iter(responses);
+ 
+         let id = RequestId("A0001".into());
+-        let ids = parse_ids(&mut stream, send, id).await.unwrap();
++        let mut pending = Some(id.clone());
++        let ids = parse_ids(&mut stream, &mut pending, send, id)
++            .await
++            .unwrap();
+ 
+         assert_eq!(ids, [23, 42, 4711].iter().cloned().collect());
+ 
+@@ -687,7 +994,10 @@
+         let mut stream = async_std::stream::from_iter(responses);
+ 
+         let id = RequestId("A0001".into());
+-        let ids = parse_ids(&mut stream, send, id).await.unwrap();
++        let mut pending = Some(id.clone());
++        let ids = parse_ids(&mut stream, &mut pending, send, id)
++            .await
++            .unwrap();
+ 
+         assert!(recv.is_empty());
+         let ids: HashSet<u32> = ids.iter().cloned().collect();
+@@ -718,7 +1028,10 @@
+         let mut stream = async_std::stream::from_iter(responses);
+ 
+         let id = RequestId("A0001".into());
+-        let ids = parse_ids(&mut stream, send, id).await.unwrap();
++        let mut pending = Some(id.clone());
++        let ids = parse_ids(&mut stream, &mut pending, send, id)
++            .await
++            .unwrap();
+ 
+         assert!(recv.is_empty());
+         let ids: HashSet<u32> = ids.iter().cloned().collect();
+@@ -735,7 +1048,8 @@
+         let mut stream = async_std::stream::from_iter(responses);
+ 
+         let id = RequestId("A0003".into());
+-        let mailbox = parse_mailbox(&mut stream, send, id).await;
++        let mut pending = Some(id.clone());
++        let mailbox = parse_mailbox(&mut stream, &mut pending, send, id).await;
+         assert!(recv.is_empty());
+ 
+         assert!(matches!(mailbox, Err(Error::No(_))));
+diff -ru async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/types/fetch.rs /home/user/mail-client/vendor/async-imap/src/types/fetch.rs
+--- async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/types/fetch.rs	2026-09-30 11:47:06.000000000 -0700
++++ /home/user/mail-client/vendor/async-imap/src/types/fetch.rs	2026-12-06 23:28:09.452891915 -0800
+@@ -264,4 +264,15 @@
+             unreachable!()
+         }
+     }
++
++    /// Extract the RFC 8474 `EMAILID` of a `FETCH` response.
++    pub fn email_id(&self) -> Option<&str> {
++        let Response::Fetch(_, attributes) = self.response.parsed() else {
++            return None;
++        };
++        attributes.iter().find_map(|attribute| match attribute {
++            AttributeValue::EmailId(id) => Some(id.as_ref()),
++            _ => None,
++        })
++    }
+ }
+diff -ru async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/types/mailbox.rs /home/user/mail-client/vendor/async-imap/src/types/mailbox.rs
+--- async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/types/mailbox.rs	2026-09-30 11:47:06.000000000 -0700
++++ /home/user/mail-client/vendor/async-imap/src/types/mailbox.rs	2026-11-20 15:11:19.275107789 -0800
+@@ -1,4 +1,4 @@
+-use super::{Flag, Uid};
++use super::{Fetch, Flag, Uid};
+ use std::fmt;
+ 
+ /// Meta-information about an IMAP mailbox, as returned by
+@@ -40,6 +40,35 @@
+     pub highest_modseq: Option<u64>,
+ }
+ 
++/// State returned by a QRESYNC mailbox selection.
++///
++/// In addition to the ordinary mailbox metadata, the server can report UIDs
++/// which vanished since the supplied modification sequence and current flag
++/// state for messages which changed.  Keeping these responses attached to the
++/// command result prevents callers from having to infer UID deletions from
++/// sequence-number `EXPUNGE` notifications.
++#[derive(Debug)]
++pub struct QresyncSelect {
++    /// Ordinary selected-mailbox metadata.
++    pub mailbox: Mailbox,
++    /// UID ranges which no longer exist in this UIDVALIDITY epoch.
++    pub vanished: Vec<std::ops::RangeInclusive<Uid>>,
++    /// Message metadata returned for messages changed since the supplied
++    /// modification sequence.
++    pub changed: Vec<Fetch>,
++}
++
++/// UID mapping returned by servers supporting UIDPLUS after COPY or MOVE.
++#[derive(Clone, Debug, Eq, PartialEq)]
++pub struct CopyUid {
++    /// UIDVALIDITY of the destination mailbox.
++    pub uid_validity: u32,
++    /// Source UID set, in server response order.
++    pub source: Vec<std::ops::RangeInclusive<Uid>>,
++    /// Destination UID set corresponding positionally to `source`.
++    pub destination: Vec<std::ops::RangeInclusive<Uid>>,
++}
++
+ impl fmt::Display for Mailbox {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         write!(
+diff -ru async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/types/mod.rs /home/user/mail-client/vendor/async-imap/src/types/mod.rs
+--- async-imap-31fde98fceb5b9bde726807419992f8d84b1f193/src/types/mod.rs	2026-09-30 11:47:06.000000000 -0700
++++ /home/user/mail-client/vendor/async-imap/src/types/mod.rs	2026-11-20 15:11:19.275107789 -0800
+@@ -192,7 +192,7 @@
+ }
+ 
+ mod mailbox;
+-pub use self::mailbox::Mailbox;
++pub use self::mailbox::{CopyUid, Mailbox, QresyncSelect};
+ 
+ mod fetch;
+ pub use self::fetch::Fetch;
+@@ -277,6 +277,45 @@
+     /// sequence numbers 9, 8, 7, 6, and 5.
+     // TODO: the spec doesn't seem to say anything about when these may be received as unsolicited?
+     Expunge(u32),
++    /// The bounded unsolicited-response queue overflowed.
++    ///
++    /// At least one update was discarded. Callers must resynchronize mailbox
++    /// state (for example with `NOOP`, `STATUS`, or a fresh `SELECT`) before
++    /// relying on cached sequence numbers or counts.
++    Overflow,
+     /// Any other kind of unsolicted response.
+     Other(ResponseData),
+ }
++
++/// Bounded unsolicited-response producer which makes queue overflow visible.
++#[derive(Debug, Clone)]
++pub(crate) struct UnsolicitedSender {
++    sender: async_channel::Sender<UnsolicitedResponse>,
++    receiver: async_channel::Receiver<UnsolicitedResponse>,
++}
++
++impl UnsolicitedSender {
++    pub(crate) fn bounded(capacity: usize) -> (Self, async_channel::Receiver<UnsolicitedResponse>) {
++        let (sender, receiver) = async_channel::bounded(capacity);
++        (
++            Self {
++                sender,
++                receiver: receiver.clone(),
++            },
++            receiver,
++        )
++    }
++
++    pub(crate) fn send(&self, response: UnsolicitedResponse) {
++        match self.sender.try_send(response) {
++            Ok(()) | Err(async_channel::TrySendError::Closed(_)) => {}
++            Err(async_channel::TrySendError::Full(_)) => {
++                // Reserve one bounded slot for an explicit loss marker.  The
++                // consumer can then resynchronize instead of acting on a
++                // silently incomplete update sequence.
++                let _ = self.receiver.try_recv();
++                let _ = self.sender.try_send(UnsolicitedResponse::Overflow);
++            }
++        }
++    }
++}
