@@ -1,11 +1,22 @@
-# Linux release artifacts
+# Release artifacts
 
-Each tagged Lizard Mail release publishes four separate assets:
+Each tagged Lizard Mail release publishes the Linux terminal client and three
+desktop bundles as separate downloads.
 
-- `lizard-mail-VERSION-linux-x86_64-musl.tar.gz` — portable archive;
-- `lizard-mail_VERSION-1_amd64.deb` — Debian-family package;
-- `lizard-mail-VERSION-1.x86_64.rpm` — RPM-family package; and
-- `SHA256SUMS` — checksums for the three payloads.
+- `lizard-mail-VERSION-linux-x86_64-musl.tar.gz` — portable terminal client.
+- `lizard-mail_VERSION-1_amd64.deb` — Debian-family terminal package.
+- `lizard-mail-VERSION-1.x86_64.rpm` — RPM-family terminal package.
+- `lizard-mail-gui-VERSION-linux-x86_64.tar.gz` — Linux desktop bundle.
+- `lizard-mail-gui-VERSION-macos-arm64.zip` — Apple Silicon app bundle.
+- `lizard-mail-gui-VERSION-windows-x86_64.zip` — Windows desktop bundle.
+- `SHA256SUMS` — SHA-256 checksums for all six downloads.
+
+Pushing a `vVERSION` tag starts all four build jobs from the tagged commit.
+The release job publishes their archives and packages together after the
+build jobs succeed. To rebuild an existing release, run `linux-artifacts`
+from the default branch and enter the existing tag in `release_tag`.
+
+## Linux terminal packages
 
 There is deliberately no loose `lizard-mail-tui` download. A functioning and
 secure installation is a matched set of five executables: the interactive
@@ -62,25 +73,26 @@ the standalone seccomp probes, verifies `SHA256SUMS`, and emits GitHub build
 provenance attestations. Tagged `vVERSION` builds become permanent GitHub
 Release assets only when the tag, checkout and crate versions all agree.
 
-## Linux desktop testing artifact
+## Linux desktop bundle
 
-Open a `linux-artifacts` run and download the `lizard-mail-gui-linux-x86_64-…`
-artifact. Unzip the Actions download, extract the inner tarball, and keep the
-three isolated workers beside the GUI executable. The build targets glibc
-2.35 or newer and uses the system FreeType library and DejaVu fonts. On
-Debian and Ubuntu, install `libfreetype6` and `fonts-dejavu`.
+Download the desktop tarball from Releases. For a development build, open a
+`linux-artifacts` run and extract the inner tarball from its Actions artifact.
+Keep the three isolated workers beside the GUI executable. The build targets
+glibc 2.35 or newer and uses the system FreeType library and DejaVu fonts.
+On Debian and Ubuntu, install `libfreetype6` and `fonts-dejavu`.
 
 ```sh
-tar -xzf lizard-mail-gui-linux-x86_64.tar.gz
+tar -xzf lizard-mail-gui-*-linux-x86_64.tar.gz
 cd lizard-mail-gui-linux-x86_64
 ./lizard-mail-gui
 ```
 
 ## macOS GUI bundle
 
-Download the desktop artifact from a `macos-gui-renderer` run and expand
-the inner ZIP to obtain `Lizard Mail.app`. The artifact uses the runner's
-architecture and an ad hoc signature.
+Expand the desktop ZIP from Releases to obtain `Lizard Mail.app`. For a
+development build, download the artifact from a `macos-gui-renderer` run and
+expand its inner ZIP. The app uses the runner's architecture and an ad hoc
+signature.
 
 On macOS 14 or later, install the Xcode command-line tools and the Rust
 toolchain pinned in the workspace. Extract the official
@@ -135,10 +147,11 @@ in the output.
 & '.\target\Lizard Mail\lizard-mail-gui.exe'
 ```
 
-Keep the GUI, renderer and IMAP worker executables together. The packaging script grants the renderer's
-specific AppContainer SID read/execute access to just the worker executable.
-After extracting a desktop artifact from a `windows-gui-renderer` run, run the
-bundled `initialize-windows-renderer.ps1` in PowerShell to restore the grant.
+Keep the GUI, renderer and IMAP worker executables together. The packaging
+script grants the renderer's specific AppContainer SID read/execute access
+to just the worker executable. After extracting the desktop ZIP from
+Releases or the artifact from a `windows-gui-renderer` run, run the bundled
+`initialize-windows-renderer.ps1` in PowerShell to restore the grant.
 You can also apply it directly with `icacls.exe`.
 
 ```powershell

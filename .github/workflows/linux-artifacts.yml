@@ -15,8 +15,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-artifacts-${{ github.ref }}
-  cancel-in-progress: true
+  group: linux-artifacts-${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release_tag }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,16 +24,57 @@ env:
   TARGET: x86_64-unknown-linux-musl
 
 jobs:
+  resolve-source:
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: checkout
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          persist-credentials: false
+
+      - name: Verify the release version
+        id: release
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$RELEASE_TAG" ]]; then
+            version=$(env -u GITHUB_REF_TYPE python3 tests/release_version.py --print-version)
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z.+-]*$ || "$RELEASE_TAG" != "v$version" ]]; then
+              echo "release tag $RELEASE_TAG does not match package version v$version" >&2
+              exit 1
+            fi
+            gui_version=$(python3 - <<'PY'
+          import tomllib
+          with open("crates/mail-gui/Cargo.toml", "rb") as manifest:
+              print(tomllib.load(manifest)["package"]["version"])
+          PY
+            )
+            if [[ "$gui_version" != "$version" ]]; then
+              echo "desktop version $gui_version does not match release version $version" >&2
+              exit 1
+            fi
+          fi
+          echo "tag=$RELEASE_TAG" >>"$GITHUB_OUTPUT"
+
   desktop-linux:
+    needs: resolve-source
     runs-on: ubuntu-22.04
     timeout-minutes: 60
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_RELEASE_DEBUG: 0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.release_tag || github.ref }}
+          ref: ${{ needs.resolve-source.outputs.commit }}
 
       - name: Install desktop build dependencies
         run: |
@@ -61,38 +102,43 @@ jobs:
           tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/$bundle.tar.gz" "$bundle"
 
       - name: Upload Linux desktop artifact
+        id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: lizard-mail-gui-linux-x86_64-${{ github.sha }}
+          name: lizard-mail-gui-linux-x86_64-${{ needs.resolve-source.outputs.commit }}
           path: ${{ runner.temp }}/lizard-mail-gui-linux-x86_64.tar.gz
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
+          overwrite: true
 
   portable-linux:
+    needs: resolve-source
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      version: ${{ steps.package.outputs.version }}
     permissions:
       attestations: write
-      contents: write
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.release_tag || github.ref }}
+          ref: ${{ needs.resolve-source.outputs.commit }}
 
       - name: Install artifact inspection tools
         run: |
           sudo apt-get update
           sudo apt-get install -y binutils file rpm
 
-      - name: Build and reproduce the complete release
+      - name: Build and reproduce the Linux terminal packages
         id: package
         shell: bash
         run: |
           set -euo pipefail
-          python3 tests/release_version.py
-          version=$(python3 tests/release_version.py --print-version)
+          version=$(env -u GITHUB_REF_TYPE python3 tests/release_version.py --print-version)
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
             packaging/run-reproducible-build.sh \
               --target "$TARGET" --output release
@@ -218,9 +264,10 @@ jobs:
           subject-path: release/*
 
       - name: Upload Linux release artifacts
+        id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: lizard-mail-${{ steps.package.outputs.version }}-linux-x86_64-${{ github.sha }}
+          name: lizard-mail-${{ steps.package.outputs.version }}-linux-x86_64-${{ needs.resolve-source.outputs.commit }}
           path: |
             release/lizard-mail-*-linux-x86_64-musl.tar.gz
             release/lizard-mail_*.deb
@@ -229,41 +276,88 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
+          overwrite: true
+
+  desktop-macos:
+    needs: resolve-source
+    if: needs.resolve-source.outputs.tag != ''
+    uses: ./.github/workflows/macos-gui-renderer.yml
+    with:
+      source_commit: ${{ needs.resolve-source.outputs.commit }}
+
+  desktop-windows:
+    needs: resolve-source
+    if: needs.resolve-source.outputs.tag != ''
+    uses: ./.github/workflows/windows-gui-renderer.yml
+    with:
+      source_commit: ${{ needs.resolve-source.outputs.commit }}
+
+  publish-release:
+    needs: [resolve-source, portable-linux, desktop-linux, desktop-macos, desktop-windows]
+    if: needs.resolve-source.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download the built release artifacts
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          artifact-ids: >-
+            ${{ needs.portable-linux.outputs.artifact_id }},
+            ${{ needs.desktop-linux.outputs.artifact_id }},
+            ${{ needs.desktop-macos.outputs.artifact_id }},
+            ${{ needs.desktop-windows.outputs.artifact_id }}
+          path: release
+          merge-multiple: true
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ needs.resolve-source.outputs.tag }}
+          path: tag-source
+          persist-credentials: false
 
       - name: Publish permanent release assets
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.resolve-source.outputs.tag }}
+          SOURCE_COMMIT: ${{ needs.resolve-source.outputs.commit }}
+          VERSION: ${{ needs.portable-linux.outputs.version }}
+          MACOS_ARCH: ${{ needs.desktop-macos.outputs.architecture }}
         shell: bash
         run: |
           set -euo pipefail
-          tag=${RELEASE_TAG:-$GITHUB_REF_NAME}
-          if [[ ! "$tag" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]; then
-            echo "invalid release tag: $tag" >&2
+          if [[ "$(git -C ../tag-source rev-parse HEAD)" != "$SOURCE_COMMIT" ]]; then
+            echo "release tag $RELEASE_TAG changed during the build" >&2
             exit 1
           fi
-          if [[ "$tag" != "v$PACKAGE_VERSION" ]]; then
-            echo "release tag $tag does not match package version $PACKAGE_VERSION" >&2
-            exit 1
-          fi
-          if [[ "$(git rev-list -n 1 "$tag")" != "$(git rev-parse HEAD)" ]]; then
-            echo "checked-out commit does not match $tag" >&2
-            exit 1
-          fi
+          sha256sum --check --strict SHA256SUMS
+          case "$MACOS_ARCH" in
+            ARM64) macos_arch=arm64 ;;
+            X64) macos_arch=x86_64 ;;
+            *) echo "unsupported macOS architecture: $MACOS_ARCH" >&2; exit 1 ;;
+          esac
+          linux="lizard-mail-gui-$VERSION-linux-x86_64.tar.gz"
+          macos="lizard-mail-gui-$VERSION-macos-$macos_arch.zip"
+          windows="lizard-mail-gui-$VERSION-windows-x86_64.zip"
+          mv -- lizard-mail-gui-linux-x86_64.tar.gz "$linux"
+          mv -- lizard-mail-macos.zip "$macos"
+          mv -- lizard-mail-windows.zip "$windows"
+          shopt -s failglob
           assets=(
-            release/lizard-mail-*-linux-x86_64-musl.tar.gz
-            release/lizard-mail_*.deb
-            release/lizard-mail-*.rpm
-            release/SHA256SUMS
+            lizard-mail-*-linux-x86_64-musl.tar.gz
+            lizard-mail_*.deb
+            lizard-mail-*.x86_64.rpm
+            "$linux" "$macos" "$windows"
           )
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "${assets[@]}" --clobber
+          sha256sum -- "${assets[@]}" > SHA256SUMS
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" SHA256SUMS --clobber
           else
-            gh release create "$tag" \
+            gh release create "$RELEASE_TAG" \
               --verify-tag \
-              --title "Lizard Mail ${tag#v}" \
+              --title "Lizard Mail $VERSION" \
               --generate-notes \
-              "${assets[@]}"
+              "${assets[@]}" SHA256SUMS
           fi

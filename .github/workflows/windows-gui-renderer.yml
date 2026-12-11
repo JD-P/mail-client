@@ -2,6 +2,7 @@ name: windows-gui-renderer
 
 on:
   push:
+    branches: ['**']
     paths:
       - '.github/workflows/windows-gui-renderer.yml'
       - 'packaging/**'
@@ -22,24 +23,36 @@ on:
       - 'crates/**'
       - 'vendor/**'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_commit:
+        required: true
+        type: string
+    outputs:
+      artifact_id:
+        value: ${{ jobs.desktop-renderer.outputs.artifact_id }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-gui-renderer-${{ github.ref }}
+  group: windows-gui-renderer-${{ inputs.source_commit || github.ref }}
   cancel-in-progress: true
 
 jobs:
   desktop-renderer:
     runs-on: windows-2025
     timeout-minutes: 55
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     env:
       CC: clang-cl
       CXX: clang-cl
       CARGO_PROFILE_RELEASE_DEBUG: 0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.source_commit }}
       - name: Restore native build cache
         id: build-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -48,7 +61,7 @@ jobs:
             ~/.cargo/git
             ~/.cargo/registry
             target/release
-          key: windows-gui-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          key: windows-gui-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ inputs.source_commit || github.sha }}
           restore-keys: windows-gui-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Install the compatible Clang toolchain
         run: |
@@ -107,13 +120,21 @@ jobs:
           $env:LIZARD_TEST_IMAP_WORKER = Join-Path $env:RUNNER_TEMP 'Lizard Mail/lizard-mail-sync-worker.exe'
           cargo test --locked --release -p lizard-mail-backend --test desktop_imap -- --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'Windows IMAP synchronization test failed.' }
+      - name: Archive the Windows release bundle
+        if: inputs.source_commit != ''
+        run: |
+          $app = Join-Path $env:RUNNER_TEMP 'Lizard Mail'
+          $archive = Join-Path $env:RUNNER_TEMP 'lizard-mail-windows.zip'
+          Compress-Archive -LiteralPath $app -DestinationPath $archive
       - name: Upload Windows desktop artifact
+        id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: lizard-mail-gui-windows-${{ runner.arch }}-${{ github.sha }}
-          path: ${{ runner.temp }}/Lizard Mail/
+          name: lizard-mail-gui-windows-${{ runner.arch }}-${{ inputs.source_commit || github.sha }}
+          path: ${{ inputs.source_commit && format('{0}/lizard-mail-windows.zip', runner.temp) || format('{0}/Lizard Mail/', runner.temp) }}
           if-no-files-found: error
           retention-days: 30
+          overwrite: true
       - name: Save native build cache
         if: always() && steps.build-cache.outputs.cache-primary-key != '' && steps.build-cache.outputs.cache-matched-key == ''
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
