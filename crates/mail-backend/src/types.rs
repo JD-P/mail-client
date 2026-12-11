@@ -1963,8 +1963,9 @@ pub struct MessageFilter {
     #[serde(default)]
     pub workflow: Option<WorkflowView>,
     /// Restrict results to messages authored by one of these exact RFC 5322
-    /// addresses. Matching is case-insensitive; recipients and other thread
-    /// participants never satisfy this filter.
+    /// addresses. Domains are case-insensitive, while local parts retain SMTP
+    /// case semantics; recipients and other thread participants never satisfy
+    /// this filter.
     #[serde(default)]
     pub from_addresses: Vec<String>,
     /// Restrict results to exact normalized List-Id values.

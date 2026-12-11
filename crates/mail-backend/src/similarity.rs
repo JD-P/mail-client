@@ -342,7 +342,7 @@ impl SimilarityRules {
         let connection = self.0.inner.connection.lock().await;
         let mut rows = connection
             .query(
-                "SELECT 1 FROM contact_addresses WHERE lower(address) = ?1 LIMIT 1",
+                "SELECT 1 FROM contact_addresses WHERE address = ?1 COLLATE BINARY LIMIT 1",
                 (sender_address.clone(),),
             )
             .await?;
@@ -502,14 +502,14 @@ impl SimilarityRules {
                             EXISTS (
                                 SELECT 1 FROM messages m
                                 JOIN contact_addresses ca
-                                    ON ca.address = m.from_address COLLATE NOCASE
+                                    ON ca.address = m.from_identity COLLATE BINARY
                                 JOIN contact_relationships cr ON cr.contact_id = ca.contact_id
                                 WHERE m.thread_id = t.id AND cr.may_create_obligations = 1
                             ),
                             EXISTS (
                                 SELECT 1 FROM messages m
                                 JOIN contact_addresses ca
-                                    ON ca.address = m.from_address COLLATE NOCASE
+                                    ON ca.address = m.from_identity COLLATE BINARY
                                 JOIN contact_relationships cr ON cr.contact_id = ca.contact_id
                                 WHERE m.thread_id = t.id AND cr.may_create_obligations = 0
                             )
@@ -559,7 +559,7 @@ impl SimilarityRules {
             let mut rows = connection
                 .query(
                     format!(
-                        "SELECT DISTINCT lower(from_address) FROM messages WHERE id IN ({placeholders}) AND from_address IS NOT NULL"
+                        "SELECT DISTINCT from_identity FROM messages WHERE id IN ({placeholders}) AND from_identity IS NOT NULL"
                     ),
                     params_from_iter(
                         chunk
@@ -583,7 +583,7 @@ impl SimilarityRules {
             let mut rows = connection
                 .query(
                     format!(
-                        "SELECT id, name, sender_address, seed_message_id, route, cutoff_millis, enabled, created_at, updated_at, profile_subject, profile_body_text FROM workflow_similarity_rules WHERE enabled = 1 AND sender_address IN ({placeholders}) ORDER BY id"
+                        "SELECT id, name, sender_address, seed_message_id, route, cutoff_millis, enabled, created_at, updated_at, profile_subject, profile_body_text FROM workflow_similarity_rules WHERE enabled = 1 AND sender_address COLLATE BINARY IN ({placeholders}) ORDER BY id"
                     ),
                     params_from_iter(
                         chunk
@@ -714,7 +714,7 @@ fn bounded_text(value: &str, bytes: usize) -> String {
 }
 
 fn normalize_address(value: &str) -> String {
-    value.trim().to_lowercase()
+    crate::identity::normalize_address(value).unwrap_or_else(|_| value.trim().to_owned())
 }
 
 fn route_text(route: WarmRoute) -> &'static str {

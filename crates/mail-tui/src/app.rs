@@ -2861,7 +2861,9 @@ impl MailApp {
         let Some(address) = address else {
             return "unknown sender".into();
         };
-        if let Some(name) = self.contact_names.get(&address.to_lowercase()) {
+        if let Some(name) = lizard_mail_backend::mailbox_identity(address)
+            .and_then(|identity| self.contact_names.get(&identity))
+        {
             return format!("{name} <{address}>");
         }
         match claimed_name.filter(|name| !name.trim().is_empty()) {
@@ -2872,7 +2874,7 @@ impl MailApp {
 
     pub fn contact_name(&self, address: &str) -> Option<&str> {
         self.contact_names
-            .get(&address.to_lowercase())
+            .get(&lizard_mail_backend::mailbox_identity(address)?)
             .map(String::as_str)
     }
 
@@ -4369,10 +4371,10 @@ impl MailApp {
             .contacts
             .iter()
             .find(|contact| {
-                contact
-                    .addresses
-                    .iter()
-                    .any(|candidate| candidate.address.eq_ignore_ascii_case(address))
+                contact.addresses.iter().any(|candidate| {
+                    lizard_mail_backend::mailbox_identity(&candidate.address)
+                        == lizard_mail_backend::mailbox_identity(address)
+                })
             })
             .cloned()
         else {
@@ -4402,7 +4404,9 @@ impl MailApp {
             self.status = Some("This message has no usable From address".into());
             return Ok(());
         };
-        if self.contact_names.contains_key(&address.to_lowercase()) {
+        if lizard_mail_backend::mailbox_identity(&address)
+            .is_some_and(|identity| self.contact_names.contains_key(&identity))
+        {
             self.status = Some("This sender is already in Contacts".into());
             return Ok(());
         }
@@ -4435,7 +4439,10 @@ impl MailApp {
                 let accepted_name = editor
                     .original_addresses
                     .iter()
-                    .find(|existing| existing.address.eq_ignore_ascii_case(address))
+                    .find(|existing| {
+                        lizard_mail_backend::mailbox_identity(&existing.address)
+                            == lizard_mail_backend::mailbox_identity(address)
+                    })
                     .and_then(|existing| existing.accepted_name.clone());
                 ContactAddress {
                     address: address.to_owned(),
@@ -9856,7 +9863,9 @@ impl MailApp {
         };
         let seed_message_id = thread.as_ref().and_then(|thread| {
             thread.messages.iter().rev().find_map(|message| {
-                let address = message.summary.from_address.as_deref()?.to_lowercase();
+                let address = lizard_mail_backend::mailbox_identity(
+                    message.summary.from_address.as_deref()?,
+                )?;
                 self.contact_names
                     .contains_key(&address)
                     .then_some(message.summary.id)
@@ -10598,9 +10607,10 @@ impl MailApp {
         self.contact_names.clear();
         for contact in &self.contacts {
             for address in &contact.addresses {
-                let normalized = address.address.to_lowercase();
-                self.contact_names
-                    .insert(normalized, contact.display_name.clone());
+                if let Some(normalized) = lizard_mail_backend::mailbox_identity(&address.address) {
+                    self.contact_names
+                        .insert(normalized, contact.display_name.clone());
+                }
             }
         }
     }
@@ -10728,9 +10738,10 @@ fn parse_recipient_list(value: &str) -> Result<Vec<String>> {
                 "invalid recipient address: {address:?}"
             )));
         }
+        let identity = lizard_mail_backend::mailbox_identity(address);
         if !recipients
             .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(address))
+            .any(|existing: &String| lizard_mail_backend::mailbox_identity(existing) == identity)
         {
             recipients.push(address.to_owned());
         }

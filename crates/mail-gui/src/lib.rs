@@ -1574,11 +1574,12 @@ impl App {
     }
 
     fn contact_for_address(&self, address: &str) -> Option<&Contact> {
+        let identity = lizard_mail_backend::mailbox_identity(address)?;
         self.contacts.iter().find(|contact| {
-            contact
-                .addresses
-                .iter()
-                .any(|candidate| candidate.address.eq_ignore_ascii_case(address))
+            contact.addresses.iter().any(|candidate| {
+                lizard_mail_backend::mailbox_identity(&candidate.address).as_deref()
+                    == Some(identity.as_str())
+            })
         })
     }
 
@@ -3473,7 +3474,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             .summary
                             .from_address
                             .as_deref()
-                            .is_some_and(|address| address.eq_ignore_ascii_case(&sender))
+                            .and_then(lizard_mail_backend::mailbox_identity)
+                            .zip(lizard_mail_backend::mailbox_identity(&sender))
+                            .is_some_and(|(address, sender)| address == sender)
                     }) {
                         mail.remote.preference.policy = relationship.remote_content;
                         mail.remote.prompt = None;
@@ -5042,7 +5045,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     for mail in app.loaded.values_mut() {
                         let from = mail.message.summary.from_address.as_deref();
                         if output.contact.addresses.iter().any(|address| {
-                            from.is_some_and(|from| from.eq_ignore_ascii_case(&address.address))
+                            from.and_then(lizard_mail_backend::mailbox_identity)
+                                .zip(lizard_mail_backend::mailbox_identity(&address.address))
+                                .is_some_and(|(from, address)| from == address)
                         }) {
                             mail.remote.preference.policy = policy;
                             if policy != RemoteContentPolicy::Ask {
@@ -5060,7 +5065,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             .and_then(|message| message.summary.from_address.as_deref())
                             .is_some_and(|address| {
                                 output.contact.addresses.iter().any(|candidate| {
-                                    candidate.address.eq_ignore_ascii_case(address)
+                                    lizard_mail_backend::mailbox_identity(&candidate.address)
+                                        == lizard_mail_backend::mailbox_identity(address)
                                 })
                             });
                         if saved_sender {
@@ -15420,7 +15426,10 @@ async fn save_contact(
                     contact
                         .addresses
                         .iter()
-                        .find(|candidate| candidate.address.eq_ignore_ascii_case(&address))
+                        .find(|candidate| {
+                            lizard_mail_backend::mailbox_identity(&candidate.address)
+                                == lizard_mail_backend::mailbox_identity(&address)
+                        })
                         .and_then(|candidate| candidate.accepted_name.clone())
                 }),
                 address,
@@ -17419,9 +17428,10 @@ fn parse_recipient_list(value: &str) -> Result<Vec<String>, String> {
         if address.len() > 320 || address.chars().any(char::is_control) || !address.contains('@') {
             return Err(format!("Invalid recipient address: {address:?}"));
         }
+        let identity = lizard_mail_backend::mailbox_identity(address);
         if !recipients
             .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(address))
+            .any(|existing: &String| lizard_mail_backend::mailbox_identity(existing) == identity)
         {
             recipients.push(address.to_owned());
         }

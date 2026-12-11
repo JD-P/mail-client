@@ -1,6 +1,8 @@
 mod waiting;
 
-use crate::backend::{insert_event, COLD_PREDICATE, PUBLISHED_MAIL_PREDICATE, SPAM_PREDICATE, WARM_PREDICATE};
+use crate::backend::{
+    insert_event, COLD_PREDICATE, PUBLISHED_MAIL_PREDICATE, SPAM_PREDICATE, WARM_PREDICATE,
+};
 use crate::{
     Backend, BackendError, CompositionKind, InboxClass, MessageComposition, MessageId,
     MessagePriority, MessageSort, Page, ReplyAudience, Result, RouteOverrideSource,
@@ -85,7 +87,11 @@ impl Threads {
 
     fn visibility_predicate(&self) -> &'static str {
         // Workers can classify an imported body before its publication.
-        if self.0.inner.search_deferred { "1" } else { PUBLISHED_MAIL_PREDICATE }
+        if self.0.inner.search_deferred {
+            "1"
+        } else {
+            PUBLISHED_MAIL_PREDICATE
+        }
     }
 
     pub async fn get(&self, id: ThreadId) -> Result<Thread> {
@@ -402,7 +408,7 @@ impl Threads {
                     r#"SELECT 1
                     FROM messages m
                     JOIN contact_addresses ca
-                        ON ca.address = m.from_address COLLATE NOCASE
+                        ON ca.address = m.from_identity COLLATE BINARY
                     WHERE m.thread_id = ?1
                     LIMIT 1"#,
                     (id.to_string(),),
@@ -657,9 +663,13 @@ pub(crate) async fn assign_message_on(
                 WHERE thread_id = ?2 AND status IN ('done', 'waiting')
                   AND NOT EXISTS (
                     SELECT 1 FROM account_identities ai
-                    WHERE ai.email_address = ?3 COLLATE NOCASE
+                    WHERE ai.email_address = ?3 COLLATE BINARY
                   )"#,
-                turso::params![now, thread_id.to_string(), input.from_address.clone(),],
+                turso::params![
+                    now,
+                    thread_id.to_string(),
+                    input.from_address.as_deref().map(normalize_address),
+                ],
             )
             .await?;
     }
@@ -737,7 +747,7 @@ async fn unique_subject_target_on(
         ThreadSenderTrust::Unknown => " AND t.sender_trust = 'unknown'",
     };
     let sql = format!(
-        "SELECT DISTINCT t.id, t.sender_trust FROM threads t JOIN thread_participants p ON p.thread_id = t.id WHERE t.normalized_subject = ?{trust_clause} AND t.updated_at >= ? AND t.updated_at <= ? AND p.address = ? COLLATE NOCASE ORDER BY t.updated_at DESC, t.id LIMIT 2"
+        "SELECT DISTINCT t.id, t.sender_trust FROM threads t JOIN thread_participants p ON p.thread_id = t.id WHERE t.normalized_subject = ?{trust_clause} AND t.updated_at >= ? AND t.updated_at <= ? AND p.address = ? COLLATE BINARY ORDER BY t.updated_at DESC, t.id LIMIT 2"
     );
     let parameters = vec![
         Value::Text(normalized_subject.to_owned()),
@@ -779,8 +789,8 @@ async fn sender_trust_on(
     };
     let mut rows = connection
         .query(
-            "SELECT 1 FROM contact_addresses WHERE address = ?1 COLLATE NOCASE LIMIT 1",
-            (from_address,),
+            "SELECT 1 FROM contact_addresses WHERE address = ?1 COLLATE BINARY LIMIT 1",
+            (normalize_address(from_address),),
         )
         .await?;
     if rows.next().await?.is_some() {
@@ -808,7 +818,11 @@ async fn own_addresses_on(connection: &Connection) -> Result<HashSet<String>> {
     Ok(addresses)
 }
 
-async fn load_summary_on(connection: &Connection, id: ThreadId, visibility: &str) -> Result<ThreadSummary> {
+async fn load_summary_on(
+    connection: &Connection,
+    id: ThreadId,
+    visibility: &str,
+) -> Result<ThreadSummary> {
     load_summaries_on(connection, &[(id, 0)], visibility)
         .await?
         .pop()
@@ -1034,7 +1048,7 @@ pub(crate) const NOT_TRASHED: &str = r#"
 pub(crate) fn workflow_predicate(view: WorkflowView) -> String {
     const ACTIVE: &str = "COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') = 'active'";
     const ACTIVE_OR_DONE: &str = "COALESCE((SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 'active') IN ('active', 'done')";
-    const HAS_INBOUND: &str = "EXISTS (SELECT 1 FROM messages inbound WHERE inbound.thread_id = m.thread_id AND inbound.from_address IS NOT NULL AND trim(inbound.from_address) != '' AND NOT EXISTS (SELECT 1 FROM account_identities own_identity WHERE own_identity.email_address = inbound.from_address COLLATE NOCASE))";
+    const HAS_INBOUND: &str = "EXISTS (SELECT 1 FROM messages inbound WHERE inbound.thread_id = m.thread_id AND inbound.from_identity IS NOT NULL AND NOT EXISTS (SELECT 1 FROM account_identities own_identity WHERE own_identity.email_address = inbound.from_identity COLLATE BINARY))";
     const HAS_LIST_META: &str = "EXISTS (SELECT 1 FROM meta_contacts list_meta WHERE list_meta.kind = 'mailing_list' AND list_meta.list_id = m.list_id COLLATE NOCASE)";
     const LIST_ACTION: &str = "EXISTS (SELECT 1 FROM meta_contacts list_meta WHERE list_meta.kind = 'mailing_list' AND list_meta.list_id = m.list_id COLLATE NOCASE AND list_meta.show_in_main = 1 AND list_meta.warm_route = 'action')";
     const WAITING: &str = "EXISTS (SELECT 1 FROM thread_wait_rules wr WHERE wr.thread_id = m.thread_id) OR (SELECT tws.status FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) = 'waiting'";
@@ -1042,10 +1056,10 @@ pub(crate) fn workflow_predicate(view: WorkflowView) -> String {
     const LIST_FYI: &str = "EXISTS (SELECT 1 FROM meta_contacts list_meta WHERE list_meta.kind = 'mailing_list' AND list_meta.list_id = m.list_id COLLATE NOCASE AND list_meta.show_in_main = 1 AND list_meta.warm_route = 'fyi')";
     let predicate = match view {
         WorkflowView::WarmAction => format!(
-            "NOT ({SPAM_PREDICATE}) AND ({WARM_PREDICATE} OR COALESCE((SELECT tws.actionable_once FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 0) = 1 OR (SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) = 'action') AND {ACTIVE_OR_DONE} AND {HAS_INBOUND} AND (COALESCE((SELECT tws.actionable_once FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 0) = 1 OR (SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) = 'action' OR ((SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) IS NULL AND ({LIST_ACTION} OR (NOT ({HAS_LIST_META}) AND EXISTS (SELECT 1 FROM messages tm JOIN contact_addresses ca ON ca.address = tm.from_address COLLATE NOCASE JOIN contact_relationships cr ON cr.contact_id = ca.contact_id WHERE tm.thread_id = m.thread_id AND cr.may_create_obligations = 1)))))"
+            "NOT ({SPAM_PREDICATE}) AND ({WARM_PREDICATE} OR COALESCE((SELECT tws.actionable_once FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 0) = 1 OR (SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) = 'action') AND {ACTIVE_OR_DONE} AND {HAS_INBOUND} AND (COALESCE((SELECT tws.actionable_once FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 0) = 1 OR (SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) = 'action' OR ((SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) IS NULL AND ({LIST_ACTION} OR (NOT ({HAS_LIST_META}) AND EXISTS (SELECT 1 FROM messages tm JOIN contact_addresses ca ON ca.address = tm.from_identity COLLATE BINARY JOIN contact_relationships cr ON cr.contact_id = ca.contact_id WHERE tm.thread_id = m.thread_id AND cr.may_create_obligations = 1)))))"
         ),
         WorkflowView::WarmFyi => format!(
-            "{WARM_PREDICATE} AND {ACTIVE_OR_DONE} AND {HAS_INBOUND} AND COALESCE((SELECT tws.actionable_once FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 0) = 0 AND ((SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) = 'fyi' OR ((SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) IS NULL AND ({LIST_FYI} OR (NOT ({HAS_LIST_META}) AND EXISTS (SELECT 1 FROM messages tm JOIN contact_addresses ca ON ca.address = tm.from_address COLLATE NOCASE JOIN contact_relationships cr ON cr.contact_id = ca.contact_id WHERE tm.thread_id = m.thread_id AND cr.may_create_obligations = 0) AND NOT EXISTS (SELECT 1 FROM messages tm JOIN contact_addresses ca ON ca.address = tm.from_address COLLATE NOCASE JOIN contact_relationships cr ON cr.contact_id = ca.contact_id WHERE tm.thread_id = m.thread_id AND cr.may_create_obligations = 1)))))"
+            "{WARM_PREDICATE} AND {ACTIVE_OR_DONE} AND {HAS_INBOUND} AND COALESCE((SELECT tws.actionable_once FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 0) = 0 AND ((SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) = 'fyi' OR ((SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id) IS NULL AND ({LIST_FYI} OR (NOT ({HAS_LIST_META}) AND EXISTS (SELECT 1 FROM messages tm JOIN contact_addresses ca ON ca.address = tm.from_identity COLLATE BINARY JOIN contact_relationships cr ON cr.contact_id = ca.contact_id WHERE tm.thread_id = m.thread_id AND cr.may_create_obligations = 0) AND NOT EXISTS (SELECT 1 FROM messages tm JOIN contact_addresses ca ON ca.address = tm.from_identity COLLATE BINARY JOIN contact_relationships cr ON cr.contact_id = ca.contact_id WHERE tm.thread_id = m.thread_id AND cr.may_create_obligations = 1)))))"
         ),
         WorkflowView::ColdReview => format!(
             "{COLD_PREDICATE} AND {ACTIVE} AND {HAS_INBOUND} AND COALESCE((SELECT tws.actionable_once FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), 0) = 0 AND COALESCE((SELECT tws.route_override FROM thread_work_state tws WHERE tws.thread_id = m.thread_id), '') != 'action'"
@@ -1205,7 +1219,7 @@ fn prefixed_subject(prefix: &str, subject: Option<&str>) -> String {
 }
 
 fn normalize_address(address: &str) -> String {
-    address.trim().to_lowercase()
+    crate::identity::normalize_address(address).unwrap_or_else(|_| address.trim().to_owned())
 }
 
 fn canonicalize_addresses(addresses: &mut Vec<String>) {

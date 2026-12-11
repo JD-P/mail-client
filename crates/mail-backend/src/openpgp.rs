@@ -282,7 +282,7 @@ impl OpenPgp {
                 FROM openpgp_certificate_bindings target
                 JOIN openpgp_certificates certificate
                     ON certificate.fingerprint = target.fingerprint
-                WHERE target.address = ?1 COLLATE NOCASE
+                WHERE target.address = ?1 COLLATE BINARY
                 ORDER BY CASE target.state
                     WHEN 'accepted' THEN 0 WHEN 'candidate' THEN 1
                     WHEN 'retired' THEN 2 ELSE 3 END,
@@ -320,7 +320,7 @@ impl OpenPgp {
                 FROM openpgp_certificate_bindings binding
                 JOIN openpgp_certificate_bindings target
                     ON target.fingerprint = binding.fingerprint
-                WHERE target.address = ?1 COLLATE NOCASE
+                WHERE target.address = ?1 COLLATE BINARY
                 ORDER BY binding.fingerprint, binding.address"#,
                 (address,),
             )
@@ -1716,9 +1716,9 @@ impl OpenPgp {
                 let mut rows = connection
                     .query(
                         format!(
-                            "SELECT fingerprint FROM openpgp_certificate_bindings WHERE address = ?1 COLLATE NOCASE AND state <> 'rejected' ORDER BY fingerprint LIMIT {selection_limit}"
+                            "SELECT fingerprint FROM openpgp_certificate_bindings WHERE address = ?1 COLLATE BINARY AND state <> 'rejected' ORDER BY fingerprint LIMIT {selection_limit}"
                         ),
-                        (from_address.to_owned(),),
+                        (normalize_address(from_address)?,),
                     )
                     .await?;
                 while let Some(row) = rows.next().await? {
@@ -2181,7 +2181,7 @@ impl OpenPgp {
                         && !certificate_expired(certificate)
                         && certificate.encryption_capable
                         && certificate.bindings.iter().any(|binding| {
-                            binding.address.eq_ignore_ascii_case(address)
+                            normalize_address(&binding.address).ok().as_ref() == Some(address)
                                 && binding.state == OpenPgpBindingState::Accepted
                         })
                 })
@@ -2949,7 +2949,10 @@ fn verify_detached_signatures(
                 summary
                     .bindings
                     .iter()
-                    .find(|binding| binding.address.eq_ignore_ascii_case(address))
+                    .find(|binding| {
+                        normalize_address(&binding.address).ok().as_deref()
+                            == normalize_address(address).ok().as_deref()
+                    })
                     .map(|binding| binding.state)
             });
             let signature_expires_at = created_at.and_then(|created_at| {
@@ -3875,18 +3878,7 @@ fn normalize_fingerprint(value: &str) -> Result<String> {
 }
 
 fn normalize_address(value: &str) -> Result<String> {
-    let value = value.trim().to_ascii_lowercase();
-    let Some((local, domain)) = value.rsplit_once('@') else {
-        return Err(BackendError::InvalidInput("invalid email address".into()));
-    };
-    if local.is_empty()
-        || domain.is_empty()
-        || value.len() > 320
-        || value.chars().any(char::is_whitespace)
-    {
-        return Err(BackendError::InvalidInput("invalid email address".into()));
-    }
-    Ok(value)
+    crate::identity::normalize_address(value)
 }
 
 fn address_from_user_id(value: &str) -> Option<String> {

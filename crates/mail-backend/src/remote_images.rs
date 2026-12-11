@@ -81,7 +81,7 @@ impl Backend {
                 let mut rows = transaction.query(
                     "WITH recent AS (
                         SELECT id FROM messages
-                        WHERE from_address = ?1 COLLATE NOCASE
+                        WHERE from_identity = ?1 COLLATE BINARY
                         ORDER BY received_at DESC, id DESC
                         LIMIT 30
                     )
@@ -124,7 +124,7 @@ impl Backend {
                 let changed = transaction.execute(
                     "UPDATE contact_relationships SET remote_content = 'allow', updated_at = ?3
                     WHERE contact_id = ?1 AND remote_content = 'ask'
-                    AND EXISTS (SELECT 1 FROM contact_addresses WHERE contact_id = ?1 AND address = ?2 COLLATE NOCASE)",
+                    AND EXISTS (SELECT 1 FROM contact_addresses WHERE contact_id = ?1 AND address = ?2 COLLATE BINARY)",
                     (contact.as_str(), sender, now),
                 ).await?;
                 if changed != 0 {
@@ -147,7 +147,7 @@ impl Backend {
                     "INSERT INTO remote_image_prompt_dismissals(contact_id)
                     SELECT cr.contact_id FROM contact_relationships cr
                     JOIN contact_addresses ca ON ca.contact_id = cr.contact_id
-                    WHERE cr.contact_id = ?1 AND cr.remote_content = 'ask' AND ca.address = ?2 COLLATE NOCASE
+                    WHERE cr.contact_id = ?1 AND cr.remote_content = 'ask' AND ca.address = ?2 COLLATE BINARY
                     ON CONFLICT DO NOTHING",
                     (contact.as_str(), sender),
                 ).await?;
@@ -166,10 +166,10 @@ impl Backend {
 async fn message_consent(connection: &Connection, id: MessageId) -> Result<MessageConsent> {
     let mut rows = connection
         .query(
-            "SELECT m.from_address, ca.contact_id, COALESCE(cr.remote_content, 'ask'),
+            "SELECT m.from_identity, ca.contact_id, COALESCE(cr.remote_content, 'ask'),
             ov.message_id IS NOT NULL, dismissed.contact_id IS NOT NULL
         FROM messages m
-        LEFT JOIN contact_addresses ca ON ca.address = m.from_address COLLATE NOCASE
+        LEFT JOIN contact_addresses ca ON ca.address = m.from_identity COLLATE BINARY
         LEFT JOIN contact_relationships cr ON cr.contact_id = ca.contact_id
         LEFT JOIN message_remote_image_overrides ov ON ov.message_id = m.id
         LEFT JOIN remote_image_prompt_dismissals dismissed ON dismissed.contact_id = ca.contact_id

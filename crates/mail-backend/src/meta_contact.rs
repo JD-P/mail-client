@@ -239,9 +239,9 @@ impl MetaContacts {
         let mut rows = connection
             .query(
                 r#"SELECT lower(trim(m.list_id)),
-                    count(DISTINCT lower(m.from_address)), count(*), max(m.received_at)
+                    count(DISTINCT m.from_identity COLLATE BINARY), count(*), max(m.received_at)
                 FROM messages m
-                JOIN contact_addresses ca ON ca.address = m.from_address COLLATE NOCASE
+                JOIN contact_addresses ca ON ca.address = m.from_identity COLLATE BINARY
                 WHERE m.list_id IS NOT NULL AND trim(m.list_id) != ''
                   AND NOT EXISTS (
                     SELECT 1 FROM meta_contacts mc
@@ -253,7 +253,7 @@ impl MetaContacts {
                     WHERE d.list_id = m.list_id COLLATE NOCASE
                   )
                 GROUP BY lower(trim(m.list_id))
-                HAVING count(DISTINCT lower(m.from_address)) >= ?1
+                HAVING count(DISTINCT m.from_identity COLLATE BINARY) >= ?1
                 ORDER BY max(m.received_at) DESC, lower(trim(m.list_id))
                 LIMIT ?2"#,
                 (minimum as i64, limit as i64),
@@ -275,7 +275,7 @@ impl MetaContacts {
                 .query(
                     r#"SELECT DISTINCT ca.contact_id
                     FROM messages m
-                    JOIN contact_addresses ca ON ca.address = m.from_address COLLATE NOCASE
+                    JOIN contact_addresses ca ON ca.address = m.from_identity COLLATE BINARY
                     WHERE m.list_id = ?1 COLLATE NOCASE
                     ORDER BY ca.contact_id"#,
                     (list_id.clone(),),

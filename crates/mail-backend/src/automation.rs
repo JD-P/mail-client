@@ -134,6 +134,7 @@ impl FilterRules {
     }
 
     pub async fn add(&self, rule: NewFilterRule) -> Result<FilterRule> {
+        let rule = normalize_filter_rule(rule)?;
         validate_filter_rule(&self.0, &rule).await?;
         let now = Utc::now().timestamp();
         let value = FilterRule {
@@ -192,6 +193,7 @@ impl FilterRules {
     }
 
     pub async fn update(&self, id: FilterRuleId, rule: NewFilterRule) -> Result<FilterRule> {
+        let rule = normalize_filter_rule(rule)?;
         validate_filter_rule(&self.0, &rule).await?;
         let existing = self.get(id).await?;
         let revision = existing
@@ -2350,8 +2352,8 @@ fn filter_sql_predicate(
     for condition in conditions {
         let expression = match condition {
             FilterCondition::SenderAddressEquals { value } => {
-                parameters.push(Value::Text(value.clone()));
-                "lower(COALESCE(CASE WHEN odm.message_id IS NOT NULL THEN odm.from_address ELSE m.from_address END, '')) = lower(?)".into()
+                push_mailbox_parameters(&mut parameters, value);
+                mailbox_sql("COALESCE(CASE WHEN odm.message_id IS NOT NULL THEN odm.from_address ELSE m.from_address END, '')")
             }
             FilterCondition::SenderDomainEquals { value } => {
                 parameters.push(Value::Text(value.clone()));
@@ -2391,8 +2393,11 @@ fn filter_sql_predicate(
                 "m.size_bytes <= ?".into()
             }
             FilterCondition::DeliveredTo { address } => {
-                parameters.push(Value::Text(address.clone()));
-                "EXISTS (SELECT 1 FROM json_each(m.delivered_to_addresses) WHERE lower(value) = lower(?))".into()
+                push_mailbox_parameters(&mut parameters, address);
+                format!(
+                    "EXISTS (SELECT 1 FROM json_each(m.delivered_to_addresses) WHERE {})",
+                    mailbox_sql("value")
+                )
             }
             FilterCondition::Account { id } => {
                 parameters.push(Value::Text(id.to_string()));
@@ -2696,7 +2701,7 @@ fn filter_matches(condition: &FilterCondition, message: &Message) -> bool {
             .summary
             .from_address
             .as_deref()
-            .is_some_and(|address| address.eq_ignore_ascii_case(value)),
+            .is_some_and(|address| mailboxes_equal(address, value)),
         FilterCondition::SenderDomainEquals { value } => message
             .summary
             .from_address
@@ -2728,7 +2733,7 @@ fn filter_matches(condition: &FilterCondition, message: &Message) -> bool {
         FilterCondition::DeliveredTo { address } => message
             .delivered_to_addresses
             .iter()
-            .any(|value| value.eq_ignore_ascii_case(address)),
+            .any(|value| mailboxes_equal(value, address)),
         FilterCondition::Account { id } => {
             message.instances.iter().any(|item| item.account_id == *id)
         }
@@ -2932,8 +2937,43 @@ fn require_name(entity: &str, name: &str) -> Result<()> {
 }
 
 fn valid_address(value: &str) -> bool {
-    let value = value.trim();
-    !value.is_empty() && value.contains('@') && !value.chars().any(char::is_whitespace)
+    crate::mailbox_identity(value).is_some()
+}
+
+fn normalize_filter_rule(mut rule: NewFilterRule) -> Result<NewFilterRule> {
+    for condition in &mut rule.conditions {
+        let value = match condition {
+            FilterCondition::SenderAddressEquals { value }
+            | FilterCondition::DeliveredTo { address: value } => value,
+            _ => continue,
+        };
+        *value = crate::identity::normalize_address(value)?;
+    }
+    Ok(rule)
+}
+
+fn mailboxes_equal(left: &str, right: &str) -> bool {
+    matches!(
+        (crate::mailbox_identity(left), crate::mailbox_identity(right)),
+        (Some(left), Some(right)) if left == right
+    )
+}
+
+fn push_mailbox_parameters(parameters: &mut Vec<Value>, address: &str) {
+    let address = crate::mailbox_identity(address).unwrap_or_else(|| address.trim().to_owned());
+    for _ in 0..4 {
+        parameters.push(Value::Text(address.clone()));
+    }
+}
+
+fn mailbox_sql(expression: &str) -> String {
+    format!(
+        "instr({expression}, '@') > 0
+         AND substr({expression}, 1, instr({expression}, '@') - 1) =
+             substr(?, 1, instr(?, '@') - 1) COLLATE BINARY
+         AND substr({expression}, instr({expression}, '@') + 1) =
+             substr(?, instr(?, '@') + 1) COLLATE NOCASE"
+    )
 }
 
 fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {

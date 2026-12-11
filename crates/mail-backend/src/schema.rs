@@ -12,7 +12,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 version INTEGER NOT NULL
             );
             INSERT INTO schema_meta(version)
-                SELECT 36 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
+                SELECT 37 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
 
             CREATE TABLE IF NOT EXISTS maintenance_jobs (
                 name TEXT PRIMARY KEY,
@@ -109,7 +109,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 id TEXT PRIMARY KEY,
                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
                 revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
-                email_address TEXT NOT NULL COLLATE NOCASE,
+                email_address TEXT NOT NULL COLLATE BINARY,
                 display_name TEXT,
                 reply_to TEXT,
                 openpgp_fingerprint TEXT REFERENCES openpgp_certificates(fingerprint)
@@ -205,7 +205,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             CREATE TABLE IF NOT EXISTS thread_participants (
                 message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
                 thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-                address TEXT NOT NULL COLLATE NOCASE,
+                address TEXT NOT NULL COLLATE BINARY,
                 PRIMARY KEY(message_id, address)
             );
 
@@ -223,6 +223,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 references_json TEXT NOT NULL DEFAULT '[]',
                 subject TEXT,
                 from_address TEXT,
+                from_identity TEXT,
                 from_name TEXT,
                 to_addresses TEXT NOT NULL,
                 cc_addresses TEXT NOT NULL,
@@ -466,14 +467,14 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
 
             CREATE TABLE IF NOT EXISTS contact_addresses (
                 contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
-                address TEXT PRIMARY KEY COLLATE NOCASE,
+                address TEXT PRIMARY KEY COLLATE BINARY,
                 accepted_name TEXT
             );
 
             CREATE TABLE IF NOT EXISTS contact_address_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
-                address TEXT NOT NULL COLLATE NOCASE,
+                address TEXT NOT NULL COLLATE BINARY,
                 accepted_name TEXT,
                 kind TEXT NOT NULL CHECK(kind IN (
                     'added', 'removed', 'accepted_name_changed', 'merged'
@@ -544,7 +545,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
 
             CREATE TABLE IF NOT EXISTS onboarding_contact_decisions (
                 account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-                address TEXT NOT NULL COLLATE NOCASE,
+                address TEXT NOT NULL COLLATE BINARY,
                 decision TEXT NOT NULL CHECK(decision IN ('accepted', 'dismissed')),
                 decided_at INTEGER NOT NULL,
                 PRIMARY KEY(account_id, address)
@@ -553,7 +554,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             CREATE TABLE IF NOT EXISTS workflow_similarity_rules (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
-                sender_address TEXT NOT NULL COLLATE NOCASE,
+                sender_address TEXT NOT NULL COLLATE BINARY,
                 seed_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
                 route TEXT NOT NULL CHECK(route IN ('action', 'fyi')),
                 profile_subject TEXT,
@@ -591,7 +592,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             );
 
             CREATE TABLE IF NOT EXISTS openpgp_certificate_bindings (
-                address TEXT NOT NULL COLLATE NOCASE,
+                address TEXT NOT NULL COLLATE BINARY,
                 fingerprint TEXT NOT NULL REFERENCES openpgp_certificates(fingerprint)
                     ON DELETE CASCADE,
                 state TEXT NOT NULL CHECK(state IN ('candidate', 'accepted', 'retired', 'rejected')),
@@ -1528,7 +1529,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                     updated_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS openpgp_certificate_bindings (
-                    address TEXT NOT NULL COLLATE NOCASE,
+                    address TEXT NOT NULL COLLATE BINARY,
                     fingerprint TEXT NOT NULL REFERENCES openpgp_certificates(fingerprint) ON DELETE CASCADE,
                     state TEXT NOT NULL CHECK(state IN ('candidate', 'accepted', 'retired', 'rejected')),
                     source TEXT NOT NULL,
@@ -2038,7 +2039,129 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             .await?;
         version = 36;
     }
-    if version != 36 {
+    if version == 36 {
+        let mut rows = connection.query("PRAGMA table_info(messages)", ()).await?;
+        let mut has_from_identity = false;
+        while let Some(row) = rows.next().await? {
+            has_from_identity |= row.get::<String>(1)? == "from_identity";
+        }
+        drop(rows);
+        if !has_from_identity {
+            connection
+                .execute("ALTER TABLE messages ADD COLUMN from_identity TEXT", ())
+                .await?;
+        }
+        if table_uses_nocase(connection, "contact_addresses").await? {
+            connection
+                .execute_batch(
+                    r#"
+                ALTER TABLE contact_addresses RENAME TO contact_addresses_casefolded;
+                CREATE TABLE contact_addresses (
+                    contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+                    address TEXT PRIMARY KEY COLLATE BINARY,
+                    accepted_name TEXT
+                );
+                INSERT INTO contact_addresses(contact_id, address, accepted_name)
+                    SELECT contact_id, address, accepted_name
+                    FROM contact_addresses_casefolded;
+                DROP TABLE contact_addresses_casefolded;
+                "#,
+                )
+                .await?;
+        }
+        if table_uses_nocase(connection, "thread_participants").await? {
+            connection
+                .execute_batch(
+                    r#"
+                ALTER TABLE thread_participants RENAME TO thread_participants_casefolded;
+                CREATE TABLE thread_participants (
+                    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                    address TEXT NOT NULL COLLATE BINARY,
+                    PRIMARY KEY(message_id, address)
+                );
+                INSERT INTO thread_participants(message_id, thread_id, address)
+                    SELECT message_id, thread_id, address
+                    FROM thread_participants_casefolded;
+                DROP TABLE thread_participants_casefolded;
+                "#,
+                )
+                .await?;
+        }
+        if table_uses_nocase(connection, "onboarding_contact_decisions").await? {
+            connection
+                .execute_batch(
+                    r#"
+                    ALTER TABLE onboarding_contact_decisions RENAME TO onboarding_contact_decisions_casefolded;
+                    CREATE TABLE onboarding_contact_decisions (
+                        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                        address TEXT NOT NULL COLLATE BINARY,
+                        decision TEXT NOT NULL CHECK(decision IN ('accepted', 'dismissed')),
+                        decided_at INTEGER NOT NULL,
+                        PRIMARY KEY(account_id, address)
+                    );
+                    INSERT INTO onboarding_contact_decisions(account_id, address, decision, decided_at)
+                        SELECT account_id, address, decision, decided_at
+                        FROM onboarding_contact_decisions_casefolded;
+                    DROP TABLE onboarding_contact_decisions_casefolded;
+                    "#,
+                )
+                .await?;
+        }
+        if table_uses_nocase(connection, "openpgp_certificate_bindings").await? {
+            connection
+                .execute_batch(
+                r#"
+                ALTER TABLE openpgp_certificate_bindings
+                    RENAME TO openpgp_certificate_bindings_casefolded;
+                CREATE TABLE openpgp_certificate_bindings (
+                    address TEXT NOT NULL COLLATE BINARY,
+                    fingerprint TEXT NOT NULL REFERENCES openpgp_certificates(fingerprint)
+                        ON DELETE CASCADE,
+                    state TEXT NOT NULL CHECK(state IN ('candidate', 'accepted', 'retired', 'rejected')),
+                    source TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY(address, fingerprint)
+                );
+                INSERT INTO openpgp_certificate_bindings(
+                    address, fingerprint, state, source, created_at, updated_at
+                )
+                    SELECT address, fingerprint, state, source, created_at, updated_at
+                    FROM openpgp_certificate_bindings_casefolded;
+                DROP TABLE openpgp_certificate_bindings_casefolded;
+                "#,
+                )
+                .await?;
+        }
+        let mut rows = connection
+            .query(
+                "SELECT id, from_address FROM messages WHERE from_address IS NOT NULL",
+                (),
+            )
+            .await?;
+        let mut identities = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let id = row.get::<String>(0)?;
+            let address = row.get::<String>(1)?;
+            let identity = crate::identity::normalize_address(&address).ok();
+            identities.push((id, identity));
+        }
+        drop(rows);
+        for (id, identity) in identities {
+            connection
+                .execute(
+                    "UPDATE messages SET from_identity = ?2 WHERE id = ?1",
+                    (id, identity),
+                )
+                .await?;
+        }
+        connection
+            .execute("UPDATE schema_meta SET version = 37", ())
+            .await?;
+        version = 37;
+    }
+    if version != 37 {
         return Err(crate::BackendError::InvalidInput(format!(
             "unsupported database schema version {version}"
         )));
@@ -2049,6 +2172,9 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS messages_from_received
                 ON messages(from_address COLLATE NOCASE, received_at DESC, id DESC)
                 WHERE from_address IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS messages_from_identity_received
+                ON messages(from_identity COLLATE BINARY, received_at DESC, id DESC)
+                WHERE from_identity IS NOT NULL;
             CREATE INDEX IF NOT EXISTS messages_thread
                 ON messages(thread_id, received_at, id);
             CREATE INDEX IF NOT EXISTS messages_thread_message_id
@@ -2093,7 +2219,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS account_storage_reservations_message
                 ON account_storage_reservations(message_id, account_id);
             CREATE INDEX IF NOT EXISTS openpgp_bindings_address
-                ON openpgp_certificate_bindings(address COLLATE NOCASE, state, fingerprint);
+                ON openpgp_certificate_bindings(address COLLATE BINARY, state, fingerprint);
             CREATE INDEX IF NOT EXISTS openpgp_verification_keys_fingerprint
                 ON openpgp_verification_keys(key_fingerprint, certificate_fingerprint);
             CREATE INDEX IF NOT EXISTS openpgp_verification_keys_key_id
@@ -2201,6 +2327,20 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
     Ok(())
 }
 
+async fn table_uses_nocase(connection: &turso::Connection, table: &str) -> Result<bool> {
+    let mut rows = connection
+        .query(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+            (table,),
+        )
+        .await?;
+    Ok(rows
+        .next()
+        .await?
+        .and_then(|row| row.get::<Option<String>>(0).ok().flatten())
+        .is_some_and(|sql| sql.to_ascii_lowercase().contains("collate nocase")))
+}
+
 /// Create the connection-local scratch tables every backend connection needs.
 ///
 /// Isolated synchronization workers deliberately skip migrations, so they must
@@ -2221,6 +2361,7 @@ pub(crate) async fn prepare_connection(connection: &turso::Connection) -> Result
                 rfc_message_id TEXT,
                 subject TEXT,
                 from_address TEXT,
+                from_identity TEXT,
                 from_name TEXT,
                 to_addresses TEXT NOT NULL,
                 cc_addresses TEXT NOT NULL,
@@ -2328,6 +2469,86 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn version_thirty_seven_rebuilds_contact_identity_without_local_part_folding() {
+        let profile = tempfile::tempdir().unwrap();
+        let backend = crate::Backend::open(crate::BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        backend
+            .contacts()
+            .add(crate::NewContact {
+                display_name: "Administrator".into(),
+                addresses: vec![crate::ContactAddress {
+                    address: "Admin@Case.Test".into(),
+                    accepted_name: None,
+                }],
+            })
+            .await
+            .unwrap();
+        let message_id = backend
+            .messages()
+            .ingest(crate::IngestMessage {
+                raw: b"From: Other <admin@case.test>\r\nSubject: case variant\r\n\r\nbody\r\n"
+                    .to_vec(),
+                remote: None,
+                received_at: Some(1),
+                user_classification: Some(crate::UserClassification::NotSpam),
+            })
+            .await
+            .unwrap();
+        drop(backend);
+
+        let path = profile.path().join("mail.db");
+        let database = turso::Builder::new_local(path.to_str().unwrap())
+            .experimental_index_method(true)
+            .build()
+            .await
+            .unwrap();
+        let connection = database.connect().unwrap();
+        connection
+            .execute_batch(
+                r#"
+                ALTER TABLE contact_addresses RENAME TO contact_addresses_binary;
+                CREATE TABLE contact_addresses (
+                    contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+                    address TEXT PRIMARY KEY COLLATE NOCASE,
+                    accepted_name TEXT
+                );
+                INSERT INTO contact_addresses(contact_id, address, accepted_name)
+                    SELECT contact_id, address, accepted_name FROM contact_addresses_binary;
+                DROP TABLE contact_addresses_binary;
+                UPDATE messages SET from_identity = NULL;
+                UPDATE schema_meta SET version = 36;
+                "#,
+            )
+            .await
+            .unwrap();
+        drop(connection);
+        drop(database);
+
+        let reopened = crate::Backend::open(crate::BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let message = reopened.messages().get(message_id).await.unwrap();
+        assert_eq!(message.summary.inbox_class, crate::InboxClass::Cold);
+        let connection = reopened.inner.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT from_identity, (SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'contact_addresses') FROM messages WHERE id = ?1",
+                (message_id.to_string(),),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "admin@case.test");
+        assert!(!row
+            .get::<String>(1)
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("collate nocase"));
+    }
+
+    #[tokio::test]
     async fn sync_worker_connection_can_stage_ingest_batches() {
         let profile = tempfile::tempdir().unwrap();
         let parent = crate::Backend::open(crate::BackendConfig::new(profile.path()))
@@ -2427,7 +2648,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 36);
+        assert_eq!(row.get::<i64>(0).unwrap(), 37);
         assert_eq!(row.get::<String>(1).unwrap(), r#"{"received_at":123}"#);
         drop(rows);
 
@@ -2470,7 +2691,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            35
+            37
         );
         drop(rows);
 
@@ -2607,7 +2828,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 36);
+        assert_eq!(row.get::<i64>(0).unwrap(), 37);
         assert_eq!(row.get::<String>(1).unwrap(), "CaseSensitive@example.test");
         assert!(row.get::<bool>(2).unwrap());
         assert!(row.get::<bool>(3).unwrap());
@@ -2656,7 +2877,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 36);
+        assert_eq!(row.get::<i64>(0).unwrap(), 37);
         assert_eq!(row.get::<String>(1).unwrap(), "action");
         assert_eq!(row.get::<String>(2).unwrap(), "manual");
         assert_eq!(row.get::<Option<String>>(3).unwrap(), None);
@@ -2712,7 +2933,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            35
+            37
         );
         drop(rows);
         let mut rows = connection
@@ -2774,7 +2995,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 36);
+        assert_eq!(row.get::<i64>(0).unwrap(), 37);
         assert_eq!(row.get::<String>(1).unwrap(), "folder-one");
     }
 
@@ -2832,7 +3053,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 36);
+        assert_eq!(row.get::<i64>(0).unwrap(), 37);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
     }
 
@@ -2886,7 +3107,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            35
+            37
         );
     }
 
@@ -3027,7 +3248,7 @@ mod tests {
         let row = rows.next().await.unwrap().unwrap();
         assert!(row.get::<i64>(0).unwrap() >= migration_started_at);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
-        assert_eq!(row.get::<i64>(2).unwrap(), 36);
+        assert_eq!(row.get::<i64>(2).unwrap(), 37);
     }
 
     #[tokio::test]
@@ -3120,7 +3341,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            35
+            37
         );
     }
 }

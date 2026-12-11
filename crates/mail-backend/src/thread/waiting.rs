@@ -191,8 +191,15 @@ pub(super) async fn finish_on_reply(
     let mut rows = connection.query(
         r#"SELECT message_id, pin_on_return FROM thread_wait_rules
         WHERE thread_id = ?1 AND on_reply = 1 AND created_at <= ?2
-          AND NOT EXISTS (SELECT 1 FROM account_identities WHERE email_address = ?3 COLLATE NOCASE)"#,
-        (id.clone(), input.received_at, input.from_address.as_deref()),
+          AND NOT EXISTS (SELECT 1 FROM account_identities WHERE email_address = ?3 COLLATE BINARY)"#,
+        (
+            id.clone(),
+            input.received_at,
+            input
+                .from_address
+                .as_deref()
+                .map(super::normalize_address),
+        ),
     ).await?;
     let matched = match rows.next().await? {
         Some(row) => Some((row.get::<String>(0)?, row.get::<bool>(1)?)),

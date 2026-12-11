@@ -75,6 +75,12 @@ pub use id::{
     ImapMutationConflictId, ImapMutationId, MailTaskId, MessageId, MetaContactId, SavedSearchId,
     SimilarityRuleId, SubmissionId, TagId, ThreadId,
 };
+
+/// Canonical comparison key for an RFC 5322 mailbox identity. The local part
+/// remains case-sensitive; only the DNS domain is ASCII-case-folded.
+pub fn mailbox_identity(value: &str) -> Option<String> {
+    identity::normalize_address(value).ok()
+}
 pub use identity::AccountIdentities;
 pub use imap::imap_fetch_message;
 pub use imap_engine::{

@@ -161,6 +161,8 @@ struct StagedMessage {
     rfc_message_id: Option<String>,
     subject: Option<String>,
     from_address: Option<String>,
+    /// Comparison key: exact local part and ASCII-case-folded domain.
+    from_identity: Option<String>,
     from_name: Option<String>,
     to_addresses: String,
     cc_addresses: String,
@@ -197,6 +199,7 @@ impl StagedMessage {
     fn staged_bytes(&self) -> usize {
         self.subject.as_ref().map_or(0, String::len)
             + self.from_address.as_ref().map_or(0, String::len)
+            + self.from_identity.as_ref().map_or(0, String::len)
             + self.from_name.as_ref().map_or(0, String::len)
             + self.to_addresses.len()
             + self.cc_addresses.len()
@@ -289,14 +292,26 @@ pub(crate) fn profile_database_builder(database_path: &str) -> turso::Builder {
 
 impl Backend {
     pub async fn open(config: BackendConfig) -> Result<Self> {
-        Self::open_internal(config, None, #[cfg(windows)] None).await
+        Self::open_internal(
+            config,
+            None,
+            #[cfg(windows)]
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn open_sync_worker(
         config: BackendConfig,
         observed_storage: crate::StorageUsage,
     ) -> Result<Self> {
-        Self::open_internal(config, Some(observed_storage), #[cfg(windows)] None).await
+        Self::open_internal(
+            config,
+            Some(observed_storage),
+            #[cfg(windows)]
+            None,
+        )
+        .await
     }
 
     #[cfg(windows)]
@@ -1633,11 +1648,16 @@ impl Backend {
                 )
             })
             .unwrap_or((false, false));
+        let from_identity = parsed
+            .from_address
+            .as_deref()
+            .and_then(|address| crate::identity::normalize_address(address).ok());
         let stage = StagedMessage {
             blob_hash,
             rfc_message_id: parsed.rfc_message_id,
             subject: parsed.subject,
             from_address: parsed.from_address,
+            from_identity,
             from_name: parsed.from_name,
             to_addresses: serde_json::to_string(&parsed.to_addresses)?,
             cc_addresses: serde_json::to_string(&parsed.cc_addresses)?,
@@ -1743,11 +1763,16 @@ impl Backend {
             detail: Some("complete message content has not been downloaded".into()),
         })?;
         let size_bytes = i64::from(message.size_bytes);
+        let from_identity = parsed
+            .from_address
+            .as_deref()
+            .and_then(|address| crate::identity::normalize_address(address).ok());
         let stage = StagedMessage {
             blob_hash,
             rfc_message_id: parsed.rfc_message_id,
             subject: parsed.subject,
             from_address: parsed.from_address,
+            from_identity,
             from_name: parsed.from_name,
             to_addresses: serde_json::to_string(&parsed.to_addresses)?,
             cc_addresses: serde_json::to_string(&parsed.cc_addresses)?,
@@ -2020,24 +2045,25 @@ impl Backend {
             .execute(
                 r#"UPDATE messages SET
                     blob_hash = ?1, rfc_message_id = ?2, subject = ?3,
-                    from_address = ?4, from_name = ?5, to_addresses = ?6,
-                    cc_addresses = ?7, bcc_addresses = ?8,
-                    sender_addresses = ?9, reply_to_addresses = ?10,
-                    delivered_to_addresses = ?11, list_id = ?12,
-                    body_text = ?13, body_html = ?14, preview = ?15,
-                    sent_at = ?16, has_attachment = ?17,
-                    attachment_names = ?18, content_state = ?19,
-                    search_metadata = ?20, dkim_json = ?21,
-                    delivery_auth_json = ?22, mime_state = ?23,
-                    mime_detail = ?24, content_availability = 'complete',
+                    from_address = ?4, from_identity = ?5, from_name = ?6,
+                    to_addresses = ?7, cc_addresses = ?8, bcc_addresses = ?9,
+                    sender_addresses = ?10, reply_to_addresses = ?11,
+                    delivered_to_addresses = ?12, list_id = ?13,
+                    body_text = ?14, body_html = ?15, preview = ?16,
+                    sent_at = ?17, has_attachment = ?18,
+                    attachment_names = ?19, content_state = ?20,
+                    search_metadata = ?21, dkim_json = ?22,
+                    delivery_auth_json = ?23, mime_state = ?24,
+                    mime_detail = ?25, content_availability = 'complete',
                     downloaded_bytes = size_bytes, download_error = NULL,
-                    download_updated_at = ?25
-                WHERE id = ?26 AND content_availability != 'complete' AND size_bytes = ?27"#,
+                    download_updated_at = ?26
+                WHERE id = ?27 AND content_availability != 'complete' AND size_bytes = ?28"#,
                 turso::params![
                     stage.blob_hash,
                     stage.rfc_message_id,
                     stage.subject,
                     stage.from_address,
+                    stage.from_identity,
                     stage.from_name,
                     stage.to_addresses,
                     stage.cc_addresses,
@@ -2368,7 +2394,7 @@ impl Backend {
                 .execute(
                     r#"INSERT INTO ingest_message_stage (
                         batch_id, position, id, blob_hash, rfc_message_id, subject,
-                        from_address, from_name, to_addresses, cc_addresses,
+                        from_address, from_identity, from_name, to_addresses, cc_addresses,
                         bcc_addresses, sender_addresses, reply_to_addresses,
                         delivered_to_addresses, list_id, body_text, body_html,
                         preview, sent_at, received_at, size_bytes,
@@ -2381,7 +2407,7 @@ impl Backend {
                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                         ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
                         ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-                        ?33, ?34, ?35, ?36, ?37
+                        ?33, ?34, ?35, ?36, ?37, ?38
                     )"#,
                     turso::params![
                         batch_id.clone(),
@@ -2391,6 +2417,7 @@ impl Backend {
                         stage.rfc_message_id,
                         stage.subject,
                         stage.from_address,
+                        stage.from_identity,
                         stage.from_name,
                         stage.to_addresses,
                         stage.cc_addresses,
@@ -2430,7 +2457,7 @@ impl Backend {
             transaction
                 .execute(
                     r#"INSERT INTO messages (
-                        id, blob_hash, rfc_message_id, subject, from_address, from_name,
+                        id, blob_hash, rfc_message_id, subject, from_address, from_identity, from_name,
                         to_addresses, cc_addresses, bcc_addresses, sender_addresses,
                         reply_to_addresses, delivered_to_addresses, list_id,
                         body_text, body_html, preview, sent_at, received_at,
@@ -2440,7 +2467,7 @@ impl Backend {
                         downloaded_bytes, download_error, download_updated_at,
                         created_at
                     )
-                    SELECT id, blob_hash, rfc_message_id, subject, from_address, from_name,
+                    SELECT id, blob_hash, rfc_message_id, subject, from_address, from_identity, from_name,
                         to_addresses, cc_addresses, bcc_addresses, sender_addresses,
                         reply_to_addresses, delivered_to_addresses, list_id,
                         body_text, body_html, preview, sent_at, received_at,
@@ -4859,7 +4886,7 @@ impl Messages {
                     ) AS newest
                 FROM messages m
                 JOIN contact_addresses ca
-                    ON ca.address = m.from_address COLLATE NOCASE
+                    ON ca.address = m.from_identity COLLATE BINARY
                 {where_clause}
             )
             SELECT contact_id, from_address, received_at, message_count, unread_count
@@ -4892,7 +4919,8 @@ impl Messages {
 
     /// Group Blue mail by From address across the entire queue.
     pub async fn cold_address_groups(&self) -> Result<Vec<ColdAddressGroup>> {
-        self.address_message_groups(crate::WorkflowView::ColdReview).await
+        self.address_message_groups(crate::WorkflowView::ColdReview)
+            .await
     }
 
     pub async fn address_message_groups(
@@ -4901,13 +4929,13 @@ impl Messages {
     ) -> Result<Vec<AddressMessageGroup>> {
         let workflow = crate::thread::workflow_predicate(workflow);
         let sql = format!(
-            "SELECT lower(m.from_address), max(m.received_at), count(*),
+            "SELECT m.from_identity, max(m.received_at), count(*),
                 sum(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END)
             FROM messages m
             WHERE {workflow} AND {PUBLISHED_MAIL_PREDICATE}
-                AND m.from_address IS NOT NULL AND trim(m.from_address) != ''
-            GROUP BY lower(m.from_address)
-            ORDER BY max(m.received_at) DESC, lower(m.from_address)"
+                AND m.from_identity IS NOT NULL
+            GROUP BY m.from_identity COLLATE BINARY
+            ORDER BY max(m.received_at) DESC, m.from_identity COLLATE BINARY"
         );
         let connection = self.0.inner.connection.lock().await;
         let mut rows = connection.query(sql, ()).await?;
@@ -4957,7 +4985,7 @@ impl Messages {
         group_clauses.push("mc.kind = 'contact_group'".into());
         query_meta_groups(
             &self.0,
-            r#"JOIN contact_addresses ca ON ca.address = m.from_address COLLATE NOCASE
+            r#"JOIN contact_addresses ca ON ca.address = m.from_identity COLLATE BINARY
                JOIN meta_contact_members member ON member.contact_id = ca.contact_id
                JOIN meta_contacts mc ON mc.id = member.meta_contact_id"#,
             group_clauses,
@@ -5053,9 +5081,12 @@ impl Messages {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut sql = "UPDATE messages AS m SET user_classification = ?1 WHERE m.id = ?2".to_owned();
+        let mut sql =
+            "UPDATE messages AS m SET user_classification = ?1 WHERE m.id = ?2".to_owned();
         if only_spam {
-            sql.push_str(&format!(" AND {SPAM_PREDICATE} AND {PUBLISHED_MAIL_PREDICATE}"));
+            sql.push_str(&format!(
+                " AND {SPAM_PREDICATE} AND {PUBLISHED_MAIL_PREDICATE}"
+            ));
         }
         let _search_guard = self.0.inner.search_sync.write().await;
         let now = Utc::now().timestamp();
@@ -5064,11 +5095,12 @@ impl Messages {
         let mut changed_ids = Vec::new();
         let mut model_changed = false;
         for &id in ids {
-            let changed = transaction.execute(
-                &sql,
-                (classification.map(classification_text), id.to_string()),
-            )
-            .await?;
+            let changed = transaction
+                .execute(
+                    &sql,
+                    (classification.map(classification_text), id.to_string()),
+                )
+                .await?;
             if changed == 0 {
                 if only_spam {
                     continue;
@@ -5086,14 +5118,16 @@ impl Messages {
         let mut events = Vec::with_capacity(changed_ids.len());
         for &id in &changed_ids {
             crate::spam::classify_message_on(&transaction, id, now).await?;
-            events.push(insert_event(
-                &transaction,
-                now,
-                "message_classified",
-                id.to_string(),
-                json!({"message_id": id, "classification": classification}),
-            )
-            .await?);
+            events.push(
+                insert_event(
+                    &transaction,
+                    now,
+                    "message_classified",
+                    id.to_string(),
+                    json!({"message_id": id, "classification": classification}),
+                )
+                .await?,
+            );
             enqueue_search_on(&transaction, id).await?;
         }
         transaction.commit().await?;
@@ -5621,7 +5655,7 @@ impl Contacts {
         for address in &value.addresses {
             let mut rows = transaction
                 .query(
-                    "SELECT id FROM messages WHERE from_address = ?1 COLLATE NOCASE",
+                    "SELECT id FROM messages WHERE from_identity = ?1 COLLATE BINARY",
                     (address.address.clone(),),
                 )
                 .await?;
@@ -5883,7 +5917,7 @@ impl Contacts {
         let mut affected = HashSet::new();
         let mut rows = transaction
             .query(
-                "SELECT m.id FROM messages m JOIN contact_addresses ca ON ca.address = m.from_address COLLATE NOCASE WHERE ca.contact_id = ?1",
+                "SELECT m.id FROM messages m JOIN contact_addresses ca ON ca.address = m.from_identity COLLATE BINARY WHERE ca.contact_id = ?1",
                 (id.to_string(),),
             )
             .await?;
@@ -5937,7 +5971,7 @@ impl Contacts {
             }
             let mut rows = transaction
                 .query(
-                    "SELECT id FROM messages WHERE from_address = ?1 COLLATE NOCASE",
+                    "SELECT id FROM messages WHERE from_identity = ?1 COLLATE BINARY",
                     (address.address.clone(),),
                 )
                 .await?;
@@ -6086,7 +6120,7 @@ impl Contacts {
         for address in &source.addresses {
             let mut rows = transaction
                 .query(
-                    "SELECT id FROM messages WHERE from_address = ?1 COLLATE NOCASE",
+                    "SELECT id FROM messages WHERE from_identity = ?1 COLLATE BINARY",
                     (address.address.clone(),),
                 )
                 .await?;
@@ -6141,7 +6175,7 @@ impl Contacts {
                     let normalized = normalize_address(&address.address)?;
                     let mut rows = connection
                         .query(
-                            "SELECT 1 FROM contact_addresses WHERE address = ?1 COLLATE NOCASE LIMIT 1",
+                            "SELECT 1 FROM contact_addresses WHERE address = ?1 COLLATE BINARY LIMIT 1",
                             (normalized,),
                         )
                         .await?;
@@ -6202,7 +6236,7 @@ impl Contacts {
                 r#"SELECT m.id
                 FROM messages m
                 JOIN contact_addresses ca
-                    ON ca.address = m.from_address COLLATE NOCASE
+                    ON ca.address = m.from_identity COLLATE BINARY
                 WHERE ca.contact_id = ?1"#,
                 (id.to_string(),),
             )
@@ -7013,8 +7047,8 @@ fn optional_database_u32(value: Option<i64>, field: &str) -> Result<Option<u32>>
         .transpose()
 }
 
-pub(crate) const WARM_PREDICATE: &str = "NOT (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) AND m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE)";
-pub(crate) const COLD_PREDICATE: &str = "NOT (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) AND (m.from_address IS NULL OR NOT EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE))";
+pub(crate) const WARM_PREDICATE: &str = "NOT (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) AND m.from_identity IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_identity COLLATE BINARY)";
+pub(crate) const COLD_PREDICATE: &str = "NOT (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) AND (m.from_identity IS NULL OR NOT EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_identity COLLATE BINARY))";
 pub(crate) async fn retain_dkim_evidence_on(connection: &Connection, id: MessageId) -> Result<()> {
     connection.execute(
         "INSERT OR IGNORE INTO dkim_verified_bodies(message_id, blob_hash, evidence_json) SELECT id, blob_hash, dkim_json FROM messages WHERE id = ?1 AND json_extract(dkim_json, '$.status') = 'pass'",
@@ -7038,7 +7072,7 @@ fn inbox_duplicate_predicate(workflow: WorkflowView) -> Option<String> {
     let newer_peer = "peer.received_at >= m.received_at
         AND (peer.received_at > m.received_at OR peer.id > m.id)";
     let visible_peer = format!(
-        "peer.from_address IS m.from_address COLLATE NOCASE
+        "peer.from_identity IS m.from_identity COLLATE BINARY
          AND EXISTS (
              SELECT 1 FROM messages m WHERE m.id = peer.id
                AND {PUBLISHED_MAIL_PREDICATE} AND {eligible}
@@ -7086,7 +7120,7 @@ fn inbox_duplicate_predicate(workflow: WorkflowView) -> Option<String> {
          )"
     ))
 }
-pub(crate) const SUMMARY_COLUMNS: &str = "m.id, m.subject, m.from_address, m.from_name, m.preview, m.sent_at, m.received_at, m.size_bytes, m.has_attachment, m.is_read, m.is_starred, m.snoozed_until, m.muted, m.priority, CASE WHEN (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) THEN 'spam' WHEN m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_address COLLATE NOCASE) THEN 'warm' ELSE 'cold' END, m.content_state, m.thread_id, m.content_availability, (SELECT p.pinned_at FROM thread_inbox_pins p WHERE p.message_id = m.id) AS inbox_pinned_at";
+pub(crate) const SUMMARY_COLUMNS: &str = "m.id, m.subject, m.from_address, m.from_name, m.preview, m.sent_at, m.received_at, m.size_bytes, m.has_attachment, m.is_read, m.is_starred, m.snoozed_until, m.muted, m.priority, CASE WHEN (COALESCE(m.user_classification = 'spam', 0) OR (m.user_classification IS NULL AND ((EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'spam') AND NOT EXISTS (SELECT 1 FROM provider_spam_evidence pse WHERE pse.message_id = m.id AND pse.verdict = 'not_spam')) OR EXISTS (SELECT 1 FROM local_spam_assessments lsa WHERE lsa.message_id = m.id AND lsa.verdict = 'spam')))) THEN 'spam' WHEN m.from_identity IS NOT NULL AND EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = m.from_identity COLLATE BINARY) THEN 'warm' ELSE 'cold' END, m.content_state, m.thread_id, m.content_availability, (SELECT p.pinned_at FROM thread_inbox_pins p WHERE p.message_id = m.id) AS inbox_pinned_at";
 const SUMMARY_COLUMN_COUNT: usize = 19;
 const INBOX_PIN: &str =
     "COALESCE((SELECT p.pinned_at FROM thread_inbox_pins p WHERE p.message_id = m.id), 0)";
@@ -7128,11 +7162,11 @@ fn push_message_scope(
     }
     match direction {
         Some(MessageDirection::Incoming) => clauses.push(
-            "m.from_address IS NOT NULL AND trim(m.from_address) != '' AND NOT EXISTS (SELECT 1 FROM account_identities own_identity WHERE own_identity.email_address = m.from_address COLLATE NOCASE)"
+            "m.from_identity IS NOT NULL AND NOT EXISTS (SELECT 1 FROM account_identities own_identity WHERE own_identity.email_address = m.from_identity COLLATE BINARY)"
                 .into(),
         ),
         Some(MessageDirection::Outgoing) => clauses.push(
-            "m.from_address IS NOT NULL AND EXISTS (SELECT 1 FROM account_identities own_identity WHERE own_identity.email_address = m.from_address COLLATE NOCASE)"
+            "m.from_identity IS NOT NULL AND EXISTS (SELECT 1 FROM account_identities own_identity WHERE own_identity.email_address = m.from_identity COLLATE BINARY)"
                 .into(),
         ),
         None => {}
@@ -7145,7 +7179,7 @@ fn push_message_scope(
     if !from_addresses.is_empty() {
         let mut normalized = from_addresses
             .iter()
-            .map(|address| address.trim().to_lowercase())
+            .filter_map(|address| crate::identity::normalize_address(address).ok())
             .filter(|address| !address.is_empty())
             .collect::<Vec<_>>();
         normalized.sort();
@@ -7157,7 +7191,7 @@ fn push_message_scope(
         }
         clauses.push(format!(
             "({})",
-            std::iter::repeat_n("m.from_address = ? COLLATE NOCASE", normalized.len())
+            std::iter::repeat_n("m.from_identity = ? COLLATE BINARY", normalized.len())
                 .collect::<Vec<_>>()
                 .join(" OR ")
         ));
@@ -7404,7 +7438,7 @@ async fn load_queued_search_documents(
                     )) THEN 'spam'
                     WHEN m.from_address IS NOT NULL AND EXISTS (
                         SELECT 1 FROM contact_addresses ca
-                        WHERE ca.address = m.from_address COLLATE NOCASE
+                        WHERE ca.address = m.from_identity COLLATE BINARY
                     ) THEN 'warm'
                     ELSE 'cold'
                 END
@@ -8214,10 +8248,13 @@ async fn lookup_sent_reconciliation_on(
         return Ok(None);
     }
     drop(rows);
+    let Some(from_identity) = crate::identity::normalize_address(from_address).ok() else {
+        return Ok(None);
+    };
     let mut rows = connection
         .query(
-            "SELECT reconciliation.message_id FROM sent_reconciliation reconciliation JOIN messages ON messages.id = reconciliation.message_id WHERE reconciliation.rfc_message_id = ?1 AND reconciliation.account_id = ?2 AND messages.from_address = ?3 COLLATE NOCASE LIMIT 2",
-            (rfc_message_id, account_id.to_string(), from_address),
+            "SELECT reconciliation.message_id FROM sent_reconciliation reconciliation JOIN messages ON messages.id = reconciliation.message_id WHERE reconciliation.rfc_message_id = ?1 AND reconciliation.account_id = ?2 AND messages.from_identity = ?3 COLLATE BINARY LIMIT 2",
+            (rfc_message_id, account_id.to_string(), from_identity),
         )
         .await?;
     let first = rows
@@ -8708,12 +8745,7 @@ fn require_nonempty(label: &str, value: &str) -> Result<()> {
 }
 
 fn normalize_address(value: &str) -> Result<String> {
-    let value = value.trim().to_lowercase();
-    if value.is_empty() || !value.contains('@') || value.chars().any(char::is_whitespace) {
-        Err(BackendError::InvalidInput("invalid email address".into()))
-    } else {
-        Ok(value)
-    }
+    crate::identity::normalize_address(value)
 }
 
 fn validate_imap_settings(settings: &ImapSettings) -> Result<()> {

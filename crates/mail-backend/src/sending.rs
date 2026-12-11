@@ -323,10 +323,10 @@ impl Drafts {
             .chain(message.bcc_addresses.iter())
             .chain(message.summary.from_address.iter());
         for candidate in candidates {
-            if let Some(identity) = identities
-                .iter()
-                .find(|identity| identity.email_address.eq_ignore_ascii_case(candidate))
-            {
+            if let Some(identity) = identities.iter().find(|identity| {
+                crate::mailbox_identity(&identity.email_address)
+                    == crate::mailbox_identity(candidate)
+            }) {
                 return Ok(Some(identity.id));
             }
         }
@@ -1596,7 +1596,7 @@ fn envelope_recipients(content: &DraftContent) -> Vec<String> {
         .chain(&content.cc_addresses)
         .chain(&content.bcc_addresses)
     {
-        if seen.insert(address.to_lowercase()) {
+        if seen.insert(crate::mailbox_identity(address).unwrap_or_else(|| address.clone())) {
             recipients.push(address.clone());
         }
     }

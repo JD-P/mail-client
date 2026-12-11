@@ -33,23 +33,29 @@ pub struct ProviderDkimPass<'a> {
 }
 
 impl Message {
+    pub fn has_locally_verified_aligned_dkim(&self) -> bool {
+        self.dkim.signatures.iter().any(|signature| {
+            signature.status == DkimSignatureStatus::Pass
+                && signature.from_domain_aligned == Some(true)
+        })
+    }
+
     pub fn provider_dkim_pass(&self) -> Option<ProviderDkimPass<'_>> {
         report_for(self, &self.dkim)
     }
 
     pub fn dkim_blocks_opening(&self) -> bool {
-        if self.dkim.signatures.iter().any(|signature| {
-            signature.status == DkimSignatureStatus::Pass
-                && signature.from_domain_aligned == Some(true)
-        }) {
+        if self.has_locally_verified_aligned_dkim() {
             return false;
         }
-        (self.dkim.status == DkimAuthenticationStatus::Failed
-            || self.findings.iter().any(|finding| {
-                finding.heuristic_id == crate::security::builtin_id()
-                    && finding.code == "provider_dkim_pass"
-            }))
-            && self.provider_dkim_pass().is_none()
+        if self.provider_dkim_pass().is_some()
+            || (self.dkim.status == DkimAuthenticationStatus::Unsigned
+                && crate::security::trusted_aligned_spf_delivery(self))
+        {
+            return false;
+        }
+        self.summary.content_availability == MessageContentAvailability::Complete
+            && self.dkim.status != DkimAuthenticationStatus::NotEvaluated
     }
 }
 
@@ -186,7 +192,7 @@ fn matches_signature(
         || reported_identity.is_some_and(|reported| {
             let reported = reported.trim_end_matches('.');
             match evidence.identity.as_deref() {
-                Some(identity) => !reported.eq_ignore_ascii_case(identity.trim_end_matches('.')),
+                Some(identity) => !dkim_identities_match(reported, identity.trim_end_matches('.')),
                 None => !reported
                     .strip_prefix('@')
                     .is_some_and(|value| value.eq_ignore_ascii_case(domain.trim_end_matches('.'))),
@@ -209,6 +215,14 @@ fn matches_signature(
     }
     reported_signature
         .is_none_or(|prefix| prefix.len() >= 8 && STANDARD.encode(&signature.b).starts_with(prefix))
+}
+
+fn dkim_identities_match(left: &str, right: &str) -> bool {
+    match (left.strip_prefix('@'), right.strip_prefix('@')) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        (None, None) => crate::mailbox_identity(left) == crate::mailbox_identity(right),
+        _ => false,
+    }
 }
 
 /// Fill the local body digest evidence missing from old imports, only for
@@ -433,6 +447,62 @@ mod tests {
             .unwrap();
         let message = backend.messages().get(id).await.unwrap();
         assert!(message.provider_dkim_pass().is_none());
+        assert!(message.dkim_blocks_opening());
+    }
+
+    #[tokio::test]
+    async fn unaligned_global_pass_is_blocked_even_without_a_persisted_finding() {
+        let profile = tempfile::tempdir().unwrap();
+        let backend = Backend::open(BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let id = backend
+            .messages()
+            .ingest(IngestMessage::local(
+                b"From: sender@example.test\r\nSubject: relay signed\r\n\r\nbody\r\n".to_vec(),
+            ))
+            .await
+            .unwrap();
+        {
+            let connection = backend.inner.connection.lock().await;
+            let evidence = serde_json::json!({
+                "status": "pass",
+                "signatures": [{
+                    "header_index": 0,
+                    "status": "pass",
+                    "reason_code": null,
+                    "reason": null,
+                    "signing_domain": "relay.example",
+                    "selector": "mail",
+                    "identity": null,
+                    "algorithm": "ed25519-sha256",
+                    "signed_headers": ["from"],
+                    "from_domain_aligned": false,
+                    "key_bits": null,
+                    "key_testing": false,
+                    "raw_header_value": null
+                }],
+                "evaluated_at": 1,
+                "detail": null
+            });
+            connection
+                .execute(
+                    "UPDATE messages SET dkim_json = ?1 WHERE id = ?2",
+                    (evidence.to_string(), id.to_string()),
+                )
+                .await
+                .unwrap();
+            connection
+                .execute(
+                    "DELETE FROM heuristic_findings WHERE message_id = ?1",
+                    (id.to_string(),),
+                )
+                .await
+                .unwrap();
+        }
+        let message = backend.messages().get(id).await.unwrap();
+        assert_eq!(message.dkim.status, DkimAuthenticationStatus::Pass);
+        assert!(message.findings.is_empty());
         assert!(message.dkim_blocks_opening());
     }
 }

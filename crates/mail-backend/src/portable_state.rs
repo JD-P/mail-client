@@ -95,7 +95,7 @@ pub(crate) async fn stage_thread_on(
             r#"SELECT m.id, m.snoozed_until, m.muted, m.priority,
                 m.from_address IS NOT NULL AND trim(m.from_address) != '' AND NOT EXISTS (
                     SELECT 1 FROM account_identities ai
-                    WHERE ai.email_address = m.from_address COLLATE NOCASE
+                    WHERE ai.email_address = m.from_identity COLLATE BINARY
                 )
             FROM messages m WHERE m.thread_id = ?1 ORDER BY m.received_at, m.id"#,
             (thread_id.to_string(),),
@@ -549,7 +549,7 @@ async fn import_thread_state_on(
               AND m.from_address IS NOT NULL AND trim(m.from_address) != ''
               AND NOT EXISTS (
                   SELECT 1 FROM account_identities ai
-                  WHERE ai.email_address = m.from_address COLLATE NOCASE
+                  WHERE ai.email_address = m.from_identity COLLATE BINARY
               )
               AND EXISTS (
                   SELECT 1 FROM message_instances mi
@@ -628,7 +628,7 @@ async fn import_thread_state_on(
     let mut known_rows = connection
         .query(
             r#"SELECT 1 FROM messages m JOIN contact_addresses ca
-            ON ca.address = m.from_address COLLATE NOCASE
+            ON ca.address = m.from_identity COLLATE BINARY
             WHERE m.thread_id = ?1 LIMIT 1"#,
             (thread_id.to_string(),),
         )
@@ -783,7 +783,7 @@ async fn remote_thread_keywords_conflict_on(
             r#"SELECT m.id,
                 m.from_address IS NOT NULL AND trim(m.from_address) != '' AND NOT EXISTS (
                     SELECT 1 FROM account_identities ai
-                    WHERE ai.email_address = m.from_address COLLATE NOCASE
+                    WHERE ai.email_address = m.from_identity COLLATE BINARY
                 ),
                 mi.flags_json
             FROM messages m

@@ -37,21 +37,21 @@ impl Onboarding {
         let sql = format!(
             r#"
             WITH history AS (
-                SELECT m.id, m.rfc_message_id, m.from_address, m.from_name, m.received_at,
+                SELECT m.id, m.rfc_message_id, m.from_identity, m.from_name, m.received_at,
                     m.list_id, m.to_addresses, m.cc_addresses, m.bcc_addresses,
                     m.in_reply_to_json, m.references_json,
                     EXISTS(SELECT 1 FROM account_identities ai WHERE ai.account_id = ?2
-                        AND ai.email_address = m.from_address COLLATE NOCASE) AS from_self
+                        AND ai.email_address = m.from_identity COLLATE BINARY) AS from_self
                 FROM messages m
                 WHERE m.received_at >= ?1 AND NOT ({SPAM_PREDICATE})
                 AND EXISTS(SELECT 1 FROM message_instances mi
                     WHERE mi.account_id = ?2 AND mi.message_id = m.id)
             ), candidates(address, name, id, received_at, list_mail, kind) AS (
-                SELECT lower(from_address), NULLIF(trim(from_name), ''), COALESCE(rfc_message_id, id), received_at,
+                SELECT from_identity, NULLIF(trim(from_name), ''), COALESCE(rfc_message_id, id), received_at,
                     list_id IS NOT NULL, 0
                 FROM history WHERE from_self = 0 AND received_at >= ?4
                 UNION ALL
-                SELECT lower(original.from_address), NULLIF(trim(original.from_name), ''),
+                SELECT original.from_identity, NULLIF(trim(original.from_name), ''),
                     COALESCE(reply.rfc_message_id, reply.id), reply.received_at, 0, 1
                 FROM history reply
                 JOIN json_each(CASE WHEN json_array_length(reply.in_reply_to_json) > 0
@@ -60,7 +60,7 @@ impl Onboarding {
                 JOIN history original ON original.rfc_message_id = refs.value
                 WHERE reply.from_self = 1 AND original.from_self = 0
                 UNION ALL
-                SELECT lower(trim(recipient.value)), NULL, COALESCE(m.rfc_message_id, m.id), m.received_at, 0, 2
+                SELECT trim(recipient.value), NULL, COALESCE(m.rfc_message_id, m.id), m.received_at, 0, 2
                 FROM history m
                 JOIN json_each(json_array(m.to_addresses, m.cc_addresses, m.bcc_addresses)) arrays
                 JOIN json_each(arrays.value) recipient
@@ -73,10 +73,10 @@ impl Onboarding {
                     COUNT(DISTINCT CASE WHEN kind = 2 THEN id END) AS outgoing
                 FROM candidates c
                 WHERE c.address IS NOT NULL AND trim(c.address) != ''
-                AND NOT EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = c.address COLLATE NOCASE)
-                AND NOT EXISTS (SELECT 1 FROM account_identities ai WHERE ai.email_address = c.address COLLATE NOCASE)
+                AND NOT EXISTS (SELECT 1 FROM contact_addresses ca WHERE ca.address = c.address COLLATE BINARY)
+                AND NOT EXISTS (SELECT 1 FROM account_identities ai WHERE ai.email_address = c.address COLLATE BINARY)
                 AND NOT EXISTS (SELECT 1 FROM onboarding_contact_decisions o
-                    WHERE o.account_id = ?2 AND o.address = c.address COLLATE NOCASE)
+                    WHERE o.account_id = ?2 AND o.address = c.address COLLATE BINARY)
                 GROUP BY address
             ), ranked AS (
                 SELECT *, ROW_NUMBER() OVER(ORDER BY senders DESC, latest DESC, address) AS sender_rank,
@@ -335,7 +335,7 @@ impl Onboarding {
                     COALESCE(SUM(CASE WHEN o.decision = 'accepted' AND cr.warm_route = 'action' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN o.decision = 'accepted' AND cr.warm_route = 'fyi' THEN 1 ELSE 0 END), 0)
                 FROM onboarding_contact_decisions o
-                LEFT JOIN contact_addresses ca ON ca.address = o.address COLLATE NOCASE
+                LEFT JOIN contact_addresses ca ON ca.address = o.address COLLATE BINARY
                 LEFT JOIN contact_relationships cr ON cr.contact_id = ca.contact_id
                 WHERE o.account_id = ?1"#,
                 (account_id.to_string(),),
@@ -412,13 +412,8 @@ impl Onboarding {
 }
 
 fn normalize_address(value: &str) -> Result<String> {
-    let value = value.trim().to_lowercase();
-    if value.is_empty() || !value.contains('@') || value.len() > 320 {
-        return Err(BackendError::InvalidInput(
-            "invalid onboarding email address".into(),
-        ));
-    }
-    Ok(value)
+    crate::identity::normalize_address(value)
+        .map_err(|_| BackendError::InvalidInput("invalid onboarding email address".into()))
 }
 
 fn looks_automated(address: &str) -> bool {

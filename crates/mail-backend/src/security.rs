@@ -568,11 +568,11 @@ async fn warm_sender_name_finding(
     let mut rows = connection
         .query(
             "SELECT from_name, received_at FROM messages\n\
-             WHERE from_address COLLATE NOCASE = ?1 AND from_address IS NOT NULL\n\
+             WHERE from_identity COLLATE BINARY = ?1 AND from_identity IS NOT NULL\n\
                AND received_at <= ?2 AND (received_at < ?2 OR id < ?3)\n\
              ORDER BY received_at DESC, id DESC LIMIT ?4",
             (
-                address,
+                normalize_address(address),
                 summary.received_at,
                 summary.id.to_string(),
                 SENDER_NAME_HISTORY_LIMIT,
@@ -792,7 +792,7 @@ fn missing_aligned_dkim_severity(status: DkimAuthenticationStatus) -> FindingSev
 /// narrower statement that the delivery path was authorized without calling
 /// the message signed.  Both results must come from the same trusted physical
 /// Authentication-Results field.
-fn trusted_aligned_spf_delivery(message: &Message) -> bool {
+pub(crate) fn trusted_aligned_spf_delivery(message: &Message) -> bool {
     let Some(from_domain) = message
         .summary
         .from_address
@@ -808,22 +808,57 @@ fn trusted_aligned_spf_delivery(message: &Message) -> bool {
         .flat_map(|observation| &observation.headers)
         .filter(|header| header.trust == AuthenticationResultsTrust::Trusted)
         .any(|header| {
-            let dmarc_pass = header.methods.iter().any(|method| {
-                method.kind == AuthenticationMethodKind::Dmarc
-                    && method.result == AuthenticationMethodResult::Pass
-            });
-            let aligned_spf_pass = header.methods.iter().any(|method| {
-                method.kind == AuthenticationMethodKind::Spf
-                    && method.result == AuthenticationMethodResult::Pass
-                    && method.properties.iter().any(|property| {
-                        property.namespace.as_deref() == Some("smtp")
-                            && property.name == "mailfrom"
-                            && authentication_domain(&property.value)
-                                .is_some_and(|domain| domains_align(&from_domain, &domain))
-                    })
-            });
-            dmarc_pass && aligned_spf_pass
+            // Provider evidence is useful only when it binds unambiguously to
+            // the same identity the reader sees. A bare dmarc=pass, a result
+            // for another header.from, or contradictory duplicate results
+            // must not suppress Lizard's independent authentication warning.
+            let dmarc = header
+                .methods
+                .iter()
+                .filter(|method| method.kind == AuthenticationMethodKind::Dmarc)
+                .collect::<Vec<_>>();
+            let spf_mailfrom = header
+                .methods
+                .iter()
+                .filter(|method| {
+                    method.kind == AuthenticationMethodKind::Spf
+                        && method.properties.iter().any(|property| {
+                            property.namespace.as_deref() == Some("smtp")
+                                && property.name == "mailfrom"
+                        })
+                })
+                .collect::<Vec<_>>();
+            dmarc.len() == 1
+                && spf_mailfrom.len() == 1
+                && method_has_single_aligned_property(dmarc[0], "header", "from", &from_domain)
+                && method_has_single_aligned_property(
+                    spf_mailfrom[0],
+                    "smtp",
+                    "mailfrom",
+                    &from_domain,
+                )
         })
+}
+
+fn method_has_single_aligned_property(
+    method: &crate::AuthenticationMethodEvidence,
+    namespace: &str,
+    name: &str,
+    from_domain: &str,
+) -> bool {
+    if method.result != AuthenticationMethodResult::Pass {
+        return false;
+    }
+    let properties = method
+        .properties
+        .iter()
+        .filter(|property| {
+            property.namespace.as_deref() == Some(namespace) && property.name == name
+        })
+        .collect::<Vec<_>>();
+    properties.len() == 1
+        && authentication_domain(&properties[0].value)
+            .is_some_and(|domain| domains_align(from_domain, &domain))
 }
 
 fn authentication_domain(value: &str) -> Option<String> {
@@ -1337,7 +1372,7 @@ fn normalize_name(value: &str) -> String {
 }
 
 fn normalize_address(value: &str) -> String {
-    value.trim().to_ascii_lowercase()
+    crate::identity::normalize_address(value).unwrap_or_else(|_| value.trim().to_owned())
 }
 
 fn address_domain(value: &str) -> Option<String> {

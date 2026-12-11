@@ -15,7 +15,7 @@ use tantivy::schema::{
 };
 use tantivy::{Index, IndexReader, IndexWriter, Order, ReloadPolicy, TantivyDocument, Term};
 
-const INDEX_FORMAT_VERSION: u32 = 2;
+const INDEX_FORMAT_VERSION: u32 = 3;
 const INDEX_WRITER_THREADS: usize = 4;
 const INDEX_WRITER_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const INDEX_DIRECTORY: &str = "search-index";
@@ -347,7 +347,10 @@ impl SearchIndex {
             .with_min_word_length(3)
             .with_document_fields(fields);
         let sender = TermQuery::new(
-            Term::from_field_text(self.fields.from_address_exact, &normalize(sender_address)),
+            Term::from_field_text(
+                self.fields.from_address_exact,
+                &exact_address(sender_address),
+            ),
             IndexRecordOption::Basic,
         );
         let query = BooleanQuery::intersection(vec![Box::new(lexical), Box::new(sender)]);
@@ -384,9 +387,8 @@ impl SearchIndex {
         }
         document.add_text(self.fields.body_text, source.body_text);
         if let Some(from_address) = source.from_address {
-            let from_address = normalize(&from_address);
-            document.add_text(self.fields.from_address, &from_address);
-            document.add_text(self.fields.from_address_exact, &from_address);
+            document.add_text(self.fields.from_address, normalize(&from_address));
+            document.add_text(self.fields.from_address_exact, exact_address(&from_address));
         }
         add_normalized_many(&mut document, self.fields.to_address, source.to_addresses);
         add_normalized_many(&mut document, self.fields.cc_address, source.cc_addresses);
@@ -649,6 +651,10 @@ fn add_normalized_many(document: &mut TantivyDocument, field: Field, values: Vec
 
 fn normalize(value: &str) -> String {
     value.trim().to_ascii_lowercase()
+}
+
+fn exact_address(value: &str) -> String {
+    crate::identity::normalize_address(value).unwrap_or_else(|_| value.trim().to_owned())
 }
 
 fn bool_query(field: Field, value: bool) -> Box<dyn Query> {
