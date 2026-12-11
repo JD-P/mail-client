@@ -1,7 +1,13 @@
 use lizard_mail_backend::http_api::{Access, Devices, HttpClient, PairResponse, Token};
-use lizard_mail_backend::{Backend, BackendConfig, IngestMessage, Message, MessageId};
-use reqwest::{Client, Response, StatusCode};
+use lizard_mail_backend::{
+    AccountKind, Backend, BackendConfig, FolderKind, ImapSecurity, ImapSettings, IngestMessage,
+    Message, MessageId, NewAccount, NewFolder, RemoteMessageIdentity,
+};
+use reqwest::{Body, Client, Response, StatusCode};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -121,6 +127,264 @@ async fn remote(profile: &Path) -> (Child, String) {
         .strip_prefix("Lizard Mail server listening on ")
         .expect(&line);
     (child, format!("http://{address}"))
+}
+
+async fn pair_device(
+    devices: &Devices,
+    client: &Client,
+    origin: &str,
+    access: Access,
+    label: &str,
+) -> PairResponse {
+    let code = devices.invite(access).await.unwrap();
+    let response = request(
+        client,
+        origin,
+        "pairing/redeem",
+        None,
+        json!({"code": code, "label": label}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body(response).await
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RoutePermission {
+    Read,
+    Write,
+    Local,
+    Admin,
+    LocalOrAdmin,
+}
+
+impl RoutePermission {
+    fn remote_allows(self, access: Access) -> bool {
+        match self {
+            Self::Read => true,
+            Self::Write => access != Access::ReadOnly,
+            Self::Local => false,
+            Self::Admin | Self::LocalOrAdmin => access == Access::Admin,
+        }
+    }
+
+    fn local_allows(self) -> bool {
+        true
+    }
+}
+
+fn catalog_routes() -> Vec<(String, RoutePermission)> {
+    let mut service = None;
+    let mut routes = Vec::new();
+    for line in include_str!("../src/http_api/catalog.rs").lines() {
+        let line = line.trim();
+        let words = line.split_whitespace().collect::<Vec<_>>();
+        if words.len() == 3
+            && words[2] == "{"
+            && words[0].chars().all(|character| {
+                character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+            })
+        {
+            service = Some(words[0]);
+            continue;
+        }
+        let permission = [
+            ("Read ", RoutePermission::Read),
+            ("Write ", RoutePermission::Write),
+            ("Local ", RoutePermission::Local),
+            ("Admin ", RoutePermission::Admin),
+        ]
+        .into_iter()
+        .find_map(|(prefix, permission)| line.strip_prefix(prefix).map(|line| (line, permission)));
+        let Some((signature, permission)) = permission else {
+            continue;
+        };
+        let method = signature.split_once('(').unwrap().0;
+        routes.push((format!("{}/{}", service.unwrap(), method), permission));
+    }
+    assert_eq!(routes.len(), 185, "catalog parser must cover every RPC");
+    routes
+}
+
+fn all_rpc_routes() -> Vec<(String, RoutePermission)> {
+    let mut routes = catalog_routes();
+    routes.extend(
+        [
+            ("events/cursor", RoutePermission::Read),
+            ("events/changes_since", RoutePermission::Read),
+            ("reader/load", RoutePermission::Read),
+            ("reader/metadata", RoutePermission::Read),
+            ("reader/remote_image_preference", RoutePermission::Read),
+            ("mime/read_attachment", RoutePermission::Read),
+            ("reader/enable_remote_images_once", RoutePermission::Write),
+            ("reader/answer_remote_image_prompt", RoutePermission::Write),
+            ("drafts/add_attachment", RoutePermission::Write),
+            ("preferences/get", RoutePermission::Local),
+            ("preferences/set", RoutePermission::Local),
+            ("preferences/remove", RoutePermission::Local),
+            ("local/import_secret_key", RoutePermission::Local),
+            ("local/backup_profile", RoutePermission::Local),
+            ("local/import_mail", RoutePermission::Local),
+            ("local/export_mail", RoutePermission::Local),
+            ("local/credential_kind", RoutePermission::LocalOrAdmin),
+            ("local/add_account", RoutePermission::LocalOrAdmin),
+            (
+                "local/set_account_credential",
+                RoutePermission::LocalOrAdmin,
+            ),
+            ("local/configure_smtp", RoutePermission::LocalOrAdmin),
+            ("local/add_calendar_account", RoutePermission::LocalOrAdmin),
+            (
+                "local/set_calendar_credential",
+                RoutePermission::LocalOrAdmin,
+            ),
+            ("imap/state", RoutePermission::Read),
+            ("imap/mailbox_states", RoutePermission::Read),
+            ("imap/sync_once", RoutePermission::Write),
+            ("imap/create_mailbox", RoutePermission::Write),
+            ("imap/rename_mailbox", RoutePermission::Write),
+            ("imap/delete_mailbox", RoutePermission::Write),
+            (
+                "imap/delete_mailbox_with_disposition",
+                RoutePermission::Write,
+            ),
+            ("imap/set_mailbox_subscription", RoutePermission::Write),
+            ("imap/fetch_message_content", RoutePermission::Write),
+            ("imap/initial_import", RoutePermission::Write),
+            ("caldav/discover", RoutePermission::Write),
+            ("caldav/sync_calendar", RoutePermission::Write),
+            ("caldav/create_event", RoutePermission::Write),
+            ("caldav/update_event", RoutePermission::Write),
+            ("caldav/delete_event", RoutePermission::Write),
+        ]
+        .into_iter()
+        .map(|(route, permission)| (route.to_owned(), permission)),
+    );
+    assert_eq!(routes.len(), 222, "manual RPC inventory changed");
+    routes
+}
+
+fn direct_dispatch_routes(source: &str) -> BTreeSet<String> {
+    source
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let rest = line.strip_prefix('"')?;
+            let (route, suffix) = rest.split_once('"')?;
+            (route.contains('/')
+                && (suffix.trim_start().starts_with("=>") || suffix.contains(" if ")))
+            .then(|| route.to_owned())
+        })
+        .collect()
+}
+
+fn engine_dispatch_routes() -> BTreeSet<String> {
+    let mut prefix = None;
+    let mut routes = BTreeSet::new();
+    for line in include_str!("../src/http_api/engines.rs").lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix('"') {
+            if let Some((candidate, suffix)) = rest.split_once('"') {
+                if suffix.contains(" managed_") && matches!(candidate, "imap" | "caldav") {
+                    prefix = Some(candidate);
+                    continue;
+                }
+            }
+        }
+        let Some(current_prefix) = prefix else {
+            continue;
+        };
+        if line == "}" {
+            prefix = None;
+            continue;
+        }
+        if line.ends_with(';') && line.contains(" -> ") {
+            let method = line.split_once('(').unwrap().0.trim();
+            routes.insert(format!("{current_prefix}/{method}"));
+        }
+    }
+    routes.insert("imap/initial_import".into());
+    routes
+}
+
+#[test]
+fn authorization_inventory_covers_manual_dispatch_sources() {
+    let catalog = catalog_routes()
+        .into_iter()
+        .map(|(route, _)| route)
+        .collect::<BTreeSet<_>>();
+    let all = all_rpc_routes()
+        .into_iter()
+        .map(|(route, _)| route)
+        .collect::<BTreeSet<_>>();
+    let expected_engines = all
+        .iter()
+        .filter(|route| route.starts_with("imap/") || route.starts_with("caldav/"))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let expected_special = all
+        .difference(&catalog)
+        .filter(|route| !expected_engines.contains(*route))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        direct_dispatch_routes(include_str!("../src/http_api/special.rs")),
+        expected_special,
+        "special dispatcher changed without an authorization-matrix entry"
+    );
+    assert_eq!(
+        engine_dispatch_routes(),
+        expected_engines,
+        "engine dispatcher changed without an authorization-matrix entry"
+    );
+}
+
+fn profile_snapshot(root: &Path) -> Vec<(String, [u8; 32])> {
+    fn walk(root: &Path, directory: &Path, files: &mut Vec<(String, [u8; 32])>) {
+        let mut entries = fs::read_dir(directory)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                walk(root, &path, files);
+            } else if kind.is_file() {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                // Turso rewrites WAL/shared-memory bookkeeping while opening
+                // and reading an otherwise unchanged database. The durable
+                // database plus every blob, credential and index file remain
+                // in this snapshot; the change cursor below covers logical
+                // database mutation.
+                if matches!(relative.as_str(), "mail.db-wal" | "mail.db-tshm") {
+                    continue;
+                }
+                files.push((relative, Sha256::digest(fs::read(path).unwrap()).into()));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(root, root, &mut files);
+    files
+}
+
+async fn change_cursor(client: &Client, origin: &str, token: &str) -> Value {
+    let response = request(
+        client,
+        origin,
+        "rpc/events/cursor",
+        Some(token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body(response).await
 }
 
 async fn body<T: serde::de::DeserializeOwned>(response: Response) -> T {
@@ -353,6 +617,403 @@ async fn default_server_requires_pairing_and_keeps_device_credentials_across_res
         .await
         .status(),
         StatusCode::UNAUTHORIZED
+    );
+    server.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn every_rpc_has_the_expected_remote_credential_class() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    drop(backend);
+    let (mut server, origin) = remote(profile.path()).await;
+    let http = http();
+    let devices = Devices::open(profile.path()).await.unwrap();
+    let readers = [
+        (
+            Access::ReadOnly,
+            pair_device(
+                &devices,
+                &http,
+                &origin,
+                Access::ReadOnly,
+                "authorization matrix read only",
+            )
+            .await,
+        ),
+        (
+            Access::ReadWrite,
+            pair_device(
+                &devices,
+                &http,
+                &origin,
+                Access::ReadWrite,
+                "authorization matrix read write",
+            )
+            .await,
+        ),
+        (
+            Access::Admin,
+            pair_device(
+                &devices,
+                &http,
+                &origin,
+                Access::Admin,
+                "authorization matrix admin",
+            )
+            .await,
+        ),
+    ];
+    let before = change_cursor(&http, &origin, &readers[2].1.token).await;
+
+    server.kill().await.unwrap();
+    let files_before = profile_snapshot(profile.path());
+    let (new_server, new_origin) = remote(profile.path()).await;
+    server = new_server;
+    let origin = new_origin;
+
+    for (route, permission) in all_rpc_routes() {
+        let unauthenticated =
+            request(&http, &origin, &format!("rpc/{route}"), None, json!({})).await;
+        assert_eq!(
+            unauthenticated.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated {route}"
+        );
+        for (access, paired) in &readers {
+            let response = request(
+                &http,
+                &origin,
+                &format!("rpc/{route}"),
+                Some(&paired.token),
+                json!({}),
+            )
+            .await;
+            if permission.remote_allows(*access) {
+                assert!(
+                    !matches!(
+                        response.status(),
+                        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+                    ),
+                    "{access:?} should reach {route}, got {}",
+                    response.status()
+                );
+            } else {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "{access:?} should not reach {route}"
+                );
+            }
+        }
+    }
+
+    for route in ["devices/invite", "devices/list", "devices/revoke"] {
+        assert_eq!(
+            request(&http, &origin, &format!("rpc/{route}"), None, json!({}),)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for (access, paired) in &readers {
+            let status = request(
+                &http,
+                &origin,
+                &format!("rpc/{route}"),
+                Some(&paired.token),
+                json!({}),
+            )
+            .await
+            .status();
+            if *access == Access::Admin {
+                assert!(
+                    !matches!(
+                        status,
+                        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+                    ),
+                    "admin should reach {route}, got {status}"
+                );
+            } else {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{access:?} reached {route}");
+            }
+        }
+    }
+    assert_eq!(
+        request(
+            &http,
+            &origin,
+            "rpc/not/a/real/operation",
+            Some(&readers[2].1.token),
+            json!({}),
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        change_cursor(&http, &origin, &readers[2].1.token).await,
+        before,
+        "authorization probes changed backend state"
+    );
+    server.kill().await.unwrap();
+    assert_eq!(
+        profile_snapshot(profile.path()),
+        files_before,
+        "authorization probes changed profile files"
+    );
+}
+
+#[tokio::test]
+async fn local_startup_credential_reaches_local_operations_only() {
+    let profile = tempfile::tempdir().unwrap();
+    let token = Token::generate().unwrap();
+    let mut child = command(profile.path())
+        .arg("--local")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(token.bytes())
+        .await
+        .unwrap();
+    let port = wait_line(child.stdout.take().unwrap())
+        .await
+        .trim()
+        .parse::<u16>()
+        .unwrap();
+    let origin = format!("http://127.0.0.1:{port}");
+    let http = http();
+    let token = token.encode();
+    let before = change_cursor(&http, &origin, &token).await;
+
+    for (route, permission) in all_rpc_routes() {
+        assert!(permission.local_allows());
+        let response = request(
+            &http,
+            &origin,
+            &format!("rpc/{route}"),
+            Some(&token),
+            json!({}),
+        )
+        .await;
+        assert!(
+            !matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+            ),
+            "local startup credential should reach {route}, got {}",
+            response.status()
+        );
+    }
+    for route in ["devices/invite", "devices/list", "devices/revoke"] {
+        assert_eq!(
+            request(
+                &http,
+                &origin,
+                &format!("rpc/{route}"),
+                Some(&token),
+                json!({}),
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND,
+            "local mode exposed {route}"
+        );
+    }
+    assert_eq!(
+        change_cursor(&http, &origin, &token).await,
+        before,
+        "local authorization probes changed backend state"
+    );
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn revocation_invalidates_a_request_whose_body_is_still_arriving() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    drop(backend);
+    let (mut server, origin) = remote(profile.path()).await;
+    let http = http();
+    let devices = Devices::open(profile.path()).await.unwrap();
+    let writer = pair_device(
+        &devices,
+        &http,
+        &origin,
+        Access::ReadWrite,
+        "device revoked mid-request",
+    )
+    .await;
+    let auditor = pair_device(
+        &devices,
+        &http,
+        &origin,
+        Access::Admin,
+        "revocation test auditor",
+    )
+    .await;
+    let before: Value = body(
+        request(
+            &http,
+            &origin,
+            "rpc/events/cursor",
+            Some(&auditor.token),
+            Value::Null,
+        )
+        .await,
+    )
+    .await;
+
+    let contact = lizard_mail_backend::NewContact {
+        display_name: "Must not arrive".into(),
+        addresses: vec![lizard_mail_backend::ContactAddress {
+            address: "revoked@example.test".into(),
+            accepted_name: None,
+        }],
+    };
+    let encoded = serde_json::to_vec(&(contact,)).unwrap();
+    let encoded_length = encoded.len();
+    let (release, stalled) = tokio::sync::oneshot::channel::<()>();
+    let stream = futures_util::stream::once(async move {
+        stalled.await.unwrap();
+        Ok::<_, std::io::Error>(encoded)
+    });
+    let pending = http
+        .post(format!("{origin}/v1/rpc/contacts/add"))
+        .bearer_auth(&writer.token)
+        .header("content-type", "application/json")
+        .header("content-length", encoded_length)
+        .body(Body::wrap_stream(stream))
+        .send();
+    let pending = tokio::spawn(pending);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert!(devices.revoke(&writer.device.id).await.unwrap());
+    release.send(()).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), pending)
+        .await
+        .expect("revoked request response deadline")
+        .expect("revoked request task")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let after: Value = body(
+        request(
+            &http,
+            &origin,
+            "rpc/events/cursor",
+            Some(&auditor.token),
+            Value::Null,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(after, before, "revoked request changed backend state");
+    server.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_devices_cannot_assert_message_delivery_provenance() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let account = backend
+        .accounts()
+        .add(NewAccount {
+            name: "Provider fixture".into(),
+            kind: AccountKind::Imap,
+            credential_ref: Some("test-only:http-provenance".into()),
+            imap: Some(ImapSettings {
+                host: "mail.example.test".into(),
+                port: 993,
+                username: "reader@example.test".into(),
+                security: ImapSecurity::ImplicitTls,
+            }),
+        })
+        .await
+        .unwrap();
+    backend
+        .accounts()
+        .set_trusted_authserv_ids(account.id, vec!["mx.provider.example".into()])
+        .await
+        .unwrap();
+    let folder = backend
+        .folders()
+        .add(NewFolder {
+            account_id: Some(account.id),
+            name: "Inbox".into(),
+            kind: FolderKind::Remote,
+            remote_name: Some("INBOX".into()),
+        })
+        .await
+        .unwrap();
+    drop(backend);
+
+    let (mut server, origin) = remote(profile.path()).await;
+    let http = http();
+    let devices = Devices::open(profile.path()).await.unwrap();
+    let writer = pair_device(
+        &devices,
+        &http,
+        &origin,
+        Access::ReadWrite,
+        "untrusted provenance writer",
+    )
+    .await;
+    let auditor = pair_device(
+        &devices,
+        &http,
+        &origin,
+        Access::Admin,
+        "provenance test auditor",
+    )
+    .await;
+    let before = change_cursor(&http, &origin, &auditor.token).await;
+    let forged = IngestMessage {
+        raw: concat!(
+            "From: Forged <forged@example.com>\r\n",
+            "To: reader@example.test\r\n",
+            "Subject: Forged provider evidence\r\n",
+            "Authentication-Results: mx.provider.example; ",
+            "dkim=pass header.d=example.com; dmarc=pass header.from=example.com\r\n",
+            "\r\n",
+            "This did not arrive through the configured provider.\r\n"
+        )
+        .as_bytes()
+        .to_vec(),
+        remote: Some(RemoteMessageIdentity {
+            account_id: account.id,
+            folder_id: folder.id,
+            uid_validity: 7,
+            uid: 99,
+            mod_sequence: None,
+            flags: Vec::new(),
+        }),
+        received_at: None,
+        user_classification: None,
+    };
+    let response = request(
+        &http,
+        &origin,
+        "rpc/messages/ingest",
+        Some(&writer.token),
+        json!([forged]),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        change_cursor(&http, &origin, &auditor.token).await,
+        before,
+        "forbidden provenance assertion changed backend state"
     );
     server.kill().await.unwrap();
 }

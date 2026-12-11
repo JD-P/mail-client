@@ -1,0 +1,32 @@
+Pass 7 reviewed state
+=====================
+
+Review date: 2026-12-10 UTC
+Branch: main
+Clean baseline commit: 3629c3f332e43f3369db6f917f2f70fe95161ce5
+
+The worktree was clean before Pass-7 product/test/documentation changes. The
+authorization review covered the following baseline files. Hashes below are
+from the clean baseline commit, not the remediated worktree:
+
+630afca700e314f4f07d88f68a8e5c14697052f61e78d45e893708c0f91bbf43  crates/mail-backend/src/http_api/auth.rs
+88f268f0514dad20864e303dacd72cfeec12ca0764c6a8bba671ae3918f6cca2  crates/mail-backend/src/http_api/catalog.rs
+9b0cc50c734295f55e62a5b69c815ccad52533f73397f5bb6fd2465301b4cc8e  crates/mail-backend/src/http_api/client.rs
+343d2450f0e6dde4b42e684185315065cadc5200ed873ae3f43b72c7ec44e571  crates/mail-backend/src/http_api/command.rs
+11c31a6f41a61f2666635aff46895ed1cd4478139889474ded974aa36f073554  crates/mail-backend/src/http_api/engines.rs
+e24b4abdb34bf54031f4cd94acda7f8c783d6edb3abe427edc47bccaf9cfa1e1  crates/mail-backend/src/http_api/operations.rs
+3ef0ff75289c9fbfa382c80d552d83f804ecc897cfc6a96ba7d977e77b101630  crates/mail-backend/src/http_api/profile.rs
+e9e9a3ba5e57559cea7d65f4136c77251bc27cda577df062d9f16fc91ef77ea1  crates/mail-backend/src/http_api/server.rs
+4bf46d487c3b51b0179e57d5e8be125bd95430977cd9a6e9c01e3007029983f1  crates/mail-backend/src/http_api/special.rs
+07dd852a57c7ecd11f441f0b8e131b76f616e416b071ef0d36b9ceb4c06a4e47  crates/mail-backend/tests/http_api.rs
+
+Baseline catalog inventory:
+
+- Read: 81
+- Write: 77
+- Local: 17
+- Admin: 10
+- Total generated RPCs: 185
+
+The retained regression inventory additionally covers 22 special RPCs, 15
+IMAP/CalDAV engine RPCs, and three device-management RPCs.

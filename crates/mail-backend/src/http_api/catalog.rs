@@ -52,8 +52,8 @@ mail_operations! {
         Write dismiss_mailing_list_suggestion(list_id: &str => String) -> ();
     }
     messages Messages {
-        Write ingest(request: IngestMessage) -> MessageId;
-        Write ingest_batch(requests: Vec<IngestMessage>) -> Vec<MessageId>;
+        Local ingest(request: IngestMessage) -> MessageId;
+        Local ingest_batch(requests: Vec<IngestMessage>) -> Vec<MessageId>;
         Read get(id: MessageId) -> Message;
         Read raw(id: MessageId) -> Vec<u8>;
         Read list(filter: MessageFilter) -> Page<MessageSummary>;
@@ -199,7 +199,7 @@ mail_operations! {
         Read search_status() -> OpenPgpSearchStatus;
         Local set_encrypted_search(enabled: bool) -> OpenPgpSearchStatus;
         Write import_public_certificate(bytes: &[u8] => Vec<u8>, source: OpenPgpCertificateSource) -> OpenPgpCertificate;
-        Write export_public_certificate(fingerprint: &str => String) -> Vec<u8>;
+        Read export_public_certificate(fingerprint: &str => String) -> Vec<u8>;
         Read certificates_for_address(address: &str => String) -> Vec<OpenPgpCertificate>;
         Write set_binding(address: &str => String, fingerprint: &str => String, state: OpenPgpBindingState, source: OpenPgpCertificateSource) -> OpenPgpCertificateBinding;
         Local generate_software_key_with_profile(account_id: AccountId, user_id: &str => String, profile: OpenPgpSigningProfile) -> OpenPgpSecretKeyProvider;

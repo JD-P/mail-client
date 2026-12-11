@@ -1,0 +1,145 @@
+Pass 7 HTTP authorization results
+=================================
+
+Reviewed baseline: 3629c3f332e43f3369db6f917f2f70fe95161ce5
+Host: Linux x86_64, Rust 1.100.0
+Date: 2026-12-10 UTC
+
+Confirmed baseline result 1: revocation/body time-of-check gap
+-------------------------------------------------------------
+
+Harness:
+
+  revocation_invalidates_a_request_whose_body_is_still_arriving
+
+The test paired a ReadWrite device, began POST /v1/rpc/contacts/add with a
+valid Content-Length but a deliberately stalled streaming body, revoked the
+device through the local Devices authority, and then released the body.
+
+Baseline result:
+
+  assertion `left == right` failed
+    left: 200
+   right: 401
+
+The contact addition committed after revocation. The original hand-built TCP
+prototype produced an empty response because its framing was unreliable and
+is not evidence; the retained reproduction uses reqwest's supported streaming
+body and deterministically returned 200 on the baseline implementation.
+
+Remediated result:
+
+  test revocation_invalidates_a_request_whose_body_is_still_arriving ... ok
+
+The server now retains the presented grant and revalidates the exact token and
+access class after the bounded body is complete, before dispatch. The test
+also verifies that the change cursor does not move.
+
+Confirmed baseline result 2: ReadWrite can assert delivery provenance
+---------------------------------------------------------------------
+
+Harness:
+
+  remote_devices_cannot_assert_message_delivery_provenance
+
+The profile contained a real IMAP account whose trusted authserv-id was
+mx.provider.example and a remote INBOX folder. A paired ReadWrite credential
+called messages/ingest with:
+
+- attacker-authored RFC 5322 bytes containing
+  `Authentication-Results: mx.provider.example; dkim=pass ...; dmarc=pass ...`;
+- a caller-selected RemoteMessageIdentity naming that account and folder; and
+- a caller-selected IMAP UID tuple.
+
+Baseline result:
+
+  expected HTTP 403, received HTTP 200
+
+A second diagnostic run retained the 200 result and loaded the resulting
+message. Its first Authentication-Results header had
+AuthenticationResultsTrust::Trusted, and the backend change cursor advanced.
+Thus the remote device did not merely create a local note: it asserted the
+receiving-account provenance used to trust provider-supplied authentication
+evidence.
+
+Remediated result:
+
+  test remote_devices_cannot_assert_message_delivery_provenance ... ok
+
+messages/ingest and messages/ingest_batch are now Local operations. Remote
+ReadWrite and Admin device credentials receive 403; the private per-process
+local startup credential retains the import/sync path. The test verifies both
+403 and an unchanged change cursor.
+
+Authorization matrix and state invariants
+-----------------------------------------
+
+The retained matrix parses all 185 generated operations directly from
+catalog.rs and has explicit entries for all 22 special and 15 engine
+operations. A source-coverage test fails if special.rs or engines.rs acquires a
+new directly dispatched route without a matrix entry. It exercises:
+
+- no credential;
+- remote ReadOnly;
+- remote ReadWrite;
+- remote Admin; and
+- the private local startup credential.
+
+It separately exercises the three devices/* routes, verifies unknown routes
+remain 404, checks the backend change cursor, and compares SHA-256 snapshots
+of all durable profile, blob, credential and search-index files. Turso's WAL
+and shared-memory bookkeeping files are excluded from byte comparison because
+they change on a read-only reopen; the durable database file remains covered.
+
+Final focused suite:
+
+  cargo test -p lizard-mail-backend --test http_api -- --nocapture
+
+  running 8 tests
+  test authorization_inventory_covers_manual_dispatch_sources ... ok
+  test live_server_rejects_every_frozen_hyper_differential ... ok
+  test default_server_requires_pairing_and_keeps_device_credentials_across_restart ... ok
+  test local_mode_requires_the_startup_token_and_reads_mail ... ok
+  test every_rpc_has_the_expected_remote_credential_class ... ok
+  test local_startup_credential_reaches_local_operations_only ... ok
+  test remote_devices_cannot_assert_message_delivery_provenance ... ok
+  test revocation_invalidates_a_request_whose_body_is_still_arriving ... ok
+
+  test result: ok. 8 passed; 0 failed
+
+Additional validation:
+
+  cargo check -p lizard-mail-backend --all-targets
+  Finished `dev` profile ...
+
+  git diff --check
+  (no output)
+
+Negative and boundary results
+-----------------------------
+
+- Pairing redemption remains one-use under concurrent redemption.
+- Revoked tokens fail the next complete request and now fail an incomplete
+  pre-staged request before dispatch. An operation already executing at the
+  instant of revocation retains ordinary in-flight request semantics.
+- Local-only filesystem, secret-key, profile backup/import/export, preference
+  and quota/audit operations remain unavailable to every remote credential.
+- Account, SMTP, CalDAV-account, trusted-authserv-id and device administration
+  require Admin. ReadWrite retains ordinary mailbox mutation, sending,
+  filtering and permanent-deletion authority by the project's explicit
+  current policy decision.
+- Read operations return full mailbox/profile client state, including opaque
+  credential-store references and configured GnuPG-home/card metadata. No
+  password, OAuth token, OpenPGP secret-key bytes or local HTTP bearer token is
+  serialized. Because ReadOnly intentionally means a complete mailbox client,
+  these identifiers are retained as metadata exposure rather than scored as a
+  secret disclosure.
+- Read-class operations were reviewed for persistent side effects. Preview
+  APIs state and implement no-application behavior; IMAP state calls are local
+  database reads. `storage/usage` refreshes in-memory accounting and walks the
+  profile but does not persist a user-visible mutation.
+- `openpgp/export_public_certificate` was an under-grant: it exported only
+  public bytes but required Write. It is now Read.
+- Pairing remains intentionally unauthenticated only for redemption of the
+  64-bit, one-use, 15-minute invitation chosen in the architecture review.
+  No alternate unauthenticated mail API was found.

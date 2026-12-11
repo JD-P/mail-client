@@ -60,6 +60,12 @@ enum Auth {
     Remote(Devices),
 }
 
+struct Grant {
+    token: Token,
+    access: Access,
+    local: bool,
+}
+
 struct Server {
     backend: Backend,
     auth: Auth,
@@ -529,11 +535,13 @@ impl Server {
                 return self.redeem(devices, request).await;
             }
         }
-        let (access, local) = match self.authorize(&request).await {
+        let grant = match self.authorize(&request).await {
             Ok(Some(grant)) => grant,
             Ok(None) => return unauthorized(),
             Err(_) => return unavailable(),
         };
+        let access = grant.access;
+        let local = grant.local;
         if local {
             if let Ok(mut last) = self.last_local_request.lock() {
                 *last = std::time::Instant::now();
@@ -567,6 +575,11 @@ impl Server {
                 }
                 Err(BodyError::Overloaded) => return overloaded(),
             };
+            match self.grant_is_current(&grant).await {
+                Ok(true) => {}
+                Ok(false) => return unauthorized(),
+                Err(_) => return unavailable(),
+            }
             return match operation.as_str() {
                 "devices/invite" => match serde_json::from_slice::<Access>(&bytes.bytes) {
                     Ok(access) => outcome(devices.invite(access).await),
@@ -594,6 +607,11 @@ impl Server {
             }
             Err(BodyError::Overloaded) => return overloaded(),
         };
+        match self.grant_is_current(&grant).await {
+            Ok(true) => {}
+            Ok(false) => return unauthorized(),
+            Err(_) => return unavailable(),
+        }
         let _sync = if access != Access::ReadOnly
             && matches!(operation.as_str(), "imap/sync_once" | "imap/initial_import")
         {
@@ -604,10 +622,7 @@ impl Server {
         operations::dispatch(&self.backend, &operation, access, local, &bytes.bytes).await
     }
 
-    async fn authorize(
-        &self,
-        request: &Request<Incoming>,
-    ) -> crate::Result<Option<(Access, bool)>> {
+    async fn authorize(&self, request: &Request<Incoming>) -> crate::Result<Option<Grant>> {
         let mut authorization = request.headers().get_all(AUTHORIZATION).iter();
         let token = authorization
             .next()
@@ -626,11 +641,33 @@ impl Server {
             return Ok(None);
         };
         match &self.auth {
-            Auth::Local(expected) => Ok(expected.matches(&token).then_some((Access::Admin, true))),
-            Auth::Remote(devices) => Ok(devices
-                .authenticate(&token)
+            Auth::Local(expected) => Ok(expected.matches(&token).then_some(Grant {
+                token,
+                access: Access::Admin,
+                local: true,
+            })),
+            Auth::Remote(devices) => Ok(devices.authenticate(&token).await?.map(|access| Grant {
+                token,
+                access,
+                local: false,
+            })),
+        }
+    }
+
+    /// A revoked device must not be able to pre-authorize an incomplete body,
+    /// hold it open, and commit it after revocation. This deliberately checks
+    /// again only after the bounded body is complete: requests already being
+    /// dispatched retain ordinary in-flight request semantics.
+    async fn grant_is_current(&self, grant: &Grant) -> crate::Result<bool> {
+        match &self.auth {
+            Auth::Local(expected) => {
+                Ok(grant.local && grant.access == Access::Admin && expected.matches(&grant.token))
+            }
+            Auth::Remote(devices) if !grant.local => Ok(devices
+                .authenticate(&grant.token)
                 .await?
-                .map(|access| (access, false))),
+                .is_some_and(|access| access == grant.access)),
+            Auth::Remote(_) => Ok(false),
         }
     }
 
