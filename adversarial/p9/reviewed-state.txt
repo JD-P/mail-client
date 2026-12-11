@@ -29,3 +29,8 @@ https://github.com/JD-P/mail-client/actions/runs/48696151230
 
 The retained output is under adversarial/p9/native-results. The audit branch
 is disposable and did not update main.
+
+The final remediation regression completed successfully on ubuntu-24.04,
+macos-15 and windows-2025 at exact audit-branch commit
+b9559638909ce3bfe5fb2d9dec8fa473e659774f:
+https://github.com/JD-P/mail-client/actions/runs/48703615212

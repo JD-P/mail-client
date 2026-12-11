@@ -168,8 +168,12 @@ is in `adversarial/p9/native-results/`.
   mode.
 - Native Linux regression, including export policy — **passed**.
 - Native macOS regression, including real quarantine xattr — **passed**.
-- Native Windows regression, including real `Zone.Identifier` — pending the
-  final exact-commit audit-branch run at documentation freeze.
+- Native Windows regression, including real `Zone.Identifier` — **passed**.
+
+The final exact-commit native run subsequently completed successfully on all
+three hosts: <https://github.com/JD-P/mail-client/actions/runs/48703615212>.
+Retained regression logs record 6/6 policy tests, the ZIP mode/link test and
+the export test on Linux/macOS, plus the export/provenance test on Windows.
 
 The source remediation is commit
 `cc8e1ce` (`Harden cross-platform attachment exports`). The native CI harness
