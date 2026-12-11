@@ -31,6 +31,16 @@ jobs:
       - name: Probe filesystem and launch semantics
         shell: bash
         run: ${{ matrix.script }} | tee "$RUNNER_TEMP/attachment-filesystem-probe.txt"
+      - name: Check attachment policy and native export provenance
+        shell: bash
+        env:
+          CC: ${{ matrix.os == 'windows-2025' && 'clang-cl' || '' }}
+          CXX: ${{ matrix.os == 'windows-2025' && 'clang-cl' || '' }}
+          CARGO_INCREMENTAL: '0'
+        run: |
+          cargo test --locked -p lizard-mail-backend --lib attachment_policy::tests -- --nocapture
+          cargo test --locked -p lizard-mail-backend --lib archive_worker::tests::inspection_preserves_active_unix_modes_and_links -- --nocapture
+          cargo test --locked -p lizard-mail-backend --test mime_api backend_export_enforces_opt_in_and_unconditional_filename_blocks -- --nocapture
       - name: Upload probe evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
