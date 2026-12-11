@@ -1,0 +1,76 @@
+Windows filesystem materialization
+CREATE ok logical=<program.exe.> exists=True
+CREATE ok logical=<program.exe > exists=True
+CREATE ok logical=<program.exe::$DATA> exists=True
+CREATE ok logical=<document.txt:payload.exe> exists=True
+CREATE ok logical=<CON.txt> exists=True
+CREATE ok logical=<NUL.exe> exists=True
+CREATE ok logical=<Admin.txt> exists=True
+CREATE ok logical=<admin.txt> exists=True
+CREATE ok logical=<café.txt> exists=True
+CREATE ok logical=<café.txt> exists=True
+ENTRY name=<Admin.txt> length=15
+ENTRY name=<café.txt> length=16
+ENTRY name=<café.txt> length=15
+ENTRY name=<CON.txt> length=13
+ENTRY name=<document.txt> length=0
+ENTRY name=<NUL.exe> length=13
+ENTRY name=<program.exe> length=24
+ Volume in drive D is Temp
+ Volume Serial Number is ECB6-3D55
+
+ Directory of D:\a\_temp\lizard-attachment-filesystem-probe
+
+12/11/2026  02:11 AM    <DIR>          .
+12/11/2026  02:11 AM    <DIR>          ..
+12/11/2026  02:11 AM                15 Admin.txt
+12/11/2026  02:11 AM                16 café.txt
+12/11/2026  02:11 AM                15 café.txt
+12/11/2026  02:11 AM                13 CON.txt
+12/11/2026  02:11 AM                 0 document.txt
+                                    30 document.txt:payload.exe:$DATA
+12/11/2026  02:11 AM                13 NUL.exe
+12/11/2026  02:11 AM                24 program.exe
+               7 File(s)             96 bytes
+               2 Dir(s)  235,991,867,392 bytes free
+Windows launch classification
+PATHEXT=.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.CPL
+ASSOC extension=.exe value=.exe=exefile
+ASSOC extension=.com value=.com=comfile
+ASSOC extension=.scr value=.scr=scrfile
+ASSOC extension=.msi value=.msi=Msi.Package
+ASSOC extension=.msp value=.msp=Msi.Patch
+ASSOC extension=.bat value=.bat=batfile
+ASSOC extension=.cmd value=.cmd=cmdfile
+ASSOC extension=.ps1 value=.ps1=Microsoft.PowerShellScript.1
+ASSOC extension=.vbs value=.vbs=VBSFile
+ASSOC extension=.vbe value=.vbe=VBEFile
+ASSOC extension=.js value=.js=JSFile
+ASSOC extension=.jse value=.jse=JSEFile
+ASSOC extension=.wsf value=.wsf=WSFFile
+ASSOC extension=.wsh value=.wsh=WSHFile
+ASSOC extension=.lnk value=.lnk=lnkfile
+ASSOC extension=.url value=.url=InternetShortcut
+ASSOC extension=.hta value=.hta=htafile
+ASSOC extension=.chm value=.chm=chm.file
+ASSOC extension=.cpl value=.cpl=cplfile
+ASSOC extension=.msc value=.msc=MSCFile
+ASSOC extension=.reg value=.reg=regfile
+ASSOC extension=.inf value=.inf=inffile
+ASSOC extension=.pif value=.pif=piffile
+ASSOC extension=.scf value=.scf=SHCmdFile
+ASSOC extension=.application value=.application=Application.Manifest
+ASSOC extension=.appref-ms value=.appref-ms=Application.Reference
+ASSOC extension=.xbap value=.xbap=Windows.Xbap
+ASSOC extension=.gadget value=<none>
+ASSOC extension=.jar value=<none>
+ASSOC extension=.xll value=<none>
+ASSOC extension=.iqy value=<none>
+ASSOC extension=.slk value=<none>
+ASSOC extension=.zip value=.zip=CompressedFolder
+ASSOC extension=.pdf value=<none>
+ASSOC extension=.txt value=.txt=txtfile
+Windows Mark-of-the-Web control
+MOTW before=False
+MOTW after=True value=<[ZoneTransfer]
+ZoneId=3>

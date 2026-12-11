@@ -1,0 +1,9 @@
+Linux filesystem and execution classification
+ENTRY name=<program.sh> mime=<text/x-shellscript> mode=<644>
+ENTRY name=<program.desktop> mime=<text/x-shellscript> mode=<644>
+ENTRY name=<program.run> mime=<text/x-shellscript> mode=<644>
+ENTRY name=<program.AppImage> mime=<text/x-shellscript> mode=<644>
+ENTRY name=<program.exe.> mime=<text/x-shellscript> mode=<644>
+ENTRY name=<program.exe::$DATA> mime=<text/x-shellscript> mode=<644>
+EXEC direct_without_x=126 marker=false
+EXEC explicit_bash=0 marker=true

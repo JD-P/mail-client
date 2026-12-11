@@ -1,0 +1,32 @@
+macOS filesystem materialization
+CREATE ok logical=<program.command.> stored=<program.command.> exists=True
+CREATE ok logical=<program.command > stored=<program.command > exists=True
+CREATE ok logical=<CON.txt> stored=<CON.txt> exists=True
+CREATE ok logical=<Admin.txt> stored=<Admin.txt> exists=True
+CREATE ok logical=<admin.txt> stored=<admin.txt> exists=True
+CREATE ok logical=<café.txt> stored=<café.txt> exists=True
+CREATE ok logical=<café.txt> stored=<café.txt> exists=True
+ENTRY name=<program.command.> length=22
+ENTRY name=<program.command > length=22
+ENTRY name=<Admin.txt> length=15
+ENTRY name=<café.txt> length=16
+ENTRY name=<CON.txt> length=13
+macOS LaunchServices and UTI classification
+CLASS extension=.app uti=com.apple.application-file executable=true application=true handler=/Users/runner/work/_temp/lizard-attachment-filesystem-probe.cqNQF7/sample.app
+CLASS extension=.command uti=com.apple.terminal.shell-script executable=false application=false handler=/System/Applications/Utilities/Terminal.app
+CLASS extension=.tool uti=com.apple.terminal.shell-script executable=false application=false handler=/System/Applications/Utilities/Terminal.app
+CLASS extension=.terminal uti=com.apple.terminal.settings executable=false application=false handler=/System/Applications/Utilities/Terminal.app
+CLASS extension=.workflow uti=dyn.ah62d4rv4ge81s55wrrxg2551 executable=false application=false handler=/System/Library/CoreServices/Automator Installer.app
+CLASS extension=.action uti=dyn.ah62d4rv4ge80c25yrf106 executable=false application=false handler=/System/Applications/Automator.app
+CLASS extension=.webloc uti=com.apple.web-internet-location executable=false application=false handler=/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app
+CLASS extension=.inetloc uti=com.apple.generic-internet-location executable=false application=false handler=<none>
+CLASS extension=.dmg uti=com.apple.disk-image-udif executable=false application=false handler=/System/Library/CoreServices/DiskImageMounter.app
+CLASS extension=.pkg uti=com.apple.installer-package-archive executable=false application=false handler=/System/Library/CoreServices/Installer.app
+CLASS extension=.sh uti=public.shell-script executable=false application=false handler=/Applications/Xcode_16.4.app
+CLASS extension=.jar uti=com.sun.java-archive executable=true application=false handler=/System/Library/CoreServices/JavaLauncher.app
+CLASS extension=.zip uti=public.zip-archive executable=false application=false handler=/System/Library/CoreServices/Applications/Archive Utility.app
+CLASS extension=.pdf uti=com.adobe.pdf executable=false application=false handler=/System/Applications/Preview.app
+CLASS extension=.txt uti=public.plain-text executable=false application=false handler=/System/Applications/TextEdit.app
+macOS quarantine control
+QUARANTINE before=false
+QUARANTINE after=true value=<0081;00000000;Lizard Mail;>
