@@ -38,3 +38,25 @@ jobs:
           path: ${{ runner.temp }}/attachment-filesystem-probe.txt
           if-no-files-found: error
           retention-days: 7
+
+  retain:
+    needs: probe
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: adversarial/pass9-filesystem-probe
+      - name: Download native evidence
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: attachment-filesystem-probe-*
+          path: adversarial/p9/native-results
+      - name: Retain exact-run output on the disposable audit branch
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add adversarial/p9/native-results
+          git commit -m 'Retain Pass 9 native filesystem evidence'
+          git push origin HEAD:adversarial/pass9-filesystem-probe
