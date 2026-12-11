@@ -25,9 +25,24 @@ jobs:
           - os: windows-2025
             script: pwsh -File adversarial/p9/filesystem-probe/windows.ps1
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install the repository's compatible Windows Clang toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'LLVM-22.1.8-win64.exe'
+          $llvm = Join-Path $env:RUNNER_TEMP 'llvm-22.1.8'
+          curl.exe --fail --location --silent --show-error --retry 3 https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-win64.exe -o $archive
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $archive -Algorithm SHA256).Hash -ne '16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c') {
+            throw 'LLVM archive checksum failed.'
+          }
+          7z.exe x $archive "-o$llvm" -y | Out-Null
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $llvm 'bin\clang-cl.exe'))) {
+            throw 'Could not extract Clang.'
+          }
+          (Join-Path $llvm 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Probe filesystem and launch semantics
         shell: bash
         run: ${{ matrix.script }} | tee "$RUNNER_TEMP/attachment-filesystem-probe.txt"
@@ -38,14 +53,20 @@ jobs:
           CXX: ${{ matrix.os == 'windows-2025' && 'clang-cl' || '' }}
           CARGO_INCREMENTAL: '0'
         run: |
-          cargo test --locked -p lizard-mail-backend --lib attachment_policy::tests -- --nocapture
-          cargo test --locked -p lizard-mail-backend --lib archive_worker::tests::inspection_preserves_active_unix_modes_and_links -- --nocapture
-          cargo test --locked -p lizard-mail-backend --test mime_api backend_export_enforces_opt_in_and_unconditional_filename_blocks -- --nocapture
+          set -o pipefail
+          {
+            cargo test --locked -p lizard-mail-backend --lib attachment_policy::tests -- --nocapture
+            cargo test --locked -p lizard-mail-backend --lib archive_worker::tests::inspection_preserves_active_unix_modes_and_links -- --nocapture
+            cargo test --locked -p lizard-mail-backend --test mime_api backend_export_enforces_opt_in_and_unconditional_filename_blocks -- --nocapture
+          } 2>&1 | tee "$RUNNER_TEMP/attachment-filesystem-regression.txt"
       - name: Upload probe evidence
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: attachment-filesystem-probe-${{ matrix.os }}
-          path: ${{ runner.temp }}/attachment-filesystem-probe.txt
+          path: |
+            ${{ runner.temp }}/attachment-filesystem-probe.txt
+            ${{ runner.temp }}/attachment-filesystem-regression.txt
           if-no-files-found: error
           retention-days: 7
 
