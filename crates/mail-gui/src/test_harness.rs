@@ -888,7 +888,8 @@ mod tests {
         assert_eq!(
             groups,
             [
-                ("sender@example.test", 101, 101),
+                ("sender@example.test", 100, 100),
+                ("SENDER@example.test", 1, 1),
                 ("sender+alias@example.test", 1, 1),
                 ("older@example.test", 1, 1),
             ]
@@ -901,19 +902,23 @@ mod tests {
         );
         assert_eq!(gui.app.messages.len(), MESSAGE_PAGE_SIZE);
         gui.press(TestKey::PageDown).await.unwrap();
-        assert_eq!(gui.app.messages.len(), 101);
+        assert_eq!(gui.app.messages.len(), 100);
         assert_eq!(gui.app.queue_count(Queue::Cold), 103);
         assert!(gui.app.messages.iter().all(|message| {
             message
                 .from_address
                 .as_deref()
-                .is_some_and(|address| address.eq_ignore_ascii_case("sender@example.test"))
+                .is_some_and(|address| address == "sender@example.test")
                 && message.id != ids[103]
         }));
 
         gui.press(TestKey::Escape).await.unwrap();
         assert_eq!(gui.app.mode, ViewMode::Addresses);
-        gui.press(TestKey::ArrowDown).await.unwrap();
+        while gui.app.sender_addresses.rows[gui.app.list_selected].name
+            != "sender+alias@example.test"
+        {
+            gui.press(TestKey::ArrowDown).await.unwrap();
+        }
         gui.press(TestKey::Enter).await.unwrap();
         assert_eq!(gui.app.messages.len(), 1);
         assert_eq!(gui.app.messages[0].id, ids[1]);
@@ -952,7 +957,11 @@ mod tests {
                 .iter()
                 .map(|group| group.name.as_str())
                 .collect::<Vec<_>>(),
-            ["sender@example.test", "older@example.test"]
+            [
+                "sender@example.test",
+                "SENDER@example.test",
+                "older@example.test"
+            ]
         );
         assert_eq!(gui.app.queue_count(Queue::Cold), 102);
         assert_eq!(gui.app.queue_count(Queue::Fyi), 1);
@@ -961,7 +970,7 @@ mod tests {
             (Column::Sender, "older@example.test"),
             (Column::Sender, "sender@example.test"),
             (Column::Unread, "sender@example.test"),
-            (Column::Unread, "older@example.test"),
+            (Column::Unread, "SENDER@example.test"),
             (Column::LastMessage, "sender@example.test"),
             (Column::LastMessage, "older@example.test"),
         ] {

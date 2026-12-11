@@ -18233,6 +18233,23 @@ mod tests {
             .clone();
         message.summary.inbox_class = InboxClass::Warm;
         message.dkim.status = DkimAuthenticationStatus::Pass;
+        message.dkim.signatures = vec![lizard_mail_backend::DkimSignatureEvidence {
+            header_index: Some(0),
+            status: DkimSignatureStatus::Pass,
+            reason_code: None,
+            reason: None,
+            signing_domain: Some("example.test".into()),
+            selector: Some("test".into()),
+            identity: None,
+            algorithm: Some("ed25519-sha256".into()),
+            signed_headers: vec!["from".into()],
+            from_domain_aligned: Some(true),
+            key_bits: None,
+            key_testing: false,
+            body_hash_matches: Some(true),
+            dns_key_record: None,
+            raw_header_value: None,
+        }];
         message.findings = vec![HeuristicFinding {
             id: FindingId::new(),
             message_id: id,
@@ -18749,7 +18766,7 @@ mod tests {
         assert_eq!(
             parse_recipient_list("alice@example.com; ALICE@example.com, bob@example.net")
                 .expect("valid recipients"),
-            vec!["alice@example.com", "bob@example.net"]
+            vec!["alice@example.com", "ALICE@example.com", "bob@example.net"]
         );
         assert!(parse_recipient_list("not an address").is_err());
         assert_eq!(
