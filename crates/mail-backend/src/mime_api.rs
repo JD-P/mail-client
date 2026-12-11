@@ -1,10 +1,10 @@
 use crate::{
     archive_worker::{self, ArchiveOperation, ArchiveOutput},
     attachment_export_decision, ArchiveInspection, ArchiveInspectionState, ArchiveIsolationConfig,
-    ArchiveLimits, AttachmentExportDecision, Backend, BackendError, DocumentExtractionLimits,
-    DocumentExtractionRequest, DocumentExtractionResult, InboxClass, MessageContentAvailability,
-    MessageId, MimeDecodeState, MimeParseState, MimePart, MimePartKind, MimePartRole,
-    MimeStructure, Result, ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE,
+    ArchiveLimits, AttachmentExportBlock, AttachmentExportDecision, Backend, BackendError,
+    DocumentExtractionLimits, DocumentExtractionRequest, DocumentExtractionResult, InboxClass,
+    MessageContentAvailability, MessageId, MimeDecodeState, MimeParseState, MimePart, MimePartKind,
+    MimePartRole, MimeStructure, Result, ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE,
 };
 use futures_util::future::BoxFuture;
 use std::{path::Path, time::Duration};
@@ -176,6 +176,17 @@ impl Mime {
         destination: &Path,
         maximum_bytes: u64,
     ) -> Result<u64> {
+        if destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(crate::attachment_policy::platform_deceptive_name)
+        {
+            return Err(BackendError::InvalidInput(
+                AttachmentExportBlock::DeceptivePlatformFilename
+                    .message()
+                    .into(),
+            ));
+        }
         let message = self.0.messages().get(message_id).await?;
         let attachment = message
             .attachments
@@ -217,6 +228,14 @@ impl Mime {
                 path: destination.to_owned(),
                 source,
             })?;
+        if let Err(source) = mark_attachment_origin(&file, destination).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(destination).await;
+            return Err(BackendError::Io {
+                path: destination.to_owned(),
+                source,
+            });
+        }
         let result = self
             .stream_attachment(message_id, attachment_id, &mut file, maximum_bytes)
             .await;
@@ -493,6 +512,81 @@ impl Mime {
             .await
             .map(|record| record.2.or(record.1))
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn mark_attachment_origin(
+    file: &tokio::fs::File,
+    _destination: &Path,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let value = format!("0081;{seconds:08x};Lizard Mail;");
+    // SAFETY: the attribute name is NUL-terminated; `value` remains alive for
+    // the call; and `file` owns a valid descriptor. The descriptor avoids a
+    // path-replacement race between file creation and provenance marking.
+    let result = unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP)
+    ) {
+        // FAT and some network filesystems cannot carry quarantine metadata.
+        // The central executable/active-content policy still applies there.
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(windows)]
+async fn mark_attachment_origin(
+    _file: &tokio::fs::File,
+    destination: &Path,
+) -> std::io::Result<()> {
+    use std::ffi::OsString;
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_NAME, ERROR_NOT_SUPPORTED};
+
+    let mut stream = OsString::from(destination.as_os_str());
+    stream.push(":Zone.Identifier");
+    match tokio::fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n").await {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.raw_os_error().is_some_and(|code| {
+                code == ERROR_INVALID_NAME as i32 || code == ERROR_NOT_SUPPORTED as i32
+            }) =>
+        {
+            // FAT and some network filesystems do not support alternate data
+            // streams. The central executable/active-content policy remains.
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+async fn mark_attachment_origin(
+    _file: &tokio::fs::File,
+    _destination: &Path,
+) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn parse_attachment_id(value: &str) -> Result<u32> {

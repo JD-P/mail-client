@@ -63,6 +63,7 @@ jobs:
         run: |
           rustup show active-toolchain
           bash packaging/build-macos-app.sh "$RUNNER_TEMP/Lizard Mail.app" "$RUNNER_TEMP/dejavu-fonts-ttf-2.37"
+          /usr/libexec/PlistBuddy -c 'Print :LSFileQuarantineEnabled' "$RUNNER_TEMP/Lizard Mail.app/Contents/Info.plist" | grep -qx true
       - name: Check authenticated backend startup in the signed app
         run: python3 packaging/smoke-http-backend.py "$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-gui"
       - name: Check bundled text and image rendering and fail-closed standalone launch

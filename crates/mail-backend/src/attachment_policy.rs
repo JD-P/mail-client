@@ -10,6 +10,7 @@ pub enum AttachmentExportBlock {
     SpamNeedsRescue,
     SenderNeedsTrust,
     DeceptiveUnicodeFilename,
+    DeceptivePlatformFilename,
     DeceptiveDoubleExtension,
     ExecutableArchive,
     Executable,
@@ -26,6 +27,9 @@ impl AttachmentExportBlock {
             }
             Self::DeceptiveUnicodeFilename => {
                 "This attachment's filename contains invisible or direction-changing characters and is blocked from export."
+            }
+            Self::DeceptivePlatformFilename => {
+                "This attachment's filename changes meaning on another operating system and is blocked from export."
             }
             Self::DeceptiveDoubleExtension => {
                 "This attachment uses a deceptive double extension and is blocked from export."
@@ -107,6 +111,11 @@ pub fn attachment_export_decision_for(
     if has_finding(findings, attachment, "bidi_filename") || has_invisible_or_bidi(name) {
         return AttachmentExportDecision::Block(AttachmentExportBlock::DeceptiveUnicodeFilename);
     }
+    if has_finding(findings, attachment, "platform_deceptive_filename")
+        || platform_deceptive_name(name)
+    {
+        return AttachmentExportDecision::Block(AttachmentExportBlock::DeceptivePlatformFilename);
+    }
     if has_finding(findings, attachment, "double_extension") || double_extension(name) {
         return AttachmentExportDecision::Block(AttachmentExportBlock::DeceptiveDoubleExtension);
     }
@@ -174,6 +183,18 @@ pub(crate) fn executable_media_type(value: &str) -> bool {
             | "application/vnd.microsoft.portable-executable"
             | "application/x-msdownload"
             | "application/x-mach-binary"
+            | "application/x-msdos-program"
+            | "application/x-ms-shortcut"
+            | "application/x-msi"
+            | "application/x-bat"
+            | "application/x-sh"
+            | "application/x-shellscript"
+            | "text/x-shellscript"
+            | "application/java-archive"
+            | "application/x-java-archive"
+            | "application/x-apple-diskimage"
+            | "application/vnd.apple.installer+xml"
+            | "application/x-desktop"
     )
 }
 
@@ -199,6 +220,19 @@ pub(crate) fn executable_name(value: &str) -> bool {
                 | "wsf"
                 | "wsh"
                 | "lnk"
+                | "url"
+                | "hta"
+                | "chm"
+                | "cpl"
+                | "msc"
+                | "reg"
+                | "inf"
+                | "pif"
+                | "scf"
+                | "sct"
+                | "application"
+                | "appref-ms"
+                | "xbap"
                 | "jar"
                 | "apk"
                 | "app"
@@ -208,8 +242,58 @@ pub(crate) fn executable_name(value: &str) -> bool {
                 | "rpm"
                 | "desktop"
                 | "sh"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "ksh"
+                | "csh"
+                | "command"
+                | "tool"
+                | "terminal"
+                | "workflow"
+                | "action"
+                | "webloc"
+                | "inetloc"
+                | "appimage"
+                | "run"
         )
     })
+}
+
+/// Names whose apparent suffix or path semantics change when materialized by
+/// Win32/NTFS. These are blocked on every host: a message may be synced or an
+/// export directory may be shared across operating systems later.
+pub(crate) fn platform_deceptive_name(value: &str) -> bool {
+    value.split(['/', '\\']).any(platform_deceptive_component)
+}
+
+fn platform_deceptive_component(component: &str) -> bool {
+    if component.is_empty() || component.contains(':') || component.ends_with(['.', ' ']) {
+        return true;
+    }
+    let stem = component
+        .split_once('.')
+        .map_or(component, |(stem, _)| stem)
+        .trim_end_matches(['.', ' '])
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|number| matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+}
+
+/// An archive member is active if the member itself is active, if a path
+/// component creates a platform application bundle, or if its stored Unix
+/// mode requests execution. Links are treated as active filesystem objects:
+/// their eventual target is not established by ZIP directory metadata.
+pub(crate) fn active_archive_entry(path: &str, executable_mode: bool, link: bool) -> bool {
+    executable_mode
+        || link
+        || platform_deceptive_name(path)
+        || path.split(['/', '\\']).any(executable_name)
 }
 
 pub(crate) fn double_extension(value: &str) -> bool {
@@ -290,6 +374,41 @@ mod tests {
         assert!(executable_name("shortcut.lnk"));
         assert!(double_extension("invoice.pdf.desktop"));
         assert!(!double_extension("installer.pkg"));
+        assert!(executable_name("launch.hta"));
+        assert!(executable_name("open.command"));
+        assert!(executable_media_type("application/x-apple-diskimage"));
+        assert!(active_archive_entry(
+            "Example.app/Contents/Resources/readme.txt",
+            false,
+            false
+        ));
+        assert!(active_archive_entry("bin/tool", true, false));
+        assert!(active_archive_entry("doc/link", false, true));
+    }
+
+    #[test]
+    fn windows_canonicalization_and_device_names_are_always_deceptive() {
+        for name in [
+            "program.exe.",
+            "program.exe ",
+            "program.exe::$DATA",
+            "document.txt:payload.exe",
+            "CON.txt",
+            "nul.pdf",
+            "LPT1.report",
+            "folder/COM9.txt",
+        ] {
+            assert!(platform_deceptive_name(name), "{name}");
+            let item = attachment(name, None);
+            assert_eq!(
+                attachment_export_decision_for(InboxClass::Warm, &[], &item, false, true),
+                AttachmentExportDecision::Block(AttachmentExportBlock::DeceptivePlatformFilename),
+                "{name}",
+            );
+        }
+        for name in ["report.pdf", "com10.txt", "company.txt", "café.txt"] {
+            assert!(!platform_deceptive_name(name), "{name}");
+        }
     }
 
     #[test]

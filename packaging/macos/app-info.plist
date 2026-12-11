@@ -10,5 +10,7 @@
     <string>lizard-mail-gui</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>LSFileQuarantineEnabled</key>
+    <true/>
 </dict>
 </plist>

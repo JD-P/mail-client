@@ -1,5 +1,6 @@
 use crate::attachment_policy::{
-    double_extension, executable_media_type, executable_name, has_invisible_or_bidi,
+    active_archive_entry, double_extension, executable_media_type, executable_name,
+    has_invisible_or_bidi, platform_deceptive_name,
 };
 use crate::heuristic::ProducedFinding;
 use crate::{
@@ -1185,6 +1186,14 @@ async fn attachment_findings(
                 json!({"filename": name}),
             ));
         }
+        if platform_deceptive_name(name) {
+            collector.push(attachment_finding(
+                "platform_deceptive_filename",
+                &attachment.id,
+                FindingSeverity::Danger,
+                json!({"filename": name}),
+            ));
+        }
         if double_extension(name) {
             collector.push(attachment_finding(
                 "double_extension",
@@ -1281,7 +1290,10 @@ async fn attachment_findings(
                 let executable_entries = inspection
                     .entries
                     .iter()
-                    .filter(|entry| !entry.directory && executable_name(&entry.path))
+                    .filter(|entry| {
+                        !entry.directory
+                            && active_archive_entry(&entry.path, entry.executable_mode, entry.link)
+                    })
                     .map(|entry| entry.path.clone())
                     .take(32)
                     .collect::<Vec<_>>();

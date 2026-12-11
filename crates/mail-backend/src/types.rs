@@ -894,6 +894,13 @@ pub struct ArchiveEntry {
     pub path: String,
     pub directory: bool,
     pub encrypted: bool,
+    /// True when ZIP metadata gives a regular entry at least one Unix execute
+    /// bit. This is security evidence, not a request to reproduce the mode.
+    #[serde(default)]
+    pub executable_mode: bool,
+    /// True when ZIP metadata identifies the entry as a symbolic link.
+    #[serde(default)]
+    pub link: bool,
     pub compressed_size: u64,
     pub uncompressed_size: u64,
 }

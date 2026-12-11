@@ -346,6 +346,41 @@ async fn backend_export_enforces_opt_in_and_unconditional_filename_blocks() {
         tokio::fs::read(&allowed_destination).await.unwrap(),
         b"#!/bin/sh\nexit 0\n"
     );
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&allowed_destination)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Lizard Mail"));
+    }
+    #[cfg(windows)]
+    {
+        let mut stream = std::ffi::OsString::from(allowed_destination.as_os_str());
+        stream.push(":Zone.Identifier");
+        let motw = tokio::fs::read_to_string(stream).await.unwrap();
+        assert!(motw.contains("ZoneId=3"), "{motw:?}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            tokio::fs::metadata(&allowed_destination)
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0,
+            "attachment export must never synthesize an executable bit",
+        );
+    }
 
     let disguised_id = backend
         .messages()
@@ -401,6 +436,46 @@ async fn backend_export_enforces_opt_in_and_unconditional_filename_blocks() {
         .to_string()
         .contains("invisible or direction-changing"));
     assert!(!bidi_destination.exists());
+
+    let platform_id = backend
+        .messages()
+        .ingest(IngestMessage::local(attachment_message(
+            "platform-name@example.test",
+            "program.exe.",
+            b"not an executable",
+        )))
+        .await
+        .unwrap();
+    let platform = backend.messages().get(platform_id).await.unwrap();
+    backend
+        .threads()
+        .set_actionable_once(platform.summary.thread_id, true)
+        .await
+        .unwrap();
+    let platform_destination = profile.path().join("program.exe.");
+    let error = backend
+        .mime()
+        .export_attachment(
+            platform_id,
+            &platform.attachments[0].id,
+            &platform_destination,
+            1_024,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("changes meaning"));
+    assert!(!platform_destination.exists());
+
+    // A benign attachment may not be renamed to a filename that Win32 turns
+    // into a different executable or special object at file-creation time.
+    let destination_bypass = profile.path().join("renamed.exe.");
+    let error = backend
+        .mime()
+        .export_attachment(direct_id, &direct_attachment.id, &destination_bypass, 1_024)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("changes meaning"));
+    assert!(!destination_bypass.exists());
 }
 
 #[tokio::test]

@@ -436,6 +436,8 @@ pub(crate) fn inspect_zip(bytes: &[u8], limits: ArchiveLimits) -> Result<Archive
             path,
             directory: file.is_dir(),
             encrypted: file.encrypted(),
+            executable_mode: file.unix_mode().is_some_and(|mode| mode & 0o111 != 0),
+            link: file.is_symlink(),
             compressed_size: compressed,
             uncompressed_size: size,
         });
@@ -991,6 +993,30 @@ mod tests {
     }
 
     #[test]
+    fn inspection_preserves_active_unix_modes_and_links() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "bin/tool",
+                zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+            )
+            .unwrap();
+        writer.write_all(b"#!/bin/sh\n").unwrap();
+        writer
+            .add_symlink(
+                "doc/link",
+                "../bin/tool",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        let archive = writer.finish().unwrap().into_inner();
+        let inspection = inspect_zip(&archive, ArchiveLimits::default()).unwrap();
+        assert!(inspection.entries[0].executable_mode);
+        assert!(!inspection.entries[0].link);
+        assert!(inspection.entries[1].link);
+    }
+
+    #[test]
     fn unsafe_and_overlong_paths_never_cross_as_filesystem_names() {
         let unsafe_archive = zip("../escape.txt", b"payload");
         let inspection = inspect_zip(&unsafe_archive, ArchiveLimits::default()).unwrap();
@@ -1019,6 +1045,8 @@ mod tests {
             path: path.to_owned(),
             directory: false,
             encrypted: false,
+            executable_mode: false,
+            link: false,
             compressed_size: 1,
             uncompressed_size: size,
         };

@@ -13,7 +13,9 @@ pub fn dkim_summary(message: &Message) -> String {
     if let Some(report) = message.provider_dkim_pass() {
         return format!(
             "{} reports a DKIM pass for {} at delivery. Lizard could not verify the signature locally. {} Links are copy-only.",
-            report.authserv_id, report.signing_domain, report.gap.description()
+            report.authserv_id,
+            report.signing_domain,
+            report.gap.description()
         );
     }
     if !message.dkim.signatures.is_empty() {
@@ -275,6 +277,10 @@ pub fn finding_summary(finding: &HeuristicFinding) -> String {
             "The sender identity contains invisible or bidirectional characters".into(),
         "bidi_filename" => format!(
             "The attachment name {} contains invisible or direction-changing characters and may not display in its true order",
+            string("filename").unwrap_or_else(|| "shown below".into()),
+        ),
+        "platform_deceptive_filename" => format!(
+            "The attachment name {} changes meaning on another supported operating system. Trailing dots or spaces, NTFS stream syntax and reserved device names can materialize as a different file than the one shown",
             string("filename").unwrap_or_else(|| "shown below".into()),
         ),
         "double_extension" => format!(
