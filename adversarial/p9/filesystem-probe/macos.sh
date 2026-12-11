@@ -34,7 +34,8 @@ import UniformTypeIdentifiers
 let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 let extensions = [
     "app", "command", "tool", "terminal", "workflow", "action", "webloc", "inetloc",
-    "dmg", "pkg", "sh", "jar", "zip", "pdf", "txt"
+    "fileloc", "dmg", "pkg", "mpkg", "scpt", "scptd", "applescript", "prefPane",
+    "saver", "plugin", "sh", "jar", "zip", "pdf", "txt"
 ]
 for ext in extensions {
     let url = root.appendingPathComponent("sample.\(ext)")

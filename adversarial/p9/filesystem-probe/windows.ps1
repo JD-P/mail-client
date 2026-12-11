@@ -37,7 +37,9 @@ $extensions = @(
     '.exe', '.com', '.scr', '.msi', '.msp', '.bat', '.cmd', '.ps1', '.vbs',
     '.vbe', '.js', '.jse', '.wsf', '.wsh', '.lnk', '.url', '.hta', '.chm',
     '.cpl', '.msc', '.reg', '.inf', '.pif', '.scf', '.application', '.appref-ms',
-    '.xbap', '.gadget', '.jar', '.xll', '.iqy', '.slk', '.zip', '.pdf', '.txt'
+    '.xbap', '.settingscontent-ms', '.gadget', '.jnlp', '.ws', '.wsc', '.shb',
+    '.shs', '.job', '.mst', '.xnk', '.jar', '.xll', '.iqy', '.slk', '.zip',
+    '.pdf', '.txt'
 )
 foreach ($extension in $extensions) {
     $assoc = cmd /d /c "assoc $extension" 2>$null

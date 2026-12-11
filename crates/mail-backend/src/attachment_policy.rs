@@ -233,6 +233,16 @@ pub(crate) fn executable_name(value: &str) -> bool {
                 | "application"
                 | "appref-ms"
                 | "xbap"
+                | "settingscontent-ms"
+                | "gadget"
+                | "jnlp"
+                | "ws"
+                | "wsc"
+                | "shb"
+                | "shs"
+                | "job"
+                | "mst"
+                | "xnk"
                 | "jar"
                 | "apk"
                 | "app"
@@ -254,6 +264,14 @@ pub(crate) fn executable_name(value: &str) -> bool {
                 | "action"
                 | "webloc"
                 | "inetloc"
+                | "fileloc"
+                | "mpkg"
+                | "scpt"
+                | "scptd"
+                | "applescript"
+                | "prefpane"
+                | "saver"
+                | "plugin"
                 | "appimage"
                 | "run"
         )
@@ -264,7 +282,10 @@ pub(crate) fn executable_name(value: &str) -> bool {
 /// Win32/NTFS. These are blocked on every host: a message may be synced or an
 /// export directory may be shared across operating systems later.
 pub(crate) fn platform_deceptive_name(value: &str) -> bool {
-    value.split(['/', '\\']).any(platform_deceptive_component)
+    !value.is_empty()
+        && value
+            .split(['/', '\\'])
+            .any(platform_deceptive_component)
 }
 
 fn platform_deceptive_component(component: &str) -> bool {
@@ -375,7 +396,9 @@ mod tests {
         assert!(double_extension("invoice.pdf.desktop"));
         assert!(!double_extension("installer.pkg"));
         assert!(executable_name("launch.hta"));
+        assert!(executable_name("control.settingscontent-ms"));
         assert!(executable_name("open.command"));
+        assert!(executable_name("shortcut.fileloc"));
         assert!(executable_media_type("application/x-apple-diskimage"));
         assert!(active_archive_entry(
             "Example.app/Contents/Resources/readme.txt",
@@ -409,6 +432,7 @@ mod tests {
         for name in ["report.pdf", "com10.txt", "company.txt", "café.txt"] {
             assert!(!platform_deceptive_name(name), "{name}");
         }
+        assert!(!platform_deceptive_name(""));
     }
 
     #[test]
