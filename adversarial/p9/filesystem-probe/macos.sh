@@ -59,3 +59,17 @@ fi
 xattr -w com.apple.quarantine '0081;00000000;Lizard Mail;' "$plain"
 printf 'QUARANTINE after=true value=<%s>\n' "$(xattr -p com.apple.quarantine "$plain")"
 
+printf '%s\n' 'macOS safe execution probes'
+command_file="$root/execute.command"
+marker="$root/command-executed.txt"
+printf '#!/bin/sh\nprintf marker >%q\n' "$marker" >"$command_file"
+chmod 0644 "$command_file"
+open -a Terminal "$command_file" || true
+sleep 3
+printf 'EXEC extension=.command mode=0644 marker=%s\n' "$([[ -e "$marker" ]] && printf true || printf false)"
+chmod 0755 "$command_file"
+open -a Terminal "$command_file" || true
+sleep 3
+printf 'EXEC extension=.command mode=0755 marker=%s\n' "$([[ -e "$marker" ]] && printf true || printf false)"
+killall Terminal >/dev/null 2>&1 || true
+

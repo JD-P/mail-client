@@ -52,3 +52,27 @@ Write-Output "MOTW before=$([System.IO.File]::Exists($motw + ':Zone.Identifier')
 [System.IO.File]::WriteAllText($motw + ':Zone.Identifier', "[ZoneTransfer]`r`nZoneId=3`r`n")
 Write-Output "MOTW after=$([System.IO.File]::Exists($motw + ':Zone.Identifier')) value=<$([System.IO.File]::ReadAllText($motw + ':Zone.Identifier').Trim())>"
 
+Write-Output 'Windows safe execution probes'
+$cmdMarker = Join-Path $root 'cmd-executed.txt'
+$cmd = Join-Path $root 'execute.cmd.'
+[System.IO.File]::WriteAllText($cmd, "@echo marker>`"$cmdMarker`"`r`n")
+try {
+    $process = Start-Process -FilePath $cmd -PassThru
+    if (-not $process.WaitForExit(5000)) { $process.Kill() }
+    Write-Output "EXEC logical=<execute.cmd.> stored_cmd=$([System.IO.File]::Exists((Join-Path $root 'execute.cmd'))) marker=$([System.IO.File]::Exists($cmdMarker))"
+} catch {
+    Write-Output "EXEC logical=<execute.cmd.> error=$($_.Exception.Message) marker=$([System.IO.File]::Exists($cmdMarker))"
+}
+
+$htaMarker = Join-Path $root 'hta-executed.txt'
+$hta = Join-Path $root 'execute.hta'
+$escapedMarker = $htaMarker.Replace('\', '\\')
+[System.IO.File]::WriteAllText($hta, "<script>var f=new ActiveXObject('Scripting.FileSystemObject').CreateTextFile('$escapedMarker');f.Write('marker');f.Close();window.close();</script>")
+try {
+    $process = Start-Process -FilePath $hta -PassThru
+    if (-not $process.WaitForExit(5000)) { $process.Kill() }
+    Write-Output "EXEC logical=<execute.hta> marker=$([System.IO.File]::Exists($htaMarker))"
+} catch {
+    Write-Output "EXEC logical=<execute.hta> error=$($_.Exception.Message) marker=$([System.IO.File]::Exists($htaMarker))"
+}
+
