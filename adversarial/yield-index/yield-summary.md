@@ -1,4 +1,4 @@
-# Mail-client adversarial yield — Passes 1–7
+# Mail-client adversarial yield — Passes 1–8
 
 This summary covers only the Lizard mail-client index. No httpd-rs search,
 finding, duration or point total is included.
@@ -32,6 +32,10 @@ in generic remote ingestion provenance and a medium post-revocation authority
 gap for incomplete request bodies. Both were remediated in the Pass-7
 worktree. Its retained segment begins after initial source review/harness work,
 so its duration is a lower bound.
+Pass 8 confirmed a medium sender-identity integrity failure and a medium
+provider-evidence cryptographic-trust failure. Both were remediated in the
+Pass-8 worktree and retained in a whole-backend mutation matrix. Its retained
+segment begins after initial source review, so its duration is a lower bound.
 
 ## Formula
 
@@ -186,9 +190,31 @@ build timestamp, so this duration is a lower bound.
 The public-certificate export under-grant, opaque credential-reference/provider
 metadata exposure and authenticated-client preview cost are retained unscored.
 
+## Pass-8 calculation
+
+The recoverable Pass-8 segment runs from
+`2026-12-11T00:16:40.212437035Z` through
+`2026-12-11T01:17:04.632340589Z`, or 3,624.420 seconds / **1.006783
+hours**. Initial source inspection preceded the first retained timestamp, so
+this duration is a lower bound.
+
+| Claim | Severity | Behaviors | Factor | Adjusted points |
+|---|---:|---:|---:|---:|
+| P8-A | medium (10) | 1 | 1.0 | 10.0 |
+| P8-B | medium (10) | 1 | 1.0 | 10.0 |
+| **Pass-8 total** |  |  |  | **20.0** |
+
+- Confirmed findings per recoverable search-hour: **1.99**
+- Adjusted points per recoverable search-hour: **19.87**
+
+The live-evidence opening gate correction is retained with P8-B rather than
+scored separately. Ambiguous From syntax, Sender/Reply-To mismatches, encoded
+words, IDN spelling, lists, ARC and untrusted or duplicate provider evidence
+produced no additional unique finding in the retained matrix.
+
 ## Cumulative calculation
 
-The eight retained segments total 19,234.536 seconds / **5.342927 hours**.
+The nine retained segments total 22,858.956 seconds / **6.349710 hours**.
 
 | Pass | Confirmed findings | Adjusted points |
 |---|---:|---:|
@@ -199,12 +225,13 @@ The eight retained segments total 19,234.536 seconds / **5.342927 hours**.
 | Pass 5 | 1 | 100.0 |
 | Pass 6 | 0 | 0.0 |
 | Pass 7 | 2 | 110.0 |
-| **Total** | **9** | **531.0** |
+| Pass 8 | 2 | 20.0 |
+| **Total** | **11** | **551.0** |
 
-- Confirmed findings per recoverable search-hour: **1.68**
-- Adjusted points per recoverable search-hour: **99.38**
+- Confirmed findings per recoverable search-hour: **1.73**
+- Adjusted points per recoverable search-hour: **86.78**
 
-Seven searches are still not a trend. Pass 2's through Pass 7's unavailable
+Eight searches are still not a trend. Pass 2's through Pass 8's unavailable
 pre-timestamp intervals prevent their rates from being
 compared naively with Pass 1. Pass 3's single scored finding is an
 availability defect in a fail-closed control rather than an

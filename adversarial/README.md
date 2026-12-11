@@ -7,7 +7,7 @@ mail-client-only. They must never be combined with the httpd-rs yield index.
 
 ## Current snapshot
 
-The index currently covers **seven passes**. Pass 1 reviewed commit
+The index currently covers **eight passes**. Pass 1 reviewed commit
 `4d04393b2fcd9f8cee25029279cc2fe3bd4a3b5c`; Pass 2's malicious-mail-server
 review covered commit `47eb6b29fde5807dd9204aee2c4049eb7dd0ddb2`; Pass 3
 reviewed commit `7c1a6683fbb7cd24e8779fc9b2c9c9b711e1e525`; Pass 4 reviewed
@@ -16,12 +16,15 @@ the security-relevant contents of a dirty worktree based on
 under `p4/`; Pass 5 reviewed clean `main` commit
 `486b36b510e6e6103e5e55b3ebd0175e847fe0c3`; Pass 6 reviewed clean `main`
 commit `eaccb808944a96c1cb95a2353067fc3fe9ca0a1a`; Pass 7 reviewed clean `main`
-commit `3629c3f332e43f3369db6f917f2f70fe95161ce5`. Together they contain two high
+commit `3629c3f332e43f3369db6f917f2f70fe95161ce5`; Pass 8 reviewed clean `main`
+commit `76d94c33a05c5245d2ff5c0f167d8c58d399a275`. Together they contain two high
 and one medium denial-of-service findings, one high authority-bypass finding,
 one low integrity finding and one medium availability defect in a fail-closed
 security control, plus one high OpenPGP cryptographic-trust failure,
 plus one high HTTP-boundary integrity finding, and one additional medium
-authority-bypass finding, contributing **531 adjusted points**. The Pass-1 findings were remediated by
+authority-bypass finding, plus one medium identity-integrity failure and one
+medium provider-evidence cryptographic-trust failure, contributing **551
+adjusted points**. The Pass-1 findings were remediated by
 `562aea7d3b29ec64c6e65851137caf557b01750b`; P2-A was remediated by
 `4d1ab6614bfcb103edb2d8cd721f63fdef0e96a4`. P3-A was confirmed at its
 reviewed commit and was not remediated there. P4-A was unremediated in its
@@ -40,13 +43,18 @@ observations are retained explicitly.
 Pass 7 confirmed and remediated generic remote-ingestion provenance forgery
 and a device-revocation/body-receipt race; its complete five-class RPC matrix
 is retained as a regression.
+Pass 8 confirmed and remediated complete-mailbox case folding across the
+contact trust boundary and provider DMARC evidence that was not bound to the
+visible From identity. Its retained mutation matrix also covers Sender,
+Reply-To, encoded words, IDNs, lists, ARC, link restrictions, remote-content
+consent and attachment export.
 
 | Primary family | Confirmed findings | Adjusted points |
 |---|---:|---:|
 | `denial_of_service` | 3 | 210.0 |
 | `authority_bypass` | 2 | 110.0 |
-| `integrity_violation` | 2 | 101.0 |
-| `cryptographic_trust_failure` | 1 | 100.0 |
+| `integrity_violation` | 3 | 111.0 |
+| `cryptographic_trust_failure` | 2 | 110.0 |
 | `unclassified` | 1 | 10.0 |
 | all other fixed families | 0 | 0.0 |
 
@@ -67,6 +75,7 @@ zero-finding search, contributes its active duration.
 | `findings_p5.md` | Pass-5 OpenPGP operational-policy review, confirmed revoked/ineligible signing-key trust and certificate/provider boundary observations |
 | `findings_p6.md` | Pass-6 Windows/macOS native renderer containment review, negative escape evidence and unscored hardening observations |
 | `findings_p7.md` | Pass-7 HTTP credential-class matrix, confirmed provenance/revocation failures, remediation and negative secret-disclosure evidence |
+| `findings_p8.md` | Pass-8 message-identity/provider-evidence composition review, confirmed trust collisions, remediation and negative mutation evidence |
 | `p1/openpgp-compression-bomb/` | End-to-end received-message OpenPGP expansion harness |
 | `p1/tui-bidi-queue/` | Real Ratatui/Crossterm queue-output harness |
 | `p1/results_openpgp.txt`, `p1/results_tui_bidi.txt` | Retained measurements from the reviewed commit |
@@ -84,6 +93,7 @@ zero-finding search, contributes its active duration.
 | `p6/reviewed-state.txt` | Exact Pass-6 commit and source hashes |
 | `p6/native-renderer-containment/` | Repeatable source contract probe and exact-commit native CI evidence |
 | `p7/` | Exact reviewed-state hashes and live HTTP authorization proof/matrix results |
+| `p8/` | Exact reviewed-state hashes and retained identity-composition matrix results |
 | `vulnerability-families.md` | Fixed classification/scoring contract and mail-client yield table |
 | `yield-index/searches.jsonl` | Mail-client logical searches and active segments |
 | `yield-index/findings.jsonl` | Mail-client claims, evidence, severity and composition |

@@ -1,0 +1,57 @@
+Pass 8 retained dynamic results
+================================
+
+Reviewed baseline: clean main 76d94c33a05c5245d2ff5c0f167d8c58d399a275
+Regression: crates/mail-backend/tests/identity_composition.rs
+
+Baseline failures (before remediation)
+--------------------------------------
+
+local_part_case_variants_never_inherit_contact_privileges:
+  expected Cold
+  observed Spam before the fixture's spam classification was pinned; after
+  pinning NotSpam the same projection was Warm and inherited the saved
+  contact's remote-content policy and attachment-export authority.
+
+provider_dmarc_evidence_must_bind_unambiguously_to_the_visible_from_domain:
+  different-header-from@example.com incorrectly suppressed the
+  missing_aligned_dkim interstitial.
+
+Post-remediation matrix
+-----------------------
+
+  domain-case contact match                              PASS
+  local-part case variant remains Cold                  PASS
+  remote-image preference is not inherited              PASS
+  Cold attachment export remains blocked                PASS
+  encoded-word display name preserves mailbox trust     PASS
+  explicit contact alias is Warm                        PASS
+  Sender mismatch remains annotated                     PASS
+  Reply-To mismatch remains annotated                   PASS
+  duplicate/multiple/group From remains Cold+blocked    PASS
+  IDN U-label does not inherit A-label contact trust     PASS
+  List-Id never promotes an unknown poster              PASS
+  untrusted Authentication-Results is inert              PASS
+  ARC-only delivery evidence is inert                    PASS
+  duplicate trusted authserv-id cannot override first   PASS
+  mismatched/missing/contradictory DMARC/SPF is blocked  PASS
+  valid aligned provider DMARC+SPF remains represented   PASS
+  exact sender filter preserves local-part case          PASS
+
+Command:
+  cargo test -p lizard-mail-backend --test identity_composition -- --nocapture
+
+Result:
+  5 passed; 0 failed
+
+Additional focused results
+--------------------------
+
+  schema migration tests: 12 passed; 0 failed
+  provider-DKIM tests:      2 passed; 0 failed
+  automation tests:         5 passed; 0 failed
+  TUI cargo check:          passed
+  GUI cargo check:          reached the repository's existing system
+                            FreeType pkg-config prerequisite; no Rust
+                            compilation failure was observed before that
+                            prerequisite stopped the build.
