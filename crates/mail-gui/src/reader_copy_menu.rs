@@ -86,6 +86,7 @@ impl CopyMenu {
                 self.position = Some(Point::new(point.x.min(right), point.y));
                 self.hovered = Some(0);
                 shell.request_redraw(window::RedrawRequest::NextFrame);
+                super::trace_reader(format_args!("reader-menu-open"));
                 event::Status::Captured
             }
             Event::Keyboard(keyboard::Event::KeyPressed { key, .. })

@@ -5,12 +5,14 @@ use lizard_mail_backend::{
     ImapSecurity, ImapSettings, IngestMessage, NewAccount, NewFolder, RemoteMessageIdentity,
     UserClassification,
 };
-use std::io::Write;
+use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const CLIPBOARD_PROOF: &str = "NATIVE CLIPBOARD PROOF";
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(5);
 const INPUT_SETTLE: Duration = Duration::from_millis(100);
 
 struct ChildGuard(Child);
@@ -66,20 +68,18 @@ fn wait_for_window(child: &mut Child) -> String {
 }
 
 fn clear_clipboard() {
-    let mut child = Command::new("xclip")
+    let status = Command::new("xclip")
         .args(["-selection", "clipboard", "-in"])
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .status()
         .expect("start xclip clipboard owner");
-    child
-        .stdin
-        .take()
-        .expect("xclip stdin")
-        .write_all(b"")
-        .expect("clear clipboard");
-    let _ = child.wait();
+    assert!(status.success(), "xclip could not clear the clipboard");
+    assert!(
+        wait_for_clipboard(CLIPBOARD_TIMEOUT, str::is_empty).is_some(),
+        "xclip did not take ownership of the empty clipboard"
+    );
 }
 
 fn clipboard_text() -> Option<String> {
@@ -107,19 +107,74 @@ fn move_pointer(window: &str, x: u32, y: u32) {
     thread::sleep(INPUT_SETTLE);
 }
 
-fn native_drag(window: &str, y: u32) {
-    move_pointer(window, 625, y);
-    require_success("xdotool", &["mousedown", "1"]);
-    thread::sleep(INPUT_SETTLE);
-    move_pointer(window, 1450, y);
-    require_success("xdotool", &["mouseup", "1"]);
+fn capture_reader_trace(child: &mut Child) -> Receiver<String> {
+    let stderr = child.stderr.take().expect("GUI trace pipe");
+    let verbose = std::env::var_os("LIZARD_MAIL_READER_TRACE").is_some_and(|value| value == "1");
+    let (sender, events) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if verbose {
+                eprintln!("{line}");
+            }
+            if let Some(event) = line.strip_prefix("[lizard-reader] ") {
+                let _ = sender.send(event.to_owned());
+            }
+        }
+    });
+    events
 }
 
-fn copy_from_context_menu(window: &str, y: u32) {
+fn wait_for_trace(
+    events: &Receiver<String>,
+    action: &str,
+    mut matches: impl FnMut(&str) -> bool,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let event = events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|error| panic!("GUI did not acknowledge {action}: {error}"));
+        if matches(&event) {
+            return event;
+        }
+    }
+}
+
+fn clipboard_write_bytes(event: &str) -> usize {
+    event
+        .rsplit_once("clipboard_write_bytes=")
+        .map_or(0, |(_, bytes)| {
+            bytes.parse().expect("clipboard byte count in reader trace")
+        })
+}
+
+fn native_drag(window: &str, y: u32, events: &Receiver<String>) -> usize {
+    move_pointer(window, 625, y);
+    require_success("xdotool", &["mousedown", "1"]);
+    // Iced can batch the press and subsequent motion using the latest cursor
+    // position. Hold the starting position until it handles the press.
+    wait_for_trace(events, "the drag start", |event| {
+        event.starts_with("window-press ")
+    });
+    move_pointer(window, 1450, y);
+    require_success("xdotool", &["mouseup", "1"]);
+    let mut written = 0;
+    wait_for_trace(events, "the drag release", |event| {
+        if event.starts_with("body-release ") {
+            written = clipboard_write_bytes(event);
+        }
+        event.starts_with("window-release ")
+    });
+    written
+}
+
+fn copy_from_context_menu(window: &str, y: u32, events: &Receiver<String>) {
     let y = if y == 460 { y + 1 } else { y };
     move_pointer(window, 790, y);
     require_success("xdotool", &["click", "3"]);
-    thread::sleep(INPUT_SETTLE);
+    wait_for_trace(events, "the right-click Copy menu", |event| {
+        event == "reader-menu-open"
+    });
     // The menu opens above the pointer in the lower half of the 920px window.
     let item_y = if y < 460 { y + 12 } else { y - 12 };
     move_pointer(window, 805, item_y);
@@ -265,17 +320,13 @@ async fn verify_native_copy(fallback: bool) {
         .env("WINIT_UNIX_BACKEND", "x11")
         .env("WGPU_BACKEND", "gl")
         .env("LIBGL_ALWAYS_SOFTWARE", "1")
+        .env("LIZARD_MAIL_READER_TRACE", "1")
         .stdout(Stdio::null())
-        .stderr(
-            if std::env::var_os("LIZARD_MAIL_READER_TRACE").is_some_and(|value| value == "1") {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            },
-        )
+        .stderr(Stdio::piped())
         .spawn()
         .expect("start the real GUI executable");
     let mut child = ChildGuard(child);
+    let events = capture_reader_trace(&mut child.0);
     let window = wait_for_window(&mut child.0);
     require_success("xdotool", &["windowmove", &window, "0", "0"]);
     require_success("xdotool", &["windowsize", &window, "1480", "920"]);
@@ -283,16 +334,28 @@ async fn verify_native_copy(fallback: bool) {
 
     // Wait for bootstrap and the initial queue load, then use the same public
     // keyboard path as a person: 1 opens Action and Enter opens its first row.
-    thread::sleep(Duration::from_secs(2));
+    wait_for_trace(&events, "inbox startup", |event| {
+        event.starts_with("startup ")
+    });
     require_success(
         "xdotool",
         &["key", "--window", &window, "--clearmodifiers", "1"],
     );
-    thread::sleep(Duration::from_secs(2));
+    wait_for_trace(&events, "Action inbox navigation", |event| {
+        event.starts_with("queue-selected queue=Action ")
+    });
     require_success(
         "xdotool",
         &["key", "--window", &window, "--clearmodifiers", "Return"],
     );
+    let render_event = if fallback {
+        "render-failed "
+    } else {
+        "render-complete "
+    };
+    wait_for_trace(&events, "the reader render result", |event| {
+        event.starts_with(render_event)
+    });
 
     // Header height can change slightly with fonts and DPI. Probe only the
     // reader column at several body rows; every fixture row contains the
@@ -305,24 +368,29 @@ async fn verify_native_copy(fallback: bool) {
         }
         for y in rows {
             clear_clipboard();
-            native_drag(&window, y);
-            if fallback {
-                thread::sleep(INPUT_SETTLE);
+            let drag_bytes = native_drag(&window, y, &events);
+            let written = if fallback {
                 require_success("xdotool", &["key", "--clearmodifiers", "ctrl+c"]);
-            }
-            // Let the client finish the clipboard write before another drag
-            // can clear its selection or make a late write look like success.
-            if let Some(text) = wait_for_clipboard(Duration::from_secs(1), |text| {
-                text.contains(CLIPBOARD_PROOF)
-            }) {
-                break 'outer (y, text);
+                let event = wait_for_trace(&events, "the plain-text copy shortcut", |event| {
+                    event.starts_with("fallback-copy ") || event == "window-copy status=Ignored"
+                });
+                clipboard_write_bytes(&event)
+            } else {
+                drag_bytes
+            };
+            if written > 0 {
+                // Consume the write from this drag before trying another.
+                let copied = wait_for_clipboard(CLIPBOARD_TIMEOUT, |text| text.len() == written)
+                    .expect("the reported drag selection reached the OS clipboard");
+                if copied.contains(CLIPBOARD_PROOF) {
+                    break 'outer (y, copied);
+                }
             }
         }
         assert!(
             Instant::now() < deadline,
             "native drags never selected copyable text (fallback={fallback})"
         );
-        thread::sleep(Duration::from_millis(250));
     };
 
     if fallback {
@@ -335,13 +403,13 @@ async fn verify_native_copy(fallback: bool) {
     }
 
     clear_clipboard();
-    copy_from_context_menu(&window, selected_y);
+    copy_from_context_menu(&window, selected_y, &events);
     assert_clipboard(&copied, "right-click Copy");
 }
 
 fn assert_clipboard(expected: &str, action: &str) {
     assert!(
-        wait_for_clipboard(Duration::from_secs(3), |text| text == expected).is_some(),
+        wait_for_clipboard(CLIPBOARD_TIMEOUT, |text| text == expected).is_some(),
         "{action} did not copy the selected prose"
     );
 }
