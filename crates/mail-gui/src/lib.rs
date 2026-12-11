@@ -1,7 +1,7 @@
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 mod initial_setup;
 use iced::{
-    alignment, border, event, font, keyboard, time,
+    alignment, border, event, font, keyboard, time, window,
     widget::{
         button, column, container, horizontal_rule, image as image_widget, keyed_column,
         mouse_area, row, scrollable, stack, text, text_editor, text_input, tooltip, Space,
@@ -123,6 +123,14 @@ const COLD: Color = Color::from_rgb(0.20, 0.52, 0.93);
 const SPAM: Color = Color::from_rgb(0.69, 0.49, 0.87);
 const SUCCESS: Color = Color::from_rgb(0.21, 0.68, 0.47);
 const DANGER: Color = Color::from_rgb(0.83, 0.14, 0.18);
+const LIZARD_LOGO_PNG: &[u8] = include_bytes!("../assets/lizard-gecko.png");
+
+fn lizard_logo_handle() -> image_widget::Handle {
+    static HANDLE: OnceLock<image_widget::Handle> = OnceLock::new();
+    HANDLE
+        .get_or_init(|| image_widget::Handle::from_bytes(LIZARD_LOGO_PNG))
+        .clone()
+}
 
 const fn folder_shortcut_rank(digit: u8) -> u8 {
     if digit == 0 {
@@ -134,12 +142,18 @@ const fn folder_shortcut_rank(digit: u8) -> u8 {
 
 pub fn run() -> iced::Result {
     let profile = profile_from_args();
+    let icon = window::icon::from_file_data(LIZARD_LOGO_PNG, None)
+        .expect("the embedded Lizard Mail icon must be a valid PNG");
     iced::application("Lizard Mail", update, view)
         .theme(|app: &App| app.appearance.theme())
         .antialiasing(true)
         .font(include_bytes!("../assets/NotoSans-Regular.ttf").as_slice())
         .font(include_bytes!("../assets/NotoSans-SemiBold.ttf").as_slice())
-        .window_size(Size::new(DEFAULT_WINDOW_WIDTH as f32, 920.0))
+        .window(window::Settings {
+            size: Size::new(DEFAULT_WINDOW_WIDTH as f32, 920.0),
+            icon: Some(icon),
+            ..window::Settings::default()
+        })
         .centered()
         .subscription(subscription)
         .run_with(move || App::new(profile))
@@ -7338,12 +7352,9 @@ fn reader_font_alert(warning: &reader_fonts::Warning, checking: bool) -> Element
 
 fn sidebar(app: &App) -> Element<'_, UiMessage> {
     let brand = row![
-        container(text("L").size(22).color(Color::WHITE))
-            .width(Length::Fixed(38.0))
-            .height(Length::Fixed(38.0))
-            .center_x(Length::Fixed(38.0))
-            .center_y(Length::Fixed(38.0))
-            .style(panel(ACTION, ACTION)),
+        image_widget(lizard_logo_handle())
+            .width(Length::Fixed(44.0))
+            .height(Length::Fixed(44.0)),
         column![
             text("LIZARD").size(18).color(Color::WHITE),
             text("MAIL").size(10).color(MUTED)
@@ -18411,6 +18422,12 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn embedded_lizard_logo_decodes_and_reuses_its_image_handle() {
+        assert!(window::icon::from_file_data(LIZARD_LOGO_PNG, None).is_ok());
+        assert_eq!(lizard_logo_handle(), lizard_logo_handle());
+    }
 
     #[test]
     fn plain_text_is_escaped_before_rendering() {
