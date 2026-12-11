@@ -30,4 +30,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Probe filesystem and launch semantics
         shell: bash
-        run: ${{ matrix.script }}
+        run: ${{ matrix.script }} | tee "$RUNNER_TEMP/attachment-filesystem-probe.txt"
+      - name: Upload probe evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: attachment-filesystem-probe-${{ matrix.os }}
+          path: ${{ runner.temp }}/attachment-filesystem-probe.txt
+          if-no-files-found: error
+          retention-days: 7
