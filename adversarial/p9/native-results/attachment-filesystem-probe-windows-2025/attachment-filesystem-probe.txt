@@ -16,23 +16,23 @@ ENTRY name=<CON.txt> length=13
 ENTRY name=<document.txt> length=0
 ENTRY name=<NUL.exe> length=13
 ENTRY name=<program.exe> length=24
- Volume in drive D is Temp
- Volume Serial Number is ECB6-3D55
+ Volume in drive D is Temporary Storage
+ Volume Serial Number is 8A65-C7DD
 
  Directory of D:\a\_temp\lizard-attachment-filesystem-probe
 
-12/11/2026  02:11 AM    <DIR>          .
-12/11/2026  02:11 AM    <DIR>          ..
-12/11/2026  02:11 AM                15 Admin.txt
-12/11/2026  02:11 AM                16 café.txt
-12/11/2026  02:11 AM                15 café.txt
-12/11/2026  02:11 AM                13 CON.txt
-12/11/2026  02:11 AM                 0 document.txt
+12/11/2026  03:09 AM    <DIR>          .
+12/11/2026  03:09 AM    <DIR>          ..
+12/11/2026  03:09 AM                15 Admin.txt
+12/11/2026  03:09 AM                16 café.txt
+12/11/2026  03:09 AM                15 café.txt
+12/11/2026  03:09 AM                13 CON.txt
+12/11/2026  03:09 AM                 0 document.txt
                                     30 document.txt:payload.exe:$DATA
-12/11/2026  02:11 AM                13 NUL.exe
-12/11/2026  02:11 AM                24 program.exe
+12/11/2026  03:09 AM                13 NUL.exe
+12/11/2026  03:09 AM                24 program.exe
                7 File(s)             96 bytes
-               2 Dir(s)  235,991,867,392 bytes free
+               2 Dir(s)  154,265,227,264 bytes free
 Windows launch classification
 PATHEXT=.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.CPL
 ASSOC extension=.exe value=.exe=exefile
@@ -62,7 +62,16 @@ ASSOC extension=.scf value=.scf=SHCmdFile
 ASSOC extension=.application value=.application=Application.Manifest
 ASSOC extension=.appref-ms value=.appref-ms=Application.Reference
 ASSOC extension=.xbap value=.xbap=Windows.Xbap
+ASSOC extension=.settingscontent-ms value=<none>
 ASSOC extension=.gadget value=<none>
+ASSOC extension=.jnlp value=<none>
+ASSOC extension=.ws value=<none>
+ASSOC extension=.wsc value=.wsc=scriptletfile
+ASSOC extension=.shb value=<none>
+ASSOC extension=.shs value=<none>
+ASSOC extension=.job value=.job=JobObject
+ASSOC extension=.mst value=<none>
+ASSOC extension=.xnk value=<none>
 ASSOC extension=.jar value=<none>
 ASSOC extension=.xll value=<none>
 ASSOC extension=.iqy value=<none>
