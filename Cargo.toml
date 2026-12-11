@@ -6,7 +6,7 @@ license = "MIT"
 description = "Bounded HTML email frontend for WebRender/SWGL"
 
 [workspace]
-members = [".", "crates/mail-backend", "crates/mail-gui", "crates/mail-tui", "crates/verified-kernel", "vendor/async-imap", "vendor/lizard-http1-kernel", "vendor/mail-auth", "vendor/zstd-compat"]
+members = [".", "crates/macos-renderer", "crates/mail-backend", "crates/mail-gui", "crates/mail-tui", "crates/verified-kernel", "vendor/async-imap", "vendor/lizard-http1-kernel", "vendor/mail-auth", "vendor/zstd-compat"]
 default-members = ["."]
 exclude = ["tests/openpgp-conformance", "vendor/ruzstd"]
 
@@ -35,6 +35,9 @@ gleam = "0.16"
 rayon = "1"
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+lizard-macos-renderer = { path = "crates/macos-renderer" }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Networking_WinSock",
@@ -47,9 +50,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
 ] }
-
-[build-dependencies]
-cc = "1"
 
 [patch.crates-io]
 gl_generator = { git = "https://github.com/jamienicol/gl-rs", rev = "71c792dbfe0ec5caeb242fc90937e19098386342" }

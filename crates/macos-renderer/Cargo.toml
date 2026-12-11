@@ -1,0 +1,19 @@
+[package]
+name = "lizard-macos-renderer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "macOS XPC transport and supervisor for the Lizard renderer"
+publish = false
+
+[features]
+service = []
+
+[[bin]]
+name = "lizard-mail-renderer-service"
+path = "src/main.rs"
+required-features = ["service"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+libc = "0.2"

@@ -5374,13 +5374,13 @@ name = "lizard"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "cc",
  "csscolorparser",
  "cssparser",
  "gleam",
  "html5ever",
  "image 0.25.10",
  "libc",
+ "lizard-macos-renderer",
  "markup5ever_rcdom",
  "png 0.17.16",
  "rayon",
@@ -5401,6 +5401,14 @@ name = "lizard-http1-kernel"
 version = "0.1.0"
 dependencies = [
  "vstd",
+]
+
+[[package]]
+name = "lizard-macos-renderer"
+version = "0.1.0"
+dependencies = [
+ "block2 0.6.2",
+ "libc",
 ]
 
 [[package]]

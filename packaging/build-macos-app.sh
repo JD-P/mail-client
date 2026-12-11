@@ -17,9 +17,10 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
 export MACOSX_DEPLOYMENT_TARGET=14.0
 
-cargo build --locked --release -p lizard-mail-gui -p lizard-mail-backend \
-    --features lizard-mail-gui/macos-renderer \
-    --bin lizard-mail-gui --bin lizard-mail-render-worker --bin lizard-mail-sync-worker
+cargo build --locked --release -p lizard-mail-gui -p lizard-mail-backend -p lizard-macos-renderer \
+    --features lizard-mail-gui/macos-renderer,lizard-macos-renderer/service \
+    --bin lizard-mail-gui --bin lizard-mail-render-worker --bin lizard-mail-sync-worker \
+    --bin lizard-mail-renderer-service
 artifacts=${CARGO_TARGET_DIR:-target}/release
 version=$("$artifacts/lizard-mail-gui" --version)
 
@@ -40,15 +41,13 @@ install -m 0644 vendor/ruzstd/LICENSE "$contents/Resources/ruzstd-LICENSE.txt"
 install -m 755 "$artifacts/lizard-mail-gui" "$contents/MacOS/"
 install -m 755 "$artifacts/lizard-mail-sync-worker" "$contents/MacOS/"
 install -m 755 "$artifacts/lizard-mail-render-worker" "$service_contents/MacOS/"
+install -m 755 "$artifacts/lizard-mail-renderer-service" "$service_contents/MacOS/"
 cp packaging/macos/app-info.plist "$contents/Info.plist"
 cp packaging/macos/service-info.plist "$service_contents/Info.plist"
 for plist in "$contents/Info.plist" "$service_contents/Info.plist"; do
     /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string ${version#lizard-mail-gui }" "$plist"
     /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${version#lizard-mail-gui }" "$plist"
 done
-
-xcrun clang -std=c11 -D_DARWIN_C_SOURCE -fblocks -Wall -Wextra -Werror -O2 \
-    packaging/macos/renderer-service.c -o "$service_contents/MacOS/lizard-mail-renderer-service"
 
 identity=${LIZARD_MACOS_SIGN_IDENTITY:--}
 codesign --force --sign "$identity" --options runtime "$contents/MacOS/lizard-mail-sync-worker"
