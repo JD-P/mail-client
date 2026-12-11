@@ -1,0 +1,31 @@
+Pass 9 baseline
+===============
+
+Branch: main
+Commit: 013a10cb066608e902b09a56c70a278504c2b282
+Worktree: clean before the Pass-9 probe and remediation branch was created
+First recoverable UTC timestamp: 2026-12-11T02:04:55.689003695Z
+
+Baseline source SHA-256
+----------------------
+
+59064c6643f3cc4eef4eb5098aec2d93b57da3642a8988cac396a3fd24835ca3  crates/mail-backend/src/attachment_policy.rs
+573c4e64d8cbb74f9d8921e1bcde490f46b26d93d203fdd95f49cb4e7b117e3b  crates/mail-backend/src/mime_api.rs
+fd4d7ee44849aebb3f54c90efe54e4e1966ef5673003953d52b5c33690f9f5d0  crates/mail-backend/src/mime.rs
+0337c658f35032c60610e417129a64e08197dd454c6d38eb5de73a038724a9a1  crates/mail-backend/src/security.rs
+a231cdba76c409c1d4f50625dade329878dd57c7ad8901910d8b165273caed84  crates/mail-backend/src/archive_worker.rs
+c984acececd9450d75efe3ad9d596ced0317788a0d0f9c8bf166f52cf7d1da55  crates/mail-backend/src/types.rs
+61d0e593c84a017d135eee8db4edc004ccea713f891d499eb12c7c2423b9b436  packaging/macos/app-info.plist
+6f684d56179c2d9844ba835b8a246b61b6173b79502ef8517132b18bdbbf1190  .github/workflows/macos-gui-renderer.yml
+158b2a5c59e9164d69fab482b075cfd3e1c82c57ef59f65d7b4414be405f70a0  .github/workflows/windows-gui-renderer.yml
+
+Native evidence
+---------------
+
+The baseline filesystem/handler measurement ran at exact audit-branch commit
+1427f1421051fe888b47d7a60d29666eda4e462e and completed successfully on
+ubuntu-24.04, macos-15 and windows-2025:
+https://github.com/JD-P/mail-client/actions/runs/48696151230
+
+The retained output is under adversarial/p9/native-results. The audit branch
+is disposable and did not update main.

@@ -1,4 +1,4 @@
-# Mail-client adversarial yield — Passes 1–8
+# Mail-client adversarial yield — Passes 1–9
 
 This summary covers only the Lizard mail-client index. No httpd-rs search,
 finding, duration or point total is included.
@@ -36,6 +36,12 @@ Pass 8 confirmed a medium sender-identity integrity failure and a medium
 provider-evidence cryptographic-trust failure. Both were remediated in the
 Pass-8 worktree and retained in a whole-backend mutation matrix. Its retained
 segment begins after initial source review, so its duration is a lower bound.
+Pass 9 confirmed two high attachment-filesystem authority bypasses: the
+active-content gate did not model native path/handler/archive semantics, and
+exports omitted Windows/macOS Internet-origin provenance. Both were
+remediated and exercised on native Linux, macOS and Windows runners. Its
+retained segment begins after initial source review, so its duration is a
+lower bound.
 
 ## Formula
 
@@ -212,9 +218,31 @@ scored separately. Ambiguous From syntax, Sender/Reply-To mismatches, encoded
 words, IDN spelling, lists, ARC and untrusted or duplicate provider evidence
 produced no additional unique finding in the retained matrix.
 
+## Pass-9 calculation
+
+The recoverable Pass-9 segment runs from
+`2026-12-11T02:04:55.689003695Z` through
+`2026-12-11T02:56:07.777600206Z`, or 3,072.089 seconds / **0.853358
+hours**. Initial source inspection preceded the first retained timestamp, so
+this duration is a lower bound.
+
+| Claim | Severity | Behaviors | Factor | Adjusted points |
+|---|---:|---:|---:|---:|
+| P9-A | high (100) | 1 | 1.0 | 100.0 |
+| P9-B | high (100) | 1 | 1.0 | 100.0 |
+| **Pass-9 total** |  |  |  | **200.0** |
+
+- Confirmed findings per recoverable search-hour: **2.34**
+- Adjusted points per recoverable search-hour: **234.37**
+
+Native suffix/handler probes were evidence for the active-object classifier,
+not separately scored vulnerabilities. Linux's non-executable export mode,
+macOS normalization/case behavior and local export-directory manipulation did
+not produce additional malicious-email findings.
+
 ## Cumulative calculation
 
-The nine retained segments total 22,858.956 seconds / **6.349710 hours**.
+The ten retained segments total 25,931.045 seconds / **7.203068 hours**.
 
 | Pass | Confirmed findings | Adjusted points |
 |---|---:|---:|
@@ -226,12 +254,13 @@ The nine retained segments total 22,858.956 seconds / **6.349710 hours**.
 | Pass 6 | 0 | 0.0 |
 | Pass 7 | 2 | 110.0 |
 | Pass 8 | 2 | 20.0 |
-| **Total** | **11** | **551.0** |
+| Pass 9 | 2 | 200.0 |
+| **Total** | **13** | **751.0** |
 
-- Confirmed findings per recoverable search-hour: **1.73**
-- Adjusted points per recoverable search-hour: **86.78**
+- Confirmed findings per recoverable search-hour: **1.80**
+- Adjusted points per recoverable search-hour: **104.26**
 
-Eight searches are still not a trend. Pass 2's through Pass 8's unavailable
+Nine searches are still not a trend. Pass 2's through Pass 9's unavailable
 pre-timestamp intervals prevent their rates from being
 compared naively with Pass 1. Pass 3's single scored finding is an
 availability defect in a fail-closed control rather than an
