@@ -1,34 +1,71 @@
 # Release artifacts
 
-Each tagged Lizard Mail release publishes the Linux terminal client and three
-desktop bundles as separate downloads.
+The graphical and terminal clients are separate products. Install
+`lizard-mail-gui` for the desktop application or `lizard-mail-tui` for the
+terminal application; they may be installed together.
 
-- `lizard-mail-VERSION-linux-x86_64-musl.tar.gz` — portable terminal client.
-- `lizard-mail_VERSION-1_amd64.deb` — Debian-family terminal package.
-- `lizard-mail-VERSION-1.x86_64.rpm` — RPM-family terminal package.
-- `lizard-mail-gui-VERSION-linux-x86_64.tar.gz` — Linux desktop bundle.
-- `lizard-mail-gui-VERSION-macos-arm64.zip` — Apple Silicon app bundle.
-- `lizard-mail-gui-VERSION-windows-x86_64.zip` — Windows desktop bundle.
-- `SHA256SUMS` — SHA-256 checksums for all six downloads.
+Each tagged Lizard Mail release publishes:
+
+- `lizard-mail-tui-VERSION-linux-x86_64-musl.tar.gz` — portable terminal client;
+- `lizard-mail-tui_VERSION-1_amd64.deb` — Debian-family terminal package;
+- `lizard-mail-tui-VERSION-1.x86_64.rpm` — RPM-family terminal package;
+- `lizard-mail-gui_VERSION-1_amd64.deb` — Debian/Ubuntu graphical client;
+- `lizard-mail-gui-VERSION-1.x86_64.rpm` — Fedora-family graphical client;
+- `Lizard-Mail-VERSION-x86_64.AppImage` — portable Linux graphical client;
+- `lizard-mail-gui-VERSION-linux-x86_64.tar.gz` — plain Linux GUI archive;
+- `lizard-mail-gui-VERSION-macos-arm64.zip` — Apple Silicon app bundle;
+- `lizard-mail-gui-VERSION-windows-x86_64.zip` — Windows desktop bundle; and
+- `SHA256SUMS` — SHA-256 checksums for every download.
 
 Pushing a `vVERSION` tag starts all four build jobs from the tagged commit.
 The release job publishes their archives and packages together after the
 build jobs succeed. To rebuild an existing release, run `linux-artifacts`
 from the default branch and enter the existing tag in `release_tag`.
 
-## Linux terminal packages
+## Linux graphical client
+
+The Debian and RPM packages install a `Lizard Mail` launcher, icon and AppStream
+metadata, so the application appears in KDE, GNOME and other freedesktop menus.
+After installation, launch it from the menu or run `lizard-mail-gui`. The GUI's
+private workers live outside `PATH` under `/usr/libexec/lizard-mail-gui/`.
+
+The native GUI build targets glibc 2.35 or newer. That includes Ubuntu 22.04,
+Debian 12, current Fedora and RHEL 10, but not RHEL 9. The package manager pulls
+in FreeType, X11/keyboard runtime libraries and DejaVu fonts.
+
+The AppImage carries its non-system libraries and does not alter the system.
+It uses the distribution's DejaVu fonts; Lizard reports the appropriate font
+package if they are absent. Run it as:
+
+```sh
+chmod +x Lizard-Mail-*-x86_64.AppImage
+./Lizard-Mail-*-x86_64.AppImage
+```
+
+AppImage launchers are intentionally not registered globally. A desktop may
+offer to integrate it; otherwise keep it wherever you store portable apps. The
+plain archive is useful when AppImage/FUSE is unavailable:
+
+```sh
+tar -xzf lizard-mail-gui-*-linux-x86_64.tar.gz
+cd lizard-mail-gui-*-linux-x86_64
+./lizard-mail-gui
+```
+
+For untagged builds, open a `linux-artifacts` Actions run. Its GUI and TUI
+artifacts contain the same Linux formats and are retained for 30 days.
+
+## Linux terminal client
 
 There is deliberately no loose `lizard-mail-tui` download. A functioning and
 secure installation is a matched set of five executables: the interactive
 client plus the HTML-render, IMAP-sync, CalDAV-sync and ZIP-inspection workers.
 Publishing the client alone would invite version skew at the process
-boundaries.
-
-The portable archive keeps all five executables beside one another. Run it as:
+boundaries. The portable archive keeps all five executables together:
 
 ```sh
-tar -xzf lizard-mail-*-linux-x86_64-musl.tar.gz
-cd lizard-mail-*-linux-x86_64-musl
+tar -xzf lizard-mail-tui-*-linux-x86_64-musl.tar.gz
+cd lizard-mail-tui-*-linux-x86_64-musl
 ./lizard-mail-tui
 ```
 
@@ -42,17 +79,18 @@ discovery first checks beside the running executable (Cargo and portable
 layouts), then Cargo's integration-test directory, and finally the fixed
 `libexec` directory. Every resolved path is canonicalized before execution.
 
-The artifacts target Linux x86-64 using musl and contain no dynamic-library
+The TUI artifacts target Linux x86-64 using musl and contain no dynamic-library
 dependencies. The disposable workers still require a kernel with Landlock ABI
 6 for their complete production sandboxes; unsupported kernels fail closed.
 
 ## Reproducible build
 
-The release gate uses a digest-pinned Rust 1.100.0 container and exact Debian
-package versions. After Cargo verifies the sources in `Cargo.lock`, the actual
-release build runs without network access. It builds in two deliberately
-different source and target paths and compares every resulting byte, including
-the tarball, Debian package, RPM package and checksum file.
+The reproducible TUI release gate uses a digest-pinned Rust 1.100.0 container
+and exact Debian package versions. After Cargo verifies the sources in
+`Cargo.lock`, the actual release build runs without network access. It builds
+in two deliberately different source and target paths and compares every
+resulting byte, including the tarball, Debian package, RPM package and checksum
+file.
 
 Each disposable source copy is reduced to a virtual workspace containing only
 the backend, TUI, verified kernel and their vendored mail dependencies. This
@@ -72,20 +110,6 @@ payloads in clean containers, runs every executable's version probe, checks
 the standalone seccomp probes, verifies `SHA256SUMS`, and emits GitHub build
 provenance attestations. Tagged `vVERSION` builds become permanent GitHub
 Release assets only when the tag, checkout and crate versions all agree.
-
-## Linux desktop bundle
-
-Download the desktop tarball from Releases. For a development build, open a
-`linux-artifacts` run and extract the inner tarball from its Actions artifact.
-Keep the three isolated workers beside the GUI executable. The build targets
-glibc 2.35 or newer and uses the system FreeType library and DejaVu fonts.
-On Debian and Ubuntu, install `libfreetype6` and `fonts-dejavu`.
-
-```sh
-tar -xzf lizard-mail-gui-*-linux-x86_64.tar.gz
-cd lizard-mail-gui-linux-x86_64
-./lizard-mail-gui
-```
 
 ## macOS GUI bundle
 

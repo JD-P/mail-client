@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Lizard Mail
+GenericName=Email Client
+Comment=Read and organize mail with security-first workflows
+Exec=lizard-mail-gui
+Icon=io.github.jd_p.LizardMail
+Terminal=false
+Categories=Network;Email;
+Keywords=mail;email;IMAP;SMTP;
+StartupNotify=true

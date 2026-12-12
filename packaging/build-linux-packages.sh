@@ -92,10 +92,10 @@ for binary in "${binaries[@]}"; do
 done
 
 release=1
-deb_name="lizard-mail_${version}-${release}_amd64.deb"
+deb_name="lizard-mail-tui_${version}-${release}_amd64.deb"
 rpm_version=${version//-/~}
-rpm_name="lizard-mail-${rpm_version}-${release}.x86_64.rpm"
-archive_root_name="lizard-mail-${version}-linux-x86_64-musl"
+rpm_name="lizard-mail-tui-${rpm_version}-${release}.x86_64.rpm"
+archive_root_name="lizard-mail-tui-${version}-linux-x86_64-musl"
 archive_name="$archive_root_name.tar.gz"
 
 archive_root="$work_dir/$archive_root_name"
@@ -118,25 +118,27 @@ install -Dm 0755 "$bin_dir/lizard-mail-tui" "$deb_root/usr/bin/lizard-mail-tui"
 for worker in "${binaries[@]:1}"; do
     install -Dm 0755 "$bin_dir/$worker" "$deb_root/usr/libexec/lizard-mail/$worker"
 done
-install -Dm 0644 "$script_dir/README.md" "$deb_root/usr/share/doc/lizard-mail/PACKAGING.md"
-install -Dm 0644 "$repo_root/LICENSE" "$deb_root/usr/share/doc/lizard-mail/copyright"
+install -Dm 0644 "$script_dir/README.md" "$deb_root/usr/share/doc/lizard-mail-tui/PACKAGING.md"
+install -Dm 0644 "$repo_root/LICENSE" "$deb_root/usr/share/doc/lizard-mail-tui/copyright"
 install -Dm 0644 "$repo_root/LICENSE-MPL-2.0.txt" \
-    "$deb_root/usr/share/doc/lizard-mail/LICENSE-MPL-2.0.txt"
+    "$deb_root/usr/share/doc/lizard-mail-tui/LICENSE-MPL-2.0.txt"
 install -Dm 0644 "$repo_root/LICENSE-SKIA.txt" \
-    "$deb_root/usr/share/doc/lizard-mail/LICENSE-SKIA.txt"
+    "$deb_root/usr/share/doc/lizard-mail-tui/LICENSE-SKIA.txt"
 install -Dm 0644 "$repo_root/vendor/ruzstd/LICENSE" \
-    "$deb_root/usr/share/doc/lizard-mail/ruzstd-LICENSE.txt"
+    "$deb_root/usr/share/doc/lizard-mail-tui/ruzstd-LICENSE.txt"
 install -Dm 0644 "$repo_root/THIRD-PARTY.md" \
-    "$deb_root/usr/share/doc/lizard-mail/THIRD-PARTY.md"
+    "$deb_root/usr/share/doc/lizard-mail-tui/THIRD-PARTY.md"
 install -d -m 0755 "$deb_root/DEBIAN"
 cat >"$deb_root/DEBIAN/control" <<EOF
-Package: lizard-mail
+Package: lizard-mail-tui
 Version: ${version}-${release}
 Section: mail
 Priority: optional
 Architecture: amd64
 Maintainer: Lizard contributors <noreply@github.com>
 Homepage: https://github.com/JD-P/mail-client
+Conflicts: lizard-mail (<= ${version}-${release})
+Replaces: lizard-mail (<= ${version}-${release})
 Description: local-first terminal mail client with isolated content workers
  Lizard Mail is an opinionated terminal mail client with warm, cold and spam
  workflows. Hostile IMAP, CalDAV, ZIP and HTML inputs are handled by disposable,
@@ -157,7 +159,7 @@ install -m 0644 "$repo_root/LICENSE-SKIA.txt" "$rpm_top/SOURCES/LICENSE-SKIA.txt
 install -m 0644 "$repo_root/THIRD-PARTY.md" "$rpm_top/SOURCES/THIRD-PARTY.md"
 install -m 0644 "$repo_root/vendor/ruzstd/LICENSE" "$rpm_top/SOURCES/ruzstd-LICENSE.txt"
 cat >"$rpm_top/SPECS/lizard-mail.spec" <<EOF
-Name:           lizard-mail
+Name:           lizard-mail-tui
 Version:        ${rpm_version}
 Release:        ${release}
 Summary:        Local-first terminal mail client with isolated content workers
@@ -176,6 +178,8 @@ Source9:        THIRD-PARTY.md
 Source10:       ruzstd-LICENSE.txt
 BuildArch:      x86_64
 AutoReqProv:    no
+Obsoletes:      lizard-mail <= ${rpm_version}-${release}
+Provides:       lizard-mail = ${rpm_version}-${release}
 %global __os_install_post %{nil}
 
 %description
@@ -192,12 +196,12 @@ install -Dm 0755 %{SOURCE1} %{buildroot}/usr/libexec/lizard-mail/lizard-mail-tui
 install -Dm 0755 %{SOURCE2} %{buildroot}/usr/libexec/lizard-mail/lizard-mail-sync-worker
 install -Dm 0755 %{SOURCE3} %{buildroot}/usr/libexec/lizard-mail/lizard-mail-caldav-worker
 install -Dm 0755 %{SOURCE4} %{buildroot}/usr/libexec/lizard-mail/lizard-mail-archive-worker
-install -Dm 0644 %{SOURCE5} %{buildroot}/usr/share/doc/lizard-mail/PACKAGING.md
-install -Dm 0644 %{SOURCE6} %{buildroot}/usr/share/licenses/lizard-mail/LICENSE
-install -Dm 0644 %{SOURCE7} %{buildroot}/usr/share/licenses/lizard-mail/LICENSE-MPL-2.0.txt
-install -Dm 0644 %{SOURCE8} %{buildroot}/usr/share/licenses/lizard-mail/LICENSE-SKIA.txt
-install -Dm 0644 %{SOURCE9} %{buildroot}/usr/share/doc/lizard-mail/THIRD-PARTY.md
-install -Dm 0644 %{SOURCE10} %{buildroot}/usr/share/licenses/lizard-mail/ruzstd-LICENSE.txt
+install -Dm 0644 %{SOURCE5} %{buildroot}/usr/share/doc/lizard-mail-tui/PACKAGING.md
+install -Dm 0644 %{SOURCE6} %{buildroot}/usr/share/licenses/lizard-mail-tui/LICENSE
+install -Dm 0644 %{SOURCE7} %{buildroot}/usr/share/licenses/lizard-mail-tui/LICENSE-MPL-2.0.txt
+install -Dm 0644 %{SOURCE8} %{buildroot}/usr/share/licenses/lizard-mail-tui/LICENSE-SKIA.txt
+install -Dm 0644 %{SOURCE9} %{buildroot}/usr/share/doc/lizard-mail-tui/THIRD-PARTY.md
+install -Dm 0644 %{SOURCE10} %{buildroot}/usr/share/licenses/lizard-mail-tui/ruzstd-LICENSE.txt
 find %{buildroot} -depth -exec touch -h -d '@${source_date_epoch}' -- {} +
 
 %files
@@ -206,12 +210,12 @@ find %{buildroot} -depth -exec touch -h -d '@${source_date_epoch}' -- {} +
 %attr(0755,root,root) /usr/libexec/lizard-mail/lizard-mail-sync-worker
 %attr(0755,root,root) /usr/libexec/lizard-mail/lizard-mail-caldav-worker
 %attr(0755,root,root) /usr/libexec/lizard-mail/lizard-mail-archive-worker
-%doc /usr/share/doc/lizard-mail/PACKAGING.md
-%doc /usr/share/doc/lizard-mail/THIRD-PARTY.md
-%license /usr/share/licenses/lizard-mail/LICENSE
-%license /usr/share/licenses/lizard-mail/LICENSE-MPL-2.0.txt
-%license /usr/share/licenses/lizard-mail/LICENSE-SKIA.txt
-%license /usr/share/licenses/lizard-mail/ruzstd-LICENSE.txt
+%doc /usr/share/doc/lizard-mail-tui/PACKAGING.md
+%doc /usr/share/doc/lizard-mail-tui/THIRD-PARTY.md
+%license /usr/share/licenses/lizard-mail-tui/LICENSE
+%license /usr/share/licenses/lizard-mail-tui/LICENSE-MPL-2.0.txt
+%license /usr/share/licenses/lizard-mail-tui/LICENSE-SKIA.txt
+%license /usr/share/licenses/lizard-mail-tui/ruzstd-LICENSE.txt
 EOF
 find "$rpm_top/SOURCES" "$rpm_top/SPECS" -depth \
     -exec touch -h -d "@$source_date_epoch" -- {} +

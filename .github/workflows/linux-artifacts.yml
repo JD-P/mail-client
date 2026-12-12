@@ -68,45 +68,119 @@ jobs:
     timeout-minutes: 60
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      version: ${{ steps.package.outputs.version }}
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_RELEASE_DEBUG: 0
+      LIZARD_MAIL_LIBEXEC_DIR: /usr/libexec/lizard-mail-gui
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.resolve-source.outputs.commit }}
 
-      - name: Install desktop build dependencies
+      - name: Install desktop build and packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfreetype-dev pkg-config
+          sudo apt-get install -y appstream binutils desktop-file-utils file \
+            libfreetype-dev libfuse2 pkg-config rpm
+
+      - name: Download the pinned AppImage packager
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            --output "$RUNNER_TEMP/linuxdeploy-x86_64.AppImage" \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
+          echo 'c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d  linuxdeploy-x86_64.AppImage' \
+            | (cd "$RUNNER_TEMP" && sha256sum --check)
+          chmod 0755 "$RUNNER_TEMP/linuxdeploy-x86_64.AppImage"
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            --output "$RUNNER_TEMP/appimage-runtime-x86_64" \
+            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+          echo '617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46  appimage-runtime-x86_64' \
+            | (cd "$RUNNER_TEMP" && sha256sum --check)
 
       - name: Build and package the Linux desktop client
+        id: package
         shell: bash
         run: |
           set -euo pipefail
           cargo build --locked --release -p lizard-mail-gui -p lizard-mail-backend \
             --bin lizard-mail-gui --bin lizard-mail-sync-worker \
             --bin lizard-mail-caldav-worker --bin lizard-mail-archive-worker
-          bundle=lizard-mail-gui-linux-x86_64
-          mkdir -p "$RUNNER_TEMP/$bundle"
           version=$(target/release/lizard-mail-gui --version)
           version=${version#lizard-mail-gui }
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
+            packaging/build-linux-gui-packages.sh \
+              --bin-dir target/release --version "$version" \
+              --output "$RUNNER_TEMP/gui-release"
+          packaging/build-linux-appimage.sh \
+            --bin-dir target/release --version "$version" \
+            --output "$RUNNER_TEMP/gui-release" \
+            --linuxdeploy "$RUNNER_TEMP/linuxdeploy-x86_64.AppImage" \
+            --runtime "$RUNNER_TEMP/appimage-runtime-x86_64"
+          (cd "$RUNNER_TEMP/gui-release" && sha256sum \
+            "Lizard-Mail-${version}-x86_64.AppImage" >>GUI-SHA256SUMS)
+          (cd "$RUNNER_TEMP/gui-release" && sha256sum --check GUI-SHA256SUMS)
+          desktop-file-validate packaging/linux/io.github.jd_p.LizardMail.desktop
+          appstreamcli validate --no-net packaging/linux/io.github.jd_p.LizardMail.metainfo.xml
+
+      - name: Inspect and install the GUI packages
+        shell: bash
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          release="$RUNNER_TEMP/gui-release"
+          deb_files=$(dpkg-deb --contents "$release"/lizard-mail-gui_*.deb)
+          rpm_files=$(rpm -qlp "$release"/lizard-mail-gui-*.rpm)
+          printf '%s\n%s\n' "$deb_files" "$rpm_files"
+          for path in \
+              /usr/bin/lizard-mail-gui \
+              /usr/libexec/lizard-mail-gui/lizard-mail-sync-worker \
+              /usr/libexec/lizard-mail-gui/lizard-mail-caldav-worker \
+              /usr/libexec/lizard-mail-gui/lizard-mail-archive-worker \
+              /usr/share/applications/io.github.jd_p.LizardMail.desktop \
+              /usr/share/metainfo/io.github.jd_p.LizardMail.metainfo.xml \
+              /usr/share/icons/hicolor/256x256/apps/io.github.jd_p.LizardMail.png; do
+            printf '%s\n' "$deb_files" | grep -q "${path#\/}$"
+            printf '%s\n' "$rpm_files" | grep -q "$path$"
+          done
+          deb_control=$(dpkg-deb --field "$release"/lizard-mail-gui_*.deb)
+          printf '%s\n' "$deb_control"
+          printf '%s\n' "$deb_control" | grep -q '^Package: lizard-mail-gui$'
+          printf '%s\n' "$deb_control" | grep -q '^Depends: .*libfreetype6'
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          tar -xzf "$release/lizard-mail-gui-${VERSION}-linux-x86_64.tar.gz" \
+            -C "$scratch"
+          root="$scratch/lizard-mail-gui-${VERSION}-linux-x86_64"
           for binary in lizard-mail-gui lizard-mail-sync-worker \
               lizard-mail-caldav-worker lizard-mail-archive-worker; do
-            install -m 755 "target/release/$binary" "$RUNNER_TEMP/$bundle/$binary"
-            test "$("$RUNNER_TEMP/$bundle/$binary" --version)" = "$binary $version"
+            test -x "$root/usr/bin/$binary"
           done
-          cp packaging/README.md "$RUNNER_TEMP/$bundle/README.md"
-          cp crates/mail-gui/assets/NotoSans-OFL.txt "$RUNNER_TEMP/$bundle/"
-          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/$bundle.tar.gz" "$bundle"
+          test "$("$root/lizard-mail-gui" --version)" = \
+            "lizard-mail-gui $VERSION"
+          appimage_version=$(cd "$scratch" && \
+            "$release/Lizard-Mail-${VERSION}-x86_64.AppImage" \
+              --appimage-extract-and-run --version)
+          test "$appimage_version" = "lizard-mail-gui $VERSION"
+          docker run --rm --volume "$release:/release:ro" --env VERSION="$VERSION" \
+            debian:13-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4 \
+            bash -c 'apt-get update >/dev/null && apt-get install -y /release/lizard-mail-gui_*.deb >/dev/null && test -x /usr/bin/lizard-mail-gui && test -f /usr/share/applications/io.github.jd_p.LizardMail.desktop && test "$(lizard-mail-gui --version)" = "lizard-mail-gui $VERSION"'
 
-      - name: Upload Linux desktop artifact
+      - name: Upload Linux desktop packages
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lizard-mail-gui-linux-x86_64-${{ needs.resolve-source.outputs.commit }}
-          path: ${{ runner.temp }}/lizard-mail-gui-linux-x86_64.tar.gz
+          path: |
+            ${{ runner.temp }}/gui-release/*.deb
+            ${{ runner.temp }}/gui-release/*.rpm
+            ${{ runner.temp }}/gui-release/*.tar.gz
+            ${{ runner.temp }}/gui-release/*.AppImage
+            ${{ runner.temp }}/gui-release/GUI-SHA256SUMS
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
@@ -151,12 +225,12 @@ jobs:
         run: |
           set -euo pipefail
           (cd release && sha256sum --check SHA256SUMS)
-          tar -tvzf "release/lizard-mail-${VERSION}-linux-x86_64-musl.tar.gz"
-          dpkg-deb --info release/lizard-mail_*.deb
-          deb_files=$(dpkg-deb --contents release/lizard-mail_*.deb)
+          tar -tvzf "release/lizard-mail-tui-${VERSION}-linux-x86_64-musl.tar.gz"
+          dpkg-deb --info release/lizard-mail-tui_*.deb
+          deb_files=$(dpkg-deb --contents release/lizard-mail-tui_*.deb)
           printf '%s\n' "$deb_files"
-          rpm -qip release/lizard-mail-*.x86_64.rpm
-          rpm_files=$(rpm -qlp release/lizard-mail-*.x86_64.rpm)
+          rpm -qip release/lizard-mail-tui-*.x86_64.rpm
+          rpm_files=$(rpm -qlp release/lizard-mail-tui-*.x86_64.rpm)
           printf '%s\n' "$rpm_files"
           printf '%s\n%s\n' "$deb_files" "$rpm_files" \
             | grep -q '/usr/bin/lizard-mail-tui$'
@@ -182,9 +256,9 @@ jobs:
           set -euo pipefail
           scratch=$(mktemp -d)
           trap 'rm -rf -- "$scratch"' EXIT
-          tar -xzf "release/lizard-mail-${VERSION}-linux-x86_64-musl.tar.gz" \
+          tar -xzf "release/lizard-mail-tui-${VERSION}-linux-x86_64-musl.tar.gz" \
             -C "$scratch"
-          root="$scratch/lizard-mail-${VERSION}-linux-x86_64-musl"
+          root="$scratch/lizard-mail-tui-${VERSION}-linux-x86_64-musl"
           for binary in \
               lizard-mail-tui \
               lizard-mail-tui-render-worker \
@@ -208,7 +282,7 @@ jobs:
             debian:13-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4 \
             bash -c '
               set -euo pipefail
-              dpkg -i /release/lizard-mail_*.deb
+              dpkg -i /release/lizard-mail-tui_*.deb
               test "$(lizard-mail-tui --version)" = "lizard-mail-tui $VERSION"
               for worker in \
                   lizard-mail-tui-render-worker \
@@ -239,7 +313,7 @@ jobs:
             rockylinux:9@sha256:d7be1c094cc5845ee815d4632fe377514ee6ebcf8efaed6892889657e5ddaaa6 \
             bash -c '
               set -euo pipefail
-              rpm -i /release/lizard-mail-*.x86_64.rpm
+              rpm -i /release/lizard-mail-tui-*.x86_64.rpm
               test "$(lizard-mail-tui --version)" = "lizard-mail-tui $VERSION"
               for worker in \
                   lizard-mail-tui-render-worker \
@@ -267,11 +341,11 @@ jobs:
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: lizard-mail-${{ steps.package.outputs.version }}-linux-x86_64-${{ needs.resolve-source.outputs.commit }}
+          name: lizard-mail-tui-${{ steps.package.outputs.version }}-linux-x86_64-${{ needs.resolve-source.outputs.commit }}
           path: |
-            release/lizard-mail-*-linux-x86_64-musl.tar.gz
-            release/lizard-mail_*.deb
-            release/lizard-mail-*.rpm
+            release/lizard-mail-tui-*-linux-x86_64-musl.tar.gz
+            release/lizard-mail-tui_*.deb
+            release/lizard-mail-tui-*.rpm
             release/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
@@ -315,7 +389,6 @@ jobs:
           ref: refs/tags/${{ needs.resolve-source.outputs.tag }}
           path: tag-source
           persist-credentials: false
-
       - name: Publish permanent release assets
         working-directory: release
         env:
@@ -341,14 +414,16 @@ jobs:
           linux="lizard-mail-gui-$VERSION-linux-x86_64.tar.gz"
           macos="lizard-mail-gui-$VERSION-macos-$macos_arch.zip"
           windows="lizard-mail-gui-$VERSION-windows-x86_64.zip"
-          mv -- lizard-mail-gui-linux-x86_64.tar.gz "$linux"
           mv -- lizard-mail-macos.zip "$macos"
           mv -- lizard-mail-windows.zip "$windows"
           shopt -s failglob
           assets=(
-            lizard-mail-*-linux-x86_64-musl.tar.gz
-            lizard-mail_*.deb
-            lizard-mail-*.x86_64.rpm
+            lizard-mail-tui-*-linux-x86_64-musl.tar.gz
+            lizard-mail-tui_*.deb
+            lizard-mail-tui-*.x86_64.rpm
+            lizard-mail-gui_*.deb
+            lizard-mail-gui-*.x86_64.rpm
+            Lizard-Mail-*-x86_64.AppImage
             "$linux" "$macos" "$windows"
           )
           sha256sum -- "${assets[@]}" > SHA256SUMS
