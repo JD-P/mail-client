@@ -22,33 +22,33 @@ use lizard_mail_backend::security_explanations::{
 use lizard_mail_backend::BackendConfig;
 use lizard_mail_backend::{
     attachment_export_decision, parse_query, restore_profile_backup, Account, AccountBodyPolicy,
-    AccountId, AccountKind, AccountRemovalImpact, AddressMessageGroup, Attachment,
-    AttachmentExportDecision, AutomationEvaluationStatus, BackendEvent, BodyRetentionPolicy,
-    CalDavEngineConfig, CalendarAccount, CalendarAccountId, CalendarAttendee, CalendarCollection,
-    CalendarEvent, CalendarEventDraft, CalendarEventFilter, CalendarEventId, CalendarId,
-    CalendarMoment, Contact, ContactAddress, ContactAddressHistoryEntry, ContactId,
-    ContactMessageGroup, ContactMessageGroupFilter, ContactRelationship, DkimAuthenticationStatus,
-    DkimSignatureStatus, Draft, DraftAttachmentDisposition, DraftContent, DraftId, DraftStatus,
-    FilterAction, FilterCondition, FilterRule, FilterRuleApplication, FilterRuleId,
-    FilterRulePreview, FilterRuleReplay, FindingPresentation, FindingSeverity, FindingTargetKind,
-    Folder, FolderDeleteDisposition, FolderDeletionImpact, FolderId, FolderKind, Heuristic,
-    HeuristicId, HeuristicPreview, HeuristicSourceKind, ImapAccountEngineConfig,
-    ImapAccountSyncReport, ImapAccountSyncState, ImapAccountSyncStatus, ImapCredential,
-    ImapMailboxSyncState, ImapSecurity, ImapSettings, InboxClass, IntegrityAuditOptions,
-    IntegrityAuditReport, MailExportFormat, MailSelection, MailTask, MailTaskId, MailTaskStatus,
-    MailTransferLimits, MailingListSuggestion, Message, MessageFilter, MessageId, MessageSummary,
-    MetaContact, MetaContactId, MetaContactKind, NewAccount, NewCalendarAccount, NewContact,
-    NewDraftAttachment, NewFilterRule, NewFolder, NewHeuristic, NewMailTask, NewMetaContact,
-    NewSavedSearch, NewUserTag, OAuthAccountSetup, OAuthMailConfig, OAuthMailRegistration,
-    OAuthProvider, OfflineDownloadPolicy, OpenPgpBindingState, OpenPgpCertificate,
-    OpenPgpCertificateSource, OpenPgpDraftMode, OpenPgpDraftSecurity, OpenPgpSearchStatus,
-    OpenPgpSecretKeyProvider, OpenPgpSigningKeyState, OpenPgpSigningProfile, Page,
-    ProfileRestoreReport, QueryExpr, RelationshipKind, RemoteContentPolicy, ReplyAudience,
-    SavedSearch, SavedSearchId, SearchRequest, SendingLimits, SmtpAccount, SmtpAuthMethod,
-    SmtpEngineConfig, SmtpSecurity, SmtpSettings, StorageUsage, Submission, SubmissionId,
-    SubmissionStatus, TagId, ThreadId, ThreadWorkStatus, UninspectableArchiveWarning,
-    UserClassification, UserTag, WarmRoute, WorkflowView, ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE,
-    MAX_TASK_DESCRIPTION_BYTES,
+    AccountId, AccountIdentity, AccountIdentityId, AccountKind, AccountRemovalImpact,
+    AddressMessageGroup, Attachment, AttachmentExportDecision, AutomationEvaluationStatus,
+    BackendEvent, BodyRetentionPolicy, CalDavEngineConfig, CalendarAccount, CalendarAccountId,
+    CalendarAttendee, CalendarCollection, CalendarEvent, CalendarEventDraft, CalendarEventFilter,
+    CalendarEventId, CalendarId, CalendarMoment, Contact, ContactAddress,
+    ContactAddressHistoryEntry, ContactId, ContactMessageGroup, ContactMessageGroupFilter,
+    ContactRelationship, DkimAuthenticationStatus, DkimSignatureStatus, Draft,
+    DraftAttachmentDisposition, DraftContent, DraftId, DraftSendReview, DraftStatus, FilterAction,
+    FilterCondition, FilterRule, FilterRuleApplication, FilterRuleId, FilterRulePreview,
+    FilterRuleReplay, FindingPresentation, FindingSeverity, FindingTargetKind, Folder,
+    FolderDeleteDisposition, FolderDeletionImpact, FolderId, FolderKind, Heuristic, HeuristicId,
+    HeuristicPreview, HeuristicSourceKind, ImapAccountEngineConfig, ImapAccountSyncReport,
+    ImapAccountSyncState, ImapAccountSyncStatus, ImapCredential, ImapMailboxSyncState,
+    ImapSecurity, ImapSettings, InboxClass, IntegrityAuditOptions, IntegrityAuditReport,
+    MailExportFormat, MailSelection, MailTask, MailTaskId, MailTaskStatus, MailTransferLimits,
+    MailingListSuggestion, Message, MessageFilter, MessageId, MessageSummary, MetaContact,
+    MetaContactId, MetaContactKind, NewAccount, NewCalendarAccount, NewContact, NewDraftAttachment,
+    NewFilterRule, NewFolder, NewHeuristic, NewMailTask, NewMetaContact, NewSavedSearch,
+    NewUserTag, OAuthAccountSetup, OAuthMailConfig, OAuthMailRegistration, OAuthProvider,
+    OfflineDownloadPolicy, OpenPgpBindingState, OpenPgpCertificate, OpenPgpCertificateSource,
+    OpenPgpDraftMode, OpenPgpDraftSecurity, OpenPgpSearchStatus, OpenPgpSecretKeyProvider,
+    OpenPgpSigningKeyState, OpenPgpSigningProfile, Page, ProfileRestoreReport, QueryExpr,
+    RelationshipKind, RemoteContentPolicy, ReplyAudience, SavedSearch, SavedSearchId,
+    SearchRequest, SendingLimits, SmtpAccount, SmtpAuthMethod, SmtpEngineConfig, SmtpSecurity,
+    SmtpSettings, StorageUsage, Submission, SubmissionId, SubmissionStatus, TagId, ThreadId,
+    ThreadWorkStatus, UninspectableArchiveWarning, UserClassification, UserTag, WarmRoute,
+    WorkflowView, ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE, MAX_TASK_DESCRIPTION_BYTES,
 };
 use std::{
     cell::OnceCell,
@@ -65,10 +65,15 @@ use tokio_util::sync::CancellationToken;
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::{Zeroize, Zeroizing};
 
+mod connection;
 mod delayed_tooltip;
+mod file_picker;
+mod identities;
 mod keyboard_row_outline;
 mod message_list_scroll;
 mod message_move;
+mod notifications;
+mod permissions;
 mod reader_copy_menu;
 mod reader_fonts;
 mod reader_hover;
@@ -144,7 +149,7 @@ pub fn run() -> iced::Result {
     let profile = profile_from_args();
     let icon = window::icon::from_file_data(LIZARD_LOGO_PNG, None)
         .expect("the embedded Lizard Mail icon must be a valid PNG");
-    iced::application("Lizard Mail", update, view)
+    iced::application("Lizard Mail", update_session, view_session)
         .theme(|app: &App| app.appearance.theme())
         .antialiasing(true)
         .font(include_bytes!("../assets/NotoSans-Regular.ttf").as_slice())
@@ -155,8 +160,40 @@ pub fn run() -> iced::Result {
             ..window::Settings::default()
         })
         .centered()
-        .subscription(subscription)
-        .run_with(move || App::new(profile))
+        .subscription(session_subscription)
+        .run_with(move || {
+            let (app, task) = App::new(profile);
+            (app, session_task(0, task))
+        })
+}
+
+#[derive(Clone, Debug)]
+struct SessionMessage {
+    session: u64,
+    message: UiMessage,
+}
+
+fn session_task(session: u64, task: Task<UiMessage>) -> Task<SessionMessage> {
+    task.map(move |message| SessionMessage { session, message })
+}
+
+fn update_session(app: &mut App, event: SessionMessage) -> Task<SessionMessage> {
+    if event.session != app.session {
+        return Task::none();
+    }
+    let task = update(app, event.message);
+    session_task(app.session, task)
+}
+
+fn view_session(app: &App) -> Element<'_, SessionMessage> {
+    let session = app.session;
+    view(app).map(move |message| SessionMessage { session, message })
+}
+
+fn session_subscription(app: &App) -> Subscription<SessionMessage> {
+    subscription(app)
+        .with(app.session)
+        .map(|(session, message)| SessionMessage { session, message })
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -263,8 +300,10 @@ impl ViewMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Screen {
     Mail,
+    Connection,
     TrashConfirm,
     Accounts,
+    Identities,
     AccountEdit,
     InitialContacts,
     ComposeAccount,
@@ -311,7 +350,6 @@ enum Screen {
 enum OutgoingView {
     Drafts,
     Outbox,
-    Sent,
 }
 
 impl OutgoingView {
@@ -319,7 +357,6 @@ impl OutgoingView {
         match self {
             Self::Drafts => "Drafts",
             Self::Outbox => "Outbox",
-            Self::Sent => "Sent",
         }
     }
 }
@@ -471,6 +508,8 @@ impl ComposeMode {
 struct Composer {
     draft: Draft,
     mode: ComposeMode,
+    identity_id: Option<AccountIdentityId>,
+    identities: Vec<AccountIdentity>,
     to: String,
     cc: String,
     bcc: String,
@@ -490,12 +529,21 @@ impl Composer {
             bcc: draft.content.bcc_addresses.join(", "),
             subject: draft.content.subject.clone(),
             body: text_editor::Content::with_text(&draft.content.body_text),
+            identity_id: draft.content.identity_id,
+            identities: Vec::new(),
             draft,
             mode,
             attachment_path: String::new(),
             dirty: false,
             busy: false,
             last_edit: Instant::now(),
+        }
+    }
+
+    fn identity(&self) -> Option<&AccountIdentity> {
+        match self.identity_id {
+            Some(id) => self.identities.iter().find(|identity| identity.id == id),
+            None => self.identities.first(),
         }
     }
 }
@@ -519,6 +567,7 @@ impl Drop for BackgroundWorker {
 enum ListScope {
     Queue,
     Folder(FolderId, String),
+    Sent,
     Person(String, Vec<String>),
     Address(String),
     Search(String),
@@ -713,6 +762,24 @@ enum ExportTarget {
         attachment_id: String,
     },
     PublicCertificate(String),
+    SoftwareSecretKey {
+        account_id: AccountId,
+        fingerprint: String,
+        passphrase: Zeroizing<String>,
+    },
+}
+
+struct KeyExport {
+    account_id: AccountId,
+    fingerprint: String,
+    passphrase: Zeroizing<String>,
+    confirmation: Zeroizing<String>,
+}
+
+impl KeyExport {
+    fn ready(&self) -> bool {
+        !self.passphrase.trim().is_empty() && self.passphrase == self.confirmation
+    }
 }
 
 #[derive(Clone)]
@@ -1233,6 +1300,7 @@ struct Bootstrap {
     queues: HashMap<Queue, WorkflowPage>,
     appearance: AppearanceMode,
     compact_rows: bool,
+    desktop_notifications: bool,
     allow_executable_attachments: bool,
     external_editor: String,
     smtp_worker: Arc<BackgroundWorker>,
@@ -1242,7 +1310,10 @@ struct Bootstrap {
 }
 
 struct App {
+    session: u64,
     profile: PathBuf,
+    connection: Option<connection::Editor>,
+    identity_management: Option<identities::Management>,
     backend: Option<Backend>,
     screen: Screen,
     accounts: Vec<Account>,
@@ -1262,6 +1333,7 @@ struct App {
     smtp_worker: Option<Arc<BackgroundWorker>>,
     event_worker: Option<Arc<BackgroundWorker>>,
     live_events: Option<Arc<StdMutex<VecDeque<BackendEvent>>>>,
+    notifications: notifications::Notifications,
     queue: Queue,
     mode: ViewMode,
     scope: ListScope,
@@ -1361,6 +1433,7 @@ struct App {
     openpgp_search: OpenPgpSearchStatus,
     openpgp_providers: HashMap<AccountId, Vec<OpenPgpSecretKeyProvider>>,
     openpgp_editor: OpenPgpEditor,
+    key_export: Option<KeyExport>,
     openpgp_pending_mode: Option<OpenPgpEditorMode>,
     openpgp_generation_input: Zeroizing<String>,
     draft_security: Option<OpenPgpDraftSecurity>,
@@ -1388,7 +1461,10 @@ struct App {
 impl App {
     fn new(profile: PathBuf) -> (Self, Task<UiMessage>) {
         let app = Self {
+            session: 0,
             profile: profile.clone(),
+            connection: None,
+            identity_management: None,
             backend: None,
             screen: Screen::Mail,
             accounts: Vec::new(),
@@ -1408,6 +1484,7 @@ impl App {
             smtp_worker: None,
             event_worker: None,
             live_events: None,
+            notifications: notifications::Notifications::default(),
             queue: Queue::Action,
             mode: ViewMode::Inbox,
             scope: ListScope::Queue,
@@ -1517,6 +1594,7 @@ impl App {
                 gnu_pg_home: String::new(),
                 passphrase: Zeroizing::new(String::new()),
             },
+            key_export: None,
             openpgp_pending_mode: None,
             openpgp_generation_input: Zeroizing::new(String::new()),
             draft_security: None,
@@ -1718,6 +1796,8 @@ impl App {
 enum UiMessage {
     Tick,
     Bootstrapped(Result<Bootstrap, String>),
+    Connection(connection::Event),
+    Identities(identities::Event),
     OpenAccounts,
     AccountNew,
     AccountEdit(AccountId),
@@ -1875,6 +1955,8 @@ enum UiMessage {
     Reply(MessageId, ReplyAudience),
     Forward(MessageId),
     ComposerOpened(ComposeMode, Result<Draft, String>),
+    ComposeIdentitiesLoaded(DraftId, u32, Result<Vec<AccountIdentity>, String>),
+    ComposeIdentityChanged(AccountIdentityId),
     ComposeToChanged(String),
     ComposeCcChanged(String),
     ComposeBccChanged(String),
@@ -1882,6 +1964,7 @@ enum UiMessage {
     ComposeBodyAction(text_editor::Action),
     ComposeAttachmentPathChanged(String),
     ComposeAddAttachment,
+    ComposeAttachmentPicked(DraftId, Option<PathBuf>),
     ComposeAttachmentAdded(Result<Draft, String>),
     ComposeRemoveAttachment(lizard_mail_backend::DraftAttachmentId),
     ComposeAttachmentRemoved(Result<Draft, String>),
@@ -1890,13 +1973,13 @@ enum UiMessage {
     ComposeBack,
     ComposeSend,
     ComposeEnqueued(Result<Submission, String>),
-    DraftSecurityLoaded(Result<OpenPgpDraftSecurity, String>),
+    DraftSecurityLoaded(DraftId, u32, Result<OpenPgpDraftSecurity, String>),
     SetDraftSecurity(OpenPgpDraftMode),
-    DraftSecurityChanged(Result<OpenPgpDraftSecurity, String>),
     OpenExternalEditor,
     ExternalEditorFinished(Result<String, String>),
     OpenOutgoing(OutgoingView),
-    OutgoingLoaded(OutgoingView, Result<OutgoingData, String>),
+    OpenSent,
+    OutgoingLoaded(Screen, Result<OutgoingData, String>),
     ResumeDraft(DraftId),
     DeleteDraft(DraftId, u32),
     DraftDeleted(DraftId, Result<(), String>),
@@ -1951,7 +2034,9 @@ enum UiMessage {
     ContactKeyImported(Result<String, String>),
     ContactKeySetState(String, OpenPgpBindingState),
     ContactKeyStateChanged(Result<String, String>),
-    ContactKeyExport(String),
+    ExportPublicKey(String),
+    PickFile(file_picker::Target),
+    FilePicked(file_picker::Target, Option<PathBuf>),
     ContactMerge(ContactId),
     ContactMergeInto(ContactId),
     ContactMerged(Result<Contact, String>),
@@ -2104,6 +2189,11 @@ enum UiMessage {
     OpenPgpRegistered(Result<String, String>),
     OpenPgpSetDefault(AccountId, String),
     OpenPgpRemoveProvider(AccountId, String),
+    OpenSecretKeyExport(AccountId, String),
+    KeyExportPassphraseChanged(String),
+    KeyExportConfirmationChanged(String),
+    CancelSecretKeyExport,
+    ConfirmSecretKeyExport,
     OpenPgpProviderChanged(Result<String, String>),
     OpenStorage,
     StorageLoaded(Result<StorageData, String>),
@@ -2126,12 +2216,15 @@ enum UiMessage {
     OpenPreferences,
     AppearanceCycle,
     ToggleCompactRows,
+    ToggleDesktopNotifications,
     ToggleExecutableAttachments,
     ExternalEditorChanged(String),
     SavePreferences,
     PreferencesSaved(Result<(), String>),
     OpenHelp,
     BackendEvents(Vec<BackendEvent>),
+    DesktopNotificationReady(usize),
+    DesktopNotificationFinished,
 }
 
 impl fmt::Debug for UiMessage {
@@ -2144,6 +2237,21 @@ impl fmt::Debug for UiMessage {
 }
 
 fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
+    if let Some(reason) = app.permission_denial(&message) {
+        app.status = reason.into();
+        return Task::none();
+    }
+    let task = apply_update(app, message);
+    if app.connection.is_some() {
+        app.screen = Screen::Connection;
+    }
+    if app.screen != Screen::OpenPgpSettings {
+        app.key_export = None;
+    }
+    task
+}
+
+fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
     match message {
         UiMessage::Tick => {
             let mut tasks = vec![initial_setup::refresh(app)];
@@ -2204,9 +2312,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     ));
                 }
             }
-            if let (Screen::Outgoing(view), Some(backend)) = (app.screen, app.backend.clone()) {
+            if let (Screen::Outgoing(_), Some(backend)) = (app.screen, app.backend.clone()) {
+                let screen = app.screen;
                 tasks.push(Task::perform(load_outgoing(backend), move |result| {
-                    UiMessage::OutgoingLoaded(view, result)
+                    UiMessage::OutgoingLoaded(screen, result)
                 }));
             }
             if app.composer.as_ref().is_some_and(|composer| {
@@ -2235,6 +2344,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.queue_cache = data.queues;
                     app.appearance = data.appearance;
                     app.compact_rows = data.compact_rows;
+                    app.notifications.enabled = data.desktop_notifications;
                     app.allow_executable_attachments = data.allow_executable_attachments;
                     app.external_editor = data.external_editor;
                     app.smtp_worker = Some(data.smtp_worker);
@@ -2243,33 +2353,40 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.backend = Some(data.backend);
                     app.reset_to_queue();
                     app.trace_reader_state("startup");
-                    app.status = if app.accounts.is_empty() {
-                        app.account_editor = Some(AccountEditor::new());
-                        app.screen = Screen::AccountEdit;
-                        "Connect your first mail account".into()
-                    } else {
-                        let ids = app
-                            .accounts
-                            .iter()
-                            .map(|account| account.id)
-                            .collect::<Vec<_>>();
-                        if app
-                            .backend
-                            .as_ref()
-                            .is_some_and(|backend| !backend.is_remote())
-                        {
-                            for id in ids {
-                                queue_account_sync(app, id);
+                    app.status =
+                        if app.accounts.is_empty() && app.action(UiMessage::AccountNew).is_some() {
+                            app.account_editor = Some(AccountEditor::new());
+                            app.screen = Screen::AccountEdit;
+                            "Connect your first mail account".into()
+                        } else {
+                            let ids = app
+                                .accounts
+                                .iter()
+                                .map(|account| account.id)
+                                .collect::<Vec<_>>();
+                            if app
+                                .backend
+                                .as_ref()
+                                .is_some_and(|backend| !backend.is_remote())
+                            {
+                                for id in ids {
+                                    queue_account_sync(app, id);
+                                }
                             }
-                        }
-                        begin_sync = true;
-                        format!("Ready · {} messages need action", app.messages.len())
-                    };
-                    if let Some(account) = data.initial_review_account {
+                            begin_sync = true;
+                            format!("Ready · {} messages need action", app.messages.len())
+                        };
+                    if let Some(account) = data.initial_review_account.filter(|_| {
+                        app.action(UiMessage::InitialContacts(initial_setup::Message::Open))
+                            .is_some()
+                    }) {
                         review = initial_setup::begin(app, account);
                     }
                 }
-                Err(error) => app.status = format!("Could not open profile: {error}"),
+                Err(error) => {
+                    app.status = "Could not open profile".into();
+                    return connection::open(app, Some(error));
+                }
             }
             if begin_sync {
                 Task::batch([review, start_next_account_sync(app)])
@@ -2277,6 +2394,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 Task::none()
             }
         }
+        UiMessage::Connection(event) => connection::update(app, event),
+        UiMessage::Identities(event) => identities::update(app, event),
         UiMessage::OpenAccounts => {
             app.screen = Screen::Accounts;
             app.account_delete_pending = None;
@@ -3019,6 +3138,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             if request != app.search_request || queue != app.queue || app.scope != scope {
                 return Task::none();
             }
+            if scope == ListScope::Sent {
+                app.loading_list = false;
+            }
             match result {
                 Ok(page) => {
                     let selected = app.message_cursor_id();
@@ -3028,6 +3150,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.search_index_complete = page.index_complete;
                     app.search_content_complete = page.content_complete;
                     preserve_message_cursor(app, selected);
+                    if scope == ListScope::Sent {
+                        app.status = "Sent mail".into();
+                    }
                 }
                 Err(error) => app.status = format!("Message list refresh failed. {error}"),
             }
@@ -4186,8 +4311,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 .collect::<Vec<_>>();
             if candidates.is_empty() {
                 app.status = "Connect a mail account before composing".into();
-                app.account_editor = Some(AccountEditor::new());
-                app.screen = Screen::AccountEdit;
+                if app.action(UiMessage::AccountNew).is_some() {
+                    app.account_editor = Some(AccountEditor::new());
+                    app.screen = Screen::AccountEdit;
+                }
                 return Task::none();
             }
             app.compose_return_screen = app.screen;
@@ -4253,21 +4380,41 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         UiMessage::ComposerOpened(mode, result) => {
             match result {
                 Ok(draft) => {
-                    let draft_id = draft.id;
                     app.drafts.retain(|candidate| candidate.id != draft.id);
                     app.drafts.push(draft.clone());
-                    app.composer = Some(Composer::from_draft(draft, mode));
-                    app.draft_security = None;
-                    app.screen = Screen::Compose;
-                    app.status = format!("{} draft opened", mode.title());
-                    if let Some(backend) = app.backend.clone() {
-                        return Task::perform(
-                            load_draft_security(backend, draft_id),
-                            UiMessage::DraftSecurityLoaded,
-                        );
-                    }
+                    return open_composer(app, draft, mode);
                 }
                 Err(error) => app.status = format!("Could not open composer: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::ComposeIdentitiesLoaded(id, revision, result) => {
+            let Some(composer) = app
+                .composer
+                .as_mut()
+                .filter(|composer| composer.draft.id == id && composer.draft.revision == revision)
+            else {
+                return Task::none();
+            };
+            match result {
+                Ok(identities) => composer.identities = identities,
+                Err(error) => app.status = format!("Could not load sending identities: {error}"),
+            }
+            Task::none()
+        }
+        UiMessage::ComposeIdentityChanged(id) => {
+            let Some(composer) = app.composer.as_mut().filter(|composer| {
+                app.screen == Screen::Compose
+                    && !composer.busy
+                    && composer.identities.iter().any(|identity| identity.id == id)
+            }) else {
+                return Task::none();
+            };
+            if composer.identity_id != Some(id) {
+                composer.identity_id = Some(id);
+                composer.dirty = true;
+                composer.last_edit = Instant::now();
+                app.draft_security = None;
             }
             Task::none()
         }
@@ -4298,22 +4445,41 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::ComposeAddAttachment => {
-            let (Some(backend), Some(composer)) = (app.backend.clone(), app.composer.as_mut())
+            let Some(composer) = app.composer.as_mut().filter(|composer| !composer.busy) else {
+                return Task::none();
+            };
+            let id = composer.draft.id;
+            let path = composer.attachment_path.trim();
+            if !path.is_empty() {
+                let path = PathBuf::from(path);
+                return begin_add_attachment(app, path);
+            }
+            composer.busy = true;
+            Task::perform(
+                async {
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Attach file")
+                        .pick_file()
+                        .await
+                        .map(|file| file.path().to_owned())
+                },
+                move |path| UiMessage::ComposeAttachmentPicked(id, path),
+            )
+        }
+        UiMessage::ComposeAttachmentPicked(id, path) => {
+            let Some(composer) = app
+                .composer
+                .as_mut()
+                .filter(|composer| composer.draft.id == id)
             else {
                 return Task::none();
             };
-            if composer.attachment_path.trim().is_empty() || composer.busy {
-                app.status = "Enter the path of a file to attach".into();
-                return Task::none();
+            composer.busy = false;
+            if app.screen == Screen::Compose {
+                path.map_or_else(Task::none, |path| begin_add_attachment(app, path))
+            } else {
+                Task::none()
             }
-            composer.busy = true;
-            let path = PathBuf::from(composer.attachment_path.trim());
-            let id = composer.draft.id;
-            let revision = composer.draft.revision;
-            Task::perform(
-                add_draft_attachment(backend, id, revision, path),
-                UiMessage::ComposeAttachmentAdded,
-            )
         }
         UiMessage::ComposeAttachmentAdded(result) => {
             if let Some(composer) = app.composer.as_mut() {
@@ -4377,6 +4543,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             match result {
                 Ok(draft) => {
                     composer.draft = draft.clone();
+                    composer.identity_id = draft.content.identity_id;
                     composer.dirty = false;
                     app.drafts.retain(|candidate| candidate.id != draft.id);
                     app.drafts.push(draft);
@@ -4390,6 +4557,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                                 app.status = "Add at least one recipient before reviewing".into();
                             } else {
                                 app.screen = Screen::ComposeReview;
+                                composer.identities.clear();
                                 app.status =
                                     "Review recipients and attachments before sending".into();
                             }
@@ -4400,10 +4568,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             app.status = "Draft saved".into();
                         }
                     }
+                    app.draft_security = None;
+                    refresh_composer_data(app, intent == DraftSaveIntent::Review)
                 }
-                Err(error) => app.status = format!("Could not save draft: {error}"),
+                Err(error) => {
+                    app.status = format!("Could not save draft: {error}");
+                    refresh_composer_data(app, true)
+                }
             }
-            Task::none()
         }
         UiMessage::ComposeBack => {
             if app.screen == Screen::ComposeReview {
@@ -4423,25 +4595,33 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             else {
                 return Task::none();
             };
-            if composer.busy {
+            if composer.busy || app.screen != Screen::ComposeReview {
                 return Task::none();
             }
-            composer.busy = true;
             let id = composer.draft.id;
             let revision = composer.draft.revision;
-            let allow_ineligible_signing_key = app
+            let security = app
                 .draft_security
                 .as_ref()
-                .filter(|security| security.draft_id == id)
-                .is_some_and(|security| {
-                    matches!(
-                        security.sender_key_state,
-                        OpenPgpSigningKeyState::Revoked | OpenPgpSigningKeyState::Expired
-                    )
-                });
+                .filter(|security| security.draft_id == id);
+            let (Some(identity), Some(security)) = (composer.identity(), security) else {
+                app.status = "Wait for the From identity and draft security before sending".into();
+                return Task::none();
+            };
+            let review = DraftSendReview {
+                identity_id: identity.id,
+                identity_revision: identity.revision,
+                signing_key_override: matches!(
+                    security.sender_key_state,
+                    OpenPgpSigningKeyState::Revoked | OpenPgpSigningKeyState::Expired
+                )
+                .then(|| security.sender_fingerprint.clone())
+                .flatten(),
+            };
+            composer.busy = true;
             app.status = "Building a durable MIME snapshot…".into();
             Task::perform(
-                enqueue_draft(backend, id, revision, allow_ineligible_signing_key),
+                enqueue_draft(backend, id, revision, review),
                 UiMessage::ComposeEnqueued,
             )
         }
@@ -4463,10 +4643,16 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             Task::none()
         }
-        UiMessage::DraftSecurityLoaded(result) | UiMessage::DraftSecurityChanged(result) => {
+        UiMessage::DraftSecurityLoaded(id, revision, result) => {
+            if !app.composer.as_ref().is_some_and(|composer| {
+                composer.draft.id == id
+                    && composer.draft.revision == revision
+                    && composer.identity_id == composer.draft.content.identity_id
+            }) {
+                return Task::none();
+            }
             match result {
                 Ok(security) => {
-                    app.status = format!("OpenPGP mode: {:?}", security.effective);
                     app.draft_security = Some(security);
                 }
                 Err(error) => {
@@ -4480,10 +4666,11 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             else {
                 return Task::none();
             };
-            Task::perform(
-                set_draft_security(backend, composer.draft.id, mode),
-                UiMessage::DraftSecurityChanged,
-            )
+            let id = composer.draft.id;
+            let revision = composer.draft.revision;
+            Task::perform(set_draft_security(backend, id, mode), move |result| {
+                UiMessage::DraftSecurityLoaded(id, revision, result)
+            })
         }
         UiMessage::OpenExternalEditor => {
             let (Some(composer), false) =
@@ -4521,11 +4708,34 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             };
             app.screen = Screen::Outgoing(view);
             Task::perform(load_outgoing(backend), move |result| {
-                UiMessage::OutgoingLoaded(view, result)
+                UiMessage::OutgoingLoaded(Screen::Outgoing(view), result)
             })
         }
-        UiMessage::OutgoingLoaded(view, result) => {
-            if app.screen != Screen::Outgoing(view) {
+        UiMessage::OpenSent => {
+            let Some(backend) = app.backend.clone() else {
+                return Task::none();
+            };
+            app.screen = Screen::Mail;
+            app.mode = ViewMode::Inbox;
+            app.scope = ListScope::Sent;
+            app.search_request += 1;
+            app.filtered_refresh_revision = None;
+            app.messages.clear();
+            app.next_cursor = None;
+            app.loading_more = false;
+            app.message_cursor = None;
+            app.clear_bulk_selection();
+            app.loading_list = true;
+            app.status = "Loading sent mail…".into();
+            Task::batch([
+                refresh_active_filtered_list(app),
+                Task::perform(load_outgoing(backend), |result| {
+                    UiMessage::OutgoingLoaded(Screen::Mail, result)
+                }),
+            ])
+        }
+        UiMessage::OutgoingLoaded(screen, result) => {
+            if app.screen != screen || (screen == Screen::Mail && app.scope != ListScope::Sent) {
                 return Task::none();
             }
             match result {
@@ -4533,7 +4743,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.drafts = data.drafts;
                     app.submissions = data.submissions;
                 }
-                Err(error) => app.status = format!("Could not load outgoing mail: {error}"),
+                Err(error) if screen != Screen::Mail => {
+                    app.status = format!("Could not load outgoing mail: {error}")
+                }
+                Err(_) => {}
             }
             Task::none()
         }
@@ -4542,9 +4755,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             };
             app.compose_return_screen = app.screen;
-            app.composer = Some(Composer::from_draft(draft, ComposeMode::Resumed));
-            app.screen = Screen::Compose;
-            Task::none()
+            open_composer(app, draft, ComposeMode::Resumed)
         }
         UiMessage::DeleteDraft(id, revision) => {
             let Some(backend) = app.backend.clone() else {
@@ -5237,7 +5448,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             };
             Task::perform(load_contact_keys(backend, id), UiMessage::ContactKeysLoaded)
         }
-        UiMessage::ContactKeyExport(fingerprint) => {
+        UiMessage::ExportPublicKey(fingerprint) => {
             let name = format!("{fingerprint}.asc");
             begin_file_export(app, ExportTarget::PublicCertificate(fingerprint), &name)
         }
@@ -5277,6 +5488,8 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 Task::none()
             }
         },
+        UiMessage::PickFile(target) => file_picker::open(app, target),
+        UiMessage::FilePicked(target, path) => file_picker::apply(app, target, path),
         UiMessage::ContactTransfer => {
             app.contact_transfer = Some(ContactTransferEditor {
                 path: default_export_destination("lizard-contacts.vcf")
@@ -6862,6 +7075,55 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 UiMessage::OpenPgpProviderChanged,
             )
         }
+        UiMessage::OpenSecretKeyExport(account_id, fingerprint) => {
+            let software_key = app.openpgp_providers.get(&account_id).is_some_and(|keys| {
+                keys.iter().any(|key| {
+                    key.fingerprint == fingerprint
+                        && key.kind == lizard_mail_backend::OpenPgpSecretKeyProviderKind::Software
+                })
+            });
+            if software_key && !app.export_in_progress {
+                app.key_export = Some(KeyExport {
+                    account_id,
+                    fingerprint,
+                    passphrase: Zeroizing::new(String::new()),
+                    confirmation: Zeroizing::new(String::new()),
+                });
+            }
+            Task::none()
+        }
+        UiMessage::KeyExportPassphraseChanged(value) => {
+            if let Some(export) = &mut app.key_export {
+                export.passphrase = Zeroizing::new(value);
+            }
+            Task::none()
+        }
+        UiMessage::KeyExportConfirmationChanged(value) => {
+            if let Some(export) = &mut app.key_export {
+                export.confirmation = Zeroizing::new(value);
+            }
+            Task::none()
+        }
+        UiMessage::CancelSecretKeyExport => {
+            app.key_export = None;
+            Task::none()
+        }
+        UiMessage::ConfirmSecretKeyExport => {
+            if !app.key_export.as_ref().is_some_and(KeyExport::ready) || app.export_in_progress {
+                return Task::none();
+            }
+            let export = app.key_export.take().expect("confirmed key export");
+            let name = format!("{}-secret.pgp", export.fingerprint);
+            begin_file_export(
+                app,
+                ExportTarget::SoftwareSecretKey {
+                    account_id: export.account_id,
+                    fingerprint: export.fingerprint,
+                    passphrase: export.passphrase,
+                },
+                &name,
+            )
+        }
         UiMessage::OpenPgpProviderChanged(result) => {
             match result {
                 Ok(status) => app.status = status,
@@ -7067,6 +7329,10 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.compact_rows = !app.compact_rows;
             save_preferences_task(app)
         }
+        UiMessage::ToggleDesktopNotifications => {
+            app.notifications.enabled = !app.notifications.enabled;
+            save_preferences_task(app)
+        }
         UiMessage::ToggleExecutableAttachments => {
             app.allow_executable_attachments = !app.allow_executable_attachments;
             save_preferences_task(app)
@@ -7087,6 +7353,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.screen = Screen::Help;
             Task::none()
         }
+        UiMessage::DesktopNotificationReady(count) => {
+            if app.notifications.enabled {
+                notifications::show(count)
+            } else {
+                Task::none()
+            }
+        }
+        UiMessage::DesktopNotificationFinished => Task::none(),
         UiMessage::BackendEvents(events) => {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
@@ -7096,7 +7370,7 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 .iter()
                 .map(|event| event.kind.as_str())
                 .collect::<HashSet<_>>();
-            let mut tasks = Vec::new();
+            let mut tasks = vec![app.notifications.handle(backend.clone(), &events)];
             let reconciled = events
                 .iter()
                 .filter(|event| event.kind == "message_copies_reconciled")
@@ -7111,6 +7385,15 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 .collect::<HashSet<MessageId>>();
             if !reconciled.is_empty() {
                 tasks.push(remove_messages_from_view(app, &reconciled));
+                tasks.push(refresh_active_filtered_list(app));
+            } else if app.scope == ListScope::Sent
+                && kinds.iter().any(|kind| {
+                    kind.starts_with("message_")
+                        || kind.starts_with("folder_")
+                        || kind.starts_with("mailbox_")
+                        || kind == &"submission_sent"
+                })
+            {
                 tasks.push(refresh_active_filtered_list(app));
             } else if kinds.contains("local_spam_batch_reclassified") {
                 tasks.push(refresh_active_search(app));
@@ -7133,6 +7416,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     )
             }) {
                 tasks.extend(reload_all_queues(app));
+            }
+            if app.screen == Screen::Mail
+                && app.scope == ListScope::Sent
+                && kinds.iter().any(|kind| kind.starts_with("submission_"))
+            {
+                tasks.push(Task::perform(load_outgoing(backend.clone()), |result| {
+                    UiMessage::OutgoingLoaded(Screen::Mail, result)
+                }));
             }
             if kinds.iter().any(|kind| {
                 kind.starts_with("thread_")
@@ -7245,12 +7536,14 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
 
 fn view(app: &App) -> Element<'_, UiMessage> {
     let content: Element<'_, UiMessage> = match app.screen {
+        Screen::Connection => connection::view(app),
         Screen::Mail => row![message_list(app), reader(app)]
             .width(Length::Fill)
             .height(Length::Fill)
             .into(),
         Screen::TrashConfirm => trash_confirm_view(app),
         Screen::Accounts => accounts_view(app),
+        Screen::Identities => identities::view(app),
         Screen::AccountEdit => account_editor_view(app),
         Screen::InitialContacts => initial_setup::view(app),
         Screen::ComposeAccount => compose_account_view(app),
@@ -7292,18 +7585,41 @@ fn view(app: &App) -> Element<'_, UiMessage> {
         Screen::Preferences => preferences_view(app),
         Screen::Help => help_view(app),
     };
-    let main = row![sidebar(app), content]
-        .width(Length::Fill)
-        .height(Length::Fill);
+    let main: Element<'_, UiMessage> = if app.screen == Screen::Connection {
+        content
+    } else {
+        row![sidebar(app), content]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    };
+    let backend_label = app.backend.as_ref().and_then(|backend| {
+        if backend.is_read_only() {
+            Some("Read-only backend")
+        } else if backend.is_remote() {
+            Some(match backend.access() {
+                lizard_mail_backend::http_api::Access::Admin => "Remote backend · Admin",
+                _ => "Remote backend · Read/write",
+            })
+        } else {
+            None
+        }
+    });
+    let mut status_row = row![
+        text(&app.status).size(12).color(MUTED),
+        Space::with_width(Length::Fill),
+    ]
+    .align_y(alignment::Vertical::Center)
+    .spacing(12);
+    if let Some(label) = backend_label {
+        status_row = status_row.push(text(label).size(11).color(FYI));
+    }
     let status = container(
-        row![
-            text(&app.status).size(12).color(MUTED),
-            Space::with_width(Length::Fill),
+        status_row.push(
             text(format!("Profile · {}", compact_path(&app.profile)))
                 .size(11)
                 .color(Color::from_rgb(0.39, 0.43, 0.50)),
-        ]
-        .align_y(alignment::Vertical::Center),
+        ),
     )
     .height(Length::Fixed(26.0))
     .padding([4, 12])
@@ -7371,7 +7687,7 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
     .padding([10, 14])
     .width(Length::Fill)
     .style(nav_button(true, ACTION))
-    .on_press(UiMessage::StartCompose);
+    .on_press_maybe(app.action(UiMessage::StartCompose));
     let mut queues = column![text("WORKFLOWS").size(10).color(MUTED)].spacing(5);
     for queue in Queue::ALL {
         queues = queues.push(
@@ -7474,14 +7790,14 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
             COLD
         ))
         .on_press(UiMessage::OpenOutgoing(OutgoingView::Outbox)),
-        button(text(format!("Sent  {}", sent_submission_count(&app.submissions))).size(13))
+        button(text("Sent").size(13))
             .width(Length::Fill)
             .padding([6, 10])
             .style(nav_button(
-                matches!(app.screen, Screen::Outgoing(OutgoingView::Sent)),
+                app.screen == Screen::Mail && app.scope == ListScope::Sent,
                 SUCCESS
             ))
-            .on_press(UiMessage::OpenOutgoing(OutgoingView::Sent)),
+            .on_press(UiMessage::OpenSent),
     ]
     .spacing(3);
     let account_copy = if app.accounts.is_empty() {
@@ -7639,7 +7955,7 @@ fn trash_confirm_view(app: &App) -> Element<'_, UiMessage> {
                 button(text("Permanently delete local-only mail").size(12))
                     .padding([9, 14])
                     .style(nav_button(true, DANGER))
-                    .on_press(UiMessage::TrashConfirm),
+                    .on_press_maybe(app.action(UiMessage::TrashConfirm)),
             ]
             .spacing(8),
         ]
@@ -7657,12 +7973,6 @@ fn trash_confirm_view(app: &App) -> Element<'_, UiMessage> {
 
 fn accounts_view(app: &App) -> Element<'_, UiMessage> {
     let mut cards = column![].spacing(10);
-    if app.accounts.is_empty() {
-        cards = cards.push(empty_state(
-            "No mail accounts",
-            "Connect an IMAP account to begin synchronizing mail.",
-        ));
-    }
     for account in &app.accounts {
         let imap = account.imap.as_ref();
         let address = imap
@@ -7713,12 +8023,16 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
                 button(text("Discard unsent mail and remove").size(11))
                     .padding([7, 10])
                     .style(nav_button(true, DANGER))
-                    .on_press(UiMessage::AccountForceDelete)
+                    .on_press_maybe(app.action(UiMessage::AccountForceDelete))
             } else {
                 button(text("Remove account").size(11))
                     .padding([7, 10])
                     .style(nav_button(true, DANGER))
-                    .on_press_maybe(impact.map(|_| UiMessage::AccountConfirmDelete))
+                    .on_press_maybe(
+                        impact
+                            .map(|_| UiMessage::AccountConfirmDelete)
+                            .and_then(|message| app.action(message)),
+                    )
             };
             column![
                 text(summary).size(11).color(DANGER),
@@ -7751,7 +8065,7 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
                 .padding([7, 10])
                 .style(nav_button(false, COLD));
             if !app.syncing_accounts.contains(&account.id) {
-                sync = sync.on_press(UiMessage::AccountSync(account.id));
+                sync = sync.on_press_maybe(app.action(UiMessage::AccountSync(account.id)));
             }
             row![
                 text(format!("{state_copy}{progress}"))
@@ -7759,6 +8073,11 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
                     .color(if sync_failed { DANGER } else { MUTED }),
                 Space::with_width(Length::Fill),
                 sync,
+                small_button(
+                    "Sending identities",
+                    COLD,
+                    UiMessage::Identities(identities::Event::Open(account.id))
+                ),
                 button(
                     text(if reconnect {
                         "Reconnect account"
@@ -7769,11 +8088,11 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
                 )
                 .padding([7, 10])
                 .style(nav_button(false, FYI))
-                .on_press(UiMessage::AccountEdit(account.id)),
+                .on_press_maybe(app.action(UiMessage::AccountEdit(account.id))),
                 button(text("Remove").size(11))
                     .padding([7, 10])
                     .style(nav_button(false, DANGER))
-                    .on_press(UiMessage::AccountDelete(account.id)),
+                    .on_press_maybe(app.action(UiMessage::AccountDelete(account.id))),
             ]
             .spacing(7)
             .align_y(alignment::Vertical::Center)
@@ -7820,6 +8139,10 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
             .padding([8, 12])
             .style(nav_button(false, MUTED))
             .on_press(UiMessage::SelectQueue(app.queue)),
+        button(text("Backend connection").size(12))
+            .padding([8, 12])
+            .style(nav_button(false, COLD))
+            .on_press(UiMessage::Connection(connection::Event::Open)),
         Space::with_width(Length::Fill),
     ]
     .spacing(8);
@@ -7828,19 +8151,35 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
             button(text("Review starting contacts").size(12))
                 .padding([8, 12])
                 .style(nav_button(false, MUTED))
-                .on_press(UiMessage::InitialContacts(initial_setup::Message::Open)),
+                .on_press_maybe(
+                    app.action(UiMessage::InitialContacts(initial_setup::Message::Open)),
+                ),
         );
     }
     let controls = controls.push(
         button(text("+ Add account").size(12))
             .padding([9, 14])
             .style(nav_button(true, SUCCESS))
-            .on_press(UiMessage::AccountNew),
+            .on_press_maybe(app.action(UiMessage::AccountNew)),
     );
+    let content: Element<'_, UiMessage> = if app.accounts.is_empty() {
+        empty_state(
+            "No mail accounts",
+            if app.action(UiMessage::AccountNew).is_some() {
+                "Connect an IMAP account to begin synchronizing mail."
+            } else {
+                "A backend admin can connect a mail account."
+            },
+        )
+    } else {
+        scrollable(container(cards).padding(Padding { top: 0.0, right: 24.0, bottom: 24.0, left: 24.0 }))
+            .height(Length::Fill)
+            .into()
+    };
     column![
         management_header("Accounts", "Credentials are stored in the OS keychain when available; synchronization runs in an isolated worker."),
         container(controls).padding([12, 24]).width(Length::Fill),
-        scrollable(container(cards).padding(Padding { top: 0.0, right: 24.0, bottom: 24.0, left: 24.0 })).height(Length::Fill),
+        content,
     ]
     .width(Length::Fill)
     .height(Length::Fill)
@@ -7885,14 +8224,10 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
             AccountAuthentication::OAuthAccessToken => "OAuth access token",
         }
     };
-    let local = app
-        .backend
-        .as_ref()
-        .is_some_and(|backend| !backend.is_remote());
     let browser_choices = row![
         setting_button(
             "Google sign-in".into(),
-            UiMessage::AccountSelectOAuth(OAuthProvider::Google),
+            app.action(UiMessage::AccountSelectOAuth(OAuthProvider::Google)),
             if editor.oauth_provider == Some(OAuthProvider::Google) {
                 SUCCESS
             } else {
@@ -7901,7 +8236,7 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
         ),
         setting_button(
             "Microsoft sign-in".into(),
-            UiMessage::AccountSelectOAuth(OAuthProvider::Microsoft),
+            app.action(UiMessage::AccountSelectOAuth(OAuthProvider::Microsoft)),
             if editor.oauth_provider == Some(OAuthProvider::Microsoft) {
                 SUCCESS
             } else {
@@ -7910,11 +8245,6 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
         )
     ]
     .spacing(10);
-    let browser_authentication: Element<'_, UiMessage> = if local {
-        browser_choices.into()
-    } else {
-        Space::with_height(0).into()
-    };
     let credential_fields: Element<'_, UiMessage> = if let Some(provider) = editor.oauth_provider {
         let mut fields = column![form_field(
             "Desktop OAuth client ID",
@@ -7958,7 +8288,7 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
             AccountField::Username,
             false
         ),
-        browser_authentication,
+        browser_choices,
         row![
             form_field(
                 "IMAP server",
@@ -8053,13 +8383,19 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
     .padding([10, 16])
     .style(nav_button(true, SUCCESS));
     if !app.account_saving {
-        save = save.on_press(UiMessage::AccountSave);
+        save = save.on_press_maybe(app.action(UiMessage::AccountSave));
     }
     let controls = row![
         button(text("Cancel").size(12))
             .padding([10, 14])
             .style(nav_button(false, MUTED))
             .on_press_maybe((!app.account_saving).then_some(UiMessage::AccountCancel)),
+        button(text("Connect to a backend…").size(12))
+            .padding([10, 14])
+            .style(nav_button(false, COLD))
+            .on_press_maybe(
+                (!app.account_saving).then_some(UiMessage::Connection(connection::Event::Open))
+            ),
         Space::with_width(Length::Fill),
         save,
     ];
@@ -8102,11 +8438,15 @@ fn form_field<'a>(
     .into()
 }
 
-fn setting_button(label: String, message: UiMessage, accent: Color) -> Element<'static, UiMessage> {
+fn setting_button(
+    label: String,
+    message: impl Into<Option<UiMessage>>,
+    accent: Color,
+) -> Element<'static, UiMessage> {
     button(text(label).size(11))
         .padding([9, 12])
         .style(nav_button(false, accent))
-        .on_press(message)
+        .on_press_maybe(message.into())
         .into()
 }
 
@@ -8132,7 +8472,7 @@ fn compose_account_view(app: &App) -> Element<'_, UiMessage> {
                 .padding(14)
                 .width(Length::Fill)
                 .style(nav_button(false, ACTION))
-                .on_press(UiMessage::ChooseComposeAccount(*id)),
+                .on_press_maybe(app.action(UiMessage::ChooseComposeAccount(*id))),
             );
         }
     }
@@ -8165,16 +8505,8 @@ fn compose_view(app: &App) -> Element<'_, UiMessage> {
             "Choose New message or resume a saved draft.",
         );
     };
-    let account = app
-        .accounts
-        .iter()
-        .find(|account| account.id == composer.draft.content.account_id);
-    let from = account
-        .and_then(|account| account.imap.as_ref())
-        .map(|imap| imap.username.as_str())
-        .unwrap_or("unknown account");
     let fields = column![
-        text(format!("From · {from}")).size(11).color(MUTED),
+        compose_from_field(composer),
         text_input("To — comma separated addresses", &composer.to)
             .on_input(UiMessage::ComposeToChanged)
             .padding(9)
@@ -8209,21 +8541,27 @@ fn compose_view(app: &App) -> Element<'_, UiMessage> {
             button(text("Automatic").size(10))
                 .padding([4, 6])
                 .style(nav_button(false, MUTED))
-                .on_press(UiMessage::SetDraftSecurity(OpenPgpDraftMode::Automatic)),
+                .on_press_maybe(
+                    app.action(UiMessage::SetDraftSecurity(OpenPgpDraftMode::Automatic))
+                ),
             button(text("Sign").size(10))
                 .padding([4, 6])
                 .style(nav_button(false, FYI))
-                .on_press(UiMessage::SetDraftSecurity(OpenPgpDraftMode::SignOnly)),
+                .on_press_maybe(
+                    app.action(UiMessage::SetDraftSecurity(OpenPgpDraftMode::SignOnly))
+                ),
             button(text("Encrypt + sign").size(10))
                 .padding([4, 6])
                 .style(nav_button(false, SUCCESS))
-                .on_press(UiMessage::SetDraftSecurity(
+                .on_press_maybe(app.action(UiMessage::SetDraftSecurity(
                     OpenPgpDraftMode::EncryptAndSign
-                )),
+                ))),
             button(text("Plaintext").size(10))
                 .padding([4, 6])
                 .style(nav_button(false, DANGER))
-                .on_press(UiMessage::SetDraftSecurity(OpenPgpDraftMode::Plaintext)),
+                .on_press_maybe(
+                    app.action(UiMessage::SetDraftSecurity(OpenPgpDraftMode::Plaintext))
+                ),
             button(text("External editor").size(10))
                 .padding([4, 6])
                 .style(nav_button(false, COLD))
@@ -8254,22 +8592,33 @@ fn compose_view(app: &App) -> Element<'_, UiMessage> {
                 button(text("Remove").size(10))
                     .padding([5, 8])
                     .style(nav_button(false, DANGER))
-                    .on_press(UiMessage::ComposeRemoveAttachment(attachment.id)),
+                    .on_press_maybe(app.action(UiMessage::ComposeRemoveAttachment(attachment.id))),
             ]
             .align_y(alignment::Vertical::Center),
         );
     }
     attachments = attachments.push(
         row![
-            text_input("/path/to/attachment.pdf", &composer.attachment_path)
+            text_input("Optional file path", &composer.attachment_path)
                 .on_input(UiMessage::ComposeAttachmentPathChanged)
                 .padding(8)
                 .size(11)
                 .style(search_style),
-            button(text("Attach file").size(11))
-                .padding([8, 10])
-                .style(nav_button(false, FYI))
-                .on_press(UiMessage::ComposeAddAttachment),
+            button(
+                text(if composer.attachment_path.trim().is_empty() {
+                    "Attach file…"
+                } else {
+                    "Attach file"
+                })
+                .size(11)
+            )
+            .padding([8, 10])
+            .style(nav_button(false, FYI))
+            .on_press_maybe(
+                (!composer.busy)
+                    .then_some(UiMessage::ComposeAddAttachment)
+                    .and_then(|message| app.action(message))
+            ),
         ]
         .spacing(7),
     );
@@ -8287,8 +8636,8 @@ fn compose_view(app: &App) -> Element<'_, UiMessage> {
         .padding([8, 12])
         .style(nav_button(true, ACTION));
     if !composer.busy {
-        save = save.on_press(UiMessage::ComposeSave(DraftSaveIntent::Stay));
-        review = review.on_press(UiMessage::ComposeSave(DraftSaveIntent::Review));
+        save = save.on_press_maybe(app.action(UiMessage::ComposeSave(DraftSaveIntent::Stay)));
+        review = review.on_press_maybe(app.action(UiMessage::ComposeSave(DraftSaveIntent::Review)));
     }
     column![
         management_header(
@@ -8324,6 +8673,59 @@ fn compose_view(app: &App) -> Element<'_, UiMessage> {
     ]
     .width(Length::Fill)
     .height(Length::Fill)
+    .into()
+}
+
+#[derive(Clone, PartialEq)]
+struct FromChoice {
+    id: AccountIdentityId,
+    label: String,
+}
+
+impl fmt::Display for FromChoice {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.label)
+    }
+}
+
+fn compose_from_field(composer: &Composer) -> Element<'_, UiMessage> {
+    let current = composer.identity().map(identities::label);
+    if composer.busy
+        || composer.identities.is_empty()
+        || (composer.identities.len() == 1 && current.is_some())
+    {
+        return text(current.map_or_else(
+            || "Loading From identity…".into(),
+            |value| format!("From · {value}"),
+        ))
+        .size(12)
+        .color(MUTED)
+        .into();
+    }
+    let options = composer
+        .identities
+        .iter()
+        .map(|identity| FromChoice {
+            id: identity.id,
+            label: identities::label(identity),
+        })
+        .collect::<Vec<_>>();
+    let selected = composer.identity().and_then(|identity| {
+        options
+            .iter()
+            .find(|choice| choice.id == identity.id)
+            .cloned()
+    });
+    row![
+        text("From").size(12).color(MUTED),
+        iced::widget::pick_list(options, selected, |choice| {
+            UiMessage::ComposeIdentityChanged(choice.id)
+        })
+        .placeholder("Choose a From identity")
+        .text_size(13),
+    ]
+    .spacing(8)
+    .align_y(alignment::Vertical::Center)
     .into()
 }
 
@@ -8385,8 +8787,9 @@ fn compose_review_view(app: &App) -> Element<'_, UiMessage> {
     )
     .padding([11, 18])
     .style(nav_button(true, SUCCESS));
-    if !composer.busy && smtp_ready {
-        send = send.on_press(UiMessage::ComposeSend);
+    if !composer.busy && smtp_ready && composer.identity().is_some() && app.draft_security.is_some()
+    {
+        send = send.on_press_maybe(app.action(UiMessage::ComposeSend));
     }
     let warning = if let Some(security) = ineligible_signing_key {
         security.sender_key_detail.as_deref().unwrap_or(
@@ -8403,6 +8806,10 @@ fn compose_review_view(app: &App) -> Element<'_, UiMessage> {
             container(
                 column![
                     subject_text(&composer.draft.content.subject).size(22).color(Color::WHITE),
+                    text(composer.identity().map_or_else(
+                        || "Loading From identity…".into(),
+                        |identity| format!("From · {}", identities::label(identity)),
+                    )).size(13).color(Color::WHITE),
                     text(recipients).size(13).color(Color::from_rgb(0.80, 0.83, 0.88)),
                     horizontal_rule(1).style(rule_style(LINE)),
                     text("Attachments").size(11).color(MUTED),
@@ -8445,11 +8852,7 @@ fn outgoing_view(app: &App, view: OutgoingView) -> Element<'_, UiMessage> {
             view,
             pending_submission_count(&app.submissions)
         ),
-        outgoing_tab(
-            OutgoingView::Sent,
-            view,
-            sent_submission_count(&app.submissions)
-        ),
+        small_button("Sent", SUCCESS, UiMessage::OpenSent),
         Space::with_width(Length::Fill),
         button(text("← Mail").size(11))
             .padding([7, 10])
@@ -8467,7 +8870,7 @@ fn outgoing_view(app: &App, view: OutgoingView) -> Element<'_, UiMessage> {
                 .filter(|draft| draft.status == DraftStatus::Editing)
             {
                 has_rows = true;
-                rows = rows.push(draft_row(draft));
+                rows = rows.push(draft_row(app, draft));
             }
         }
         OutgoingView::Outbox => {
@@ -8478,27 +8881,15 @@ fn outgoing_view(app: &App, view: OutgoingView) -> Element<'_, UiMessage> {
             {
                 has_rows = true;
                 let can_reconnect = app
-                    .backend
-                    .as_ref()
-                    .is_some_and(|backend| !backend.is_remote());
-                rows = rows.push(submission_row(submission, false, can_reconnect));
-            }
-        }
-        OutgoingView::Sent => {
-            for submission in app
-                .submissions
-                .iter()
-                .filter(|submission| submission.status == SubmissionStatus::Sent)
-            {
-                has_rows = true;
-                rows = rows.push(submission_row(submission, true, false));
+                    .action(UiMessage::AccountEdit(submission.account_id))
+                    .is_some();
+                rows = rows.push(submission_row(app, submission, can_reconnect));
             }
         }
     }
     let empty = match view {
         OutgoingView::Drafts => "No saved drafts.",
         OutgoingView::Outbox => "The outbox is clear.",
-        OutgoingView::Sent => "No messages have been submitted from this profile yet.",
     };
     if !has_rows {
         rows = rows.push(empty_state(view.label(), empty));
@@ -8681,7 +9072,7 @@ fn message_tags_view(app: &App) -> Element<'_, UiMessage> {
             .padding(10)
             .width(Length::Fill)
             .style(nav_button(applied, FYI))
-            .on_press(UiMessage::ToggleMessageTag(tag.id)),
+            .on_press_maybe(app.action(UiMessage::ToggleMessageTag(tag.id))),
         );
     }
     column![
@@ -8694,13 +9085,13 @@ fn message_tags_view(app: &App) -> Element<'_, UiMessage> {
                 reader_back_button("Message", UiMessage::ReturnToMail),
                 text_input("New tag name", &app.tag_name)
                     .on_input(UiMessage::TagNameChanged)
-                    .on_submit(UiMessage::CreateMessageTag)
+                    .on_submit_maybe(app.action(UiMessage::CreateMessageTag))
                     .padding(8)
                     .style(search_style),
                 button(text("Create and apply").size(11))
                     .padding([8, 10])
                     .style(nav_button(true, SUCCESS))
-                    .on_press(UiMessage::CreateMessageTag),
+                    .on_press_maybe(app.action(UiMessage::CreateMessageTag)),
             ]
             .spacing(8)
         )
@@ -8773,7 +9164,7 @@ fn folders_view(app: &App) -> Element<'_, UiMessage> {
         button(text("+ Local folder").size(12))
             .padding([8, 11])
             .style(nav_button(true, SUCCESS))
-            .on_press(UiMessage::FolderNewLocal),
+            .on_press_maybe(app.action(UiMessage::FolderNewLocal)),
     ]
     .spacing(7);
     for account in app
@@ -8785,7 +9176,7 @@ fn folders_view(app: &App) -> Element<'_, UiMessage> {
             button(text(format!("+ {} mailbox", shorten(&account.name, 18))).size(11))
                 .padding([8, 10])
                 .style(nav_button(false, COLD))
-                .on_press(UiMessage::FolderNewRemote(account.id)),
+                .on_press_maybe(app.action(UiMessage::FolderNewRemote(account.id))),
         );
     }
     let mut rows = column![].spacing(8);
@@ -8818,7 +9209,7 @@ fn folders_view(app: &App) -> Element<'_, UiMessage> {
             button(text("Rename").size(10))
                 .padding([6, 8])
                 .style(nav_button(false, MUTED))
-                .on_press(UiMessage::FolderEdit(folder.id)),
+                .on_press_maybe(app.action(UiMessage::FolderEdit(folder.id))),
         ]
         .spacing(5);
         if folder.kind == FolderKind::Remote {
@@ -8833,14 +9224,14 @@ fn folders_view(app: &App) -> Element<'_, UiMessage> {
                 )
                 .padding([6, 8])
                 .style(nav_button(false, FYI))
-                .on_press(UiMessage::FolderToggleSubscription(folder.id)),
+                .on_press_maybe(app.action(UiMessage::FolderToggleSubscription(folder.id))),
             );
         }
         controls = controls.push(
             button(text("Delete").size(10))
                 .padding([6, 8])
                 .style(nav_button(false, DANGER))
-                .on_press(UiMessage::FolderDelete(folder.id)),
+                .on_press_maybe(app.action(UiMessage::FolderDelete(folder.id))),
         );
         let shortcuts = [5_u8, 6, 7, 8, 9, 0].into_iter().fold(
             row![text("Shortcut").size(10).color(MUTED)].spacing(4),
@@ -8850,7 +9241,9 @@ fn folders_view(app: &App) -> Element<'_, UiMessage> {
                     button(text(digit.to_string()).size(10))
                         .padding([4, 7])
                         .style(nav_button(selected, ACTION))
-                        .on_press(UiMessage::FolderBindShortcut(folder.id, digit)),
+                        .on_press_maybe(
+                            app.action(UiMessage::FolderBindShortcut(folder.id, digit)),
+                        ),
                 )
             },
         );
@@ -8942,7 +9335,7 @@ fn folders_view(app: &App) -> Element<'_, UiMessage> {
                         row![
                             text_input("Folder name", &app.folder_delete_text)
                                 .on_input(UiMessage::FolderDeleteTextChanged)
-                                .on_submit(UiMessage::FolderDeleteConfirm)
+                                .on_submit_maybe(app.action(UiMessage::FolderDeleteConfirm))
                                 .padding(8)
                                 .style(search_style),
                             button(text("Cancel").size(10))
@@ -8952,7 +9345,7 @@ fn folders_view(app: &App) -> Element<'_, UiMessage> {
                             button(text("Delete folder").size(10))
                                 .padding([7, 9])
                                 .style(nav_button(true, DANGER))
-                                .on_press(UiMessage::FolderDeleteConfirm),
+                                .on_press_maybe(app.action(UiMessage::FolderDeleteConfirm)),
                         ]
                         .spacing(6),
                     ]
@@ -9011,7 +9404,7 @@ fn folder_editor_view(app: &App) -> Element<'_, UiMessage> {
                 text("Folder name").size(11).color(MUTED),
                 text_input("Folder name", &editor.name)
                     .on_input(UiMessage::FolderNameChanged)
-                    .on_submit(UiMessage::FolderSave)
+                    .on_submit_maybe(app.action(UiMessage::FolderSave))
                     .padding(10)
                     .style(search_style),
                 row![
@@ -9023,7 +9416,7 @@ fn folder_editor_view(app: &App) -> Element<'_, UiMessage> {
                     button(text(operation).size(12))
                         .padding([9, 12])
                         .style(nav_button(true, SUCCESS))
-                        .on_press(UiMessage::FolderSave),
+                        .on_press_maybe(app.action(UiMessage::FolderSave)),
                 ],
             ]
             .spacing(12),
@@ -9046,7 +9439,7 @@ fn contacts_view(app: &App) -> Element<'_, UiMessage> {
         button(text("+ Contact").size(11))
             .padding([8, 10])
             .style(nav_button(true, SUCCESS))
-            .on_press(UiMessage::ContactNew),
+            .on_press_maybe(app.action(UiMessage::ContactNew)),
         button(text("Groups & lists").size(11))
             .padding([8, 10])
             .style(nav_button(false, ACTION))
@@ -9111,7 +9504,7 @@ fn contacts_view(app: &App) -> Element<'_, UiMessage> {
                 button(text("Edit").size(10))
                     .padding([6, 8])
                     .style(nav_button(false, ACTION))
-                    .on_press(UiMessage::ContactEdit(contact.id)),
+                    .on_press_maybe(app.action(UiMessage::ContactEdit(contact.id))),
                 button(text("History").size(10))
                     .padding([6, 8])
                     .style(nav_button(false, MUTED))
@@ -9127,11 +9520,11 @@ fn contacts_view(app: &App) -> Element<'_, UiMessage> {
                 button(text("Merge").size(10))
                     .padding([6, 8])
                     .style(nav_button(false, MUTED))
-                    .on_press(UiMessage::ContactMerge(contact.id)),
+                    .on_press_maybe(app.action(UiMessage::ContactMerge(contact.id))),
                 button(text("Remove").size(10))
                     .padding([6, 8])
                     .style(nav_button(false, DANGER))
-                    .on_press(UiMessage::ContactDelete(contact.id)),
+                    .on_press_maybe(app.action(UiMessage::ContactDelete(contact.id))),
             ]
             .spacing(4),
         ]
@@ -9149,7 +9542,7 @@ fn contacts_view(app: &App) -> Element<'_, UiMessage> {
                         row![
                             text_input("Contact name", &app.contact_delete_text)
                                 .on_input(UiMessage::ContactDeleteTextChanged)
-                                .on_submit(UiMessage::ContactDeleteConfirm)
+                                .on_submit_maybe(app.action(UiMessage::ContactDeleteConfirm))
                                 .padding(8)
                                 .style(search_style),
                             button(text("Cancel").size(10))
@@ -9159,7 +9552,7 @@ fn contacts_view(app: &App) -> Element<'_, UiMessage> {
                             button(text("Remove contact").size(10))
                                 .padding([7, 9])
                                 .style(nav_button(true, DANGER))
-                                .on_press(UiMessage::ContactDeleteConfirm),
+                                .on_press_maybe(app.action(UiMessage::ContactDeleteConfirm)),
                         ]
                         .spacing(6),
                     ]
@@ -9296,7 +9689,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                             .padding([8, 10])
                             .style(nav_button(editor.relationship.notify, FYI))
                             .on_press(UiMessage::ContactToggleNotifications),
-                            "Saves whether you want desktop alerts for new mail from this contact. Desktop alerts are currently unavailable in Lizard Mail.",
+                            "Show a desktop alert for new inbox mail from this contact when desktop notifications are on.",
                         ),
                         delayed_tooltip::help(
                             button(
@@ -9329,7 +9722,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                         button(text("Save contact").size(12))
                             .padding([9, 12])
                             .style(nav_button(true, SUCCESS))
-                            .on_press(UiMessage::ContactSave),
+                            .on_press_maybe(app.action(UiMessage::ContactSave)),
                     ],
                 ]
                 .spacing(12),
@@ -9449,28 +9842,28 @@ fn contact_keys_view(app: &App) -> Element<'_, UiMessage> {
                         button(text("Accept").size(10))
                             .padding([6, 8])
                             .style(nav_button(false, SUCCESS))
-                            .on_press(UiMessage::ContactKeySetState(
+                            .on_press_maybe(app.action(UiMessage::ContactKeySetState(
                                 certificate.fingerprint.clone(),
                                 OpenPgpBindingState::Accepted,
-                            )),
+                            ))),
                         button(text("Retire").size(10))
                             .padding([6, 8])
                             .style(nav_button(false, FYI))
-                            .on_press(UiMessage::ContactKeySetState(
+                            .on_press_maybe(app.action(UiMessage::ContactKeySetState(
                                 certificate.fingerprint.clone(),
                                 OpenPgpBindingState::Retired,
-                            )),
+                            ))),
                         button(text("Reject").size(10))
                             .padding([6, 8])
                             .style(nav_button(false, DANGER))
-                            .on_press(UiMessage::ContactKeySetState(
+                            .on_press_maybe(app.action(UiMessage::ContactKeySetState(
                                 certificate.fingerprint.clone(),
                                 OpenPgpBindingState::Rejected,
-                            )),
+                            ))),
                         button(text("Export public key").size(10))
                             .padding([6, 8])
                             .style(nav_button(false, COLD))
-                            .on_press(UiMessage::ContactKeyExport(certificate.fingerprint.clone())),
+                            .on_press(UiMessage::ExportPublicKey(certificate.fingerprint.clone())),
                     ]
                     .spacing(5),
                 ]
@@ -9501,13 +9894,14 @@ fn contact_keys_view(app: &App) -> Element<'_, UiMessage> {
                 row![
                     text_input("/path/to/public-key.asc", &view.import_path)
                         .on_input(UiMessage::ContactKeyImportPathChanged)
-                        .on_submit(UiMessage::ContactKeyImport)
+                        .on_submit_maybe(app.action(UiMessage::ContactKeyImport))
                         .padding(8)
                         .style(search_style),
+                    file_picker::browse(app, file_picker::Target::ContactKey(view.contact_id)),
                     button(text("Import candidate key").size(11))
                         .padding([8, 10])
                         .style(nav_button(true, COLD))
-                        .on_press(UiMessage::ContactKeyImport),
+                        .on_press_maybe(app.action(UiMessage::ContactKeyImport)),
                 ]
                 .spacing(7),
             ]
@@ -9556,7 +9950,7 @@ fn contact_merge_view(app: &App) -> Element<'_, UiMessage> {
             .padding(12)
             .width(Length::Fill)
             .style(nav_button(false, ACTION))
-            .on_press(UiMessage::ContactMergeInto(target.id)),
+            .on_press_maybe(app.action(UiMessage::ContactMergeInto(target.id))),
         );
     }
     column![
@@ -9594,11 +9988,16 @@ fn contact_transfer_view(app: &App) -> Element<'_, UiMessage> {
                     .padding([8, 10])
                     .style(nav_button(true, COLD))
                     .on_press(UiMessage::ContactTransferToggle),
-                text_input("/path/to/contacts.vcf", &editor.path)
-                    .on_input(UiMessage::ContactTransferPathChanged)
-                    .on_submit(UiMessage::ContactTransferConfirm)
-                    .padding(10)
-                    .style(search_style),
+                row![
+                    text_input("/path/to/contacts.vcf", &editor.path)
+                        .on_input(UiMessage::ContactTransferPathChanged)
+                        .on_submit_maybe(app.action(UiMessage::ContactTransferConfirm))
+                        .padding(10)
+                        .style(search_style),
+                    file_picker::browse(app, file_picker::Target::Contacts {
+                        exporting: editor.exporting,
+                    }),
+                ].spacing(8),
                 row![
                     button(text("← Contacts").size(11))
                         .padding([8, 10])
@@ -9608,7 +10007,7 @@ fn contact_transfer_view(app: &App) -> Element<'_, UiMessage> {
                     button(text(operation).size(12))
                         .padding([9, 12])
                         .style(nav_button(true, SUCCESS))
-                        .on_press(UiMessage::ContactTransferConfirm),
+                        .on_press_maybe(app.action(UiMessage::ContactTransferConfirm)),
                 ],
             ]
             .spacing(12),
@@ -9654,7 +10053,7 @@ fn contact_groups_view(app: &App) -> Element<'_, UiMessage> {
             .padding(11)
             .width(Length::Fill)
             .style(nav_button(member, FYI))
-            .on_press(UiMessage::ContactGroupToggle(meta.id)),
+            .on_press_maybe(app.action(UiMessage::ContactGroupToggle(meta.id))),
         );
     }
     column![
@@ -9685,11 +10084,11 @@ fn meta_contacts_view(app: &App) -> Element<'_, UiMessage> {
         button(text("+ Contact group").size(11))
             .padding([8, 10])
             .style(nav_button(true, ACTION))
-            .on_press(UiMessage::MetaContactNew(MetaContactKind::ContactGroup)),
+            .on_press_maybe(app.action(UiMessage::MetaContactNew(MetaContactKind::ContactGroup))),
         button(text("+ Mailing list").size(11))
             .padding([8, 10])
             .style(nav_button(true, FYI))
-            .on_press(UiMessage::MetaContactNew(MetaContactKind::MailingList)),
+            .on_press_maybe(app.action(UiMessage::MetaContactNew(MetaContactKind::MailingList))),
         button(
             text(format!(
                 "Suggestions  {}",
@@ -9733,7 +10132,7 @@ fn meta_contacts_view(app: &App) -> Element<'_, UiMessage> {
                     button(text("Edit").size(10))
                         .padding([6, 8])
                         .style(nav_button(false, ACTION))
-                        .on_press(UiMessage::MetaContactEdit(meta.id)),
+                        .on_press_maybe(app.action(UiMessage::MetaContactEdit(meta.id))),
                     button(text("Members").size(10))
                         .padding([6, 8])
                         .style(nav_button(false, FYI))
@@ -9741,7 +10140,7 @@ fn meta_contacts_view(app: &App) -> Element<'_, UiMessage> {
                     button(text("Remove").size(10))
                         .padding([6, 8])
                         .style(nav_button(false, DANGER))
-                        .on_press(UiMessage::MetaContactDelete(meta.id)),
+                        .on_press_maybe(app.action(UiMessage::MetaContactDelete(meta.id))),
                 ]
                 .spacing(5)
                 .align_y(alignment::Vertical::Center),
@@ -9856,7 +10255,7 @@ fn meta_contact_editor_view(app: &App) -> Element<'_, UiMessage> {
             button(text("Save").size(12))
                 .padding([9, 12])
                 .style(nav_button(true, SUCCESS))
-                .on_press(UiMessage::MetaContactSave),
+                .on_press_maybe(app.action(UiMessage::MetaContactSave)),
         ]);
     column![
         management_header(
@@ -9903,7 +10302,7 @@ fn meta_contact_members_view(app: &App) -> Element<'_, UiMessage> {
             .padding(10)
             .width(Length::Fill)
             .style(nav_button(member, FYI))
-            .on_press(UiMessage::MetaContactToggleMember(contact.id)),
+            .on_press_maybe(app.action(UiMessage::MetaContactToggleMember(contact.id))),
         );
     }
     column![
@@ -9948,15 +10347,15 @@ fn mailing_list_suggestions_view(app: &App) -> Element<'_, UiMessage> {
                     button(text("Review and accept").size(10))
                         .padding([6, 8])
                         .style(nav_button(true, SUCCESS))
-                        .on_press(UiMessage::AcceptMailingListSuggestion(
+                        .on_press_maybe(app.action(UiMessage::AcceptMailingListSuggestion(
                             suggestion.list_id.clone()
-                        )),
+                        ))),
                     button(text("Never suggest").size(10))
                         .padding([6, 8])
                         .style(nav_button(false, MUTED))
-                        .on_press(UiMessage::DismissMailingListSuggestion(
+                        .on_press_maybe(app.action(UiMessage::DismissMailingListSuggestion(
                             suggestion.list_id.clone()
-                        )),
+                        ))),
                 ]
                 .spacing(6)
                 .align_y(alignment::Vertical::Center),
@@ -10003,7 +10402,7 @@ fn outgoing_tab(
         .into()
 }
 
-fn draft_row(draft: &Draft) -> Element<'_, UiMessage> {
+fn draft_row<'a>(app: &App, draft: &'a Draft) -> Element<'a, UiMessage> {
     container(
         row![
             column![
@@ -10027,11 +10426,11 @@ fn draft_row(draft: &Draft) -> Element<'_, UiMessage> {
             button(text("Resume").size(11))
                 .padding([7, 10])
                 .style(nav_button(false, ACTION))
-                .on_press(UiMessage::ResumeDraft(draft.id)),
+                .on_press_maybe(app.action(UiMessage::ResumeDraft(draft.id))),
             button(text("Delete").size(11))
                 .padding([7, 10])
                 .style(nav_button(false, DANGER))
-                .on_press(UiMessage::DeleteDraft(draft.id, draft.revision)),
+                .on_press_maybe(app.action(UiMessage::DeleteDraft(draft.id, draft.revision))),
         ]
         .spacing(7)
         .align_y(alignment::Vertical::Center),
@@ -10043,10 +10442,10 @@ fn draft_row(draft: &Draft) -> Element<'_, UiMessage> {
 }
 
 fn submission_row(
+    app: &App,
     submission: &Submission,
-    sent: bool,
     can_reconnect: bool,
-) -> Element<'_, UiMessage> {
+) -> Element<'static, UiMessage> {
     let reconnect = submission.awaits_oauth_reconnect();
     let status = if reconnect {
         "Waiting for sign-in".into()
@@ -10063,33 +10462,29 @@ fn submission_row(
         controls = controls.push(small_button(
             "Reconnect account",
             FYI,
-            UiMessage::AccountEdit(submission.account_id),
+            app.action(UiMessage::AccountEdit(submission.account_id)),
         ));
     }
-    if !sent
-        && matches!(
-            submission.status,
-            SubmissionStatus::Failed | SubmissionStatus::Cancelled
-        )
-    {
+    if matches!(
+        submission.status,
+        SubmissionStatus::Failed | SubmissionStatus::Cancelled
+    ) {
         controls = controls.push(
             button(text("Retry").size(11))
                 .padding([7, 10])
                 .style(nav_button(false, SUCCESS))
-                .on_press(UiMessage::RetrySubmission(submission.id)),
+                .on_press_maybe(app.action(UiMessage::RetrySubmission(submission.id))),
         );
     }
-    if !sent
-        && matches!(
-            submission.status,
-            SubmissionStatus::Pending | SubmissionStatus::RetryScheduled | SubmissionStatus::Failed
-        )
-    {
+    if matches!(
+        submission.status,
+        SubmissionStatus::Pending | SubmissionStatus::RetryScheduled | SubmissionStatus::Failed
+    ) {
         controls = controls.push(
             button(text("Cancel").size(11))
                 .padding([7, 10])
                 .style(nav_button(false, DANGER))
-                .on_press(UiMessage::CancelSubmission(submission.id)),
+                .on_press_maybe(app.action(UiMessage::CancelSubmission(submission.id))),
         );
     }
     container(
@@ -10097,7 +10492,7 @@ fn submission_row(
             column![
                 text(format!("{} · {}", status, submission.rfc_message_id))
                     .size(14)
-                    .color(if sent { SUCCESS } else { Color::WHITE }),
+                    .color(Color::WHITE),
                 text(shorten(detail, 160)).size(11).color(MUTED),
                 text(format!(
                     "attempts {} · {}",
@@ -10132,8 +10527,16 @@ fn organization_view(app: &App) -> Element<'_, UiMessage> {
                     .spacing(3),
                     Space::with_width(Length::Fill),
                     small_button("Run", SUCCESS, UiMessage::RunSavedSearch(saved.id)),
-                    small_button("Edit", COLD, UiMessage::SavedSearchEdit(saved.id)),
-                    small_button("Delete", DANGER, UiMessage::SavedSearchDelete(saved.id)),
+                    small_button(
+                        "Edit",
+                        COLD,
+                        app.action(UiMessage::SavedSearchEdit(saved.id))
+                    ),
+                    small_button(
+                        "Delete",
+                        DANGER,
+                        app.action(UiMessage::SavedSearchDelete(saved.id))
+                    ),
                 ]
                 .spacing(5)
                 .align_y(alignment::Vertical::Center),
@@ -10149,7 +10552,7 @@ fn organization_view(app: &App) -> Element<'_, UiMessage> {
     searches = searches.push(small_button(
         "+ Save a search",
         FYI,
-        UiMessage::SavedSearchNew,
+        app.action(UiMessage::SavedSearchNew),
     ));
 
     let mut tags = column![section_title("Portable IMAP tags")].spacing(7);
@@ -10159,10 +10562,10 @@ fn organization_view(app: &App) -> Element<'_, UiMessage> {
                 row![
                     text_input("Tag name", name)
                         .on_input(UiMessage::TagEditorChanged)
-                        .on_submit(UiMessage::TagEditorSave)
+                        .on_submit_maybe(app.action(UiMessage::TagEditorSave))
                         .padding(8)
                         .style(search_style),
-                    small_button("Save", SUCCESS, UiMessage::TagEditorSave),
+                    small_button("Save", SUCCESS, app.action(UiMessage::TagEditorSave)),
                     text(
                         account_id
                             .and_then(|id| app.accounts.iter().find(|account| account.id == id))
@@ -10192,8 +10595,8 @@ fn organization_view(app: &App) -> Element<'_, UiMessage> {
                     .size(12)
                     .color(Color::WHITE),
                 Space::with_width(Length::Fill),
-                small_button("Rename", COLD, UiMessage::TagEdit(tag.id)),
-                small_button("Delete", DANGER, UiMessage::TagDelete(tag.id)),
+                small_button("Rename", COLD, app.action(UiMessage::TagEdit(tag.id))),
+                small_button("Delete", DANGER, app.action(UiMessage::TagDelete(tag.id))),
             ]
             .spacing(5),
         );
@@ -10203,7 +10606,7 @@ fn organization_view(app: &App) -> Element<'_, UiMessage> {
         add_tags = add_tags.push(small_button(
             &account.name,
             MUTED,
-            UiMessage::TagNew(account.id),
+            app.action(UiMessage::TagNew(account.id)),
         ));
     }
     tags = tags.push(add_tags);
@@ -10229,8 +10632,12 @@ fn organization_view(app: &App) -> Element<'_, UiMessage> {
                     .spacing(3),
                     Space::with_width(Length::Fill),
                     small_button("Edit / preview", COLD, UiMessage::FilterEdit(rule.id)),
-                    small_button("Replay", FYI, UiMessage::FilterReplay(rule.id)),
-                    small_button("Delete", DANGER, UiMessage::FilterDelete(rule.id)),
+                    small_button("Replay", FYI, app.action(UiMessage::FilterReplay(rule.id))),
+                    small_button(
+                        "Delete",
+                        DANGER,
+                        app.action(UiMessage::FilterDelete(rule.id))
+                    ),
                 ]
                 .spacing(5)
                 .align_y(alignment::Vertical::Center),
@@ -10243,7 +10650,7 @@ fn organization_view(app: &App) -> Element<'_, UiMessage> {
     filters = filters.push(small_button(
         "+ New finite filter",
         FYI,
-        UiMessage::FilterNew,
+        app.action(UiMessage::FilterNew),
     ));
 
     let mut heuristics = column![section_title("Security and workflow heuristics")].spacing(7);
@@ -10274,7 +10681,11 @@ fn organization_view(app: &App) -> Element<'_, UiMessage> {
                         COLD,
                         UiMessage::HeuristicEdit(heuristic.id)
                     ),
-                    small_button("Delete", DANGER, UiMessage::HeuristicDelete(heuristic.id)),
+                    small_button(
+                        "Delete",
+                        DANGER,
+                        app.action(UiMessage::HeuristicDelete(heuristic.id))
+                    ),
                 ]
                 .spacing(5)
                 .align_y(alignment::Vertical::Center),
@@ -10286,11 +10697,11 @@ fn organization_view(app: &App) -> Element<'_, UiMessage> {
     }
     heuristics = heuristics.push(
         row![
-            small_button("+ New heuristic", FYI, UiMessage::HeuristicNew),
+            small_button("+ New heuristic", FYI, app.action(UiMessage::HeuristicNew)),
             small_button(
                 "Re-evaluate stale evidence",
                 COLD,
-                UiMessage::HeuristicReevaluate
+                app.action(UiMessage::HeuristicReevaluate)
             ),
         ]
         .spacing(6),
@@ -10324,12 +10735,12 @@ fn saved_search_editor_view(app: &App) -> Element<'_, UiMessage> {
                     .style(search_style),
                 text_input("from:person@example.com subject:invoice", &editor.query)
                     .on_input(UiMessage::SavedSearchQueryChanged)
-                    .on_submit(UiMessage::SavedSearchSave)
+                    .on_submit_maybe(app.action(UiMessage::SavedSearchSave))
                     .padding(9)
                     .style(search_style),
                 row![
                     small_button("Cancel", MUTED, UiMessage::OpenOrganization),
-                    small_button("Save", SUCCESS, UiMessage::SavedSearchSave)
+                    small_button("Save", SUCCESS, app.action(UiMessage::SavedSearchSave))
                 ]
                 .spacing(7),
             ]
@@ -10415,11 +10826,11 @@ fn filter_editor_view(app: &App) -> Element<'_, UiMessage> {
                     small_button(
                         "Undo this application",
                         DANGER,
-                        UiMessage::FilterUndo(
+                        app.action(UiMessage::FilterUndo(
                             application.rule_id,
                             application.rule_revision,
                             application.message_id,
-                        ),
+                        )),
                     ),
                 ]
                 .align_y(alignment::Vertical::Center),
@@ -10444,7 +10855,7 @@ fn filter_editor_view(app: &App) -> Element<'_, UiMessage> {
             text("Actions — move=Receipts; add=Archive; move-remote=INBOX->Receipts; trash=INBOX; stop").size(11).color(MUTED),
             text_input("semicolon-separated actions", &editor.actions).on_input(UiMessage::FilterActionsChanged).padding(9).style(search_style),
             if let Some(explanation) = &editor.explanation { text(explanation).size(11).color(FYI) } else { text("").size(1) },
-            row![small_button("Cancel", MUTED, UiMessage::OpenOrganization), small_button("Preview only", COLD, UiMessage::FilterPreview), small_button("Save", SUCCESS, UiMessage::FilterSave), if let Some(id) = editor.id { small_button("Replay existing mail", FYI, UiMessage::FilterReplay(id)) } else { small_button("Replay after saving", MUTED, UiMessage::FilterPreview) }].spacing(7),
+            row![small_button("Cancel", MUTED, UiMessage::OpenOrganization), small_button("Preview only", COLD, UiMessage::FilterPreview), small_button("Save", SUCCESS, app.action(UiMessage::FilterSave)), if let Some(id) = editor.id { small_button("Replay existing mail", FYI, app.action(UiMessage::FilterReplay(id))) } else { small_button("Replay after saving", MUTED, UiMessage::FilterPreview) }].spacing(7),
             preview,
         ].spacing(11)).padding(24)).height(Length::Fill),
     ].width(Length::Fill).height(Length::Fill).into()
@@ -10525,7 +10936,7 @@ fn heuristic_editor_view(app: &App) -> Element<'_, UiMessage> {
             setting_button(if editor.enabled { "Enabled".to_owned() } else { "Disabled".to_owned() }, UiMessage::HeuristicToggleEnabled, if editor.enabled { SUCCESS } else { MUTED }),
             text_editor(&editor.source).on_action(UiMessage::HeuristicSourceAction).height(Length::Fill).padding(12),
             preview,
-            row![small_button("Cancel", MUTED, UiMessage::OpenOrganization), small_button("Compile + preview", COLD, UiMessage::HeuristicPreview), small_button("Save", SUCCESS, UiMessage::HeuristicSave)].spacing(7),
+            row![small_button("Cancel", MUTED, UiMessage::OpenOrganization), small_button("Compile + preview", COLD, UiMessage::HeuristicPreview), small_button("Save", SUCCESS, app.action(UiMessage::HeuristicSave))].spacing(7),
         ].spacing(10)).padding(20).height(Length::Fill).width(Length::Fill),
     ].width(Length::Fill).height(Length::Fill).into()
 }
@@ -10537,8 +10948,8 @@ fn task_editor_view(app: &App) -> Element<'_, UiMessage> {
     column![
         management_header("Edit mail task", "The reminder stays anchored to this exact message and does not change sender trust or workflow routing."),
         container(column![
-            text_input("What needs doing?", &editor.description).on_input(UiMessage::TaskEditChanged).on_submit(UiMessage::TaskEditSave).padding(10).style(search_style),
-            row![small_button("Cancel", MUTED, UiMessage::TaskEditCancel), small_button("Save", SUCCESS, UiMessage::TaskEditSave), small_button("Delete task", DANGER, UiMessage::DeleteTask(editor.task_id))].spacing(7),
+            text_input("What needs doing?", &editor.description).on_input(UiMessage::TaskEditChanged).on_submit_maybe(app.action(UiMessage::TaskEditSave)).padding(10).style(search_style),
+            row![small_button("Cancel", MUTED, UiMessage::TaskEditCancel), small_button("Save", SUCCESS, app.action(UiMessage::TaskEditSave)), small_button("Delete task", DANGER, app.action(UiMessage::DeleteTask(editor.task_id)))].spacing(7),
         ].spacing(12)).padding(24).width(Length::Fill),
     ].width(Length::Fill).height(Length::Fill).into()
 }
@@ -10548,8 +10959,16 @@ fn calendars_view(app: &App) -> Element<'_, UiMessage> {
     for account in &app.calendar_accounts {
         let deleting = app.calendar_delete_pending == Some(account.id);
         let mut controls = row![
-            small_button("Discover", COLD, UiMessage::CalendarDiscover(account.id)),
-            small_button("Edit", FYI, UiMessage::CalendarAccountEdit(account.id)),
+            small_button(
+                "Discover",
+                COLD,
+                app.action(UiMessage::CalendarDiscover(account.id))
+            ),
+            small_button(
+                "Edit",
+                FYI,
+                app.action(UiMessage::CalendarAccountEdit(account.id))
+            ),
         ]
         .spacing(5);
         if deleting {
@@ -10557,7 +10976,7 @@ fn calendars_view(app: &App) -> Element<'_, UiMessage> {
                 .push(small_button(
                     "Confirm removal",
                     DANGER,
-                    UiMessage::CalendarAccountDeleteConfirm,
+                    app.action(UiMessage::CalendarAccountDeleteConfirm),
                 ))
                 .push(small_button(
                     "Cancel",
@@ -10568,7 +10987,7 @@ fn calendars_view(app: &App) -> Element<'_, UiMessage> {
             controls = controls.push(small_button(
                 "Remove",
                 DANGER,
-                UiMessage::CalendarAccountDelete(account.id),
+                app.action(UiMessage::CalendarAccountDelete(account.id)),
             ));
         }
         let calendars = app
@@ -10635,7 +11054,11 @@ fn calendars_view(app: &App) -> Element<'_, UiMessage> {
         container(row![
             small_button("← Mail", MUTED, UiMessage::ReturnToMail),
             Space::with_width(Length::Fill),
-            small_button("+ CalDAV account", SUCCESS, UiMessage::CalendarAccountNew),
+            small_button(
+                "+ CalDAV account",
+                SUCCESS,
+                app.action(UiMessage::CalendarAccountNew)
+            ),
         ])
         .padding([10, 22])
         .width(Length::Fill),
@@ -10715,7 +11138,7 @@ fn calendar_account_editor_view(app: &App) -> Element<'_, UiMessage> {
                 ),
                 row![
                     small_button("Cancel", MUTED, UiMessage::OpenCalendars),
-                    small_button("Save", SUCCESS, UiMessage::CalendarAccountSave),
+                    small_button("Save", SUCCESS, app.action(UiMessage::CalendarAccountSave)),
                 ]
                 .spacing(7),
             ]
@@ -10748,7 +11171,7 @@ fn calendar_events_view(app: &App) -> Element<'_, UiMessage> {
         let mut controls = row![small_button(
             "Edit",
             COLD,
-            UiMessage::CalendarEventEdit(event.id),
+            app.action(UiMessage::CalendarEventEdit(event.id)),
         )]
         .spacing(5);
         if deleting {
@@ -10756,7 +11179,7 @@ fn calendar_events_view(app: &App) -> Element<'_, UiMessage> {
                 .push(small_button(
                     "Confirm delete",
                     DANGER,
-                    UiMessage::CalendarEventDeleteConfirm,
+                    app.action(UiMessage::CalendarEventDeleteConfirm),
                 ))
                 .push(small_button(
                     "Cancel",
@@ -10767,7 +11190,7 @@ fn calendar_events_view(app: &App) -> Element<'_, UiMessage> {
             controls = controls.push(small_button(
                 "Delete",
                 DANGER,
-                UiMessage::CalendarEventDelete(event.id),
+                app.action(UiMessage::CalendarEventDelete(event.id)),
             ));
         }
         rows = rows.push(
@@ -10819,13 +11242,13 @@ fn calendar_events_view(app: &App) -> Element<'_, UiMessage> {
         ),
         container(row![
             small_button("← Calendars", MUTED, UiMessage::OpenCalendars),
-            small_button("Sync", COLD, UiMessage::CalendarSync(calendar_id)),
+            small_button("Sync", COLD, app.action(UiMessage::CalendarSync(calendar_id))),
             Space::with_width(Length::Fill),
             if writable {
                 small_button(
                     "+ Event",
                     SUCCESS,
-                    UiMessage::CalendarEventNew(calendar_id)
+                    app.action(UiMessage::CalendarEventNew(calendar_id))
                 )
             } else {
                 small_button("Read only", MUTED, UiMessage::OpenCalendars)
@@ -10918,7 +11341,7 @@ fn calendar_event_editor_view(app: &App) -> Element<'_, UiMessage> {
                             MUTED,
                             UiMessage::OpenCalendar(editor.calendar_id)
                         ),
-                        small_button("Save event", SUCCESS, UiMessage::CalendarEventSave),
+                        small_button("Save event", SUCCESS, app.action(UiMessage::CalendarEventSave)),
                     ]
                     .spacing(7),
                 ]
@@ -10934,6 +11357,47 @@ fn calendar_event_editor_view(app: &App) -> Element<'_, UiMessage> {
 }
 
 fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
+    if let Some(export) = &app.key_export {
+        return column![
+            management_header(
+                "Export private key",
+                "Choose a passphrase for the portable key file."
+            ),
+            container(
+                column![
+                    text(&export.fingerprint).size(13).color(MUTED),
+                    text_input("Export passphrase", &export.passphrase)
+                        .secure(true)
+                        .on_input(UiMessage::KeyExportPassphraseChanged)
+                        .padding(9)
+                        .style(search_style),
+                    text_input("Repeat passphrase", &export.confirmation)
+                        .secure(true)
+                        .on_input(UiMessage::KeyExportConfirmationChanged)
+                        .padding(9)
+                        .style(search_style),
+                    row![
+                        small_button("Cancel", MUTED, UiMessage::CancelSecretKeyExport),
+                        button(text("Choose where to save…").size(11))
+                            .padding([7, 10])
+                            .style(nav_button(false, SUCCESS))
+                            .on_press_maybe(
+                                export
+                                    .ready()
+                                    .then_some(UiMessage::ConfirmSecretKeyExport)
+                                    .and_then(|message| app.action(message))
+                            ),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(10)
+            )
+            .padding(24)
+            .max_width(640),
+        ]
+        .width(Length::Fill)
+        .into();
+    }
     if app.openpgp_pending_mode == Some(OpenPgpEditorMode::GenerateSoftware) {
         return column![
             management_header("Generating OpenPGP key…", OPENPGP_KEY_GENERATION_HINT),
@@ -10951,6 +11415,7 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
         .into();
     }
     let editor = &app.openpgp_editor;
+    let remote = app.backend.as_ref().is_some_and(Backend::is_remote);
     let mut providers = column![].spacing(7);
     for account in &app.accounts {
         providers = providers.push(section_title(&account.name));
@@ -10990,19 +11455,42 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
                         ]
                         .spacing(3),
                         Space::with_width(Length::Fill),
+                        small_button(
+                            "Export public key",
+                            COLD,
+                            UiMessage::ExportPublicKey(fingerprint.clone())
+                        ),
+                        if provider.kind
+                            == lizard_mail_backend::OpenPgpSecretKeyProviderKind::Software
+                            && !remote
+                        {
+                            small_button(
+                                "Export private key…",
+                                FYI,
+                                app.action(UiMessage::OpenSecretKeyExport(
+                                    account.id,
+                                    fingerprint.clone(),
+                                )),
+                            )
+                        } else {
+                            Space::with_width(0).into()
+                        },
                         if provider.is_default {
                             small_button("Default", SUCCESS, UiMessage::OpenOpenPgp)
                         } else {
                             small_button(
                                 "Make default",
                                 COLD,
-                                UiMessage::OpenPgpSetDefault(account.id, fingerprint.clone()),
+                                app.action(UiMessage::OpenPgpSetDefault(
+                                    account.id,
+                                    fingerprint.clone(),
+                                )),
                             )
                         },
                         small_button(
                             "Remove",
                             DANGER,
-                            UiMessage::OpenPgpRemoveProvider(account.id, fingerprint)
+                            app.action(UiMessage::OpenPgpRemoveProvider(account.id, fingerprint))
                         ),
                     ]
                     .align_y(alignment::Vertical::Center),
@@ -11055,6 +11543,45 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
                 .on_press(UiMessage::OpenPgpSelectAccount(account.id)),
         );
     }
+    let mut bottom = column![].spacing(11);
+    if remote {
+        bottom = bottom.push(
+            text("Manage private-key providers and encrypted search on the backend host.")
+                .size(12)
+                .color(MUTED),
+        );
+    } else {
+        bottom = bottom
+            .push(section_title("Add provider"))
+            .push(account_buttons)
+            .push(mode_controls)
+            .push(openpgp_provider_fields(app, editor));
+    }
+    let mut actions = row![reader_back_button("Mail", UiMessage::ReturnToMail)]
+        .spacing(7)
+        .align_y(alignment::Vertical::Center);
+    if !remote {
+        let pending = app.openpgp_pending_mode.is_some();
+        actions = actions.push(
+            button(
+                text(if pending {
+                    "Configuring provider…"
+                } else {
+                    editor.mode.submit_label()
+                })
+                .font(reader_toolbar::SEMIBOLD)
+                .size(13)
+                .line_height(iced::Pixels(20.0)),
+            )
+            .padding([8, 12])
+            .style(nav_button(!pending, SUCCESS))
+            .on_press_maybe(
+                (!pending)
+                    .then(|| app.action(UiMessage::OpenPgpRegister))
+                    .flatten(),
+            ),
+        );
+    }
     column![
         management_header(
             "OpenPGP and YubiKey",
@@ -11084,29 +11611,13 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
                             "Enable encrypted search"
                         },
                         COLD,
-                        UiMessage::OpenPgpToggleSearch
+                        app.action(UiMessage::OpenPgpToggleSearch)
                     ),
                     horizontal_rule(1).style(rule_style(LINE)),
                     section_title("Secret-key providers"),
                     providers,
                     horizontal_rule(1).style(rule_style(LINE)),
-                    section_title("Add provider"),
-                    account_buttons,
-                    mode_controls,
-                    openpgp_provider_fields(editor),
-                    row![
-                        reader_back_button("Mail", UiMessage::ReturnToMail),
-                        button(text(if app.openpgp_pending_mode.is_some() {
-                            "Configuring provider…"
-                        } else {
-                            editor.mode.submit_label()
-                        }).font(reader_toolbar::SEMIBOLD).size(13).line_height(iced::Pixels(20.0)))
-                        .padding([8, 12])
-                        .style(nav_button(app.openpgp_pending_mode.is_none(), SUCCESS))
-                        .on_press_maybe(app.openpgp_pending_mode.is_none().then_some(UiMessage::OpenPgpRegister))
-                    ]
-                    .spacing(7)
-                    .align_y(alignment::Vertical::Center),
+                    bottom.push(actions),
                 ]
                 .spacing(11)
             )
@@ -11119,7 +11630,7 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
     .into()
 }
 
-fn openpgp_provider_fields(editor: &OpenPgpEditor) -> Element<'_, UiMessage> {
+fn openpgp_provider_fields<'a>(app: &App, editor: &'a OpenPgpEditor) -> Element<'a, UiMessage> {
     use OpenPgpEditorMode::*;
 
     let mode = editor.mode;
@@ -11149,15 +11660,23 @@ fn openpgp_provider_fields(editor: &OpenPgpEditor) -> Element<'_, UiMessage> {
             "GnuPG connects to your YubiKey. Use the serial of its OpenPGP card.",
         ),
     };
-    let mut fields = column![
-        text(hint).size(10).color(MUTED),
-        text_input(label, value)
-            .id(text_input::Id::new(id))
-            .on_input(move |value| UiMessage::OpenPgpValueChanged(mode, value))
-            .padding(9)
-            .style(search_style)
-    ]
-    .spacing(11);
+    let primary = text_input(label, value)
+        .id(text_input::Id::new(id))
+        .on_input(move |value| UiMessage::OpenPgpValueChanged(mode, value))
+        .padding(9)
+        .style(search_style);
+    let mut fields = column![text(hint).size(10).color(MUTED),].spacing(11);
+    fields = if mode == ImportSoftware {
+        fields.push(
+            row![
+                primary,
+                file_picker::browse(app, file_picker::Target::OwnKey(editor.account_id)),
+            ]
+            .spacing(8),
+        )
+    } else {
+        fields.push(primary)
+    };
 
     if mode == RegisterYubiKey {
         fields = fields.push(
@@ -11170,11 +11689,15 @@ fn openpgp_provider_fields(editor: &OpenPgpEditor) -> Element<'_, UiMessage> {
     }
     if matches!(mode, RegisterGnuPg | RegisterYubiKey) {
         fields = fields.push(
-            text_input("GnuPG home (blank for default)", &editor.gnu_pg_home)
-                .id(text_input::Id::new("openpgp-gnupg-home"))
-                .on_input(UiMessage::OpenPgpHomeChanged)
-                .padding(9)
-                .style(search_style),
+            row![
+                text_input("GnuPG home (blank for default)", &editor.gnu_pg_home)
+                    .id(text_input::Id::new("openpgp-gnupg-home"))
+                    .on_input(UiMessage::OpenPgpHomeChanged)
+                    .padding(9)
+                    .style(search_style),
+                file_picker::browse(app, file_picker::Target::GnuPgHome(mode, editor.account_id))
+            ]
+            .spacing(8),
         );
     }
     if mode == ImportSoftware {
@@ -11254,16 +11777,22 @@ fn storage_view(app: &App) -> Element<'_, UiMessage> {
                 column![
                     text(name).size(15).color(Color::WHITE),
                     text_input("Quota, e.g. 10gb; blank means unlimited", &settings.quota)
-                        .on_input({
-                            let id = settings.account_id;
-                            move |value| UiMessage::StorageQuotaChanged(id, value)
-                        })
+                        .on_input_maybe(
+                            app.action(UiMessage::StorageQuotaChanged(
+                                settings.account_id,
+                                String::new()
+                            ))
+                            .map(|_| {
+                                let id = settings.account_id;
+                                move |value| UiMessage::StorageQuotaChanged(id, value)
+                            })
+                        )
                         .padding(8)
                         .style(search_style),
                     row![
                         setting_button(
                             format!("Offline · {}", offline_policy_label(&settings.offline)),
-                            UiMessage::StorageCycleOffline(settings.account_id),
+                            app.action(UiMessage::StorageCycleOffline(settings.account_id)),
                             COLD
                         ),
                         setting_button(
@@ -11271,7 +11800,7 @@ fn storage_view(app: &App) -> Element<'_, UiMessage> {
                                 "Retention · {}",
                                 retention_policy_label(&settings.retention)
                             ),
-                            UiMessage::StorageCycleRetention(settings.account_id),
+                            app.action(UiMessage::StorageCycleRetention(settings.account_id)),
                             FYI
                         ),
                         setting_button(
@@ -11279,7 +11808,7 @@ fn storage_view(app: &App) -> Element<'_, UiMessage> {
                                 "Keep starred · {}",
                                 if settings.retain_starred { "yes" } else { "no" }
                             ),
-                            UiMessage::StorageToggleRetainStarred(settings.account_id),
+                            app.action(UiMessage::StorageToggleRetainStarred(settings.account_id)),
                             SUCCESS
                         ),
                     ]
@@ -11288,12 +11817,12 @@ fn storage_view(app: &App) -> Element<'_, UiMessage> {
                         small_button(
                             "Save policy",
                             SUCCESS,
-                            UiMessage::StorageSaveAccount(settings.account_id)
+                            app.action(UiMessage::StorageSaveAccount(settings.account_id))
                         ),
                         small_button(
                             "Apply retention now",
                             DANGER,
-                            UiMessage::StorageRunRetention(settings.account_id)
+                            app.action(UiMessage::StorageRunRetention(settings.account_id))
                         )
                     ]
                     .spacing(6),
@@ -11348,21 +11877,32 @@ fn storage_view(app: &App) -> Element<'_, UiMessage> {
                     ),
                 ]
                 .spacing(6),
-                text_input("Source path (import/restore)", &transfer.source)
-                    .on_input(UiMessage::StorageTransferSourceChanged)
-                    .padding(8)
-                    .style(search_style),
-                text_input(
-                    "New destination path (export/backup/restore)",
-                    &transfer.destination
-                )
-                .on_input(UiMessage::StorageTransferDestinationChanged)
-                .padding(8)
-                .style(search_style),
+                if matches!(transfer.kind, StorageTransferKind::ImportMail | StorageTransferKind::RestoreProfile) {
+                    row![
+                        text_input("Source path", &transfer.source)
+                            .on_input(UiMessage::StorageTransferSourceChanged)
+                            .padding(8)
+                            .style(search_style),
+                        file_picker::browse(app, file_picker::Target::StorageSource(transfer.kind, transfer.format.clone())),
+                    ].spacing(8)
+                } else {
+                    row![]
+                },
+                if transfer.kind != StorageTransferKind::ImportMail {
+                    row![
+                        text_input("New destination path", &transfer.destination)
+                            .on_input(UiMessage::StorageTransferDestinationChanged)
+                            .padding(8)
+                            .style(search_style),
+                        file_picker::browse(app, file_picker::Target::StorageDestination(transfer.kind, transfer.format.clone())),
+                    ].spacing(8)
+                } else {
+                    row![]
+                },
                 text("Exports and backups never overwrite an existing destination. Profile restores always target a new directory.")
                     .size(10)
                     .color(MUTED),
-                small_button("Run operation", SUCCESS, UiMessage::StorageTransferRun),
+                small_button("Run operation", SUCCESS, app.action(UiMessage::StorageTransferRun)),
             ]
             .spacing(8),
         )
@@ -11376,8 +11916,8 @@ fn storage_view(app: &App) -> Element<'_, UiMessage> {
         ),
         container(row![
             small_button("← Mail", MUTED, UiMessage::ReturnToMail),
-            small_button("Quick audit", COLD, UiMessage::StorageAudit(false)),
-            small_button("Full blob audit", FYI, UiMessage::StorageAudit(true)),
+            small_button("Quick audit", COLD, app.action(UiMessage::StorageAudit(false))),
+            small_button("Full blob audit", FYI, app.action(UiMessage::StorageAudit(true))),
             Space::with_width(Length::Fill),
             small_button("Refresh", COLD, UiMessage::OpenStorage),
         ])
@@ -11415,6 +11955,17 @@ fn preferences_view(app: &App) -> Element<'_, UiMessage> {
                     UiMessage::ToggleCompactRows,
                     FYI
                 ),
+                setting_button(
+                    format!(
+                        "Desktop notifications · {}",
+                        if app.notifications.enabled { "on" } else { "off" }
+                    ),
+                    UiMessage::ToggleDesktopNotifications,
+                    FYI
+                ),
+                text("New inbox mail from contacts who have notifications enabled. Alerts omit message contents.")
+                    .size(10)
+                    .color(MUTED),
                 text("Attachment security").size(13).color(INK),
                 setting_button(
                     format!(
@@ -11494,11 +12045,15 @@ fn section_title(label: &str) -> Element<'static, UiMessage> {
     text(label.to_owned()).size(17).color(Color::WHITE).into()
 }
 
-fn small_button(label: &str, accent: Color, message: UiMessage) -> Element<'static, UiMessage> {
+fn small_button(
+    label: &str,
+    accent: Color,
+    message: impl Into<Option<UiMessage>>,
+) -> Element<'static, UiMessage> {
     button(text(label.to_owned()).size(10))
         .padding([5, 8])
         .style(nav_button(false, accent))
-        .on_press(message)
+        .on_press_maybe(message.into())
         .into()
 }
 
@@ -11516,12 +12071,16 @@ fn spam_rescue_view(app: &App) -> Element<'_, UiMessage> {
                 small_button(
                     "Rescue this message",
                     SUCCESS,
-                    UiMessage::ApplySpamRescue(SpamRescueTarget::Messages(vec![*id])),
+                    app.action(UiMessage::ApplySpamRescue(SpamRescueTarget::Messages(
+                        vec![*id]
+                    ))),
                 ),
                 small_button(
                     &format!("Rescue all from {domain}"),
                     SUCCESS,
-                    UiMessage::ApplySpamRescue(SpamRescueTarget::Domain(domain.clone())),
+                    app.action(UiMessage::ApplySpamRescue(SpamRescueTarget::Domain(
+                        domain.clone()
+                    ))),
                 ),
                 small_button("Cancel", MUTED, UiMessage::ReturnToMail),
             ]
@@ -11539,6 +12098,7 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
     let scope_title = match &app.scope {
         ListScope::Queue => app.mode.label().to_owned(),
         ListScope::Folder(_, name) => name.clone(),
+        ListScope::Sent => "Sent".into(),
         ListScope::Person(name, addresses) => format!(
             "{name} · {}",
             addresses.first().map(String::as_str).unwrap_or("")
@@ -11546,9 +12106,10 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
         ListScope::Address(address) => address.clone(),
         ListScope::Search(query) => format!("Search · {query}"),
     };
-    let modes: &[_] = match app.queue {
-        Queue::Cold => &[ViewMode::Inbox, ViewMode::Addresses],
-        Queue::Spam => &[ViewMode::Inbox, ViewMode::Addresses, ViewMode::Tasks],
+    let modes: &[_] = match (&app.scope, app.queue) {
+        (ListScope::Sent, _) => &[],
+        (_, Queue::Cold) => &[ViewMode::Inbox, ViewMode::Addresses],
+        (_, Queue::Spam) => &[ViewMode::Inbox, ViewMode::Addresses, ViewMode::Tasks],
         _ => &[ViewMode::Inbox, ViewMode::People, ViewMode::Tasks],
     };
     let mode_tabs = modes.iter().copied().fold(row![].spacing(4), |tabs, mode| {
@@ -11575,9 +12136,13 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
         row![
             column![
                 text(scope_title).size(20).color(Color::WHITE),
-                text(app.queue.subtitle())
-                    .size(11)
-                    .color(app.queue.accent())
+                text(if app.scope == ListScope::Sent {
+                    "Messages you sent"
+                } else {
+                    app.queue.subtitle()
+                })
+                .size(11)
+                .color(app.queue.accent())
             ]
             .spacing(2),
             Space::with_width(Length::Fill)
@@ -11590,7 +12155,7 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
                 button(text("Make filter from search").size(11))
                     .padding([8, 10])
                     .style(nav_button(false, FYI))
-                    .on_press(UiMessage::FilterFromSearch)
+                    .on_press_maybe(app.action(UiMessage::FilterFromSearch))
             } else {
                 button(text("Saved searches").size(11))
                     .padding([8, 10])
@@ -11632,6 +12197,12 @@ fn message_list(app: &App) -> Element<'_, UiMessage> {
 
 fn inbox_rows(app: &App) -> Element<'_, UiMessage> {
     if app.messages.is_empty() {
+        if app.scope == ListScope::Sent {
+            return empty_state(
+                "No sent mail",
+                "Sent messages appear here after delivery or synchronization.",
+            );
+        }
         return empty_state(
             if matches!(app.scope, ListScope::Search(_)) {
                 "Nothing matched this search"
@@ -11745,12 +12316,16 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
         button(text("Rescue").size(10))
             .padding([4, 6])
             .style(nav_button(false, SUCCESS))
-            .on_press_maybe((!app.rescuing_spam).then_some(UiMessage::BulkRescue))
+            .on_press_maybe(
+                (!app.rescuing_spam)
+                    .then_some(UiMessage::BulkRescue)
+                    .and_then(|message| app.action(message)),
+            )
     } else {
         button(text("Move").size(10))
             .padding([4, 6])
             .style(nav_button(false, COLD))
-            .on_press(UiMessage::Move(message_move::Event::OpenBulk))
+            .on_press_maybe(app.action(UiMessage::Move(message_move::Event::OpenBulk)))
     };
     row![
         text(format!("{count} selected"))
@@ -11759,28 +12334,28 @@ fn bulk_toolbar(app: &App) -> Element<'_, UiMessage> {
         button(text("Read").size(10))
             .padding([4, 6])
             .style(nav_button(false, SUCCESS))
-            .on_press(UiMessage::BulkApply(BulkAction::MarkRead)),
+            .on_press_maybe(app.action(UiMessage::BulkApply(BulkAction::MarkRead))),
         button(text("Unread").size(10))
             .padding([4, 6])
             .style(nav_button(false, COLD))
-            .on_press(UiMessage::BulkApply(BulkAction::MarkUnread)),
+            .on_press_maybe(app.action(UiMessage::BulkApply(BulkAction::MarkUnread))),
         button(text(if blue { "Move to Done" } else { "Done" }).size(10))
             .padding([4, 6])
             .style(nav_button(false, SUCCESS))
-            .on_press(UiMessage::BulkApply(if blue {
+            .on_press_maybe(app.action(UiMessage::BulkApply(if blue {
                 BulkAction::Dismiss
             } else {
                 BulkAction::Done
-            })),
+            }))),
         button(text("Spam").size(10))
             .padding([4, 6])
             .style(nav_button(false, SPAM))
-            .on_press(UiMessage::BulkApply(BulkAction::ReportSpam)),
+            .on_press_maybe(app.action(UiMessage::BulkApply(BulkAction::ReportSpam))),
         move_or_rescue,
         button(text("Trash").size(10))
             .padding([4, 6])
             .style(nav_button(false, DANGER))
-            .on_press(UiMessage::BulkApply(BulkAction::Trash)),
+            .on_press_maybe(app.action(UiMessage::BulkApply(BulkAction::Trash))),
         button(text("Clear").size(10))
             .padding([4, 6])
             .style(nav_button(false, MUTED))
@@ -11952,16 +12527,16 @@ fn task_rows(app: &App) -> Element<'_, UiMessage> {
                     button(text("Mark task done").size(11))
                         .padding([5, 8])
                         .style(nav_button(false, SUCCESS))
-                        .on_press(UiMessage::CompleteTask(task.id)),
+                        .on_press_maybe(app.action(UiMessage::CompleteTask(task.id))),
                     row![
                         button(text("Edit").size(10))
                             .padding([4, 7])
                             .style(nav_button(false, COLD))
-                            .on_press(UiMessage::EditTask(task.id)),
+                            .on_press_maybe(app.action(UiMessage::EditTask(task.id))),
                         button(text("Delete").size(10))
                             .padding([4, 7])
                             .style(nav_button(false, DANGER))
-                            .on_press(UiMessage::DeleteTask(task.id)),
+                            .on_press_maybe(app.action(UiMessage::DeleteTask(task.id))),
                     ]
                     .spacing(5),
                 ]
@@ -12057,7 +12632,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         .color(INK)]
     .spacing(6)
     .align_y(alignment::Vertical::Center);
-    if !collapsed && contact.is_some() {
+    if !collapsed && contact.is_some() && app.can_write() {
         sender = sender.push(reader_contact_button(id, accent));
     }
     let dkim = dkim_summary(message);
@@ -12093,7 +12668,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
             ]
             .spacing(4)
             .width(Length::Fill),
-            reader_toolbar::date(mail, collapsed),
+            reader_toolbar::date(mail, collapsed, app.can_write()),
         ]
         .spacing(12)
         .align_y(alignment::Vertical::Top),
@@ -12121,7 +12696,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     .spacing(if collapsed { 6 } else { 12 });
     if !collapsed {
         header = header
-            .push(reader_toolbar::commands(mail))
+            .push(reader_toolbar::commands(mail, app.can_write()))
             .push(reader_toolbar::workflow(app, mail, blocked));
         if let Some(editor) = app
             .reader_task_editor
@@ -12141,7 +12716,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         header = header.on_move(move |_| UiMessage::ShowReaderControls(id, true));
     }
     let reply_footer = || -> Element<'_, UiMessage> {
-        if blue || message.summary.inbox_class == InboxClass::Spam {
+        if app.can_write() && (blue || message.summary.inbox_class == InboxClass::Spam) {
             container(reader_toolbar::reply(message.summary.id))
                 .padding([12, 16])
                 .width(Length::Fill)
@@ -12219,7 +12794,11 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         header,
         stack![body, reader_hover::trigger(id, fold_on_hover)]
     ];
-    if let Some(footer) = reader_remote::footer(mail) {
+    if let Some(footer) = app
+        .can_write()
+        .then(|| reader_remote::footer(mail))
+        .flatten()
+    {
         reader = reader.push(footer);
     }
     reader
@@ -13389,6 +13968,13 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
     use keyboard::key::Named;
     use keyboard::Key;
 
+    if app.screen == Screen::Connection {
+        return if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+            connection::update(app, connection::Event::Close)
+        } else {
+            Task::none()
+        };
+    }
     if modifiers.control() || modifiers.alt() || modifiers.logo() {
         return Task::none();
     }
@@ -13404,7 +13990,9 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
         return Task::none();
     }
     if matches!(key.as_ref(), Key::Named(Named::Escape)) {
-        if app.screen == Screen::Waiting {
+        if app.screen == Screen::OpenPgpSettings && app.key_export.is_some() {
+            return update(app, UiMessage::CancelSecretKeyExport);
+        } else if app.screen == Screen::Waiting {
             return waiting::update(app, waiting::Event::Dismiss);
         } else if app.screen == Screen::RawMessage {
             if let Some(raw) = &app.raw_message {
@@ -13533,6 +14121,52 @@ fn create_new_composer(app: &mut App, account_id: AccountId) -> Task<UiMessage> 
     })
 }
 
+fn open_composer(app: &mut App, draft: Draft, mode: ComposeMode) -> Task<UiMessage> {
+    app.composer = Some(Composer::from_draft(draft, mode));
+    app.draft_security = None;
+    app.screen = Screen::Compose;
+    app.status = format!("{} draft opened", mode.title());
+    refresh_composer_data(app, true)
+}
+
+fn refresh_composer_data(app: &App, refresh_identities: bool) -> Task<UiMessage> {
+    let (Some(backend), Some(composer)) = (app.backend.clone(), app.composer.as_ref()) else {
+        return Task::none();
+    };
+    let id = composer.draft.id;
+    let revision = composer.draft.revision;
+    let security = Task::perform(load_draft_security(backend.clone(), id), move |result| {
+        UiMessage::DraftSecurityLoaded(id, revision, result)
+    });
+    if refresh_identities || composer.identities.is_empty() {
+        let account = composer.draft.content.account_id;
+        let identities = Task::perform(
+            async move {
+                backend
+                    .account_identities()
+                    .list(account)
+                    .await
+                    .map_err(|error| error.to_string())
+            },
+            move |result| UiMessage::ComposeIdentitiesLoaded(id, revision, result),
+        );
+        Task::batch([security, identities])
+    } else {
+        security
+    }
+}
+
+fn begin_add_attachment(app: &mut App, path: PathBuf) -> Task<UiMessage> {
+    let (Some(backend), Some(composer)) = (app.backend.clone(), app.composer.as_mut()) else {
+        return Task::none();
+    };
+    composer.busy = true;
+    Task::perform(
+        add_draft_attachment(backend, composer.draft.id, composer.draft.revision, path),
+        UiMessage::ComposeAttachmentAdded,
+    )
+}
+
 fn update_composer_text(app: &mut App, update: impl FnOnce(&mut Composer)) -> Task<UiMessage> {
     if let Some(composer) = app.composer.as_mut() {
         update(composer);
@@ -13571,6 +14205,7 @@ fn begin_save_compose(app: &mut App, intent: DraftSaveIntent) -> Task<UiMessage>
         }
     };
     let mut content = composer.draft.content.clone();
+    content.identity_id = composer.identity_id;
     content.to_addresses = to;
     content.cc_addresses = cc;
     content.bcc_addresses = bcc;
@@ -13776,14 +14411,10 @@ async fn load_account_editor(
     account: Account,
     mut smtp: Option<SmtpAccount>,
 ) -> Result<AccountEditor, String> {
-    let managed = match account.credential_ref.as_deref() {
-        Some(reference) if !backend.is_remote() => backend
-            .credentials()
-            .oauth_mail_status(reference)
-            .await
-            .map_err(|error| error.to_string())?,
-        _ => None,
-    };
+    let managed = backend
+        .oauth_account_status(account.id)
+        .await
+        .map_err(|error| error.to_string())?;
     let authentication = match account.credential_ref.as_deref() {
         Some(reference) => {
             if backend
@@ -14021,16 +14652,11 @@ async fn enqueue_draft(
     backend: Backend,
     id: DraftId,
     revision: u32,
-    allow_ineligible_signing_key: bool,
+    review: DraftSendReview,
 ) -> Result<Submission, String> {
     backend
         .outbox()
-        .enqueue_with_openpgp_override(
-            id,
-            revision,
-            SendingLimits::default(),
-            allow_ineligible_signing_key,
-        )
+        .enqueue_reviewed(id, revision, SendingLimits::default(), review)
         .await
         .map_err(|error| error.to_string())
 }
@@ -14173,6 +14799,12 @@ async fn bootstrap_backend(backend: Backend) -> Result<Bootstrap, String> {
         .await
         .map_err(|error| error.to_string())?
         .unwrap_or(false);
+    let desktop_notifications = backend
+        .preferences()
+        .get::<bool>("gui.desktop_notifications")
+        .await
+        .map_err(|error| error.to_string())?
+        .unwrap_or(true);
     let allow_executable_attachments = backend
         .preferences()
         .get::<bool>(ALLOW_EXECUTABLE_ATTACHMENTS_PREFERENCE)
@@ -14230,6 +14862,7 @@ async fn bootstrap_backend(backend: Backend) -> Result<Bootstrap, String> {
         ]),
         appearance,
         compact_rows,
+        desktop_notifications,
         allow_executable_attachments,
         external_editor,
         smtp_worker,
@@ -14366,6 +14999,24 @@ async fn load_folder_page(
         .map_err(|error| error.to_string())
 }
 
+async fn load_sent_page(
+    backend: Backend,
+    cursor: Option<String>,
+    page_size: usize,
+) -> Result<PagedMessages, String> {
+    backend
+        .messages()
+        .list_sent(page_size, cursor)
+        .await
+        .map(|page| PagedMessages {
+            items: page.items,
+            next_cursor: page.next_cursor,
+            index_complete: true,
+            content_complete: true,
+        })
+        .map_err(|error| error.to_string())
+}
+
 async fn load_folders(backend: Backend) -> Result<Vec<Folder>, String> {
     backend
         .folders()
@@ -14428,7 +15079,10 @@ fn refresh_active_filtered_list(app: &mut App) -> Task<UiMessage> {
     let Some(backend) = app.backend.clone() else {
         return Task::none();
     };
-    if !matches!(app.scope, ListScope::Search(_) | ListScope::Folder(..)) {
+    if !matches!(
+        app.scope,
+        ListScope::Search(_) | ListScope::Folder(..) | ListScope::Sent
+    ) {
         return Task::none();
     }
     let scope = app.scope.clone();
@@ -14456,7 +15110,8 @@ async fn reload_filtered_list(
             load_search_page(backend.clone(), queue, query.clone(), None, depth).await?
         }
         ListScope::Folder(id, _) => load_folder_page(backend.clone(), *id, None, depth).await?,
-        _ => unreachable!("only search and folder lists can use this refresh"),
+        ListScope::Sent => load_sent_page(backend.clone(), None, depth).await?,
+        _ => unreachable!("only filtered lists can use this refresh"),
     };
     extend_loaded_pages(
         &backend,
@@ -14497,6 +15152,7 @@ async fn load_more(
             })
             .map_err(|error| error.to_string()),
         ListScope::Folder(id, _) => load_folder_page(backend, id, Some(cursor), page_size).await,
+        ListScope::Sent => load_sent_page(backend, Some(cursor), page_size).await,
         ListScope::Person(_, addresses) => {
             load_sender_messages(backend, queue, addresses, Some(cursor), page_size).await
         }
@@ -14789,9 +15445,11 @@ fn expanded_user_path(value: &str) -> Result<PathBuf, String> {
 }
 
 async fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
         .open(path)
         .await
         .map_err(|error| format!("could not create {}: {error}", path.display()))?;
@@ -14876,6 +15534,22 @@ async fn export_target(
             let bytes = backend
                 .openpgp()
                 .export_public_certificate(&fingerprint)
+                .await
+                .map_err(|error| error.to_string())?;
+            write_new_file(path, &bytes).await?;
+        }
+        ExportTarget::SoftwareSecretKey {
+            account_id,
+            fingerprint,
+            mut passphrase,
+        } => {
+            let bytes = backend
+                .openpgp()
+                .export_software_secret_key(
+                    account_id,
+                    &fingerprint,
+                    lizard_mail_backend::SecretValue::new(std::mem::take(&mut *passphrase)),
+                )
                 .await
                 .map_err(|error| error.to_string())?;
             write_new_file(path, &bytes).await?;
@@ -17161,12 +17835,15 @@ async fn save_storage_account(
     backend: Backend,
     settings: StorageAccountSettings,
 ) -> Result<String, String> {
-    let quota = parse_optional_bytes(&settings.quota)?;
-    backend
-        .storage()
-        .set_account_quota(settings.account_id, quota)
-        .await
-        .map_err(|error| error.to_string())?;
+    let remote = backend.is_remote();
+    if !remote {
+        let quota = parse_optional_bytes(&settings.quota)?;
+        backend
+            .storage()
+            .set_account_quota(settings.account_id, quota)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     backend
         .data_lifecycle()
         .set_body_policy(AccountBodyPolicy {
@@ -17178,7 +17855,12 @@ async fn save_storage_account(
         })
         .await
         .map_err(|error| error.to_string())?;
-    Ok("Storage quota and offline policy saved".into())
+    Ok(if remote {
+        "Offline policy saved"
+    } else {
+        "Storage quota and offline policy saved"
+    }
+    .into())
 }
 
 async fn run_retention(backend: Backend, account_id: AccountId) -> Result<String, String> {
@@ -17280,6 +17962,7 @@ fn save_preferences_task(app: &App) -> Task<UiMessage> {
     };
     let appearance = app.appearance.preference_value().to_owned();
     let compact_rows = app.compact_rows;
+    let desktop_notifications = app.notifications.enabled;
     let allow_executable_attachments = app.allow_executable_attachments;
     let external_editor = app.external_editor.clone();
     Task::perform(
@@ -17291,6 +17974,10 @@ fn save_preferences_task(app: &App) -> Task<UiMessage> {
                 .map_err(|error| error.to_string())?;
             preferences
                 .set("gui.compact_rows", &compact_rows)
+                .await
+                .map_err(|error| error.to_string())?;
+            preferences
+                .set("gui.desktop_notifications", &desktop_notifications)
                 .await
                 .map_err(|error| error.to_string())?;
             preferences
@@ -17545,13 +18232,6 @@ fn pending_submission_count(values: &[Submission]) -> usize {
         .count()
 }
 
-fn sent_submission_count(values: &[Submission]) -> usize {
-    values
-        .iter()
-        .filter(|submission| submission.status == SubmissionStatus::Sent)
-        .count()
-}
-
 fn human_bytes(value: u64) -> String {
     if value >= 1024 * 1024 {
         format!("{:.1} MiB", value as f64 / (1024.0 * 1024.0))
@@ -17753,6 +18433,12 @@ fn panel(background: Color, line: Color) -> impl Fn(&Theme) -> container::Style 
 
 fn nav_button(active: bool, accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
+        if status == button::Status::Disabled {
+            return button::Style {
+                text_color: MUTED,
+                ..button::Style::default()
+            };
+        }
         let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let background = if active {
             Color::from_rgba(accent.r, accent.g, accent.b, 0.22)
@@ -18807,7 +19493,15 @@ mod tests {
             draft = save_draft(backend.clone(), draft.id, draft.revision, content)
                 .await
                 .expect("save draft");
-            let submission = enqueue_draft(backend.clone(), draft.id, draft.revision, false)
+            let identity = backend.account_identities()
+                .get(draft.content.identity_id.expect("saved From identity"))
+                .await
+                .expect("load reviewed From identity");
+            let submission = enqueue_draft(backend.clone(), draft.id, draft.revision, DraftSendReview {
+                identity_id: identity.id,
+                identity_revision: identity.revision,
+                signing_key_override: None,
+            })
                 .await
                 .expect("queue draft");
             assert_eq!(submission.status, SubmissionStatus::Pending);

@@ -72,6 +72,15 @@ impl Runtime {
         })
     }
 
+    pub fn lock_pairing(&self) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        protect_file(&mut options);
+        let lock = options.open(self.0.join("pairing.lock"))?;
+        FileExt::try_lock_exclusive(&lock)?;
+        Ok(lock)
+    }
+
     pub fn lookup(&self) -> io::Result<Option<(u16, Token)>> {
         let Some(record) = read_record::<Record>(&self.0.join("local.json"), 256)? else {
             return Ok(None);

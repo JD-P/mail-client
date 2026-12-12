@@ -18,10 +18,17 @@ pub(super) async fn dispatch(
     operation: &str,
     access: Access,
     local: bool,
+    token: &super::Token,
     args: &[u8],
 ) -> Reply {
     if operation.starts_with("imap/") || operation.starts_with("caldav/") {
         return super::engines::dispatch(backend, operation, access, args).await;
+    }
+    if operation.starts_with("oauth/") && access != Access::Admin {
+        return reply(
+            StatusCode::FORBIDDEN,
+            &"Account administration permission required",
+        );
     }
     macro_rules! arguments {
         ($ty:ty) => {
@@ -32,6 +39,38 @@ pub(super) async fn dispatch(
         };
     }
     match operation {
+        "oauth/begin" => {
+            let (config, setup, port) = arguments!((OAuthMailConfig, OAuthAccountSetup, u16));
+            outcome(
+                backend
+                    .accounts()
+                    .begin_frontend_oauth_mail(token.owner_tag(), config, setup, port)
+                    .await,
+            )
+        }
+        "oauth/finish" => {
+            let (attempt, callback) = arguments!((uuid::Uuid, crate::oauth::ForwardedOAuthCode));
+            outcome(
+                backend
+                    .accounts()
+                    .finish_frontend_oauth_mail(token.owner_tag(), attempt, callback)
+                    .await,
+            )
+        }
+        "oauth/cancel" => {
+            let (attempt,) = arguments!((uuid::Uuid,));
+            backend
+                .credentials()
+                .cancel_frontend_oauth_mail(token.owner_tag(), attempt)
+                .await;
+            outcome(Ok(()))
+        }
+        "oauth/status" => outcome(
+            backend
+                .accounts()
+                .oauth_mail_status(arguments!((AccountId,)).0)
+                .await,
+        ),
         "events/cursor" => outcome(backend.current_change_cursor().await),
         "events/changes_since" => {
             let (cursor, limit) = arguments!((ChangeCursor, usize));
@@ -143,6 +182,15 @@ pub(super) async fn dispatch(
                 backend
                     .openpgp()
                     .import_software_secret_key(id, bytes, SecretValue::new(passphrase))
+                    .await,
+            )
+        }
+        "local/export_secret_key" if local => {
+            let (id, fingerprint, passphrase) = arguments!((AccountId, String, String));
+            outcome(
+                backend
+                    .openpgp()
+                    .export_software_secret_key(id, &fingerprint, SecretValue::new(passphrase))
                     .await,
             )
         }
@@ -328,17 +376,30 @@ impl MailClient {
         }
     }
 
-    /// Connect or reconnect mail on this machine using the system browser.
+    pub async fn oauth_account_status(
+        &self,
+        account: AccountId,
+    ) -> Result<Option<OAuthAccountStatus>> {
+        match self {
+            Self::Embedded(backend) => backend.accounts().oauth_mail_status(account).await,
+            Self::Http(http) => Ok(http
+                .call_if_supported("oauth/status", &(account,))
+                .await?
+                .flatten()),
+        }
+    }
+
+    /// Connect or reconnect mail using the frontend machine's system browser.
     pub async fn connect_oauth_mail(
         &self,
         config: OAuthMailConfig,
         setup: OAuthAccountSetup,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<OAuthConnectedAccount> {
-        if self.is_remote() {
-            return Err(BackendError::InvalidInput(
-                "connect this OAuth account on the machine running the backend".into(),
-            ));
+        if let Self::Http(http) = self {
+            if !http.is_local() {
+                return connect_frontend_oauth(http, config, setup, cancel).await;
+            }
         }
         let authorization = self
             .credentials()
@@ -374,6 +435,72 @@ impl MailClient {
     pub fn events(&self) -> Events<'_> {
         Events(self)
     }
+}
+
+async fn connect_frontend_oauth(
+    http: &super::HttpClient,
+    config: OAuthMailConfig,
+    setup: OAuthAccountSetup,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<OAuthConnectedAccount> {
+    use crate::oauth::BrowserCallback;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let callback = BrowserCallback::bind().await?;
+    let provider = config.registration.provider;
+    // Complete the begin request before acting on cancellation so a successful
+    // response can always be cancelled using its attempt ID.
+    let authorization: OAuthAuthorization = timeout(
+        Duration::from_secs(20),
+        http.call_if_supported("oauth/begin", &(config, setup, callback.port())),
+    )
+    .await
+    .map_err(|_| {
+        BackendError::OAuthUnavailable("the backend did not start browser sign-in in time")
+    })??
+    .ok_or(BackendError::OAuthUnavailable(
+        "update the remote backend to use browser sign-in",
+    ))?;
+    let cancel_attempt = || async {
+        let _ = timeout(
+            Duration::from_secs(5),
+            http.call::<()>("oauth/cancel", &(authorization.attempt,)),
+        )
+        .await;
+    };
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(BackendError::OAuthUnavailable("browser sign-in was cancelled")),
+        response = async {
+            let state = callback.state_for(provider, &authorization)?;
+            authorization.open_browser().await?;
+            callback.wait(state).await
+        } => response,
+    };
+    let code = match response {
+        Ok(code) => code,
+        Err(error) => {
+            cancel_attempt().await;
+            return Err(error);
+        }
+    };
+    let arguments = (authorization.attempt, code);
+    let finish = timeout(
+        Duration::from_secs(30),
+        http.call("oauth/finish", &arguments),
+    );
+    tokio::pin!(finish);
+    let result = tokio::select! {
+        result = &mut finish => result,
+        _ = cancel.cancelled() => {
+            cancel_attempt().await;
+            finish.await
+        }
+    };
+    result.map_err(|_| {
+        BackendError::OAuthUnavailable("the backend did not finish browser sign-in in time")
+    })?
 }
 
 pub struct Preferences<'a>(&'a MailClient);
@@ -564,6 +691,34 @@ impl operations::CalendarAccounts<'_> {
 }
 
 impl operations::OpenPgp<'_> {
+    pub async fn export_software_secret_key(
+        &self,
+        id: AccountId,
+        fingerprint: &str,
+        passphrase: SecretValue,
+    ) -> Result<Vec<u8>> {
+        if self.0.is_remote() {
+            return Err(BackendError::InvalidInput(
+                "Export software secret keys on the backend host".into(),
+            ));
+        }
+        match self.0 {
+            MailClient::Embedded(backend) => {
+                backend
+                    .openpgp()
+                    .export_software_secret_key(id, fingerprint, passphrase)
+                    .await
+            }
+            MailClient::Http(http) => {
+                http.call(
+                    "local/export_secret_key",
+                    &(id, fingerprint, passphrase.expose()),
+                )
+                .await
+            }
+        }
+    }
+
     pub async fn import_software_secret_key(
         &self,
         id: AccountId,

@@ -594,6 +594,7 @@ impl Server {
             };
         }
         let limit = match operation.as_str() {
+            "oauth/begin" | "oauth/finish" | "oauth/cancel" | "oauth/status" => 64 * 1024,
             "drafts/add_attachment"
             | "local/import_secret_key"
             | "messages/ingest"
@@ -619,7 +620,15 @@ impl Server {
         } else {
             None
         };
-        operations::dispatch(&self.backend, &operation, access, local, &bytes.bytes).await
+        operations::dispatch(
+            &self.backend,
+            &operation,
+            access,
+            local,
+            &grant.token,
+            &bytes.bytes,
+        )
+        .await
     }
 
     async fn authorize(&self, request: &Request<Incoming>) -> crate::Result<Option<Grant>> {

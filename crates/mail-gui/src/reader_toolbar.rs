@@ -178,7 +178,11 @@ fn trash(mail: &LoadedMail) -> Element<'static, UiMessage> {
     }
 }
 
-pub(super) fn date(mail: &LoadedMail, collapsed: bool) -> Element<'static, UiMessage> {
+pub(super) fn date(
+    mail: &LoadedMail,
+    collapsed: bool,
+    can_write: bool,
+) -> Element<'static, UiMessage> {
     let summary = &mail.message.summary;
     let mut details = column![text(format_local_datetime(
         summary.received_at,
@@ -197,7 +201,7 @@ pub(super) fn date(mail: &LoadedMail, collapsed: bool) -> Element<'static, UiMes
             Style::Outline,
             Some(UiMessage::ShowReaderControls(summary.id, true)),
         ));
-    } else if !mail.needs_sender_review() && summary.inbox_class != InboxClass::Spam {
+    } else if can_write && !mail.needs_sender_review() && summary.inbox_class != InboxClass::Spam {
         let calendar = container(column![
             Space::new(0, 4),
             horizontal_rule(1).style(super::rule_style(INK)),
@@ -226,11 +230,11 @@ pub(super) fn date(mail: &LoadedMail, collapsed: bool) -> Element<'static, UiMes
     details.into()
 }
 
-pub(super) fn commands(mail: &LoadedMail) -> Element<'static, UiMessage> {
+pub(super) fn commands(mail: &LoadedMail, can_write: bool) -> Element<'static, UiMessage> {
     let summary = &mail.message.summary;
     let spam = summary.inbox_class == InboxClass::Spam;
     let mut actions = row![].spacing(8).align_y(alignment::Vertical::Center);
-    if !spam {
+    if can_write && !spam {
         if !mail.needs_sender_review() {
             actions = actions.push(reply(summary.id));
         }
@@ -243,16 +247,16 @@ pub(super) fn commands(mail: &LoadedMail) -> Element<'static, UiMessage> {
             Some(UiMessage::Move(message_move::Event::Open(summary.id))),
         ));
     }
-    actions
-        .push(Space::with_width(Length::Fill))
-        .push(action(
-            "Security",
-            "See signatures, security findings, and the raw message.",
-            Style::Quiet,
-            UiMessage::OpenSecurityEvidence(summary.id),
-        ))
-        .push(trash(mail))
-        .into()
+    actions = actions.push(Space::with_width(Length::Fill)).push(action(
+        "Security",
+        "See signatures, security findings, and the raw message.",
+        Style::Quiet,
+        UiMessage::OpenSecurityEvidence(summary.id),
+    ));
+    if can_write {
+        actions = actions.push(trash(mail));
+    }
+    actions.into()
 }
 
 pub(super) fn workflow(app: &App, mail: &LoadedMail, blocked: bool) -> Element<'static, UiMessage> {
@@ -298,6 +302,13 @@ pub(super) fn workflow(app: &App, mail: &LoadedMail, blocked: bool) -> Element<'
     ]
     .spacing(9)
     .align_y(alignment::Vertical::Center);
+    if !app.can_write() {
+        return container(group)
+            .padding([6, 9])
+            .width(Length::Fill)
+            .style(|_| container::background(WORKFLOW_BG).border(border::rounded(7)))
+            .into();
+    }
     let mut controls = row![group].spacing(7).align_y(alignment::Vertical::Center);
     if queue == Some(Queue::Spam) {
         controls = controls.push(action(

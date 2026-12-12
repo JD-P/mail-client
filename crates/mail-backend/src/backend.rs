@@ -3140,38 +3140,108 @@ impl Accounts {
     pub async fn finish_oauth_mail(
         &self,
         attempt: Uuid,
-        mut setup: crate::OAuthAccountSetup,
+        setup: crate::OAuthAccountSetup,
     ) -> Result<crate::OAuthConnectedAccount> {
-        require_nonempty("account name", &setup.name)?;
-        setup.trusted_authserv_ids =
-            crate::delivery_auth::normalize_trusted_authserv_ids(setup.trusted_authserv_ids)?;
+        let setup = checked_oauth_account_setup(setup)?;
         let accounts = self.clone();
         tokio::spawn(async move {
             let (reference, imap, smtp) =
                 accounts.0.credentials().finish_oauth_mail(attempt).await?;
-            let result = accounts
-                .attach_oauth_mail(setup, &reference, imap, smtp)
-                .await;
-            if result.is_err() {
-                let queued = {
-                    let connection = accounts.0.inner.connection.lock().await;
-                    accounts
-                        .0
-                        .queue_managed_credential_cleanup_on(
-                            &connection,
-                            &reference,
-                            Utc::now().timestamp(),
-                        )
-                        .await
-                };
-                if matches!(queued, Ok(true)) {
-                    let _ = accounts.0.drain_credential_cleanup(16).await;
-                }
-            }
-            result
+            accounts
+                .complete_oauth_mail(setup, reference, imap, smtp)
+                .await
         })
         .await
         .map_err(|_| BackendError::OAuthUnavailable("account connection stopped"))?
+    }
+
+    pub(crate) async fn begin_frontend_oauth_mail(
+        &self,
+        owner: [u8; 32],
+        config: crate::OAuthMailConfig,
+        setup: crate::OAuthAccountSetup,
+        port: u16,
+    ) -> Result<crate::OAuthAuthorization> {
+        let setup = checked_oauth_account_setup(setup)?;
+        let previous = match setup.account_id {
+            Some(id) => {
+                let account = self.get(id).await?;
+                if account.kind != AccountKind::Imap {
+                    return Err(BackendError::InvalidInput(
+                        "OAuth requires an IMAP account".into(),
+                    ));
+                }
+                account.credential_ref
+            }
+            None => None,
+        };
+        if previous != setup.previous_reference {
+            return Err(BackendError::Conflict(
+                "account credentials changed before browser sign-in".into(),
+            ));
+        }
+        self.0
+            .credentials()
+            .begin_frontend_oauth_mail(owner, config, setup, port)
+            .await
+    }
+
+    pub(crate) async fn finish_frontend_oauth_mail(
+        &self,
+        owner: [u8; 32],
+        attempt: Uuid,
+        callback: crate::oauth::ForwardedOAuthCode,
+    ) -> Result<crate::OAuthConnectedAccount> {
+        let accounts = self.clone();
+        tokio::spawn(async move {
+            let (setup, reference, imap, smtp) = accounts
+                .0
+                .credentials()
+                .finish_frontend_oauth_mail(owner, attempt, callback)
+                .await?;
+            accounts
+                .complete_oauth_mail(setup, reference, imap, smtp)
+                .await
+        })
+        .await
+        .map_err(|_| BackendError::OAuthUnavailable("account connection stopped"))?
+    }
+
+    pub(crate) async fn oauth_mail_status(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Option<crate::OAuthAccountStatus>> {
+        let account = self.get(account_id).await?;
+        match account.credential_ref {
+            Some(reference) => self.0.credentials().oauth_mail_status(&reference).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn complete_oauth_mail(
+        &self,
+        setup: crate::OAuthAccountSetup,
+        reference: String,
+        imap: ImapSettings,
+        smtp: Option<crate::SmtpSettings>,
+    ) -> Result<crate::OAuthConnectedAccount> {
+        let result = self.attach_oauth_mail(setup, &reference, imap, smtp).await;
+        if result.is_err() {
+            let queued = {
+                let connection = self.0.inner.connection.lock().await;
+                self.0
+                    .queue_managed_credential_cleanup_on(
+                        &connection,
+                        &reference,
+                        Utc::now().timestamp(),
+                    )
+                    .await
+            };
+            if matches!(queued, Ok(true)) {
+                let _ = self.0.drain_credential_cleanup(16).await;
+            }
+        }
+        result
     }
 
     async fn attach_oauth_mail(
@@ -4712,6 +4782,97 @@ impl Messages {
             filter.sort,
         )
         .await
+    }
+
+    /// Show canonical copies from both SMTP submissions and synced Sent mailboxes.
+    pub async fn list_sent(
+        &self,
+        page_size: usize,
+        cursor: Option<String>,
+    ) -> Result<Page<MessageSummary>> {
+        let mut clauses = vec![
+            PUBLISHED_MAIL_PREDICATE.into(),
+            r#"m.id IN (
+                SELECT sent_message_id FROM submissions WHERE status = 'sent'
+                UNION
+                SELECT mi.message_id FROM message_instances mi
+                JOIN folders f ON f.id = mi.folder_id
+                LEFT JOIN imap_mailbox_state imap ON imap.folder_id = f.id
+                WHERE f.kind = 'remote' AND COALESCE(imap.remote_present, 1) = 1 AND (
+                    EXISTS (SELECT 1 FROM json_each(imap.attributes_json) flag
+                            WHERE flag.value = '\Sent' COLLATE NOCASE)
+                    OR (lower(f.remote_name) IN ('sent', 'sent items', 'sent mail')
+                        AND NOT EXISTS (
+                            SELECT 1 FROM folders other
+                            JOIN imap_mailbox_state mailbox ON mailbox.folder_id = other.id
+                            JOIN json_each(mailbox.attributes_json) flag
+                            WHERE other.account_id = f.account_id AND mailbox.remote_present = 1
+                              AND flag.value = '\Sent' COLLATE NOCASE
+                        ))
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM messages copy
+                    JOIN sent_reconciliation sr ON sr.rfc_message_id = copy.rfc_message_id
+                    JOIN messages sent ON sent.id = sr.message_id
+                    WHERE copy.id = mi.message_id AND sent.id != copy.id
+                      AND sr.account_id = mi.account_id
+                      AND sent.from_identity = copy.from_identity COLLATE BINARY
+                )
+            )"#
+            .into(),
+        ];
+        let sort = MessageSort::ReceivedNewest;
+        let mut parameters = Vec::new();
+        apply_cursor(&mut clauses, &mut parameters, cursor.as_deref(), sort)?;
+        let connection = self.0.inner.connection.lock().await;
+        query_page_on(&connection, clauses, parameters, page_size, sort).await
+    }
+
+    /// Filter fresh delivery events against the current inbox and notification policy.
+    pub async fn eligible_desktop_notifications(
+        &self,
+        messages: Vec<MessageId>,
+        since: i64,
+    ) -> Result<Vec<MessageId>> {
+        if messages.is_empty() {
+            return Ok(Vec::new());
+        }
+        if messages.len() > 1_024 {
+            return Err(BackendError::InvalidInput(
+                "Too many messages in one notification request".into(),
+            ));
+        }
+        let now = Utc::now().timestamp();
+        let since = since.max(now - 10 * 60);
+        let connection = self.0.inner.connection.lock().await;
+        let mut rows = connection
+            .query(
+                &format!(
+                    r#"SELECT m.id FROM messages m
+                    JOIN contact_addresses ca ON ca.address = m.from_identity COLLATE BINARY
+                    LEFT JOIN contact_relationships cr ON cr.contact_id = ca.contact_id
+                    LEFT JOIN thread_work_state tw ON tw.thread_id = m.thread_id
+                    WHERE m.id IN (SELECT value FROM json_each(?1))
+                      AND m.received_at >= ?2
+                      AND m.is_read = 0 AND m.muted = 0 AND COALESCE(cr.notify, 1) = 1
+                      AND COALESCE(m.snoozed_until, 0) <= ?3
+                      AND COALESCE(tw.snoozed_until, 0) <= ?3
+                      AND NOT ({SPAM_PREDICATE}) AND {PUBLISHED_MAIL_PREDICATE}
+                      AND EXISTS (
+                          SELECT 1 FROM message_instances mi
+                          JOIN folders f ON f.id = mi.folder_id
+                          LEFT JOIN imap_mailbox_state imap ON imap.folder_id = f.id
+                          WHERE mi.message_id = m.id AND COALESCE(imap.remote_present, 1) = 1
+                            AND f.remote_name = 'INBOX' COLLATE NOCASE
+                      )"#
+                ),
+                (serde_json::to_string(&messages)?, since, now),
+            )
+            .await?;
+        let mut eligible = Vec::new();
+        while let Some(row) = rows.next().await? {
+            eligible.push(parse_id(row.get(0)?, "message")?);
+        }
+        Ok(eligible)
     }
 
     /// Return Spam whose explicit retention clock has elapsed. The clock is
@@ -8732,6 +8893,15 @@ async fn insert_contact_history_on(
         )
         .await?;
     Ok(())
+}
+
+fn checked_oauth_account_setup(
+    mut setup: crate::OAuthAccountSetup,
+) -> Result<crate::OAuthAccountSetup> {
+    require_nonempty("account name", &setup.name)?;
+    setup.trusted_authserv_ids =
+        crate::delivery_auth::normalize_trusted_authserv_ids(setup.trusted_authserv_ids)?;
+    Ok(setup)
 }
 
 fn require_nonempty(label: &str, value: &str) -> Result<()> {

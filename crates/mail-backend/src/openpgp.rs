@@ -264,6 +264,81 @@ impl OpenPgp {
         Ok(self.load_certificate(fingerprint).await?.bytes)
     }
 
+    /// Export a managed software key as a passphrase-protected transferable key.
+    pub async fn export_software_secret_key(
+        &self,
+        account_id: AccountId,
+        fingerprint_value: &str,
+        passphrase: SecretValue,
+    ) -> Result<Vec<u8>> {
+        if passphrase.expose().trim().is_empty() {
+            return Err(BackendError::InvalidInput(
+                "Enter a passphrase to protect the exported key".into(),
+            ));
+        }
+        let key_fingerprint = normalize_fingerprint(fingerprint_value)?;
+        let reference = {
+            let connection = self.0.inner.connection.lock().await;
+            let mut rows = connection
+                .query(
+                    "SELECT credential_ref FROM openpgp_secret_key_providers WHERE account_id = ?1 AND fingerprint = ?2 AND kind = 'software'",
+                    (account_id.to_string(), key_fingerprint.clone()),
+                )
+                .await?;
+            rows.next()
+                .await?
+                .ok_or_else(|| not_found("software OpenPGP key", &key_fingerprint))?
+                .get::<Option<String>>(0)?
+                .ok_or_else(|| {
+                    BackendError::OpenPgp("software key has no credential reference".into())
+                })?
+        };
+        let stored = self
+            .0
+            .inner
+            .credentials
+            .resolve_openpgp_secret(&reference)
+            .await?;
+        tokio::task::spawn_blocking(move || {
+            let mut secret = parse_secret_key(stored.key.as_ref())?;
+            if fingerprint(&secret.primary_key) != key_fingerprint {
+                return Err(BackendError::OpenPgp(
+                    "the stored key fingerprint does not match".into(),
+                ));
+            }
+            let current = Password::from(stored.passphrase.expose());
+            let password = Password::from(passphrase.expose());
+            secret
+                .primary_key
+                .remove_password(&current)
+                .map_err(openpgp_error)?;
+            secret
+                .primary_key
+                .set_password(thread_rng(), &password)
+                .map_err(openpgp_error)?;
+            for subkey in &mut secret.secret_subkeys {
+                subkey
+                    .key
+                    .remove_password(&current)
+                    .map_err(openpgp_error)?;
+                subkey
+                    .key
+                    .set_password(thread_rng(), &password)
+                    .map_err(openpgp_error)?;
+            }
+            // Binary transferable keys fit the same import path and size limit.
+            let bytes = secret.to_bytes().map_err(openpgp_error)?;
+            if bytes.len() > MAX_SECRET_KEY_BYTES {
+                return Err(BackendError::InvalidInput(
+                    "The protected key exceeds the OpenPGP secret-key size limit".into(),
+                ));
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|error| BackendError::OpenPgp(format!("key export task failed: {error}")))?
+    }
+
     pub async fn certificate(&self, fingerprint: &str) -> Result<OpenPgpCertificate> {
         Ok(self.load_certificate(fingerprint).await?.summary)
     }
@@ -4716,6 +4791,87 @@ mod tests {
             .unwrap();
         assert!(results.items.is_empty());
         assert!(!results.content_results_complete);
+    }
+
+    #[tokio::test]
+    async fn software_secret_export_reprotects_every_secret_packet() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut config = BackendConfig::new(profile.path());
+        config.credential_storage = CredentialStoragePolicy::ProfileOnly;
+        let backend = Backend::open(config).await.unwrap();
+        let account = backend
+            .accounts()
+            .add(NewAccount {
+                name: "Local key holder".into(),
+                kind: AccountKind::Local,
+                credential_ref: None,
+                imap: None,
+            })
+            .await
+            .unwrap();
+        let mut original = SecretKeyParamsBuilder::default()
+            .version(KeyVersion::V6)
+            .key_type(KeyType::Ed25519)
+            .can_sign(true)
+            .can_certify(true)
+            .primary_user_id("Reader <reader@example.test>".into())
+            .subkey(
+                SubkeyParamsBuilder::default()
+                    .version(KeyVersion::V6)
+                    .key_type(KeyType::X25519)
+                    .can_encrypt(EncryptionCaps::All)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap()
+            .generate(thread_rng())
+            .unwrap();
+        let old_passphrase = Password::from("fixture import passphrase");
+        original
+            .primary_key
+            .set_password(thread_rng(), &old_passphrase)
+            .unwrap();
+        original.secret_subkeys[0]
+            .key
+            .set_password(thread_rng(), &old_passphrase)
+            .unwrap();
+
+        let openpgp = backend.openpgp();
+        let provider = openpgp
+            .import_software_secret_key(
+                account.id,
+                original.to_bytes().unwrap(),
+                SecretValue::new("fixture import passphrase"),
+            )
+            .await
+            .unwrap();
+        assert!(openpgp
+            .export_software_secret_key(account.id, &provider.fingerprint, SecretValue::new("  "),)
+            .await
+            .is_err());
+        let bytes = openpgp
+            .export_software_secret_key(
+                account.id,
+                &provider.fingerprint,
+                SecretValue::new("fixture export passphrase"),
+            )
+            .await
+            .unwrap();
+        let mut exported = parse_secret_key(&bytes).unwrap();
+        assert_eq!(fingerprint(&exported.primary_key), provider.fingerprint);
+        let password = Password::from("fixture export passphrase");
+        assert!(exported.primary_key.secret_params().is_encrypted());
+        assert!(exported
+            .primary_key
+            .remove_password(&old_passphrase)
+            .is_err());
+        exported.primary_key.remove_password(&password).unwrap();
+        assert_eq!(exported.secret_subkeys.len(), 1);
+        for subkey in &mut exported.secret_subkeys {
+            assert!(subkey.key.secret_params().is_encrypted());
+            subkey.key.remove_password(&password).unwrap();
+        }
     }
 
     #[tokio::test]

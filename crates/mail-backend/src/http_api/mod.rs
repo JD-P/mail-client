@@ -14,7 +14,7 @@ pub use auth::{Access, Device, Devices, PairRequest, PairResponse, Token};
 pub use client::{HttpClient, MailClient};
 pub use command::run_command;
 pub use engines::CalDavClient;
-pub use profile::pair_profile;
+pub use profile::{pair_profile, pair_profile_from_invite, profile_connection, ProfileConnection};
 pub use server::{run_local, run_server, ServerMode};
 
 use serde::{Deserialize, Serialize};

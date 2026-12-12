@@ -4957,7 +4957,12 @@ fn draw_outgoing(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                 .filter(|submission| {
                     submission.status != lizard_mail_backend::SubmissionStatus::Sent
                 })
-                .map(|submission| submission_item(submission, !app.backend.is_remote()))
+                .map(|submission| {
+                    submission_item(
+                        submission,
+                        app.backend.access() == lizard_mail_backend::http_api::Access::Admin,
+                    )
+                })
                 .collect::<Vec<_>>(),
         ),
     };

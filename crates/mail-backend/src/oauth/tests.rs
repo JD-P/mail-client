@@ -321,6 +321,110 @@ async fn oauth_sign_in_rotation_revocation_and_outbox_reconnect() {
 }
 
 #[tokio::test]
+async fn paired_device_completes_oauth_using_its_own_browser_callback() {
+    let (endpoint, mut requests, provider) = mock_provider(vec![(
+        StatusCode::OK,
+        r#"{"access_token":"frontend-access","token_type":"Bearer","expires_in":3600,"refresh_token":"frontend-refresh"}"#,
+    )]).await;
+    let profile = tempfile::tempdir().unwrap();
+    let mut backend_config = BackendConfig::new(profile.path());
+    backend_config.credential_storage = CredentialStoragePolicy::ProfileOnly;
+    let backend = Backend::open(backend_config).await.unwrap();
+    backend.credentials().test_oauth_token_endpoint(endpoint);
+    let accounts = backend.accounts();
+    let owner = [17; 32];
+    let other = [28; 32];
+    let callback = BrowserCallback::bind().await.unwrap();
+    let authorization = accounts
+        .begin_frontend_oauth_mail(owner, config(), setup(), callback.port())
+        .await
+        .unwrap();
+    let state = callback
+        .state_for(OAuthProvider::Google, &authorization)
+        .unwrap();
+    assert!(callback
+        .state_for(OAuthProvider::Microsoft, &authorization)
+        .is_err());
+
+    backend
+        .credentials()
+        .cancel_frontend_oauth_mail(other, authorization.attempt)
+        .await;
+    assert!(accounts
+        .finish_frontend_oauth_mail(
+            other,
+            authorization.attempt,
+            ForwardedOAuthCode {
+                code: "unused".into(),
+                state: state.to_string()
+            },
+        )
+        .await
+        .is_err());
+    assert!(accounts
+        .finish_oauth_mail(authorization.attempt, setup())
+        .await
+        .is_err());
+    assert!(accounts
+        .finish_frontend_oauth_mail(
+            owner,
+            authorization.attempt,
+            ForwardedOAuthCode {
+                code: "unused".into(),
+                state: "wrong".into()
+            },
+        )
+        .await
+        .is_err());
+    assert!(requests.try_recv().is_err());
+
+    let (forwarded, browser_params) = tokio::join!(
+        callback.wait(state),
+        complete_browser(&authorization, "frontend-code"),
+    );
+    let account = accounts
+        .finish_frontend_oauth_mail(owner, authorization.attempt, forwarded.unwrap())
+        .await
+        .unwrap();
+    let response = requests.try_recv().unwrap();
+    assert_eq!(response["code"], "frontend-code");
+    assert_eq!(response["redirect_uri"], browser_params["redirect_uri"]);
+    assert_eq!(
+        URL_SAFE_NO_PAD.encode(Sha256::digest(&response["code_verifier"])),
+        browser_params["code_challenge"]
+    );
+    let reference = account.account.credential_ref.as_deref().unwrap();
+    let status = accounts
+        .oauth_mail_status(account.account.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.provider, OAuthProvider::Google);
+    assert_eq!(account.smtp.as_ref().unwrap().credential_ref, reference);
+    assert!(backend.credentials().resolve(reference).await.is_err());
+    expect_access(
+        backend
+            .credentials()
+            .resolve_for_imap(reference, account.account.imap.as_ref().unwrap())
+            .await
+            .unwrap(),
+        "frontend-access",
+    );
+    assert!(accounts
+        .finish_frontend_oauth_mail(
+            owner,
+            authorization.attempt,
+            ForwardedOAuthCode {
+                code: "frontend-code".into(),
+                state: browser_params["state"].clone()
+            },
+        )
+        .await
+        .is_err());
+    provider.abort();
+}
+
+#[tokio::test]
 async fn oauth_callback_cancel_and_provider_validation() {
     let broker = Arc::new(OAuthBroker::default());
     let mut wrong = config();

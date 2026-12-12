@@ -60,7 +60,11 @@ impl Token {
     }
 
     fn hash(&self) -> Vec<u8> {
-        Sha256::digest(&*self.0).to_vec()
+        self.owner_tag().to_vec()
+    }
+
+    pub(super) fn owner_tag(&self) -> [u8; 32] {
+        Sha256::digest(&*self.0).into()
     }
 }
 

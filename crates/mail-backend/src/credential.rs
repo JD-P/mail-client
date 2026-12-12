@@ -1,8 +1,10 @@
 use crate::imap_engine::{CredentialProvider, ImapCredential, SecretValue};
-use crate::oauth::{MailDestination, OAuthAccessState, OAuthBroker, OAuthGrant};
+use crate::oauth::{
+    AccessToken, ForwardedOAuthCode, MailDestination, OAuthAccessState, OAuthBroker, OAuthGrant,
+};
 use crate::{
-    BackendError, CredentialStoragePolicy, ImapSettings, OAuthAccountStatus, OAuthAuthorization,
-    OAuthMailConfig, OAuthProvider, Result, SmtpSettings,
+    BackendError, CredentialStoragePolicy, ImapSettings, OAuthAccountSetup, OAuthAccountStatus,
+    OAuthAuthorization, OAuthMailConfig, OAuthProvider, Result, SmtpSettings,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chacha20poly1305::{
@@ -85,13 +87,40 @@ impl Credentials {
     /// then call `finish_oauth_mail` while the listener waits on loopback.
     pub async fn begin_oauth_mail(
         &self,
-        mut config: OAuthMailConfig,
+        config: OAuthMailConfig,
         previous_reference: Option<String>,
     ) -> Result<OAuthAuthorization> {
+        let config = self
+            .oauth_config(config, previous_reference.as_deref())
+            .await;
+        self.manager.oauth.begin(config).await
+    }
+
+    pub(crate) async fn begin_frontend_oauth_mail(
+        &self,
+        owner: [u8; 32],
+        config: OAuthMailConfig,
+        setup: OAuthAccountSetup,
+        port: u16,
+    ) -> Result<OAuthAuthorization> {
+        let config = self
+            .oauth_config(config, setup.previous_reference.as_deref())
+            .await;
+        self.manager
+            .oauth
+            .begin_frontend(owner, config, setup, port)
+            .await
+    }
+
+    async fn oauth_config(
+        &self,
+        mut config: OAuthMailConfig,
+        previous_reference: Option<&str>,
+    ) -> OAuthMailConfig {
         if config.registration.provider == OAuthProvider::Google
             && config.registration.client_secret.is_none()
         {
-            if let Some(reference) = previous_reference.as_deref() {
+            if let Some(reference) = previous_reference {
                 if let Ok(StoredCredential::OAuthGrant { ref grant }) =
                     self.manager.load(reference).await
                 {
@@ -104,7 +133,7 @@ impl Credentials {
                 }
             }
         }
-        self.manager.oauth.begin(config).await
+        config
     }
 
     pub(crate) async fn finish_oauth_mail(
@@ -112,6 +141,34 @@ impl Credentials {
         attempt: Uuid,
     ) -> Result<(String, ImapSettings, Option<SmtpSettings>)> {
         let (grant, token) = self.manager.oauth.finish(attempt).await?;
+        self.store_oauth_grant(grant, token).await
+    }
+
+    pub(crate) async fn finish_frontend_oauth_mail(
+        &self,
+        owner: [u8; 32],
+        attempt: Uuid,
+        callback: ForwardedOAuthCode,
+    ) -> Result<(
+        OAuthAccountSetup,
+        String,
+        ImapSettings,
+        Option<SmtpSettings>,
+    )> {
+        let (setup, grant, token) = self
+            .manager
+            .oauth
+            .finish_frontend(owner, attempt, callback)
+            .await?;
+        let (reference, imap, smtp) = self.store_oauth_grant(grant, token).await?;
+        Ok((setup, reference, imap, smtp))
+    }
+
+    async fn store_oauth_grant(
+        &self,
+        grant: OAuthGrant,
+        token: AccessToken,
+    ) -> Result<(String, ImapSettings, Option<SmtpSettings>)> {
         let imap = grant.config.imap.clone();
         let smtp = grant.config.smtp.clone();
         let reference = self
@@ -130,6 +187,10 @@ impl Credentials {
     pub async fn cancel_oauth_mail(&self, attempt: Uuid) -> Result<()> {
         self.manager.oauth.cancel(attempt).await;
         Ok(())
+    }
+
+    pub(crate) async fn cancel_frontend_oauth_mail(&self, owner: [u8; 32], attempt: Uuid) {
+        self.manager.oauth.cancel_frontend(owner, attempt).await;
     }
 
     pub async fn oauth_mail_status(&self, reference: &str) -> Result<Option<OAuthAccountStatus>> {

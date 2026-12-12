@@ -20,6 +20,10 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
+    pub(super) fn is_local(&self) -> bool {
+        self.origin.scheme() == "http"
+    }
+
     pub fn remote(origin: &str, token: Token) -> Result<Self> {
         Ok(Self {
             client: client(false)?,
@@ -33,6 +37,7 @@ impl HttpClient {
         let origin = remote_origin(origin)?;
         let reply = client(false)?
             .post(endpoint(&origin, "v1/pairing/redeem")?)
+            .timeout(Duration::from_secs(20))
             .header("content-type", "application/json")
             .body(serde_json::to_vec(&PairRequest { code, label })?)
             .send()
@@ -139,19 +144,33 @@ impl HttpClient {
         operation: &str,
         arguments: &impl Serialize,
     ) -> Result<R> {
+        decode_reply(self.rpc_response(operation, arguments).await?).await
+    }
+
+    pub(super) async fn call_if_supported<R: DeserializeOwned>(
+        &self,
+        operation: &str,
+        arguments: &impl Serialize,
+    ) -> Result<Option<R>> {
+        let response = self.rpc_response(operation, arguments).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        decode_reply(response).await.map(Some)
+    }
+
+    async fn rpc_response(&self, operation: &str, arguments: &impl Serialize) -> Result<Response> {
         let route = format!("v1/rpc/{operation}");
         let url = endpoint(&self.origin, &route)?;
         let token = self.token.encode();
-        let response = self
-            .client
+        self.client
             .post(url)
             .bearer_auth(&*token)
             .header("content-type", "application/json")
             .body(serde_json::to_vec(arguments)?)
             .send()
             .await
-            .map_err(transport)?;
-        decode_reply(response).await
+            .map_err(transport)
     }
 }
 

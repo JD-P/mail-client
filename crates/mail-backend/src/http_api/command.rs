@@ -1,4 +1,4 @@
-use super::{pair_profile, run_local, run_server, Access, Devices, ServerMode};
+use super::{pair_profile_from_invite, run_local, run_server, Access, Devices, ServerMode};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
@@ -67,21 +67,7 @@ pub async fn run_command(arguments: impl IntoIterator<Item = OsString>) -> Resul
                 io::stdin().read_line(&mut code)?;
                 code
             };
-            let code = if let Ok(mut link) = reqwest::Url::parse(code.trim()) {
-                let invitation = link
-                    .fragment()
-                    .and_then(|fragment| fragment.strip_prefix("lizard-pair="))
-                    .ok_or("Invalid pairing link")?
-                    .to_owned();
-                link.set_fragment(None);
-                if link != super::client::remote_origin(&origin)? {
-                    return Err("The pairing link points to a different backend".into());
-                }
-                invitation
-            } else {
-                code.trim().to_owned()
-            };
-            let device = pair_profile(&profile, &origin, code, label).await?;
+            let device = pair_profile_from_invite(&profile, Some(&origin), &code, label).await?;
             println!("Paired {} ({})", device.label, device.id);
             Ok(())
         }

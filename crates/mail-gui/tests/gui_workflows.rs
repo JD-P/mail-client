@@ -627,8 +627,18 @@ async fn gui_composition_reaches_smtp_xoauth2_and_sent() {
 
     let mut gui = GuiHarness::open(profile.path()).await.unwrap();
     gui.stop_smtp_worker();
-    gui.compose_and_enqueue(
+    let alias = gui
+        .create_sending_alias(
+            account.id,
+            "alias@example.test",
+            "My Alias",
+            "reply-here@example.test",
+        )
+        .await
+        .unwrap();
+    gui.compose_and_enqueue_as(
         account.id,
+        Some(alias),
         "recipient@example.test",
         "GUI OAuth delivery",
         "This body passed through draft review and the durable outbox.",
@@ -656,17 +666,47 @@ async fn gui_composition_reaches_smtp_xoauth2_and_sent() {
     let transcript = server.finish().await;
     assert_eq!(transcript.oauth_user, "sender@example.test");
     assert_eq!(transcript.oauth_token, "smtp-oauth-token");
-    // Authentication identities and RFC 5321 envelope senders are distinct:
-    // the SMTP credential belongs to `sender@…`, while composition correctly
-    // uses the selected mail account (`reader@…`) as the visible/envelope From.
-    assert_eq!(transcript.mail_from, "reader@example.test");
+    assert_eq!(transcript.mail_from, "alias@example.test");
     assert_eq!(transcript.recipients, ["recipient@example.test"]);
     assert!(String::from_utf8_lossy(&transcript.raw).contains("Subject: GUI OAuth delivery"));
+    assert!(String::from_utf8_lossy(&transcript.raw)
+        .contains("From: \"My Alias\" <alias@example.test>"));
+    assert!(String::from_utf8_lossy(&transcript.raw).contains("Reply-To: reply-here@example.test"));
+
+    let folder = backend
+        .folders()
+        .add(lizard_mail_backend::NewFolder {
+            account_id: Some(account.id),
+            name: "Sent Items".into(),
+            kind: lizard_mail_backend::FolderKind::Remote,
+            remote_name: Some("Sent Items".into()),
+        })
+        .await
+        .unwrap();
+    backend.sync().ingest_imap_header_batch(account.id, folder.id, 7, vec![
+        lizard_mail_backend::ImapFetchedHeaders {
+            uid: 1,
+            mod_sequence: None,
+            flags: vec!["\\Seen".into()],
+            internal_date: None,
+            size_bytes: 256,
+            has_attachment: false,
+            headers: b"From: reader@example.test\r\nTo: recipient@example.test\r\nSubject: Sent from webmail\r\nMessage-ID: <webmail@example.test>\r\n\r\n".to_vec(),
+        },
+    ]).await.unwrap();
 
     gui.open_outgoing_sent().await.unwrap();
     let sent = gui.snapshot();
     assert_eq!(sent.screen, "sent");
     assert_eq!(sent.sent_submissions, 1);
+    assert!(sent
+        .subjects
+        .iter()
+        .any(|subject| subject == "GUI OAuth delivery"));
+    assert!(sent
+        .subjects
+        .iter()
+        .any(|subject| subject == "Sent from webmail"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

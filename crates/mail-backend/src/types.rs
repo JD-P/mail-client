@@ -354,6 +354,14 @@ pub struct NewAccountIdentity {
     pub is_default: bool,
 }
 
+/// The From identity and any signing-key exception shown in the send review.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DraftSendReview {
+    pub identity_id: AccountIdentityId,
+    pub identity_revision: u32,
+    pub signing_key_override: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FolderKind {

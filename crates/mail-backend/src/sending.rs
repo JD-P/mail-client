@@ -1,10 +1,10 @@
 use crate::backend::insert_event;
 use crate::{
     AccountId, AccountIdentity, Backend, BackendError, Draft, DraftAttachment,
-    DraftAttachmentDisposition, DraftAttachmentId, DraftContent, DraftId, DraftStatus,
-    IngestMessage, MessageComposition, MessageId, NewDraftAttachment, OpenPgpDraftMode,
-    OpenPgpDraftSecurity, ReplyAudience, Result, SendingLimits, SmtpAccount, SmtpSettings,
-    Submission, SubmissionId, SubmissionStatus,
+    DraftAttachmentDisposition, DraftAttachmentId, DraftContent, DraftId, DraftSendReview,
+    DraftStatus, IngestMessage, MessageComposition, MessageId, NewDraftAttachment,
+    OpenPgpDraftMode, OpenPgpDraftSecurity, ReplyAudience, Result, SendingLimits, SmtpAccount,
+    SmtpSettings, Submission, SubmissionId, SubmissionStatus,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Utc;
@@ -667,6 +667,36 @@ impl Outbox {
         limits: SendingLimits,
         allow_ineligible_signing_key: bool,
     ) -> Result<Submission> {
+        self.enqueue_snapshot(
+            draft_id,
+            expected_revision,
+            limits,
+            allow_ineligible_signing_key,
+            None,
+        )
+        .await
+    }
+
+    /// Queue the same identity the user saw during review, or ask them to review again.
+    pub async fn enqueue_reviewed(
+        &self,
+        draft_id: DraftId,
+        expected_revision: u32,
+        limits: SendingLimits,
+        review: DraftSendReview,
+    ) -> Result<Submission> {
+        self.enqueue_snapshot(draft_id, expected_revision, limits, false, Some(review))
+            .await
+    }
+
+    async fn enqueue_snapshot(
+        &self,
+        draft_id: DraftId,
+        expected_revision: u32,
+        limits: SendingLimits,
+        allow_ineligible_signing_key: bool,
+        review: Option<DraftSendReview>,
+    ) -> Result<Submission> {
         validate_sending_limits(&limits)?;
         let draft = self.0.drafts().get(draft_id).await?;
         if draft.revision != expected_revision || draft.status != DraftStatus::Editing {
@@ -707,7 +737,26 @@ impl Outbox {
             .account_identities()
             .resolve(draft.content.account_id, draft.content.identity_id)
             .await?;
+        if review.as_ref().is_some_and(|review| {
+            identity.id != review.identity_id || identity.revision != review.identity_revision
+        }) {
+            return Err(BackendError::Conflict(
+                "the From identity changed. Review the draft again before sending".into(),
+            ));
+        }
         let openpgp = self.0.openpgp().draft_security(draft_id).await?;
+        let allow_ineligible_signing_key = match review
+            .as_ref()
+            .and_then(|review| review.signing_key_override.as_ref())
+        {
+            Some(expected) if openpgp.sender_fingerprint.as_ref() == Some(expected) => true,
+            Some(_) => {
+                return Err(BackendError::Conflict(
+                    "the signing key changed. Review the draft again before sending".into(),
+                ))
+            }
+            None => allow_ineligible_signing_key,
+        };
         if openpgp.conversation_requires_encryption
             && openpgp.effective != OpenPgpDraftMode::EncryptAndSign
         {
@@ -761,6 +810,15 @@ impl Outbox {
         };
         let mut connection = self.0.inner.connection.lock().await;
         let transaction = connection.transaction().await?;
+        if let Some(review) = review {
+            let current =
+                crate::identity::load_identity_on(&transaction, review.identity_id).await?;
+            if current.revision != review.identity_revision {
+                return Err(BackendError::Conflict(
+                    "the From identity changed. Review the draft again before sending".into(),
+                ));
+            }
+        }
         let changed = transaction
             .execute(
                 "UPDATE drafts SET status = 'queued', updated_at = ?1 WHERE id = ?2 AND revision = ?3 AND status = 'editing'",
@@ -2162,9 +2220,9 @@ mod tests {
             .folders()
             .add(NewFolder {
                 account_id: Some(account.id),
-                name: "Sent".into(),
+                name: "Envois".into(),
                 kind: FolderKind::Remote,
-                remote_name: Some("Sent".into()),
+                remote_name: Some("Envois".into()),
             })
             .await
             .unwrap();
@@ -2214,6 +2272,10 @@ mod tests {
             .unwrap()
             .sent_message_id
             .unwrap();
+        assert_eq!(
+            backend.messages().list_sent(10, None).await.unwrap().items[0].id,
+            local_id
+        );
 
         // A server may add transport headers before placing its copy in Sent,
         // so blob identity alone cannot perform this reconciliation.
@@ -2250,6 +2312,48 @@ mod tests {
                 .len(),
             1
         );
+
+        let inbox = backend
+            .folders()
+            .add(NewFolder {
+                account_id: Some(account.id),
+                name: "Inbox".into(),
+                kind: FolderKind::Remote,
+                remote_name: Some("INBOX".into()),
+            })
+            .await
+            .unwrap();
+        let delivered = |folder_id, uid| {
+            crate::IngestMessage {
+            raw: format!("From: sender@example.test\r\nTo: reader@example.test\r\nMessage-ID: <external-{uid}@example.test>\r\nSubject: External {uid}\r\n\r\nbody").into_bytes(),
+            remote: Some(RemoteMessageIdentity {
+                account_id: account.id, folder_id, uid_validity: 7, uid,
+                mod_sequence: None, flags: vec!["\\Seen".into()],
+            }),
+            received_at: Some(Utc::now().timestamp() + 1),
+            user_classification: None,
+        }
+        };
+        let external = backend
+            .messages()
+            .ingest(delivered(sent_folder.id, 43))
+            .await
+            .unwrap();
+        backend
+            .messages()
+            .ingest(delivered(inbox.id, 1))
+            .await
+            .unwrap();
+        let first = backend.messages().list_sent(1, None).await.unwrap();
+        assert_eq!(first.items[0].id, external);
+        assert!(first.next_cursor.is_some());
+        let second = backend
+            .messages()
+            .list_sent(1, first.next_cursor)
+            .await
+            .unwrap();
+        assert_eq!(second.items[0].id, local_id);
+        assert!(second.next_cursor.is_none());
 
         let interrupted_draft = backend
             .drafts()

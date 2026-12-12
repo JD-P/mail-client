@@ -389,6 +389,76 @@ async fn explicit_identity_is_independent_of_the_smtp_login() {
 }
 
 #[tokio::test]
+async fn a_changed_from_identity_requires_a_new_send_review() {
+    use lizard_mail_backend::{DraftSendReview, DraftStatus, ErrorCode};
+    let (_profile, backend, account_id, _engine, server) =
+        configured_backend(ServerOutcome::Accept).await;
+    let identities = backend.account_identities();
+    let mut setup = NewAccountIdentity {
+        account_id,
+        email_address: "alias@example.test".into(),
+        display_name: None,
+        reply_to: None,
+        openpgp_fingerprint: None,
+        is_default: false,
+    };
+    let alias = identities.add(setup.clone()).await.unwrap();
+    let draft = backend
+        .drafts()
+        .create(DraftContent {
+            account_id,
+            identity_id: Some(alias.id),
+            thread_id: ThreadId::new(),
+            parent_message_id: None,
+            to_addresses: vec!["reader@example.test".into()],
+            cc_addresses: Vec::new(),
+            bcc_addresses: Vec::new(),
+            subject: "Reviewed sender".into(),
+            body_text: "Hello".into(),
+            body_html: None,
+            in_reply_to: None,
+            references: Vec::new(),
+        })
+        .await
+        .unwrap();
+    setup.email_address = "edited@example.test".into();
+    let updated = identities
+        .update(alias.id, alias.revision, setup)
+        .await
+        .unwrap();
+    let review = |identity_revision| DraftSendReview {
+        identity_id: alias.id,
+        identity_revision,
+        signing_key_override: None,
+    };
+    let result = backend
+        .outbox()
+        .enqueue_reviewed(
+            draft.id,
+            draft.revision,
+            SendingLimits::default(),
+            review(alias.revision),
+        )
+        .await;
+    assert_eq!(result.unwrap_err().code(), ErrorCode::Conflict);
+    assert_eq!(
+        backend.drafts().get(draft.id).await.unwrap().status,
+        DraftStatus::Editing
+    );
+    backend
+        .outbox()
+        .enqueue_reviewed(
+            draft.id,
+            draft.revision,
+            SendingLimits::default(),
+            review(updated.revision),
+        )
+        .await
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn replies_reuse_the_alias_that_received_the_message() {
     let (_profile, backend, account_id, _engine, server) =
         configured_backend(ServerOutcome::Accept).await;
@@ -434,12 +504,13 @@ async fn replies_reuse_the_alias_that_received_the_message() {
 
 #[tokio::test]
 async fn identity_selects_its_own_openpgp_signing_key() {
+    use lizard_mail_backend::OpenPgpSigningProfile::MlDsa87Ed448;
     let (_profile, backend, account_id, _engine, server) =
         configured_backend(ServerOutcome::Accept).await;
     let identity = backend.account_identities().list(account_id).await.unwrap()[0].clone();
     let selected = backend
         .openpgp()
-        .generate_software_key(account_id, "Selected Key <selected@example.test>")
+        .generate_software_key_with_profile(account_id, "Selected Key <selected@example.test>", MlDsa87Ed448)
         .await
         .unwrap();
     backend
@@ -460,7 +531,7 @@ async fn identity_selects_its_own_openpgp_signing_key() {
         .unwrap();
     let other_default = backend
         .openpgp()
-        .generate_software_key(account_id, "Other Key <other@example.test>")
+        .generate_software_key_with_profile(account_id, "Other Key <other@example.test>", MlDsa87Ed448)
         .await
         .unwrap();
     assert_ne!(selected.fingerprint, other_default.fingerprint);

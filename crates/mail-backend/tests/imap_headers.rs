@@ -501,6 +501,117 @@ async fn object_id_folder(
 }
 
 #[tokio::test]
+async fn only_fresh_unread_inbox_deliveries_to_notifying_contacts_are_eligible() {
+    use lizard_mail_backend::{ContactAddress, NewContact};
+
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let account = object_id_account(&backend, "notification-test").await;
+    let inbox = object_id_folder(&backend, account, "INBOX").await;
+    let sent = object_id_folder(&backend, account, "Sent Items").await;
+    let contacts = backend.contacts();
+    let mut contact_ids = Vec::new();
+    for (name, address) in [
+        ("Frank", "frank@example.test"),
+        ("Maya", "maya@example.test"),
+    ] {
+        contact_ids.push(
+            contacts
+                .add(NewContact {
+                    display_name: name.into(),
+                    addresses: vec![ContactAddress {
+                        address: address.into(),
+                        accepted_name: None,
+                    }],
+                })
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let mut maya = contacts.relationship(contact_ids[1]).await.unwrap();
+    maya.notify = false;
+    contacts
+        .set_relationship(maya.contact_id, maya)
+        .await
+        .unwrap();
+
+    let now = chrono::Utc::now().timestamp();
+    let header = |uid, from, received_at, seen| {
+        ImapFetchedHeaders {
+        uid,
+        mod_sequence: None,
+        flags: if seen { vec!["\\Seen".into()] } else { vec![] },
+        internal_date: Some(received_at),
+        size_bytes: 320,
+        has_attachment: false,
+        headers: format!(
+            "From: {from}\r\nTo: reader@example.test\r\nMessage-ID: <notice-{uid}@example.test>\r\nSubject: Lunch on Tuesday {uid}\r\n\r\n"
+        ).into_bytes(),
+    }
+    };
+    let frank = "frank@example.test";
+    let mut spam = header(6, frank, now, false);
+    spam.flags.push("$Junk".into());
+    let arrivals = backend
+        .sync()
+        .ingest_imap_header_batch(
+            account,
+            inbox,
+            9,
+            vec![
+                header(1, frank, now, false),
+                header(2, "maya@example.test", now, false),
+                header(3, "unknown@example.test", now, false),
+                header(4, frank, now - 3_600, false),
+                header(5, frank, now, true),
+                spam,
+                header(7, frank, now, false),
+                header(9, frank, now, false),
+            ],
+        )
+        .await
+        .unwrap()
+        .message_ids;
+    let sent_copy = backend
+        .sync()
+        .ingest_imap_header_batch(account, sent, 11, vec![header(8, frank, now, false)])
+        .await
+        .unwrap()
+        .message_ids[0];
+    backend
+        .messages()
+        .set_muted(arrivals[6], true)
+        .await
+        .unwrap();
+    backend
+        .messages()
+        .set_snoozed_until(arrivals[7], Some(now + 300))
+        .await
+        .unwrap();
+    let mut requested = arrivals.clone();
+    requested.push(sent_copy);
+    requested.push(arrivals[0]);
+    let eligible = backend
+        .messages()
+        .eligible_desktop_notifications(requested, now - 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        eligible,
+        [arrivals[0]],
+        "the notifying contact's newest message: {:?}",
+        backend.messages().get(arrivals[0]).await.unwrap().summary
+    );
+    assert_eq!(
+        backend.messages().list_sent(10, None).await.unwrap().items[0].id,
+        sent_copy
+    );
+}
+
+#[tokio::test]
 async fn server_object_ids_link_cross_folder_headers_and_preserve_uid_and_flags() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 

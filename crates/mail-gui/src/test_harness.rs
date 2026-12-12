@@ -193,6 +193,18 @@ impl GuiHarness {
         subject: impl Into<String>,
         body: impl Into<String>,
     ) -> Result<(), String> {
+        self.compose_and_enqueue_as(account_id, None, to, subject, body)
+            .await
+    }
+
+    pub async fn compose_and_enqueue_as(
+        &mut self,
+        account_id: AccountId,
+        identity: Option<AccountIdentityId>,
+        to: impl Into<String>,
+        subject: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Result<(), String> {
         self.dispatch(UiMessage::StartCompose).await?;
         if self.app.screen == Screen::ComposeAccount {
             self.dispatch(UiMessage::ChooseComposeAccount(account_id))
@@ -200,6 +212,10 @@ impl GuiHarness {
         }
         if self.app.screen != Screen::Compose {
             return Err(format!("composer did not open: {}", self.app.status));
+        }
+        if let Some(identity) = identity {
+            self.dispatch(UiMessage::ComposeIdentityChanged(identity))
+                .await?;
         }
         self.dispatch(UiMessage::ComposeToChanged(to.into()))
             .await?;
@@ -215,12 +231,53 @@ impl GuiHarness {
         if self.app.screen != Screen::ComposeReview {
             return Err(format!("compose review did not open: {}", self.app.status));
         }
+        if identity.is_some_and(|id| {
+            self.app
+                .composer
+                .as_ref()
+                .and_then(Composer::identity)
+                .map(|identity| identity.id)
+                != Some(id)
+        }) {
+            return Err("the reviewed From identity does not match the selected alias".into());
+        }
         self.dispatch(UiMessage::ComposeSend).await
     }
 
-    pub async fn open_outgoing_sent(&mut self) -> Result<(), String> {
-        self.dispatch(UiMessage::OpenOutgoing(OutgoingView::Sent))
+    pub async fn create_sending_alias(
+        &mut self,
+        account: AccountId,
+        address: &str,
+        name: &str,
+        reply_to: &str,
+    ) -> Result<AccountIdentityId, String> {
+        use identities::{Event, Field};
+        for event in [
+            Event::Open(account),
+            Event::Add,
+            Event::Field(Field::Address, address.into()),
+            Event::Field(Field::Name, name.into()),
+            Event::Field(Field::ReplyTo, reply_to.into()),
+            Event::Save,
+        ] {
+            self.dispatch(UiMessage::Identities(event)).await?;
+        }
+        self.app
+            .backend
+            .as_ref()
+            .ok_or("no backend")?
+            .account_identities()
+            .list(account)
             .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|identity| identity.email_address == address)
+            .map(|identity| identity.id)
+            .ok_or_else(|| "the sending identity was not saved by the GUI".into())
+    }
+
+    pub async fn open_outgoing_sent(&mut self) -> Result<(), String> {
+        self.dispatch(UiMessage::OpenSent).await
     }
 
     /// Continue past a security interstitial through the explicit restricted
@@ -297,7 +354,11 @@ impl GuiHarness {
             .active_tab
             .is_some_and(|id| self.app.restricted_overrides.contains(&id));
         Snapshot {
-            screen: screen_name(self.app.screen),
+            screen: if self.app.screen == Screen::Mail && self.app.scope == ListScope::Sent {
+                "sent"
+            } else {
+                screen_name(self.app.screen)
+            },
             queue: self.app.queue.label(),
             mode: self.app.mode.label(),
             status: self.app.status.clone(),
@@ -376,6 +437,8 @@ impl GuiHarness {
 
 fn screen_name(screen: Screen) -> &'static str {
     match screen {
+        Screen::Connection => "connection",
+        Screen::Identities => "identities",
         Screen::Mail => "mail",
         Screen::Accounts => "accounts",
         Screen::AccountEdit => "account_edit",
@@ -385,7 +448,6 @@ fn screen_name(screen: Screen) -> &'static str {
         Screen::ComposeReview => "compose_review",
         Screen::Outgoing(OutgoingView::Drafts) => "drafts",
         Screen::Outgoing(OutgoingView::Outbox) => "outbox",
-        Screen::Outgoing(OutgoingView::Sent) => "sent",
         Screen::RawMessage => "raw_message",
         Screen::MessageMove => "move",
         Screen::TrashConfirm => "trash_confirm",
@@ -429,6 +491,62 @@ mod tests {
     use super::*;
     use lizard_mail_backend::{CredentialStoragePolicy, IngestMessage};
     use sender_table::Column;
+
+    #[tokio::test]
+    async fn attachment_picker_applies_only_to_its_draft() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        let backend = gui.backend().unwrap();
+        let account = backend
+            .accounts()
+            .add(NewAccount {
+                name: "Attachment picker fixture".into(),
+                kind: AccountKind::Imap,
+                credential_ref: None,
+                imap: Some(ImapSettings {
+                    host: "127.0.0.1".into(),
+                    port: 9,
+                    username: "reader@example.test".into(),
+                    security: ImapSecurity::ImplicitTls,
+                }),
+            })
+            .await
+            .unwrap();
+        gui.app.accounts.push(account);
+        gui.dispatch(UiMessage::StartCompose).await.unwrap();
+        let composer = gui.app.composer.as_mut().unwrap();
+        let draft = composer.draft.id;
+        composer.busy = true;
+
+        let path = profile.path().join("report with spaces.txt");
+        std::fs::write(&path, b"attachment fixture").unwrap();
+        gui.dispatch(UiMessage::ComposeAttachmentPicked(
+            DraftId::new(),
+            Some(path.clone()),
+        ))
+        .await
+        .unwrap();
+        assert!(gui
+            .app
+            .composer
+            .as_ref()
+            .unwrap()
+            .draft
+            .attachments
+            .is_empty());
+        gui.dispatch(UiMessage::ComposeAttachmentPicked(draft, None))
+            .await
+            .unwrap();
+        assert!(!gui.app.composer.as_ref().unwrap().busy);
+        gui.app.composer.as_mut().unwrap().busy = true;
+        gui.dispatch(UiMessage::ComposeAttachmentPicked(draft, Some(path)))
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.drafts().get(draft).await.unwrap().attachments[0].name,
+            "report with spaces.txt"
+        );
+    }
 
     #[tokio::test]
     async fn reader_controls_load_workflow_and_tags_and_open_raw_from_security() {

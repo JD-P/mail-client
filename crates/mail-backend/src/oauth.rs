@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 use tokio_util::sync::CancellationToken;
@@ -339,6 +339,61 @@ impl OAuthBroker {
     }
 
     pub(crate) async fn begin(&self, config: OAuthMailConfig) -> Result<OAuthAuthorization> {
+        let callback = BrowserCallback::bind().await?;
+        let redirect_uri = callback.redirect_uri();
+        let state = random_parameter()?;
+        let expected = state.clone();
+        self.begin_login(
+            config,
+            redirect_uri,
+            state,
+            async move { callback.receive(&expected).await },
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn begin_frontend(
+        &self,
+        owner: [u8; 32],
+        config: OAuthMailConfig,
+        setup: OAuthAccountSetup,
+        port: u16,
+    ) -> Result<OAuthAuthorization> {
+        if port == 0 {
+            return Err(BackendError::InvalidInput(
+                "invalid browser callback port".into(),
+            ));
+        }
+        let state = random_parameter()?;
+        let (sender, receiver) = oneshot::channel();
+        let remote = FrontendLogin {
+            owner,
+            state: state.clone(),
+            response: Some((setup, sender)),
+        };
+        self.begin_login(
+            config,
+            redirect_uri(port),
+            state,
+            async move {
+                receiver
+                    .await
+                    .map_err(|_| BackendError::OAuthUnavailable("browser sign-in was cancelled"))
+            },
+            Some(remote),
+        )
+        .await
+    }
+
+    async fn begin_login(
+        &self,
+        config: OAuthMailConfig,
+        redirect_uri: String,
+        state: Zeroizing<String>,
+        callback: impl std::future::Future<Output = Callback> + Send + 'static,
+        frontend: Option<FrontendLogin>,
+    ) -> Result<OAuthAuthorization> {
         config.validate()?;
         let mut pending = self.pending.lock().await;
         pending.retain(|_, login| login.deadline > Instant::now());
@@ -347,15 +402,6 @@ impl OAuthBroker {
                 "too many sign-ins are in progress",
             ));
         }
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .map_err(|_| BackendError::OAuthUnavailable("could not open the browser callback"))?;
-        let authority = listener
-            .local_addr()
-            .map_err(|_| BackendError::OAuthUnavailable("could not open the browser callback"))?
-            .to_string();
-        let redirect_uri = format!("http://{authority}{CALLBACK_PATH}");
-        let state = random_parameter()?;
         let verifier = random_parameter()?;
         let url = authorization_url(&config, &redirect_uri, &state, &verifier);
         let attempt = Uuid::new_v4();
@@ -363,7 +409,7 @@ impl OAuthBroker {
         let cancelled = cancellation.clone();
         let exchange = self.token_exchange.clone();
         let login = async move {
-            let code = timeout(LOGIN_TIMEOUT, receive_code(listener, &authority, &state))
+            let code = timeout(LOGIN_TIMEOUT, callback)
                 .await
                 .map_err(|_| BackendError::OAuthUnavailable("browser sign-in expired"))??;
             let mut form = TokenForm::new(&config.registration);
@@ -402,6 +448,7 @@ impl OAuthBroker {
                 deadline,
                 task: Some(task),
                 cancellation,
+                frontend,
             },
         );
         let pending = Arc::downgrade(&self.pending);
@@ -417,19 +464,45 @@ impl OAuthBroker {
     pub(crate) async fn finish(&self, attempt: Uuid) -> Result<(OAuthGrant, AccessToken)> {
         let task = {
             let mut pending = self.pending.lock().await;
-            let login = pending
-                .get_mut(&attempt)
-                .ok_or(BackendError::OAuthUnavailable(
-                    "browser sign-in is no longer pending",
-                ))?;
-            if login.deadline <= Instant::now() {
-                pending.remove(&attempt);
-                return Err(BackendError::OAuthUnavailable("browser sign-in expired"));
-            }
-            login.task.take().ok_or(BackendError::Conflict(
-                "browser sign-in is already being completed".into(),
-            ))?
+            pending_login(&mut pending, attempt, None)?.take_task()?
         };
+        self.complete(attempt, task).await
+    }
+
+    pub(crate) async fn finish_frontend(
+        &self,
+        owner: [u8; 32],
+        attempt: Uuid,
+        mut callback: ForwardedOAuthCode,
+    ) -> Result<(OAuthAccountSetup, OAuthGrant, AccessToken)> {
+        let (setup, task) = {
+            let mut pending = self.pending.lock().await;
+            let login = pending_login(&mut pending, attempt, Some(&owner))?;
+            let frontend = login.frontend.as_mut().expect("frontend login");
+            if !bool::from(frontend.state.as_bytes().ct_eq(callback.state.as_bytes()))
+                || !valid_token(&callback.code, 4096)
+            {
+                return Err(BackendError::InvalidInput(
+                    "invalid browser callback".into(),
+                ));
+            }
+            let (setup, sender) = frontend
+                .response
+                .take()
+                .ok_or_else(completion_in_progress)?;
+            let task = login.take_task()?;
+            let _ = sender.send(Zeroizing::new(std::mem::take(&mut callback.code)));
+            (setup, task)
+        };
+        let (grant, token) = self.complete(attempt, task).await?;
+        Ok((setup, grant, token))
+    }
+
+    async fn complete(
+        &self,
+        attempt: Uuid,
+        task: JoinHandle<Result<(OAuthGrant, AccessToken)>>,
+    ) -> Result<(OAuthGrant, AccessToken)> {
         let result = task.await;
         if self.pending.lock().await.remove(&attempt).is_none() {
             return Err(BackendError::OAuthUnavailable(
@@ -440,14 +513,70 @@ impl OAuthBroker {
     }
 
     pub(crate) async fn cancel(&self, attempt: Uuid) {
-        self.pending.lock().await.remove(&attempt);
+        self.cancel_owned(attempt, None).await;
     }
+
+    pub(crate) async fn cancel_frontend(&self, owner: [u8; 32], attempt: Uuid) {
+        self.cancel_owned(attempt, Some(&owner)).await;
+    }
+
+    async fn cancel_owned(&self, attempt: Uuid, owner: Option<&[u8; 32]>) {
+        let mut pending = self.pending.lock().await;
+        if pending
+            .get(&attempt)
+            .is_some_and(|login| login.owned_by(owner))
+        {
+            pending.remove(&attempt);
+        }
+    }
+}
+
+fn pending_login<'a>(
+    pending: &'a mut HashMap<Uuid, PendingLogin>,
+    attempt: Uuid,
+    owner: Option<&[u8; 32]>,
+) -> Result<&'a mut PendingLogin> {
+    let login = pending
+        .get_mut(&attempt)
+        .filter(|login| login.owned_by(owner))
+        .ok_or(BackendError::OAuthUnavailable(
+            "browser sign-in is no longer pending",
+        ))?;
+    if login.deadline <= Instant::now() {
+        return Err(BackendError::OAuthUnavailable("browser sign-in expired"));
+    }
+    Ok(login)
+}
+
+fn completion_in_progress() -> BackendError {
+    BackendError::Conflict("browser sign-in is already being completed".into())
 }
 
 struct PendingLogin {
     deadline: Instant,
     task: Option<JoinHandle<Result<(OAuthGrant, AccessToken)>>>,
     cancellation: CancellationToken,
+    frontend: Option<FrontendLogin>,
+}
+
+struct FrontendLogin {
+    owner: [u8; 32],
+    state: Zeroizing<String>,
+    response: Option<(OAuthAccountSetup, oneshot::Sender<Zeroizing<String>>)>,
+}
+
+impl PendingLogin {
+    fn owned_by(&self, owner: Option<&[u8; 32]>) -> bool {
+        match (&self.frontend, owner) {
+            (Some(frontend), Some(owner)) => bool::from(frontend.owner.ct_eq(owner)),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn take_task(&mut self) -> Result<JoinHandle<Result<(OAuthGrant, AccessToken)>>> {
+        self.task.take().ok_or_else(completion_in_progress)
+    }
 }
 
 impl Drop for PendingLogin {
@@ -497,6 +626,98 @@ fn authorization_url(
 }
 
 type Callback = Result<Zeroizing<String>>;
+
+/// The frontend binds this listener before asking its backend to start sign-in.
+pub(crate) struct BrowserCallback {
+    listener: TcpListener,
+    port: u16,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ForwardedOAuthCode {
+    code: String,
+    state: String,
+}
+
+impl Drop for ForwardedOAuthCode {
+    fn drop(&mut self) {
+        self.code.zeroize();
+        self.state.zeroize();
+    }
+}
+
+fn redirect_uri(port: u16) -> String {
+    format!("http://127.0.0.1:{port}{CALLBACK_PATH}")
+}
+
+impl BrowserCallback {
+    pub(crate) async fn bind() -> Result<Self> {
+        let unavailable = |_| BackendError::OAuthUnavailable("could not open the browser callback");
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(unavailable)?;
+        let port = listener.local_addr().map_err(unavailable)?.port();
+        Ok(Self { listener, port })
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn redirect_uri(&self) -> String {
+        redirect_uri(self.port)
+    }
+
+    async fn receive(self, state: &str) -> Callback {
+        receive_code(self.listener, &format!("127.0.0.1:{}", self.port), state).await
+    }
+
+    pub(crate) fn state_for(
+        &self,
+        provider: OAuthProvider,
+        authorization: &OAuthAuthorization,
+    ) -> Result<Zeroizing<String>> {
+        let invalid = || BackendError::OAuthUnavailable("invalid provider sign-in URL");
+        let url = Url::parse(&authorization.url).map_err(|_| invalid())?;
+        if authorization.url.split('?').next() != Some(provider.authorize_endpoint())
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        let mut query = url.query_pairs();
+        let (mut state, mut redirect) = (None, None);
+        for (key, value) in &mut query {
+            match key.as_ref() {
+                "state"
+                    if state.is_none()
+                        && value.len() == 43
+                        && value
+                            .bytes()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-') =>
+                {
+                    state = Some(Zeroizing::new(value.into_owned()));
+                }
+                "redirect_uri" if redirect.is_none() => redirect = Some(value),
+                "state" | "redirect_uri" => return Err(invalid()),
+                _ => {}
+            }
+        }
+        if redirect.as_deref() != Some(self.redirect_uri().as_str()) {
+            return Err(invalid());
+        }
+        state.ok_or_else(invalid)
+    }
+
+    pub(crate) async fn wait(self, mut state: Zeroizing<String>) -> Result<ForwardedOAuthCode> {
+        let mut code = timeout(LOGIN_TIMEOUT, self.receive(&state))
+            .await
+            .map_err(|_| BackendError::OAuthUnavailable("browser sign-in expired"))??;
+        Ok(ForwardedOAuthCode {
+            code: std::mem::take(&mut *code),
+            state: std::mem::take(&mut *state),
+        })
+    }
+}
 
 async fn receive_code(listener: TcpListener, authority: &str, state: &str) -> Callback {
     loop {

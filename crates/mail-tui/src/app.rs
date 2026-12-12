@@ -1788,9 +1788,9 @@ impl MailApp {
             AppCommand::OutgoingDeleteDraft => self.delete_selected_draft().await?,
             AppCommand::OutgoingRetry => self.retry_selected_submission().await?,
             AppCommand::OutgoingReconnect => {
-                if self.backend.is_remote() {
+                if self.backend.access() != lizard_mail_backend::http_api::Access::Admin {
                     self.status =
-                        Some("Reconnect this account on the machine running the backend".into());
+                        Some("Reconnecting an account requires backend admin access".into());
                     return Ok(());
                 }
                 if let Some(id) = self
@@ -7641,20 +7641,11 @@ impl MailApp {
             Err(error) => return Err(error),
         };
         let mut editor = AccountEditor::from_account(&account, authentication, smtp.as_ref())?;
-        if let Some(reference) = account.credential_ref.as_deref() {
-            if !self.backend.is_remote() {
-                if let Some(status) = self
-                    .backend
-                    .credentials()
-                    .oauth_mail_status(reference)
-                    .await?
-                {
-                    editor.oauth_provider = Some(status.provider);
-                    editor.oauth_client_id = status.client_id;
-                    editor.oauth_reconnect = status.reconnect_required;
-                    editor.had_managed_oauth = true;
-                }
-            }
+        if let Some(status) = self.backend.oauth_account_status(account.id).await? {
+            editor.oauth_provider = Some(status.provider);
+            editor.oauth_client_id = status.client_id;
+            editor.oauth_reconnect = status.reconnect_required;
+            editor.had_managed_oauth = true;
         }
         self.account_editor = Some(editor);
         self.screen = Screen::AccountEdit;
@@ -8133,7 +8124,7 @@ impl MailApp {
     }
 
     fn toggle_account_choice(&mut self) {
-        let browser_sign_in = !self.backend.is_remote();
+        let browser_sign_in = self.backend.access() == lizard_mail_backend::http_api::Access::Admin;
         let Some(editor) = &mut self.account_editor else {
             return;
         };

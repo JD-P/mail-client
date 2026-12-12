@@ -1,6 +1,6 @@
 use super::{
     server::{outcome, reply, Reply},
-    Access, MailClient,
+    Access, MailClient, Token,
 };
 use crate::*;
 use hyper::StatusCode;
@@ -63,7 +63,7 @@ macro_rules! mail_operations {
             })*
         })*
         pub(super) async fn dispatch(
-            backend: &Backend, operation: &str, access: Access, local: bool, args: &[u8],
+            backend: &Backend, operation: &str, access: Access, local: bool, token: &Token, args: &[u8],
         ) -> Reply {
             match operation {
                 $($(concat!(stringify!($service), "/", stringify!($method)) => {
@@ -75,7 +75,7 @@ macro_rules! mail_operations {
                     };
                     outcome(backend.$service().$method($(wire_arg!($arg $(=> $wire)?)),*).await)
                 })*)*
-                _ => super::special::dispatch(backend, operation, access, local, args).await,
+                _ => super::special::dispatch(backend, operation, access, local, token, args).await,
             }
         }
     }

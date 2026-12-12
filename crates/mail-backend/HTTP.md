@@ -36,17 +36,27 @@ mail and `--read-only` for clients that only need to inspect it.
 lizard-mail-server --profile /path/to/server-profile add-device --admin
 ```
 
-An invitation is single-use and expires after 15 minutes. You can add
-`--qr https://mail.example.com/` to print a QR code and pairing link. On the
-client machine, use the same profile path for pairing and for opening either
-frontend. Pairing prompts for the code or link and saves the device credential
-in the OS credential store.
+An invitation is single-use and expires after 15 minutes. Add
+`--qr https://mail.example.com/` to print a QR code and pairing link. In the GUI,
+open **Accounts → Backend connection**. Paste the invite link or enter the HTTPS
+URL and the invite code, then choose **Accept invite**. The GUI saves the device
+credential in the OS credential store and opens the paired profile. The same
+screen offers connection retry and a profile chooser.
+
+Terminal pairing is also available. Use the same profile path for pairing and
+for starting either frontend.
 
 ```sh
 lizard-mail-gui --backend --profile /path/to/client-profile pair https://mail.example.com/ Laptop
 lizard-mail-gui --profile /path/to/client-profile
 lizard-mail-tui --profile /path/to/client-profile
 ```
+
+An admin device can sign in to a mail provider through its own browser. Use
+the provider's desktop OAuth registration. The frontend listens on its local
+loopback address and sends the one-time authorization code to the backend,
+which performs the token exchange and stores the refresh credential. Both
+the frontend and backend need the new RPC for remote browser sign-in.
 
 The server stores the credential hash in its profile database so the device
 stays paired across restarts. List or revoke devices on the server with these

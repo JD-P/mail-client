@@ -57,6 +57,8 @@ mail_operations! {
         Read get(id: MessageId) -> Message;
         Read raw(id: MessageId) -> Vec<u8>;
         Read list(filter: MessageFilter) -> Page<MessageSummary>;
+        Read list_sent(page_size: usize, cursor: Option<String>) -> Page<MessageSummary>;
+        Read eligible_desktop_notifications(messages: Vec<MessageId>, since: i64) -> Vec<MessageId>;
         Read spam_retention_candidates(cutoff: i64) -> Vec<MessageId>;
         Read workflow_for_message(id: MessageId) -> Option<WorkflowView>;
         Read workflow_page_filtered(workflow: WorkflowView, page_size: usize, exclude_done: bool) -> (Page<MessageSummary>, u64);
@@ -109,6 +111,7 @@ mail_operations! {
     }
     outbox Outbox {
         Write enqueue(draft_id: DraftId, expected_revision: u32, limits: SendingLimits) -> Submission;
+        Write enqueue_reviewed(draft_id: DraftId, expected_revision: u32, limits: SendingLimits, review: DraftSendReview) -> Submission;
         Write enqueue_with_openpgp_override(draft_id: DraftId, expected_revision: u32, limits: SendingLimits, allow_ineligible_signing_key: bool) -> Submission;
         Read get(id: SubmissionId) -> Submission;
         Read list() -> Vec<Submission>;
