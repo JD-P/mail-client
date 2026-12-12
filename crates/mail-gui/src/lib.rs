@@ -391,6 +391,7 @@ impl AccountAuthentication {
 struct AccountEditor {
     account_id: Option<AccountId>,
     name: String,
+    sender_name: String,
     username: String,
     imap_host: String,
     imap_port: String,
@@ -415,6 +416,7 @@ impl AccountEditor {
         Self {
             account_id: None,
             name: "Personal".into(),
+            sender_name: String::new(),
             username: String::new(),
             imap_host: String::new(),
             imap_port: "993".into(),
@@ -444,6 +446,7 @@ impl AccountEditor {
         Some(Self {
             account_id: Some(account.id),
             name: account.name.clone(),
+            sender_name: String::new(),
             username: imap.username.clone(),
             imap_host: imap.host.clone(),
             imap_port: imap.port.to_string(),
@@ -474,6 +477,7 @@ impl AccountEditor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AccountField {
     Name,
+    SenderName,
     Username,
     ImapHost,
     ImapPort,
@@ -2470,6 +2474,7 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             if let Some(editor) = app.account_editor.as_mut() {
                 match field {
                     AccountField::Name => editor.name = value,
+                    AccountField::SenderName => editor.sender_name = value,
                     AccountField::Username => editor.username = value,
                     AccountField::ImapHost => editor.imap_host = value,
                     AccountField::ImapPort => editor.imap_port = value,
@@ -8040,7 +8045,7 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
                     .size(11)
                     .color(DANGER),
                 row![
-                    text_input("Account name", &app.account_delete_text)
+                    text_input("Account label", &app.account_delete_text)
                         .on_input(UiMessage::AccountDeleteTextChanged)
                         .padding(7)
                         .size(11)
@@ -8187,6 +8192,8 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
 }
 
 fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
+    const SECURITY_HELP: &str = "TLS encrypts from the start. STARTTLS turns on encryption before sign-in. Use the option your provider lists. Switching also selects its usual port.";
+
     let Some(editor) = app.account_editor.as_ref() else {
         return empty_state(
             "No account editor",
@@ -8225,29 +8232,36 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
         }
     };
     let browser_choices = row![
-        setting_button(
-            "Google sign-in".into(),
-            app.action(UiMessage::AccountSelectOAuth(OAuthProvider::Google)),
-            if editor.oauth_provider == Some(OAuthProvider::Google) {
-                SUCCESS
-            } else {
-                MUTED
-            },
+        delayed_tooltip::help(
+            setting_button(
+                "Google sign-in".into(),
+                app.action(UiMessage::AccountSelectOAuth(OAuthProvider::Google)),
+                if editor.oauth_provider == Some(OAuthProvider::Google) {
+                    SUCCESS
+                } else {
+                    MUTED
+                },
+            ),
+            "Fill in Gmail’s server settings for browser sign-in. You’ll need a Google desktop OAuth registration.",
         ),
-        setting_button(
-            "Microsoft sign-in".into(),
-            app.action(UiMessage::AccountSelectOAuth(OAuthProvider::Microsoft)),
-            if editor.oauth_provider == Some(OAuthProvider::Microsoft) {
-                SUCCESS
-            } else {
-                MUTED
-            },
+        delayed_tooltip::help(
+            setting_button(
+                "Microsoft sign-in".into(),
+                app.action(UiMessage::AccountSelectOAuth(OAuthProvider::Microsoft)),
+                if editor.oauth_provider == Some(OAuthProvider::Microsoft) {
+                    SUCCESS
+                } else {
+                    MUTED
+                },
+            ),
+            "Fill in Microsoft’s mail server settings for browser sign-in. You’ll need a Microsoft desktop OAuth registration.",
         )
     ]
     .spacing(10);
     let credential_fields: Element<'_, UiMessage> = if let Some(provider) = editor.oauth_provider {
         let mut fields = column![form_field(
             "Desktop OAuth client ID",
+            "Enter the client ID from the desktop app registration you use with this provider.",
             "Client ID from your provider's desktop app registration",
             &editor.oauth_client_id,
             AccountField::OAuthClientId,
@@ -8257,6 +8271,7 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
         if provider == OAuthProvider::Google {
             fields = fields.push(form_field(
                 "Google desktop client secret",
+                "Use the client secret from the same Google desktop app registration. Leave this blank if your registration works without one.",
                 "Enter it if your registration requires one",
                 editor.secret.as_str(),
                 AccountField::Secret,
@@ -8267,22 +8282,44 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
     } else {
         form_field(
             "Credential",
+            match editor.authentication {
+                AccountAuthentication::Password => {
+                    "Enter the password your provider requires for mail. Some providers issue a separate app password."
+                }
+                AccountAuthentication::OAuthAccessToken => {
+                    "Paste an access token you already obtained for mail. It expires. Browser sign-in can refresh tokens for supported providers."
+                }
+            },
             secret_placeholder,
             editor.secret.as_str(),
             AccountField::Secret,
             true,
         )
     };
+    let mut names = row![form_field(
+        "Account label",
+        "Choose a label such as Personal or Work. Lizard uses it to identify this mailbox in Accounts and in the account picker.",
+        "Personal",
+        &editor.name,
+        AccountField::Name,
+        false,
+    )]
+    .spacing(10);
+    if editor.account_id.is_none() {
+        names = names.push(form_field(
+            "Name on outgoing mail (optional)",
+            "Recipients see this name next to your email address. Leave it blank to show just the address. For a username-only login, set both in Sending identities under Accounts after setup.",
+            "Your name",
+            &editor.sender_name,
+            AccountField::SenderName,
+            false,
+        ));
+    }
     let form = column![
-        form_field(
-            "Account name",
-            "Personal",
-            &editor.name,
-            AccountField::Name,
-            false
-        ),
+        names,
         form_field(
             "Email / username",
+            "Enter the sign-in name your provider gave you. It’s usually your full email address.",
             "you@example.com",
             &editor.username,
             AccountField::Username,
@@ -8292,6 +8329,7 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
         row![
             form_field(
                 "IMAP server",
+                "Enter the incoming mail hostname listed by your provider.",
                 "imap.example.com",
                 &editor.imap_host,
                 AccountField::ImapHost,
@@ -8299,6 +8337,7 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
             ),
             form_field(
                 "Port",
+                "Use your provider’s incoming mail port. The usual IMAP ports are 993 with TLS and 143 with STARTTLS.",
                 "993",
                 &editor.imap_port,
                 AccountField::ImapPort,
@@ -8307,28 +8346,39 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
         ]
         .spacing(10),
         row![
-            setting_button(
-                format!(
-                    "IMAP security · {}",
-                    imap_security_label(editor.imap_security)
+            delayed_tooltip::help(
+                setting_button(
+                    format!(
+                        "IMAP security · {}",
+                        imap_security_label(editor.imap_security)
+                    ),
+                    UiMessage::AccountToggleImapSecurity,
+                    COLD,
                 ),
-                UiMessage::AccountToggleImapSecurity,
-                COLD,
+                SECURITY_HELP,
             ),
-            setting_button(
+            delayed_tooltip::help(
+                setting_button(
+                    if editor.oauth_provider.is_some() {
+                        "Use password instead".into()
+                    } else {
+                        format!("Authentication · {}", editor.authentication.label())
+                    },
+                    UiMessage::AccountToggleAuthentication,
+                    FYI,
+                ),
                 if editor.oauth_provider.is_some() {
-                    "Use password instead".into()
+                    "Switch from browser sign-in to a password or app password."
                 } else {
-                    format!("Authentication · {}", editor.authentication.label())
+                    "Switch between a password and an OAuth access token you already have."
                 },
-                UiMessage::AccountToggleAuthentication,
-                FYI,
             ),
         ]
         .spacing(10),
         credential_fields,
         form_field(
-            "Trusted delivery authentication services (optional, comma separated)",
+            "Trusted delivery authentication services (optional)",
+            "Leave this blank unless your mail provider lists trusted service IDs for delivery-time authentication. Separate multiple IDs with commas.",
             "mx.example.com",
             &editor.trusted_authserv_ids,
             AccountField::TrustedAuthservIds,
@@ -8342,6 +8392,7 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
         row![
             form_field(
                 "SMTP server",
+                "Enter the outgoing mail hostname listed by your provider. SMTP uses the sign-in above.",
                 "smtp.example.com",
                 &editor.smtp_host,
                 AccountField::SmtpHost,
@@ -8349,6 +8400,7 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
             ),
             form_field(
                 "Port",
+                "Use your provider’s outgoing mail port. The usual SMTP ports are 465 with TLS and 587 with STARTTLS.",
                 "465",
                 &editor.smtp_port,
                 AccountField::SmtpPort,
@@ -8356,13 +8408,16 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
             ),
         ]
         .spacing(10),
-        setting_button(
-            format!(
-                "SMTP security · {}",
-                smtp_security_label(editor.smtp_security)
+        delayed_tooltip::help(
+            setting_button(
+                format!(
+                    "SMTP security · {}",
+                    smtp_security_label(editor.smtp_security)
+                ),
+                UiMessage::AccountToggleSmtpSecurity,
+                SUCCESS,
             ),
-            UiMessage::AccountToggleSmtpSecurity,
-            SUCCESS,
+            SECURITY_HELP,
         ),
     ]
     .spacing(11);
@@ -8402,7 +8457,7 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
     column![
         management_header(
             title,
-            "TLS is mandatory. Plaintext IMAP and SMTP are not representable."
+            "Use the incoming and outgoing settings from your mail provider."
         ),
         scrollable(
             container(column![form, controls].spacing(18))
@@ -8419,13 +8474,22 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
 
 fn form_field<'a>(
     label: &'a str,
+    explanation: &'static str,
     placeholder: &'a str,
     value: &'a str,
     field: AccountField,
     secure: bool,
 ) -> Element<'a, UiMessage> {
     column![
-        text(label).size(11).color(MUTED),
+        delayed_tooltip::help(
+            row![
+                text(label).size(11).color(MUTED),
+                text("?").size(11).color(COLD),
+            ]
+            .spacing(5)
+            .align_y(alignment::Vertical::Center),
+            explanation,
+        ),
         text_input(placeholder, value)
             .on_input(move |value| UiMessage::AccountFieldChanged(field, value))
             .secure(secure)
@@ -14226,10 +14290,11 @@ async fn save_account(
     cancel: CancellationToken,
 ) -> Result<AccountSaveOutput, String> {
     let name = editor.name.trim().to_owned();
+    let sender_name = editor.account_id.is_none().then_some(editor.sender_name);
     let username = editor.username.trim().to_owned();
     let host = editor.imap_host.trim().to_owned();
     if name.is_empty() || username.is_empty() || host.is_empty() {
-        return Err("Account name, email/username, and IMAP server are required".into());
+        return Err("Account label, email/username, and IMAP server are required".into());
     }
     let imap_port = parse_port(&editor.imap_port, "IMAP")?;
     let smtp_host = editor.smtp_host.trim().to_owned();
@@ -14268,6 +14333,7 @@ async fn save_account(
                     account_id: editor.account_id,
                     previous_reference: editor.credential_ref,
                     name,
+                    sender_name,
                     trusted_authserv_ids,
                 },
                 cancel,
@@ -14320,12 +14386,13 @@ async fn save_account(
         let secret = std::mem::take(&mut *editor.secret);
         backend
             .accounts()
-            .add_with_credential(
+            .add_with_credential_and_sender_name(
                 NewAccount {
                     credential_ref: None,
                     ..account_value
                 },
                 editor.authentication.credential(secret),
+                sender_name,
             )
             .await
             .map_err(|error| error.to_string())?
@@ -19473,6 +19540,7 @@ mod tests {
                 .expect("open profile");
             let mut editor = AccountEditor::new();
             editor.name = "Test account".into();
+            editor.sender_name = "Test Sender".into();
             editor.username = "me@example.com".into();
             editor.imap_host = "imap.example.com".into();
             editor.smtp_host = "smtp.example.com".into();
@@ -19497,6 +19565,7 @@ mod tests {
                 .get(draft.content.identity_id.expect("saved From identity"))
                 .await
                 .expect("load reviewed From identity");
+            assert_eq!(identity.display_name.as_deref(), Some("Test Sender"));
             let submission = enqueue_draft(backend.clone(), draft.id, draft.revision, DraftSendReview {
                 identity_id: identity.id,
                 identity_revision: identity.revision,
@@ -19515,6 +19584,32 @@ mod tests {
                 .any(
                     |candidate| candidate.id == draft.id && candidate.status == DraftStatus::Queued
                 ));
+        });
+    }
+
+    #[test]
+    fn a_blank_sender_name_uses_only_the_mail_address() {
+        let profile = tempfile::tempdir().expect("temporary profile");
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        runtime.block_on(async {
+            let backend = Backend::open(BackendConfig::new(profile.path()))
+                .await
+                .expect("open profile");
+            let mut editor = AccountEditor::new();
+            editor.name = "Work".into();
+            editor.username = "me@example.com".into();
+            editor.imap_host = "imap.example.com".into();
+            editor.smtp_host = "smtp.example.com".into();
+            editor.secret = Zeroizing::new("test password".into());
+            let saved = save_account(backend.clone(), editor, CancellationToken::new())
+                .await
+                .expect("save account");
+            assert_eq!(saved.account.name, "Work");
+            assert!(saved.smtp.is_some());
+            let identities = backend.account_identities().list(saved.account.id).await.unwrap();
+            assert_eq!(identities.len(), 1);
+            assert_eq!(identities[0].email_address, "me@example.com");
+            assert!(identities[0].display_name.is_none());
         });
     }
 

@@ -39,7 +39,7 @@ pub(super) async fn dispatch(
         };
     }
     match operation {
-        "oauth/begin" => {
+        "oauth/begin" | "oauth/begin_with_sender_name" => {
             let (config, setup, port) = arguments!((OAuthMailConfig, OAuthAccountSetup, u16));
             outcome(
                 backend
@@ -136,6 +136,26 @@ pub(super) async fn dispatch(
                 backend
                     .accounts()
                     .add_with_credential(account, credential.into_credential())
+                    .await,
+            )
+        }
+        "accounts/add_with_credential_and_sender_name" => {
+            if !local && access != Access::Admin {
+                return reply(
+                    StatusCode::FORBIDDEN,
+                    &"Account administration permission required",
+                );
+            }
+            let (account, credential, sender_name) =
+                arguments!((NewAccount, WireCredential, Option<String>));
+            outcome(
+                backend
+                    .accounts()
+                    .add_with_credential_and_sender_name(
+                        account,
+                        credential.into_credential(),
+                        sender_name,
+                    )
                     .await,
             )
         }
@@ -397,7 +417,7 @@ impl MailClient {
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<OAuthConnectedAccount> {
         if let Self::Http(http) = self {
-            if !http.is_local() {
+            if !http.is_local() || setup.sender_name.is_some() {
                 return connect_frontend_oauth(http, config, setup, cancel).await;
             }
         }
@@ -449,19 +469,26 @@ async fn connect_frontend_oauth(
 
     let callback = BrowserCallback::bind().await?;
     let provider = config.registration.provider;
+    // Older backends would silently use the account label as the From name.
+    let (operation, unsupported) = if setup.sender_name.is_some() {
+        (
+            "oauth/begin_with_sender_name",
+            "update the mail backend to set a separate sender name",
+        )
+    } else {
+        ("oauth/begin", "update the remote backend to use browser sign-in")
+    };
     // Complete the begin request before acting on cancellation so a successful
     // response can always be cancelled using its attempt ID.
     let authorization: OAuthAuthorization = timeout(
         Duration::from_secs(20),
-        http.call_if_supported("oauth/begin", &(config, setup, callback.port())),
+        http.call_if_supported(operation, &(config, setup, callback.port())),
     )
     .await
     .map_err(|_| {
         BackendError::OAuthUnavailable("the backend did not start browser sign-in in time")
     })??
-    .ok_or(BackendError::OAuthUnavailable(
-        "update the remote backend to use browser sign-in",
-    ))?;
+    .ok_or(BackendError::OAuthUnavailable(unsupported))?;
     let cancel_attempt = || async {
         let _ = timeout(
             Duration::from_secs(5),
@@ -593,6 +620,34 @@ impl operations::Accounts<'_> {
             }
         }
     }
+
+    pub async fn add_with_credential_and_sender_name(
+        &self,
+        account: NewAccount,
+        credential: ImapCredential,
+        sender_name: Option<String>,
+    ) -> Result<Account> {
+        match self.0 {
+            MailClient::Embedded(backend) => {
+                backend
+                    .accounts()
+                    .add_with_credential_and_sender_name(account, credential, sender_name)
+                    .await
+            }
+            MailClient::Http(http) => http
+                .call_if_supported(
+                    "accounts/add_with_credential_and_sender_name",
+                    &(account, WireCredential::from_credential(credential), sender_name),
+                )
+                .await?
+                .ok_or_else(|| {
+                    BackendError::InvalidInput(
+                        "update the mail backend to set a separate sender name".into(),
+                    )
+                }),
+        }
+    }
+
     pub async fn set_credential(
         &self,
         id: AccountId,

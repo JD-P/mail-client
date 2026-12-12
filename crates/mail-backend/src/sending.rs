@@ -69,14 +69,13 @@ impl Sending {
         let mut connection = self.0.inner.connection.lock().await;
         let mut rows = connection
             .query(
-                "SELECT name FROM accounts WHERE id = ?1",
+                "SELECT 1 FROM accounts WHERE id = ?1",
                 (account_id.to_string(),),
             )
             .await?;
-        let Some(row) = rows.next().await? else {
+        if rows.next().await?.is_none() {
             return Err(not_found("account", account_id));
-        };
-        let account_name = row.get::<String>(0)?;
+        }
         drop(rows);
         let mut rows = connection
             .query(
@@ -95,7 +94,7 @@ impl Sending {
         crate::identity::ensure_default_identity_on(
             &transaction,
             account_id,
-            &account_name,
+            None,
             &settings.username,
             now,
         )

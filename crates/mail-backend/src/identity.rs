@@ -304,13 +304,17 @@ fn normalize_identity(mut value: NewAccountIdentity) -> Result<NewAccountIdentit
         .as_deref()
         .map(normalize_address)
         .transpose()?;
-    value.display_name = normalize_optional_text("identity display name", value.display_name, 256)?;
+    value.display_name = normalize_display_name(value.display_name)?;
     value.openpgp_fingerprint = value
         .openpgp_fingerprint
         .as_deref()
         .map(normalize_fingerprint)
         .transpose()?;
     Ok(value)
+}
+
+pub(crate) fn normalize_display_name(value: Option<String>) -> Result<Option<String>> {
+    normalize_optional_text("identity display name", value, 256)
 }
 
 pub(crate) fn normalize_address(value: &str) -> Result<String> {
@@ -444,7 +448,7 @@ fn identity_from_row(row: &turso::Row) -> Result<AccountIdentity> {
 pub(crate) async fn ensure_default_identity_on(
     connection: &turso::Connection,
     account_id: AccountId,
-    display_name: &str,
+    display_name: Option<&str>,
     email_address: &str,
     now: i64,
 ) -> Result<Option<AccountIdentityId>> {
@@ -465,8 +469,6 @@ pub(crate) async fn ensure_default_identity_on(
     let Ok(email_address) = normalize_address(email_address) else {
         return Ok(None);
     };
-    let display_name =
-        normalize_optional_text("identity display name", Some(display_name.to_owned()), 256)?;
     let id = AccountIdentityId::new();
     connection
         .execute(

@@ -212,6 +212,7 @@ fn all_rpc_routes() -> Vec<(String, RoutePermission)> {
         [
             ("events/cursor", RoutePermission::Read),
             ("oauth/begin", RoutePermission::Admin),
+            ("oauth/begin_with_sender_name", RoutePermission::Admin),
             ("oauth/finish", RoutePermission::Admin),
             ("oauth/cancel", RoutePermission::Admin),
             ("oauth/status", RoutePermission::Admin),
@@ -233,6 +234,10 @@ fn all_rpc_routes() -> Vec<(String, RoutePermission)> {
             ("local/export_mail", RoutePermission::Local),
             ("local/credential_kind", RoutePermission::LocalOrAdmin),
             ("local/add_account", RoutePermission::LocalOrAdmin),
+            (
+                "accounts/add_with_credential_and_sender_name",
+                RoutePermission::LocalOrAdmin,
+            ),
             (
                 "local/set_account_credential",
                 RoutePermission::LocalOrAdmin,
@@ -265,7 +270,7 @@ fn all_rpc_routes() -> Vec<(String, RoutePermission)> {
         .into_iter()
         .map(|(route, permission)| (route.to_owned(), permission)),
     );
-    assert_eq!(routes.len(), 230, "manual RPC inventory changed");
+    assert_eq!(routes.len(), 232, "manual RPC inventory changed");
     routes
 }
 
@@ -273,13 +278,15 @@ fn direct_dispatch_routes(source: &str) -> BTreeSet<String> {
     source
         .lines()
         .filter_map(|line| {
-            let line = line.trim();
-            let rest = line.strip_prefix('"')?;
-            let (route, suffix) = rest.split_once('"')?;
-            (route.contains('/')
-                && (suffix.trim_start().starts_with("=>") || suffix.contains(" if ")))
-            .then(|| route.to_owned())
+            line.trim_start()
+                .split_once(" if ")
+                .or_else(|| line.trim_start().split_once("=>"))
+                .map(|(pattern, _)| pattern)
         })
+        .flat_map(|pattern| pattern.split('|'))
+        .filter_map(|route| route.trim().strip_prefix('"')?.strip_suffix('"'))
+        .filter(|route| route.contains('/'))
+        .map(str::to_owned)
         .collect()
 }
 

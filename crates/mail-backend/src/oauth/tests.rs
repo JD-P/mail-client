@@ -26,6 +26,7 @@ fn setup() -> OAuthAccountSetup {
         account_id: None,
         previous_reference: None,
         name: "Mailbox".into(),
+        sender_name: Some("Test Sender".into()),
         trusted_authserv_ids: vec!["mx.google.com".into()],
     }
 }
@@ -146,6 +147,9 @@ async fn oauth_sign_in_rotation_revocation_and_outbox_reconnect() {
         .finish_oauth_mail(authorization.attempt, setup())
         .await
         .unwrap();
+    assert_eq!(account.account.name, "Mailbox");
+    let identities = backend.account_identities().list(account.account.id).await.unwrap();
+    assert_eq!(identities[0].display_name.as_deref(), Some("Test Sender"));
     let reference = account.account.credential_ref.as_deref().unwrap();
     let imap = account.account.imap.as_ref().unwrap();
     let smtp = account.smtp.as_ref().unwrap();
@@ -293,12 +297,19 @@ async fn oauth_sign_in_rotation_revocation_and_outbox_reconnect() {
             OAuthAccountSetup {
                 account_id: Some(account.account.id),
                 previous_reference: Some(reference.into()),
+                name: "Renamed mailbox".into(),
+                sender_name: None,
                 ..setup()
             },
         )
         .await
         .unwrap();
     assert_eq!(connected.account.id, account.account.id);
+    assert_eq!(connected.account.name, "Renamed mailbox");
+    assert_eq!(
+        backend.account_identities().list(account.account.id).await.unwrap(),
+        identities,
+    );
     assert_ne!(connected.account.credential_ref.as_deref(), Some(reference));
     assert_eq!(
         connected.smtp.unwrap().credential_ref,
@@ -386,6 +397,9 @@ async fn paired_device_completes_oauth_using_its_own_browser_callback() {
         .finish_frontend_oauth_mail(owner, authorization.attempt, forwarded.unwrap())
         .await
         .unwrap();
+    assert_eq!(account.account.name, "Mailbox");
+    let identities = backend.account_identities().list(account.account.id).await.unwrap();
+    assert_eq!(identities[0].display_name.as_deref(), Some("Test Sender"));
     let response = requests.try_recv().unwrap();
     assert_eq!(response["code"], "frontend-code");
     assert_eq!(response["redirect_uri"], browser_params["redirect_uri"]);

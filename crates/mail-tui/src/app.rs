@@ -7733,6 +7733,7 @@ impl MailApp {
                 account_id: editor.account_id,
                 previous_reference: editor.credential_ref.clone(),
                 name,
+                sender_name: None,
                 trusted_authserv_ids,
             };
             editor.secret_entered = false;

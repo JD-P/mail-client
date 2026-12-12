@@ -249,6 +249,9 @@ pub struct OAuthAccountSetup {
     pub account_id: Option<AccountId>,
     pub previous_reference: Option<String>,
     pub name: String,
+    /// Display name for the initial sending identity. Blank uses only the address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
     pub trusted_authserv_ids: Vec<String>,
 }
 

@@ -58,6 +58,10 @@ loopback address and sends the one-time authorization code to the backend,
 which performs the token exchange and stores the refresh credential. Both
 the frontend and backend need the new RPC for remote browser sign-in.
 
+The account label identifies the mailbox in Lizard. New accounts use a separate
+optional sender name for their first sending identity. The GUI requires a
+backend that supports this distinction when setting up a new account remotely.
+
 The server stores the credential hash in its profile database so the device
 stays paired across restarts. List or revoke devices on the server with these
 commands.

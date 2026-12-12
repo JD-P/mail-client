@@ -3116,17 +3116,28 @@ impl Accounts {
 
     pub async fn add_with_credential(
         &self,
+        account: NewAccount,
+        credential: crate::ImapCredential,
+    ) -> Result<Account> {
+        self.add_with_credential_and_sender_name(account, credential, None)
+            .await
+    }
+
+    pub async fn add_with_credential_and_sender_name(
+        &self,
         mut account: NewAccount,
         credential: crate::ImapCredential,
+        sender_name: Option<String>,
     ) -> Result<Account> {
         if account.credential_ref.is_some() {
             return Err(BackendError::InvalidInput(
                 "add_with_credential requires an empty credential reference".into(),
             ));
         }
+        let sender_name = crate::identity::normalize_display_name(sender_name)?;
         let reference = self.0.credentials().store(credential).await?;
         account.credential_ref = Some(reference.clone());
-        match self.add(account).await {
+        match self.add_with_sender_name(account, sender_name.as_deref()).await {
             Ok(account) => Ok(account),
             Err(error) => {
                 let _ = self.0.credentials().delete(&reference).await;
@@ -3337,7 +3348,7 @@ impl Accounts {
         crate::identity::ensure_default_identity_on(
             &transaction,
             id,
-            &account.name,
+            setup.sender_name.as_deref(),
             &imap.username,
             now,
         )
@@ -3410,6 +3421,14 @@ impl Accounts {
     }
 
     pub async fn add(&self, account: NewAccount) -> Result<Account> {
+        self.add_with_sender_name(account, None).await
+    }
+
+    async fn add_with_sender_name(
+        &self,
+        account: NewAccount,
+        sender_name: Option<&str>,
+    ) -> Result<Account> {
         require_nonempty("account name", &account.name)?;
         if account
             .credential_ref
@@ -3463,7 +3482,7 @@ impl Accounts {
             crate::identity::ensure_default_identity_on(
                 &transaction,
                 value.id,
-                &value.name,
+                sender_name,
                 &settings.username,
                 value.created_at,
             )
@@ -8899,6 +8918,7 @@ fn checked_oauth_account_setup(
     mut setup: crate::OAuthAccountSetup,
 ) -> Result<crate::OAuthAccountSetup> {
     require_nonempty("account name", &setup.name)?;
+    setup.sender_name = crate::identity::normalize_display_name(setup.sender_name)?;
     setup.trusted_authserv_ids =
         crate::delivery_auth::normalize_trusted_authserv_ids(setup.trusted_authserv_ids)?;
     Ok(setup)
