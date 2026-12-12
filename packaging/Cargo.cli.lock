@@ -3841,7 +3841,7 @@ dependencies = [
 
 [[package]]
 name = "lizard-mail-backend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-imap",
  "base64 0.22.1",
@@ -3898,7 +3898,7 @@ dependencies = [
 
 [[package]]
 name = "lizard-mail-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-imap",
  "base64 0.22.1",
@@ -3930,7 +3930,7 @@ dependencies = [
 
 [[package]]
 name = "lizard-verified-kernel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "vstd",
 ]
