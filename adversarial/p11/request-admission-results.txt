@@ -1,0 +1,56 @@
+Reviewed baseline: 0773402fb97139296b34269d99bcee9b6a335f01
+
+Baseline composition:
+
+- MAX_INFLIGHT_REQUESTS = 64.
+- imap/sync_once and imap/initial_import authenticate a ReadWrite device,
+  acquire one global request permit, then await sync_gate.lock().
+- The isolated IMAP worker's default operation timeout is two hours.
+- The device revocation endpoint requires one of the same 64 global request
+  permits.
+
+Therefore one active synchronization plus 63 authenticated synchronization
+requests waiting on the mutex can retain all 64 request permits. A subsequent
+Admin devices/revoke request receives 503 and cannot revoke the device until
+one permit becomes available; repeated calls can keep the condition alive.
+
+Post-remediation checks:
+
+- duplicate synchronization admission uses sync_gate.try_lock() and returns
+  503 without queuing;
+- IMAP, CalDAV and corpus-wide analysis work shares a separate four-permit,
+  fail-fast budget, leaving at least 60 global request permits for ordinary
+  access and device management;
+- events/cursor, imap/state, imap/mailbox_states and devices/revoke are not in
+  the expensive-operation class;
+- focused server unit tests after all admission changes: 12 passed, 0 failed;
+- complete live HTTP integration target after all admission changes: 9 passed,
+  0 failed.
+
+Socket-activation smoke test:
+
+  Listening on 127.0.0.1:17491 as 3.
+  Communication attempt on fd 3.
+  Execing target/debug/lizard-mail-server (... --remote ... --port 17491)
+  Lizard Mail server listening on 127.0.0.1:17491
+  POST /v1/rpc/accounts/list without a credential -> 401
+
+The same review found that the unauthenticated pairing route originally used
+the authenticated API's 16 body-reader permits. Sixteen incomplete pairing
+bodies could therefore keep authenticated body-bearing operations returning
+503 for each 30-second admission window. Pairing redemption now has a separate
+eight-request/eight-reader/8 KiB pool. Its saturation cannot consume the 64
+authenticated request permits, 16 authenticated readers, or 128 MiB
+authenticated body budget.
+
+Authenticated fairness/control-plane reservation:
+
+- an individual remote device is capped at eight ordinary in-flight requests,
+  four ordinary body readers and 64 MiB of resident request bodies;
+- device administration uses a separate four-request/four-reader/4 KiB pool;
+- each Admin credential is capped at two concurrent administration requests,
+  so one compromised Admin cannot fill the complete reserved pool;
+- local GUI/TUI startup-token traffic does not populate the persistent
+  per-device budget map;
+- per-device entries are weak references and are pruned when no request from
+  that credential remains, so random invalid credentials cannot grow the map.

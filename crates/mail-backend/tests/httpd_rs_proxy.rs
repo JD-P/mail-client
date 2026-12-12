@@ -99,6 +99,7 @@ async fn pairing_and_authenticated_rpc_survive_the_httpd_rs_proxy() {
         .arg(&profile)
         .arg("--port")
         .arg(backend_port.to_string())
+        .arg("--allow-unreserved-loopback")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)

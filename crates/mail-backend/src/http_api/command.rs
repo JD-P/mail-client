@@ -8,13 +8,14 @@ use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-const USAGE: &str = "Usage: lizard-mail-server [--remote | --local] --profile PATH [--port PORT]\n       lizard-mail-server --profile PATH add-device [--read-only | --admin] [--qr HTTPS_URL]\n       lizard-mail-server --profile PATH list-devices\n       lizard-mail-server --profile PATH revoke-device ID\n       lizard-mail-server --profile PATH pair HTTPS_URL DEVICE_NAME";
+const USAGE: &str = "Usage: lizard-mail-server [--remote | --local] --profile PATH [--port PORT] [--allow-unreserved-loopback]\n       lizard-mail-server --profile PATH add-device [--read-only | --admin] [--qr HTTPS_URL]\n       lizard-mail-server --profile PATH list-devices\n       lizard-mail-server --profile PATH revoke-device ID\n       lizard-mail-server --profile PATH pair HTTPS_URL DEVICE_NAME";
 
 pub async fn run_command(arguments: impl IntoIterator<Item = OsString>) -> Result<()> {
     let mut args = arguments.into_iter();
     let mut profile = None;
     let mut mode = None;
     let mut port = None;
+    let mut allow_unreserved_loopback = false;
     let mut command = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -39,6 +40,9 @@ pub async fn run_command(arguments: impl IntoIterator<Item = OsString>) -> Resul
             Some("--local" | "--remote") if mode.is_none() => {
                 mode = Some(arg == OsStr::new("--local"));
             }
+            Some("--allow-unreserved-loopback") if !allow_unreserved_loopback => {
+                allow_unreserved_loopback = true;
+            }
             Some("add-device" | "list-devices" | "revoke-device" | "pair") => {
                 command = Some(arg);
                 break;
@@ -48,7 +52,7 @@ pub async fn run_command(arguments: impl IntoIterator<Item = OsString>) -> Resul
     }
     let profile = profile.ok_or(USAGE)?;
     match command.as_deref().and_then(OsStr::to_str) {
-        Some("pair") if mode.is_none() && port.is_none() => {
+        Some("pair") if mode.is_none() && port.is_none() && !allow_unreserved_loopback => {
             let origin = args
                 .next()
                 .and_then(|arg| arg.into_string().ok())
@@ -71,7 +75,7 @@ pub async fn run_command(arguments: impl IntoIterator<Item = OsString>) -> Resul
             println!("Paired {} ({})", device.label, device.id);
             Ok(())
         }
-        Some(command) if mode.is_none() && port.is_none() => {
+        Some(command) if mode.is_none() && port.is_none() && !allow_unreserved_loopback => {
             let devices = Devices::open(&profile).await?;
             match command {
                 "add-device" => {
@@ -124,7 +128,9 @@ pub async fn run_command(arguments: impl IntoIterator<Item = OsString>) -> Resul
             Ok(())
         }
         Some(_) => Err(USAGE.into()),
-        None if mode == Some(true) && port.is_none() => run_local(profile).await,
+        None if mode == Some(true) && port.is_none() && !allow_unreserved_loopback => {
+            run_local(profile).await
+        }
         None if mode == Some(true) => {
             Err("The local frontend always uses a dynamically allocated port".into())
         }
@@ -132,7 +138,9 @@ pub async fn run_command(arguments: impl IntoIterator<Item = OsString>) -> Resul
             run_server(
                 profile,
                 SocketAddr::from((Ipv4Addr::LOCALHOST, port.unwrap_or(7391))),
-                ServerMode::Remote,
+                ServerMode::Remote {
+                    allow_unreserved_listener: allow_unreserved_loopback,
+                },
             )
             .await
         }

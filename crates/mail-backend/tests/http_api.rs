@@ -72,7 +72,11 @@ const STRICT_REJECTIONS: &[(&str, &[u8])] = &[
 
 fn command(profile: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lizard-mail-server"));
-    command.arg("--profile").arg(profile).kill_on_drop(true);
+    command
+        .arg("--profile")
+        .arg(profile)
+        .arg("--allow-unreserved-loopback")
+        .kill_on_drop(true);
     command
 }
 
@@ -436,9 +440,32 @@ async fn live_server_rejects_every_frozen_hyper_differential() {
 }
 
 #[tokio::test]
+async fn remote_mode_fails_closed_without_a_reserved_listener() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lizard-mail-server"));
+    let rejected = command
+        .arg("--profile")
+        .arg(profile.path())
+        .arg("--remote")
+        .arg("--port")
+        .arg("0")
+        .output()
+        .await
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr)
+        .contains("requires a service-manager-reserved loopback listener"));
+    assert!(!profile.path().join("mail.db").exists());
+}
+
+#[tokio::test]
 async fn local_mode_requires_the_startup_token_and_reads_mail() {
     let profile = tempfile::tempdir().unwrap();
-    let rejected = command(profile.path())
+    let mut rejected_command = Command::new(env!("CARGO_BIN_EXE_lizard-mail-server"));
+    let rejected = rejected_command
+        .arg("--profile")
+        .arg(profile.path())
         .arg("--local")
         .stdin(Stdio::null())
         .output()
@@ -450,7 +477,10 @@ async fn local_mode_requires_the_startup_token_and_reads_mail() {
     assert!(!profile.path().join("mail.db").exists());
 
     let token = Token::generate().unwrap();
-    let mut child = command(profile.path())
+    let mut child_command = Command::new(env!("CARGO_BIN_EXE_lizard-mail-server"));
+    let mut child = child_command
+        .arg("--profile")
+        .arg(profile.path())
         .arg("--local")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -781,7 +811,10 @@ async fn every_rpc_has_the_expected_remote_credential_class() {
 async fn local_startup_credential_reaches_local_operations_only() {
     let profile = tempfile::tempdir().unwrap();
     let token = Token::generate().unwrap();
-    let mut child = command(profile.path())
+    let mut child_command = Command::new(env!("CARGO_BIN_EXE_lizard-mail-server"));
+    let mut child = child_command
+        .arg("--profile")
+        .arg(profile.path())
         .arg("--local")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

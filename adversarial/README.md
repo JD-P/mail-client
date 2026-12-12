@@ -7,7 +7,7 @@ mail-client-only. They must never be combined with the httpd-rs yield index.
 
 ## Current snapshot
 
-The index currently covers **ten passes**. Pass 1 reviewed commit
+The index currently covers **eleven passes**. Pass 1 reviewed commit
 `4d04393b2fcd9f8cee25029279cc2fe3bd4a3b5c`; Pass 2's malicious-mail-server
 review covered commit `47eb6b29fde5807dd9204aee2c4049eb7dd0ddb2`; Pass 3
 reviewed commit `7c1a6683fbb7cd24e8779fc9b2c9c9b711e1e525`; Pass 4 reviewed
@@ -19,8 +19,8 @@ commit `eaccb808944a96c1cb95a2353067fc3fe9ca0a1a`; Pass 7 reviewed clean `main`
 commit `3629c3f332e43f3369db6f917f2f70fe95161ce5`; Pass 8 reviewed clean `main`
 commit `76d94c33a05c5245d2ff5c0f167d8c58d399a275`; Pass 9 reviewed clean `main`
 commit `013a10cb066608e902b09a56c70a278504c2b282`; Pass 10 reviewed clean
-`main` commit `8ef81a49e6cd12185f526a42a49e049f3048e8407`. Together they
-contain two high
+`main` commit `8ef81a49e6cd12185f526a42a49e049f3048e8407`; Pass 11 reviewed
+clean `main` commit `0773402fb97139296b34269d99bcee9b6a335f01`. Together they contain two high
 and one medium denial-of-service findings, one high authority-bypass finding,
 one low integrity finding and one medium availability defect in a fail-closed
 security control, plus one high OpenPGP cryptographic-trust failure,
@@ -29,7 +29,9 @@ authority-bypass finding, plus one medium identity-integrity failure and one
 medium provider-evidence cryptographic-trust failure. Pass 9 adds two high
 attachment-filesystem authority bypasses, and Pass 10 adds one medium
 credential-scoping information-disclosure finding and one low reader-sanitizer
-integrity residual, contributing **762 adjusted points**. The Pass-1 findings
+integrity residual. Pass 11 adds one medium remote device-credential disclosure
+and two high remote-service denial-of-service findings, contributing **972
+adjusted points**. The Pass-1 findings
 were remediated by
 `562aea7d3b29ec64c6e65851137caf557b01750b`; P2-A was remediated by
 `4d1ab6614bfcb103edb2d8cd721f63fdef0e96a4`. P3-A was confirmed at its
@@ -61,14 +63,19 @@ Pass 10 confirmed but did not remediate endpoint-scoped credential reuse and
 a reader-only directional-mark gap; its retained probes cover IMAP and CalDAV
 credential scoping, account-removal credential destruction and the spam
 retention scope.
+Pass 11 confirmed and remediated loopback-upstream credential capture during
+remote-backend downtime, global request-pool exhaustion by long authenticated
+operations, and authenticated body-reader starvation through the public
+pairing route. Its retained evidence includes a loopback rebind probe, socket
+activation smoke output and exact request-admission accounting.
 
 | Primary family | Confirmed findings | Adjusted points |
 |---|---:|---:|
-| `denial_of_service` | 3 | 210.0 |
+| `denial_of_service` | 5 | 410.0 |
 | `authority_bypass` | 4 | 310.0 |
 | `integrity_violation` | 4 | 112.0 |
 | `cryptographic_trust_failure` | 2 | 110.0 |
-| `information_disclosure` | 1 | 10.0 |
+| `information_disclosure` | 2 | 20.0 |
 | `unclassified` | 1 | 10.0 |
 | all other fixed families | 0 | 0.0 |
 
@@ -92,12 +99,16 @@ zero-finding search, contributes its active duration.
 | `findings_p8.md` | Pass-8 message-identity/provider-evidence composition review, confirmed trust collisions, remediation and negative mutation evidence |
 | `findings_p9.md` | Pass-9 cross-platform attachment filesystem/handler review, confirmed policy and provenance failures, remediation and native evidence |
 | `findings_p10.md` | Pass-10 credential-scoping and reader-sanitizer review, confirmed endpoint/credential binding and directional-mark residual, retained observations |
+| `findings_p11.md` | Pass-11 remote-backend deployment review, three confirmed/remediated credential and admission findings, negative boundary evidence |
 | `p10/credential-scope-probe.rs` | Temporary backend integration probe source for P10-A and the removal/spam controls |
 | `p10/credential-scope-probe-results.txt` | Complete passing probe output |
 | `p10/reader-bidi-probe.rs` | Temporary TUI integration probe source for P10-B |
 | `p10/reader-bidi-probe-results.txt` | Complete passing probe output |
 | `p10/reviewed-state.txt` | Exact Pass-10 commit and source hashes |
 | `p10/async-imap-upstream-diff.txt` | Vendored async-imap diff against the declared upstream commit, reviewed for hidden channels |
+| `p11/loopback-rebind-probe.py`, `p11/loopback-rebind-results.txt` | Repeatable proxy-upstream credential-capture primitive and interpretation |
+| `p11/request-admission-results.txt` | Long-operation/pairing admission accounting and remediation validation |
+| `p11/reviewed-state.txt` | Exact Pass-11 baseline commit and source hashes |
 | `p1/openpgp-compression-bomb/` | End-to-end received-message OpenPGP expansion harness |
 | `p1/tui-bidi-queue/` | Real Ratatui/Crossterm queue-output harness |
 | `p1/results_openpgp.txt`, `p1/results_tui_bidi.txt` | Retained measurements from the reviewed commit |

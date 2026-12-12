@@ -17,15 +17,20 @@ On Windows, keep a synchronized profile on a local volume that supports
 Windows ACLs and shared-WAL locking. The packaged backend uses a dedicated
 AppContainer for IMAP synchronization.
 
-```sh
-lizard-mail-server --profile /path/to/server-profile
-```
+Production remote mode defaults to `127.0.0.1:7391` but requires a
+service-manager-reserved listener so an unrelated local process cannot claim
+that port during a backend restart and receive bearer credentials from the
+reverse proxy. On Linux, install the systemd socket and service units in
+`docs/remote-backend.md`, then enable the socket. On other platforms, the
+current backend requires the explicit, weaker `--allow-unreserved-loopback`
+acknowledgement documented there; run it under a dedicated account and keep
+unrelated local workloads out of that account.
 
-This defaults to `--remote` and binds to `127.0.0.1:7391`. Configure your HTTPS
-reverse proxy to forward requests, including the `Authorization` header, to
-that address. Keep authorization headers and pairing bodies out of proxy logs.
-Use `--port` to change the upstream port. Remote mode requires a paired device
-even when the upstream connection comes from loopback.
+Configure your HTTPS reverse proxy to forward requests, including the
+`Authorization` header, to the reserved loopback address. Keep authorization
+headers and pairing bodies out of proxy logs. Use `--port` to change the
+upstream port in both the socket unit and backend command. Remote mode requires
+a paired device even when the upstream connection comes from loopback.
 
 With the server running, create an invitation from another terminal on the
 server. The first device can use `--admin` to configure mail accounts and

@@ -1,9 +1,11 @@
 # Remote backend deployment
 
-Lizard's backend always listens on IPv4 loopback. Local mode receives a fresh
-256-bit startup token over a private process pipe. Remote mode has no implicit
-credential: it returns `401 Unauthorized` until a device redeems a short-lived,
-single-use invitation and receives its independent 256-bit bearer credential.
+Lizard's backend always accepts connections on IPv4 loopback. Local mode binds
+its own ephemeral listener and receives a fresh 256-bit startup token over a
+private process pipe. Production remote mode inherits a loopback listener
+reserved by the service manager. It has no implicit credential: it returns
+`401 Unauthorized` until a device redeems a short-lived, single-use invitation
+and receives its independent 256-bit bearer credential.
 
 A remote deployment therefore has two separate security boundaries:
 
@@ -16,8 +18,14 @@ The proxy is defense in depth. It does not replace Lizard authentication, and
 Lizard does not trust a proxy-supplied identity header.
 
 The loopback service independently admits at most 256 sockets awaiting a
-complete header, 128 established connections, 64 in-flight requests, and 16
-simultaneous body readers. Before Hyper sees a request, Lizard's verified
+complete header and 128 established connections. Ordinary authenticated work
+has 64 request permits, 16 body readers and a 128 MiB resident-body budget,
+with additional per-device limits of eight requests, four readers and 64 MiB.
+Device administration reserves a separate four-request/four-reader/4 KiB pool
+and caps each Admin device at two such requests, so another paired device
+cannot crowd revocation out. Unauthenticated pairing redemption likewise has
+a separate eight-request/eight-reader/8 KiB admission pool. Before Hyper sees
+a request, Lizard's verified
 HTTP/1 kernel validates the exact raw request head and rejects ambiguous or
 noncanonical framing, duplicate routing/hop headers, bare-LF lines, and other
 parser-differential forms. Accepted backend connections serve exactly one
@@ -28,15 +36,75 @@ their per-operation limits; encoded responses are capped at 128 MiB each and
 share a 256 MiB resident budget. Headers have a 10-second deadline and 32 KiB
 limit, while bodies have a 30-second deadline. Capacity exhaustion fails with
 `503 Service Unavailable` and closes the connection instead of growing an
-unbounded queue.
+unbounded queue. At most four IMAP, CalDAV or corpus-wide analysis operations
+may run concurrently, leaving ordinary mail capacity while the reserved
+administration pool remains independent. A second explicit mailbox
+synchronization request also fails immediately instead of waiting behind the
+active synchronization while holding a request slot.
 
 ## Start the backend
 
-Choose a profile owned by the service account and start remote mode. Remote is
-the default; spelling it explicitly makes the deployment intent visible:
+Choose a profile owned by a dedicated service account. On Linux, reserve the
+backend's loopback port with systemd socket activation. Keeping the listener in
+the service manager across backend crashes and restarts is a security boundary:
+without it, another local account could bind the predictable port, receive
+requests from the trusted reverse proxy and steal a device's bearer credential.
+
+`/etc/systemd/system/lizard-mail-backend.socket`:
+
+```systemd
+[Unit]
+Description=Lizard Mail backend listener
+
+[Socket]
+ListenStream=127.0.0.1:7391
+Accept=no
+
+[Install]
+WantedBy=sockets.target
+```
+
+`/etc/systemd/system/lizard-mail-backend.service`:
+
+```systemd
+[Unit]
+Description=Lizard Mail remote backend
+Requires=lizard-mail-backend.socket
+After=lizard-mail-backend.socket
+
+[Service]
+User=lizard-mail
+Group=lizard-mail
+ExecStart=/usr/bin/lizard-mail-server --remote --profile /var/lib/lizard-mail --port 7391
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/lizard-mail
+Restart=on-failure
+```
+
+After reviewing the paths and service account for your installation:
 
 ```sh
-lizard-mail-server --remote --profile /var/lib/lizard-mail --port 7391
+sudo systemctl daemon-reload
+sudo systemctl enable --now lizard-mail-backend.socket
+```
+
+Lizard accepts exactly one systemd-activated listener, verifies that it is a
+TCP loopback socket on the configured port, marks it close-on-exec before any
+worker can be spawned, and rejects inherited public or non-TCP listeners. The
+explicit `--port` is validated against the activated listener.
+
+On a platform without socket activation, remote mode fails closed unless the
+operator explicitly accepts an unreserved loopback listener. Run both the
+backend and reverse proxy under the same dedicated OS account, exclude
+unrelated interactive workloads from that account, and treat the interval
+between backend exit and restart as credential-exposure risk:
+
+```sh
+lizard-mail-server --remote --profile /var/lib/lizard-mail --port 7391 \
+  --allow-unreserved-loopback
 ```
 
 The listener refuses non-loopback bind addresses. Do not publish port 7391 with

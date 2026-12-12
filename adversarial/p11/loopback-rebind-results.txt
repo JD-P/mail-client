@@ -1,0 +1,17 @@
+$ python3 adversarial/p11/loopback-rebind-probe.py
+Authorization: Bearer P11_STOLEN_DEVICE_CREDENTIAL
+
+Interpretation:
+
+The process listening on the configured loopback upstream receives the
+reverse proxy's forwarded bearer credential. Before remediation, remote mode
+released 127.0.0.1:7391 whenever Lizard exited, so an unrelated local account
+or process could claim it during that interval. A TCP loopback port has no
+owner identity binding; the proxy cannot tell that the accepting process is
+not Lizard.
+
+After remediation, production remote mode accepts a systemd-activated socket
+on Linux and otherwise fails closed. The service manager keeps that socket
+reserved across Lizard restarts. The explicit
+--allow-unreserved-loopback mode retains the demonstrated risk and is named
+and documented accordingly.

@@ -1,0 +1,19 @@
+Pass 11 reviewed a clean main checkout before any Pass-11 source or artifacts
+were created.
+
+branch: main
+commit: 0773402fb97139296b34269d99bcee9b6a335f01
+worktree: clean
+
+SHA-256 at the reviewed commit:
+
+dd322f1cebb8aee0a1b0edda20a55f2f9dfe2c9fc07e060f4fbf8f38edc6eea1  crates/mail-backend/src/http_api/server.rs
+c0baa564de9d0e2f0f979c9c814a46f29cda12257b544476b7c44f96367ff8e6  crates/mail-backend/src/http_api/client.rs
+e0cf40b96b6c307dd22117e3d39e47b08eeabce0ad1035538cf86ca2872b6f84  crates/mail-backend/src/http_api/auth.rs
+3273581fe8f972e91cc838f3aa79be64adeac278d15667bd764de1421f49a9ed  crates/mail-backend/src/http_api/command.rs
+4a299f8ad906e89f1c5414e8cd8dd1a55d14b86a83695f2aa5fd8e22fbbd6e86  crates/mail-backend/src/http_api/operations.rs
+cd57a2d5b696f3b576b2670a3618389b673551b0f06f19107cd41342507f6ff3  crates/mail-backend/src/http_api/special.rs
+11c31a6f41a61f2666635aff46895ed1cd4478139889474ded974aa36f073554  crates/mail-backend/src/http_api/engines.rs
+2fcd49e1e9e4c3d041cfc9472030c2d36521af05908f9264f199fa0762811a03  crates/mail-backend/src/imap_worker.rs
+4002a563fcadcfee5bd4e3b15cfc33f1a734a832e090bf618d391d57e69fb2bf  docs/remote-backend.md
+d492a0befe6d88e3bfd48ed00e751767b417f9d9d69c5b1277f4c5b6c0c9bedb  crates/mail-backend/tests/http_api.rs

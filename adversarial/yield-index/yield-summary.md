@@ -1,4 +1,4 @@
-# Mail-client adversarial yield — Passes 1–10
+# Mail-client adversarial yield — Passes 1–11
 
 This summary covers only the Lizard mail-client index. No httpd-rs search,
 finding, duration or point total is included.
@@ -51,6 +51,12 @@ client-wide `safe_text` predicate removes. Neither finding was remediated in
 this pass, and the reviewed checkout was not modified. Its retained segment
 begins at harness session creation after the prompt, so its duration is a
 lower bound and its per-hour rates are upper bounds.
+Pass 11 confirmed a medium device-credential disclosure during remote-backend
+downtime, a high authenticated long-operation admission denial of service, and
+a high unauthenticated pairing-body admission denial of service. All three
+were remediated in the Pass-11 worktree. Its retained segment begins at the
+first explicit UTC timestamp after pulling and source review had already
+started, so its duration is a lower bound and its rates are upper bounds.
 
 ## Formula
 
@@ -285,9 +291,32 @@ session) and P10-B marginally at the reader-bidi probe (about 5,200 tokens /
 $0.012). Those two figures are estimates, not measured counters, and the
 whole-search totals above remain the authoritative record.
 
+## Pass-11 calculation
+
+The recoverable Pass-11 segment runs from
+`2026-12-12T18:11:13.706649545Z` (first retained UTC timestamp after the pull
+and initial source review) through `2026-12-12T19:03:07.725344849Z`, or
+3,114.019 seconds / **0.865005 hours**. The prompt, pull and initial review
+preceded the first retained timestamp, so this duration is a lower bound and
+its rates are upper bounds.
+
+| Claim | Severity | Behaviors | Factor | Adjusted points |
+|---|---:|---:|---:|---:|
+| P11-A | medium (10) | 1 | 1.0 | 10.0 |
+| P11-B | high (100) | 1 | 1.0 | 100.0 |
+| P11-C | high (100) | 1 | 1.0 | 100.0 |
+| **Pass-11 total** |  |  |  | **210.0** |
+
+- Confirmed findings per recoverable search-hour: **3.47**
+- Adjusted points per recoverable search-hour: **242.77**
+
+No model token or dollar counters were exposed for this interactive session,
+so Pass 11 records neither guessed token attribution nor a fabricated cost.
+The negative origin/TLS/authorization/OAuth observations remain unscored.
+
 ## Cumulative calculation
 
-The eleven retained segments total 27,923.307 seconds / **7.756474 hours**.
+The twelve retained segments total 31,037.326 seconds / **8.621479 hours**.
 
 | Pass | Confirmed findings | Adjusted points |
 |---|---:|---:|
@@ -301,12 +330,13 @@ The eleven retained segments total 27,923.307 seconds / **7.756474 hours**.
 | Pass 8 | 2 | 20.0 |
 | Pass 9 | 2 | 200.0 |
 | Pass 10 | 2 | 11.0 |
-| **Total** | **15** | **762.0** |
+| Pass 11 | 3 | 210.0 |
+| **Total** | **18** | **972.0** |
 
-- Confirmed findings per recoverable search-hour: **1.93**
-- Adjusted points per recoverable search-hour: **98.24**
+- Confirmed findings per recoverable search-hour: **2.09**
+- Adjusted points per recoverable search-hour: **112.74**
 
-Ten searches are still not a trend. Pass 2's through Pass 10's unavailable
+Eleven searches are still not a trend. Pass 2's through Pass 11's unavailable
 pre-timestamp intervals prevent their rates from being
 compared naively with Pass 1. Pass 3's single scored finding is an
 availability defect in a fail-closed control rather than an
