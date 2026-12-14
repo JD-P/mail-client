@@ -995,7 +995,7 @@ fn sandbox_self_test(_profile: &Path) -> std::result::Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_worker_command(command: &mut Command) -> std::result::Result<(), String> {
+pub(crate) fn prepare_worker_command(command: &mut Command) -> std::result::Result<(), String> {
     // SAFETY: this closure runs after fork and before exec and performs one
     // async-signal-safe syscall with constant scalar arguments.
     unsafe {

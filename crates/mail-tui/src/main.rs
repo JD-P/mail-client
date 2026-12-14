@@ -1068,6 +1068,7 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
             KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),
             KeyCode::Up | KeyCode::Char('k') => Some(AppCommand::Previous),
             KeyCode::Char('n' | 'N') => Some(AppCommand::AccountNew),
+            KeyCode::Char('J') => Some(AppCommand::AccountNewJmap),
             KeyCode::Enter | KeyCode::Char('e' | 'E') => Some(AppCommand::AccountEdit),
             KeyCode::Char('s' | 'S') => Some(AppCommand::AccountSync),
             KeyCode::Char('d') => Some(AppCommand::AccountDelete),

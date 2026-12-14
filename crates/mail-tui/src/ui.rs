@@ -1,5 +1,5 @@
 use crate::app::{
-    AccountAuthentication, CalendarAccountField, CalendarEventField, ComposeField, ComposeMode,
+    AccountAuthentication, AccountField, CalendarAccountField, CalendarEventField, ComposeField, ComposeMode,
     ContactField, ExportTarget, FolderEditorMode, MailApp, OpenPgpKeyEditorMode, PaletteChoice,
     Screen, StorageTransferMode, WarmListMode,
 };
@@ -228,7 +228,7 @@ fn draw_accounts(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     if app.accounts.is_empty() {
         frame.render_widget(
             Paragraph::new(
-                "No mail account is configured. Press N to connect an IMAP account. Credentials are stored in the operating-system credential store when available and otherwise in Lizard's encrypted profile store.",
+                "No mail account is configured. Press n for IMAP or J for JMAP. Credentials are stored in the operating-system credential store when available and otherwise in Lizard's encrypted profile store.",
             )
             .block(Block::default().title("Accounts").borders(Borders::ALL))
             .wrap(Wrap { trim: false }),
@@ -241,7 +241,7 @@ fn draw_accounts(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         .iter()
         .map(|account| {
             let settings = account.imap.as_ref();
-            let endpoint = settings.map_or_else(
+            let mut endpoint = settings.map_or_else(
                 || "not configured".to_owned(),
                 |settings| {
                     format!(
@@ -256,6 +256,13 @@ fn draw_accounts(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                     )
                 },
             );
+            if let Some(settings) = &account.jmap {
+                endpoint = format!(
+                    "JMAP · {} · {}",
+                    safe_single_line_text(&settings.username),
+                    safe_single_line_text(&settings.session_url),
+                );
+            }
             let mut lines = vec![Line::from(vec![
                 Span::styled(
                     safe_single_line_text(&account.name),
@@ -265,7 +272,7 @@ fn draw_accounts(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             ])];
             if app.account_syncing(account.id) {
                 lines.push(Line::styled(
-                    "  Synchronizing in isolated worker…",
+                    "  Synchronizing…",
                     Style::default().fg(COLD),
                 ));
             } else if let Some(state) = app.account_states.get(&account.id) {
@@ -304,7 +311,9 @@ fn draw_accounts(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                         Style::default().fg(DANGER),
                     ),
                 };
-                lines.push(Line::styled(organization, style));
+                if account.jmap.is_none() {
+                    lines.push(Line::styled(organization, style));
+                }
             }
             lines.push(Line::raw(
                 if let Some(smtp) = app.smtp_accounts.get(&account.id) {
@@ -314,6 +323,8 @@ fn draw_accounts(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                         smtp.settings.port,
                         smtp.settings.security
                     )
+                } else if app.jmap_submission_accounts.contains(&account.id) {
+                    "  Sending: JMAP submission".into()
                 } else {
                     "  Sending: not configured (receive only)".into()
                 },
@@ -354,6 +365,10 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         .split(area);
     let introduction = if app.account_signing_in() {
         "Complete sign-in in your browser, or press Esc to cancel."
+    } else if editor.switching_connection() {
+        "Saving checks the new connection, keeps cached mail in local archive folders, and cancels pending mailbox changes on the previous connection."
+    } else if editor.jmap {
+        "Use the provider's HTTPS JMAP session URL and sign-in. Leave the credential blank when editing to keep the saved credential."
     } else if editor.oauth_provider.is_some() {
         "Use your provider's desktop OAuth client ID. Ctrl-S opens the system browser. Leave the SMTP server blank for a receive-only account."
     } else if editor.account_id.is_none() {
@@ -366,7 +381,9 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             .block(
                 Block::default()
                     .title(
-                        if editor.oauth_reconnect && editor.oauth_provider.is_some() {
+                        if editor.jmap {
+                            "JMAP account"
+                        } else if editor.oauth_reconnect && editor.oauth_provider.is_some() {
                             "Reconnect account"
                         } else if editor.account_id.is_none() {
                             "Connect an IMAP account"
@@ -379,12 +396,14 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             .wrap(Wrap { trim: false }),
         chunks[0],
     );
-    let mut fields = vec![
-        ("Account name", safe_single_line_text(&editor.name)),
-        ("Email / username", safe_single_line_text(&editor.username)),
-        ("IMAP server", safe_single_line_text(&editor.host)),
-        ("IMAP port", safe_single_line_text(&editor.port)),
-        (
+    let fields = editor.fields().map(|field| match field {
+        AccountField::Protocol => ("Protocol", if editor.jmap { "JMAP" } else { "IMAP" }.into()),
+        AccountField::Name => ("Account name", safe_single_line_text(&editor.name)),
+        AccountField::Username => ("Email / username", safe_single_line_text(&editor.username)),
+        AccountField::Host if editor.jmap => ("JMAP session URL", safe_single_line_text(&editor.jmap_url)),
+        AccountField::Host => ("IMAP server", safe_single_line_text(&editor.host)),
+        AccountField::Port => ("IMAP port", safe_single_line_text(&editor.port)),
+        AccountField::Security => (
             "Transport security",
             match editor.security {
                 ImapSecurity::ImplicitTls => "TLS from connection start (recommended)",
@@ -392,7 +411,7 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             }
             .into(),
         ),
-        (
+        AccountField::Authentication => (
             "Authentication",
             match (editor.oauth_provider, editor.authentication) {
                 (Some(OAuthProvider::Google), _) => "Google browser sign-in",
@@ -404,23 +423,19 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             }
             .into(),
         ),
-    ];
-    if editor.oauth_provider.is_some() {
-        fields.push((
+        AccountField::OAuthClientId => (
             "Desktop OAuth client ID",
             safe_single_line_text(&editor.oauth_client_id),
-        ));
-    }
-    if editor.oauth_provider != Some(OAuthProvider::Microsoft) {
-        let label = match (editor.oauth_provider, editor.authentication) {
-            (Some(_), _) => "Google desktop client secret",
-            (None, AccountAuthentication::Password) => "Password",
-            (None, AccountAuthentication::OAuthAccessToken) => "OAuth access token",
-        };
-        fields.push((label, editor.secret_label().into()));
-    }
-    fields.extend([
-        (
+        ),
+        AccountField::Secret => {
+            let label = match (editor.oauth_provider, editor.authentication) {
+                (Some(_), _) => "Google desktop client secret",
+                (None, AccountAuthentication::Password) => "Password",
+                (None, AccountAuthentication::OAuthAccessToken) => "OAuth access token",
+            };
+            (label, editor.secret_label().into())
+        }
+        AccountField::AuthservIds => (
             "Trusted authserv-ids (advanced)",
             if editor.trusted_authserv_ids.trim().is_empty() {
                 "None — provider Authentication-Results are not trusted".into()
@@ -428,7 +443,7 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                 safe_single_line_text(&editor.trusted_authserv_ids)
             },
         ),
-        (
+        AccountField::SmtpHost => (
             "SMTP server (optional)",
             if editor.smtp_host.trim().is_empty() {
                 "Not configured — replies remain as drafts".into()
@@ -436,8 +451,8 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
                 safe_single_line_text(&editor.smtp_host)
             },
         ),
-        ("SMTP port", safe_single_line_text(&editor.smtp_port)),
-        (
+        AccountField::SmtpPort => ("SMTP port", safe_single_line_text(&editor.smtp_port)),
+        AccountField::SmtpSecurity => (
             "SMTP transport security",
             match editor.smtp_security {
                 lizard_mail_backend::SmtpSecurity::ImplicitTls => {
@@ -449,7 +464,7 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
             }
             .into(),
         ),
-    ]);
+    });
     let items = fields
         .into_iter()
         .map(|(label, value)| {
@@ -6002,7 +6017,7 @@ fn format_calendar_moment_ui(moment: &CalendarMoment) -> String {
 
 fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     let commands = match app.screen {
-        Screen::Accounts => "j/k move · n new · Enter/e edit · S sync · d remove · Esc back",
+        Screen::Accounts => "j/k move · n IMAP · J JMAP · Enter/e edit · S sync · d remove · Esc back",
         Screen::AccountEdit if app.account_signing_in() => "Esc cancel browser sign-in",
         Screen::AccountEdit => {
             "↑/↓ or Tab fields · type value · Space toggle · Ctrl-S save · Esc cancel"

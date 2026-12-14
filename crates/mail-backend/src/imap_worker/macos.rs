@@ -17,19 +17,7 @@ pub(super) fn install(profile: &Path, limits: &WorkerLimits) -> Result<(), Strin
     if !profile.is_absolute() {
         return Err("IMAP worker profile path must be absolute".into());
     }
-    let mut policy = String::from(
-        r#"(version 1)
-(deny default)
-(allow sysctl-read
-    (sysctl-name-prefix "hw.optional.")
-    (sysctl-name "hw.activecpu")
-    (sysctl-name "hw.logicalcpu")
-    (sysctl-name "hw.logicalcpu_max")
-    (sysctl-name "hw.ncpu")
-    (sysctl-name "hw.pagesize")
-    (sysctl-name "hw.physicalcpu"))
-"#,
-    );
+    let mut policy = base_policy();
     for ancestor in profile.ancestors() {
         write_path_rule(&mut policy, "file-read-metadata", "literal", ancestor)?;
     }
@@ -49,6 +37,30 @@ pub(super) fn install(profile: &Path, limits: &WorkerLimits) -> Result<(), Strin
             &profile.join(name),
         )?;
     }
+    install_policy(policy, limits)
+}
+
+pub(crate) fn install_http(limits: &WorkerLimits) -> Result<(), String> {
+    install_policy(base_policy(), limits)
+}
+
+fn base_policy() -> String {
+    String::from(
+        r#"(version 1)
+(deny default)
+(allow sysctl-read
+    (sysctl-name-prefix "hw.optional.")
+    (sysctl-name "hw.activecpu")
+    (sysctl-name "hw.logicalcpu")
+    (sysctl-name "hw.logicalcpu_max")
+    (sysctl-name "hw.ncpu")
+    (sysctl-name "hw.pagesize")
+    (sysctl-name "hw.physicalcpu"))
+"#,
+    )
+}
+
+fn install_policy(mut policy: String, limits: &WorkerLimits) -> Result<(), String> {
     // Seatbelt's TCP filter accepts localhost or a wildcard host. Restrict
     // the destination ports, as on Linux. The IMAP engine separately uses
     // the account addresses resolved by the parent for this request.

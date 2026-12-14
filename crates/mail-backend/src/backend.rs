@@ -254,6 +254,7 @@ pub(crate) struct Inner {
     dkim_verifier: DkimVerifier,
     pub(crate) events: broadcast::Sender<BackendEvent>,
     download_locks: Mutex<HashMap<MessageId, Weak<Mutex<()>>>>,
+    connection_locks: Mutex<HashMap<AccountId, Weak<RwLock<()>>>>,
     automation_reevaluation: Mutex<()>,
     automation_reevaluation_requested: AtomicBool,
 }
@@ -433,6 +434,7 @@ impl Backend {
                 dkim_verifier,
                 events,
                 download_locks: Mutex::new(HashMap::new()),
+                connection_locks: Mutex::new(HashMap::new()),
                 automation_reevaluation: Mutex::new(()),
                 automation_reevaluation_requested: AtomicBool::new(false),
             }),
@@ -838,7 +840,7 @@ impl Backend {
             .is_some_and(|row| row.get::<bool>(0).unwrap_or(true)))
     }
 
-    fn schedule_spam_reclassification(&self) {
+    pub(crate) fn schedule_spam_reclassification(&self) {
         let backend = self.clone();
         tokio::spawn(async move {
             loop {
@@ -1477,7 +1479,7 @@ impl Backend {
         Ok(message_ids)
     }
 
-    async fn evaluate_automation(&self, message_ids: &[MessageId]) -> Result<()> {
+    pub(crate) async fn evaluate_automation(&self, message_ids: &[MessageId]) -> Result<()> {
         let run_filters = self.filter_rules().has_enabled().await?;
         let run_heuristics = self.heuristics().has_enabled().await?;
         let run_similarity = self.similarity_rules().has_enabled().await?;
@@ -1823,7 +1825,7 @@ impl Backend {
         })
     }
 
-    async fn download_lock(&self, message_id: MessageId) -> Arc<Mutex<()>> {
+    pub(crate) async fn download_lock(&self, message_id: MessageId) -> Arc<Mutex<()>> {
         let mut locks = self.inner.download_locks.lock().await;
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(&message_id).and_then(Weak::upgrade) {
@@ -1832,6 +1834,25 @@ impl Backend {
         let lock = Arc::new(Mutex::new(()));
         locks.insert(message_id, Arc::downgrade(&lock));
         lock
+    }
+
+    async fn mail_connection_gate(&self, id: AccountId) -> Arc<RwLock<()>> {
+        let mut locks = self.inner.connection_locks.lock().await;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(RwLock::new(()));
+        locks.insert(id, Arc::downgrade(&lock));
+        lock
+    }
+
+    pub(crate) async fn lock_mail_connection(&self, id: AccountId) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.mail_connection_gate(id).await.write_owned().await
+    }
+
+    pub(crate) async fn read_mail_connection(&self, id: AccountId) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.mail_connection_gate(id).await.read_owned().await
     }
 
     async fn store_download_started(
@@ -1987,6 +2008,15 @@ impl Backend {
                 raw.len()
             )));
         }
+        self.hydrate_message_bytes(message_id, raw).await
+    }
+
+    pub(crate) async fn hydrate_message_bytes(
+        &self,
+        message_id: MessageId,
+        raw: Vec<u8>,
+    ) -> Result<MessageContentStatus> {
+        let expected_bytes = raw.len() as u64;
         let (received_at, previous_blob_hash, account_ids) = {
             let connection = self.inner.connection.lock().await;
             let mut rows = connection
@@ -3090,6 +3120,15 @@ impl Backend {
 pub struct Accounts(Backend);
 
 impl Accounts {
+    pub async fn change_connection(
+        &self,
+        id: AccountId,
+        change: crate::MailConnectionChange,
+        credential: crate::ImapCredential,
+    ) -> Result<Account> {
+        crate::account_connection::change(&self.0, id, change, credential).await
+    }
+
     pub async fn removal_impact(&self, id: AccountId) -> Result<AccountRemovalImpact> {
         self.get(id).await?;
         let connection = self.0.inner.connection.lock().await;
@@ -3276,6 +3315,7 @@ impl Accounts {
             kind: AccountKind::Imap,
             credential_ref: Some(reference.into()),
             imap: Some(imap.clone()),
+            jmap: None,
             trusted_authserv_ids: setup.trusted_authserv_ids,
             created_at: now,
         };
@@ -3452,6 +3492,9 @@ impl Accounts {
                 ));
             }
             (AccountKind::Local, None) => {}
+            (AccountKind::Jmap, _) => {
+                return Err(BackendError::InvalidInput("use JMAP account setup".into()));
+            }
         }
         let value = Account {
             id: AccountId::new(),
@@ -3459,6 +3502,7 @@ impl Accounts {
             kind: account.kind,
             credential_ref: account.credential_ref,
             imap: account.imap,
+            jmap: None,
             trusted_authserv_ids: Vec::new(),
             created_at: Utc::now().timestamp(),
         };
@@ -3511,18 +3555,7 @@ impl Accounts {
             .await?;
         let mut values = Vec::new();
         while let Some(row) = rows.next().await? {
-            values.push(Account {
-                id: parse_id(row.get::<String>(0)?, "account")?,
-                name: row.get(1)?,
-                kind: parse_account_kind(&row.get::<String>(2)?)?,
-                credential_ref: row.get(3)?,
-                imap: row
-                    .get::<Option<String>>(4)?
-                    .map(|value| serde_json::from_str(&value))
-                    .transpose()?,
-                trusted_authserv_ids: serde_json::from_str(&row.get::<String>(5)?)?,
-                created_at: row.get(6)?,
-            });
+            values.push(account_from_row(&row)?);
         }
         Ok(values)
     }
@@ -3538,21 +3571,11 @@ impl Accounts {
         let Some(row) = rows.next().await? else {
             return Err(not_found("account", id));
         };
-        Ok(Account {
-            id: parse_id(row.get::<String>(0)?, "account")?,
-            name: row.get(1)?,
-            kind: parse_account_kind(&row.get::<String>(2)?)?,
-            credential_ref: row.get(3)?,
-            imap: row
-                .get::<Option<String>>(4)?
-                .map(|value| serde_json::from_str(&value))
-                .transpose()?,
-            trusted_authserv_ids: serde_json::from_str(&row.get::<String>(5)?)?,
-            created_at: row.get(6)?,
-        })
+        account_from_row(&row)
     }
 
     pub async fn update(&self, id: AccountId, account: NewAccount) -> Result<Account> {
+        let _connection = self.0.lock_mail_connection(id).await;
         require_nonempty("account name", &account.name)?;
         if account
             .credential_ref
@@ -3582,6 +3605,9 @@ impl Accounts {
                 ))
             }
             (AccountKind::Local, None) => {}
+            (AccountKind::Jmap, _) => {
+                return Err(BackendError::InvalidInput("use JMAP account settings".into()));
+            }
         }
         let next_credential_ref = account.credential_ref.clone();
         let now = Utc::now().timestamp();
@@ -3649,6 +3675,7 @@ impl Accounts {
     }
 
     async fn remove_inner(&self, id: AccountId, discard_unsent: bool) -> Result<()> {
+        let _connection = self.0.lock_mail_connection(id).await;
         let _search_guard = self.0.inner.search_sync.write().await;
         let now = Utc::now().timestamp();
         let mut connection = self.0.inner.connection.lock().await;
@@ -3793,9 +3820,9 @@ impl Accounts {
         values: Vec<String>,
     ) -> Result<Account> {
         let account = self.get(id).await?;
-        if account.kind != AccountKind::Imap {
+        if !matches!(account.kind, AccountKind::Imap | AccountKind::Jmap) {
             return Err(BackendError::InvalidInput(
-                "trusted authserv-ids may only be configured for receiving IMAP accounts".into(),
+                "trusted authserv-ids require a receiving mail account".into(),
             ));
         }
         let values = crate::delivery_auth::normalize_trusted_authserv_ids(values)?;
@@ -4317,7 +4344,7 @@ impl Folders {
         .await
     }
 
-    async fn remove_local_state(
+    pub(crate) async fn remove_local_state(
         &self,
         id: FolderId,
         event_kind: &'static str,
@@ -4817,8 +4844,10 @@ impl Messages {
                 SELECT mi.message_id FROM message_instances mi
                 JOIN folders f ON f.id = mi.folder_id
                 LEFT JOIN imap_mailbox_state imap ON imap.folder_id = f.id
+                LEFT JOIN jmap_mailboxes jmap ON jmap.folder_id = f.id
                 WHERE f.kind = 'remote' AND COALESCE(imap.remote_present, 1) = 1 AND (
-                    EXISTS (SELECT 1 FROM json_each(imap.attributes_json) flag
+                    (jmap.role = 'sent' AND jmap.present = 1)
+                    OR EXISTS (SELECT 1 FROM json_each(imap.attributes_json) flag
                             WHERE flag.value = '\Sent' COLLATE NOCASE)
                     OR (lower(f.remote_name) IN ('sent', 'sent items', 'sent mail')
                         AND NOT EXISTS (
@@ -4880,8 +4909,9 @@ impl Messages {
                           SELECT 1 FROM message_instances mi
                           JOIN folders f ON f.id = mi.folder_id
                           LEFT JOIN imap_mailbox_state imap ON imap.folder_id = f.id
+                          LEFT JOIN jmap_mailboxes jmap ON jmap.folder_id = f.id
                           WHERE mi.message_id = m.id AND COALESCE(imap.remote_present, 1) = 1
-                            AND f.remote_name = 'INBOX' COLLATE NOCASE
+                            AND (f.remote_name = 'INBOX' COLLATE NOCASE OR (jmap.role = 'inbox' AND jmap.present = 1))
                       )"#
                 ),
                 (serde_json::to_string(&messages)?, since, now),
@@ -6721,6 +6751,20 @@ impl Sync {
         Ok(SyncBatchResult { message_ids })
     }
 
+    pub(crate) async fn ingest_jmap_headers(
+        &self,
+        account_id: AccountId,
+        folder_id: FolderId,
+        fetched: Vec<(ImapFetchedHeaders, Option<String>)>,
+    ) -> Result<Vec<MessageId>> {
+        let _blob_guard = self.0.inner.blob_references.read().await;
+        let mut prepared = Vec::with_capacity(fetched.len());
+        for (header, email_id) in fetched {
+            prepared.push(self.0.prepare_imap_headers(account_id, folder_id, 0, header, email_id).await?);
+        }
+        self.0.commit_prepared_batch(prepared).await
+    }
+
     /// Give older instances a cross-folder identifier with a bounded metadata
     /// fetch. NULL means the worker has yet to ask the server for an identifier.
     async fn backfill_imap_object_ids<T>(
@@ -8413,18 +8457,13 @@ async fn lookup_sent_reconciliation_on(
     };
     let mut rows = connection
         .query(
-            "SELECT attributes_json FROM imap_mailbox_state WHERE folder_id = ?1 AND remote_present = 1",
+            r#"SELECT 1 FROM imap_mailbox_state state JOIN json_each(state.attributes_json) flag
+               WHERE state.folder_id = ?1 AND state.remote_present = 1 AND flag.value = '\Sent' COLLATE NOCASE
+               UNION ALL SELECT 1 FROM jmap_mailboxes WHERE folder_id = ?1 AND present = 1 AND role = 'sent'"#,
             (folder_id.to_string(),),
         )
         .await?;
-    let Some(row) = rows.next().await? else {
-        return Ok(None);
-    };
-    let attributes: Vec<String> = serde_json::from_str(&row.get::<String>(0)?)?;
-    if !attributes
-        .iter()
-        .any(|attribute| attribute.eq_ignore_ascii_case("\\Sent"))
-    {
+    if rows.next().await?.is_none() {
         return Ok(None);
     }
     drop(rows);
@@ -8938,7 +8977,7 @@ fn normalize_address(value: &str) -> Result<String> {
     crate::identity::normalize_address(value)
 }
 
-fn validate_imap_settings(settings: &ImapSettings) -> Result<()> {
+pub(crate) fn validate_imap_settings(settings: &ImapSettings) -> Result<()> {
     if settings.host.trim().is_empty()
         || settings.host.chars().any(char::is_whitespace)
         || settings.host.chars().any(char::is_control)
@@ -8967,9 +9006,10 @@ pub(crate) fn not_found(entity: &'static str, id: impl ToString) -> BackendError
     }
 }
 
-fn account_kind_text(kind: AccountKind) -> &'static str {
+pub(crate) fn account_kind_text(kind: AccountKind) -> &'static str {
     match kind {
         AccountKind::Imap => "imap",
+        AccountKind::Jmap => "jmap",
         AccountKind::Local => "local",
     }
 }
@@ -8977,11 +9017,32 @@ fn account_kind_text(kind: AccountKind) -> &'static str {
 fn parse_account_kind(value: &str) -> Result<AccountKind> {
     match value {
         "imap" => Ok(AccountKind::Imap),
+        "jmap" => Ok(AccountKind::Jmap),
         "local" => Ok(AccountKind::Local),
         _ => Err(BackendError::InvalidInput(
             "invalid account kind in database".into(),
         )),
     }
+}
+
+fn account_from_row(row: &turso::Row) -> Result<Account> {
+    let kind = parse_account_kind(&row.get::<String>(2)?)?;
+    let settings = row.get::<Option<String>>(4)?;
+    let (imap, jmap) = match (kind, settings.as_deref()) {
+        (AccountKind::Imap, Some(settings)) => (Some(serde_json::from_str(settings)?), None),
+        (AccountKind::Jmap, Some(settings)) => (None, Some(serde_json::from_str(settings)?)),
+        _ => (None, None),
+    };
+    Ok(Account {
+        id: parse_id(row.get::<String>(0)?, "account")?,
+        name: row.get(1)?,
+        kind,
+        credential_ref: row.get(3)?,
+        imap,
+        jmap,
+        trusted_authserv_ids: serde_json::from_str(&row.get::<String>(5)?)?,
+        created_at: row.get(6)?,
+    })
 }
 
 fn folder_kind_text(kind: FolderKind) -> &'static str {

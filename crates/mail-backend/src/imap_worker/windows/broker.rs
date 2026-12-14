@@ -97,6 +97,7 @@ pub(super) async fn serve(
     worker: &OwnedHandle,
     imap_addresses: &[SocketAddr],
     imap_timeout: Duration,
+    allow_dkim: bool,
 ) -> io::Result<()> {
     let mut streams = JoinSet::new();
     loop {
@@ -119,7 +120,7 @@ pub(super) async fn serve(
         }
         let connection = if route == IMAP_ROUTE {
             timeout(imap_timeout, TcpStream::connect(imap_addresses)).await
-        } else if let Some(address) = QUAD9.ips.get(usize::from(route) - 1) {
+        } else if let Some(address) = QUAD9.ips.get(usize::from(route) - 1).filter(|_| allow_dkim) {
             timeout(
                 DNS_TIMEOUT,
                 TcpStream::connect(SocketAddr::new(*address, 853)),

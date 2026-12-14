@@ -1194,18 +1194,17 @@ async fn sync_remote_profile(backend: Backend, sync_gate: Arc<tokio::sync::Mutex
     loop {
         interval.tick().await;
         let _ = backend.threads().finish_due_waits().await;
-        let Ok(engine) = backend.managed_imap_account_engine(Default::default()) else {
-            continue;
-        };
+        let imap = backend.managed_imap_account_engine(Default::default()).ok();
         let Ok(accounts) = backend.accounts().list().await else {
             continue;
         };
-        for account in accounts
-            .into_iter()
-            .filter(|account| account.imap.is_some())
-        {
+        for account in accounts {
             let _guard = sync_gate.lock().await;
-            let _ = engine.sync_once(account.id).await;
+            if account.jmap.is_some() {
+                let _ = backend.jmap().sync_once(account.id).await;
+            } else if let Some(engine) = imap.as_ref().filter(|_| account.imap.is_some()) {
+                let _ = engine.sync_once(account.id).await;
+            }
         }
     }
 }

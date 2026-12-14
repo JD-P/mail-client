@@ -4,7 +4,7 @@ mod acl;
 mod broker;
 mod launch;
 
-use super::{WorkerLimits, MAX_WORKER_RESPONSE_BYTES};
+use super::WorkerLimits;
 pub(crate) use broker::ConnectionBroker;
 use std::{
     io,
@@ -16,15 +16,16 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::{Zeroize, Zeroizing};
 
-pub(super) struct LaunchPolicy<'a> {
+pub(crate) struct LaunchPolicy<'a> {
     pub profile: &'a Path,
     pub limits: &'a WorkerLimits,
     pub addresses: &'a [SocketAddr],
     pub connect_timeout: Duration,
     pub mode: &'a str,
+    pub response_limit: usize,
 }
 
-pub(super) async fn exchange(
+pub(crate) async fn exchange(
     executable: &Path,
     policy: LaunchPolicy<'_>,
     mut payload: Zeroizing<Vec<u8>>,
@@ -55,9 +56,9 @@ pub(super) async fn exchange(
             }
             Err(error) => return Err(error),
         };
-        if length > MAX_WORKER_RESPONSE_BYTES {
+        if length > policy.response_limit {
             return Err(io::Error::other(
-                "IMAP worker response exceeds its protocol limit",
+                "mail worker response exceeds its protocol limit",
             ));
         }
         let mut response = vec![0; length];
@@ -71,6 +72,7 @@ pub(super) async fn exchange(
             &child.process,
             policy.addresses,
             policy.connect_timeout,
+            policy.mode != crate::jmap::WORKER_MODE,
         )
         .await?;
         // The child may shut down its control pipe just before its reply or
@@ -115,11 +117,11 @@ pub(super) async fn exchange(
     })?
 }
 
-pub(super) fn verify(profile: Option<&Path>) -> Result<(), String> {
+pub(crate) fn verify(profile: Option<&Path>) -> Result<(), String> {
     launch::verify(profile).map_err(|error| error.to_string())
 }
 
-pub(super) fn broker_handle(argument: Option<std::ffi::OsString>) -> Result<usize, String> {
+pub(crate) fn broker_handle(argument: Option<std::ffi::OsString>) -> Result<usize, String> {
     let value = argument
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
@@ -128,7 +130,7 @@ pub(super) fn broker_handle(argument: Option<std::ffi::OsString>) -> Result<usiz
     value.ok_or_else(|| "missing inherited IMAP broker handle".into())
 }
 
-pub(super) async fn open_broker(handle: usize) -> io::Result<ConnectionBroker> {
+pub(crate) async fn open_broker(handle: usize) -> io::Result<ConnectionBroker> {
     // SAFETY: This is the dedicated overlapped client handle passed in the
     // supervisor's process handle list, after verifying process isolation.
     unsafe { ConnectionBroker::from_inherited(handle as RawHandle) }
@@ -170,6 +172,7 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
                         addresses: &addresses,
                         connect_timeout: Duration::from_secs(2),
                         mode: "--windows-sandbox-probe",
+                        response_limit: super::MAX_WORKER_RESPONSE_BYTES,
                     },
                     bytes,
                     Duration::from_secs(30),

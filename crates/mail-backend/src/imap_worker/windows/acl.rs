@@ -93,7 +93,7 @@ pub(super) fn profile_identity(path: &Path) -> io::Result<[u8; 12]> {
     Ok(identity)
 }
 
-pub(super) fn prepare(executable: &Path, profile: &Path, sid: PSID) -> io::Result<()> {
+pub(super) fn prepare(executable: &Path, profile: Option<&Path>, sid: PSID) -> io::Result<()> {
     grant(
         executable,
         sid,
@@ -101,6 +101,9 @@ pub(super) fn prepare(executable: &Path, profile: &Path, sid: PSID) -> io::Resul
         false,
         false,
     )?;
+    let Some(profile) = profile else {
+        return Ok(());
+    };
     grant(profile, sid, &[(DIRECTORY_READ, 0)], true, false)?;
     for name in ["mail.db", "mail.db-wal", "mail.db-tshm"] {
         grant(&profile.join(name), sid, &[(DATA_FILE, 0)], false, true)?;

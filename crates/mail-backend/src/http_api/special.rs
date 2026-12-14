@@ -24,7 +24,11 @@ pub(super) async fn dispatch(
     if operation.starts_with("imap/") || operation.starts_with("caldav/") {
         return super::engines::dispatch(backend, operation, access, args).await;
     }
-    if operation.starts_with("oauth/") && access != Access::Admin {
+    if (operation.starts_with("oauth/") || matches!(
+        operation, "accounts/change_connection" | "jmap/add_account" | "jmap/update_account"
+    ))
+        && access != Access::Admin
+    {
         return reply(
             StatusCode::FORBIDDEN,
             &"Account administration permission required",
@@ -39,6 +43,18 @@ pub(super) async fn dispatch(
         };
     }
     match operation {
+        "accounts/change_connection" => {
+            let (id, change, credential) = arguments!((AccountId, MailConnectionChange, WireCredential));
+            outcome(backend.accounts().change_connection(id, change, credential.into_credential()).await)
+        }
+        "jmap/add_account" => {
+            let (account, credential) = arguments!((NewJmapAccount, WireCredential));
+            outcome(backend.jmap().add_account(account, credential.into_credential()).await)
+        }
+        "jmap/update_account" => {
+            let (id, label, credential) = arguments!((AccountId, String, Option<WireCredential>));
+            outcome(backend.jmap().update_account(id, label, credential.map(WireCredential::into_credential)).await)
+        }
         "oauth/begin" | "oauth/begin_with_sender_name" => {
             let (config, setup, port) = arguments!((OAuthMailConfig, OAuthAccountSetup, u16));
             outcome(
@@ -599,6 +615,26 @@ impl Events<'_> {
 }
 
 impl operations::Accounts<'_> {
+    pub async fn change_connection(
+        &self,
+        id: AccountId,
+        change: MailConnectionChange,
+        credential: ImapCredential,
+    ) -> Result<Account> {
+        match self.0 {
+            MailClient::Embedded(backend) => backend.accounts().change_connection(id, change, credential).await,
+            MailClient::Http(http) => http
+                .call_if_supported(
+                    "accounts/change_connection",
+                    &(id, change, WireCredential::from_credential(credential)),
+                )
+                .await?
+                .ok_or_else(|| BackendError::InvalidInput(
+                    "update the mail backend to change this account's connection".into(),
+                )),
+        }
+    }
+
     pub async fn add_with_credential(
         &self,
         account: NewAccount,
@@ -664,6 +700,22 @@ impl operations::Accounts<'_> {
                 )
                 .await
             }
+        }
+    }
+}
+
+impl operations::JmapClient<'_> {
+    pub async fn add_account(&self, account: NewJmapAccount, credential: ImapCredential) -> Result<Account> {
+        match self.0 {
+            MailClient::Embedded(backend) => backend.jmap().add_account(account, credential).await,
+            MailClient::Http(http) => http.call("jmap/add_account", &(account, WireCredential::from_credential(credential))).await,
+        }
+    }
+
+    pub async fn update_account(&self, id: AccountId, label: String, credential: Option<ImapCredential>) -> Result<Account> {
+        match self.0 {
+            MailClient::Embedded(backend) => backend.jmap().update_account(id, label, credential).await,
+            MailClient::Http(http) => http.call("jmap/update_account", &(id, label, credential.map(WireCredential::from_credential))).await,
         }
     }
 }

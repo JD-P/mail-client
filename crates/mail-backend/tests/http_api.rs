@@ -206,7 +206,7 @@ fn catalog_routes() -> Vec<(String, RoutePermission)> {
         let method = signature.split_once('(').unwrap().0;
         routes.push((format!("{}/{}", service.unwrap(), method), permission));
     }
-    assert_eq!(routes.len(), 188, "catalog parser must cover every RPC");
+    assert_eq!(routes.len(), 198, "catalog parser must cover every RPC");
     routes
 }
 
@@ -265,6 +265,9 @@ fn all_rpc_routes() -> Vec<(String, RoutePermission)> {
             ("imap/set_mailbox_subscription", RoutePermission::Write),
             ("imap/fetch_message_content", RoutePermission::Write),
             ("imap/initial_import", RoutePermission::Write),
+            ("jmap/add_account", RoutePermission::Admin),
+            ("accounts/change_connection", RoutePermission::Admin),
+            ("jmap/update_account", RoutePermission::Admin),
             ("caldav/discover", RoutePermission::Write),
             ("caldav/sync_calendar", RoutePermission::Write),
             ("caldav/create_event", RoutePermission::Write),
@@ -274,7 +277,7 @@ fn all_rpc_routes() -> Vec<(String, RoutePermission)> {
         .into_iter()
         .map(|(route, permission)| (route.to_owned(), permission)),
     );
-    assert_eq!(routes.len(), 232, "manual RPC inventory changed");
+    assert_eq!(routes.len(), 245, "manual RPC inventory changed");
     routes
 }
 

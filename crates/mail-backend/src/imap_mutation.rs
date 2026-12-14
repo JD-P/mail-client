@@ -94,25 +94,59 @@ pub(crate) async fn queue_exact_on(
     Ok((id, event))
 }
 
+pub(crate) async fn retire_connection_mutations_on(
+    connection: &turso::Connection,
+    account: AccountId,
+    now: i64,
+) -> Result<()> {
+    require_imap_mutation_transition(
+        ImapMutationStatus::InFlight,
+        VerifiedImapMutationEvent::RecordConflict,
+        ImapMutationStatus::Conflict,
+    )?;
+    connection.execute(
+        "UPDATE imap_mutations SET status = 'conflict', updated_at = ?1,
+             last_error = 'The previous server may have received this change'
+         WHERE account_id = ?2 AND status = 'in_flight'",
+        (now, account.to_string()),
+    ).await?;
+    for status in [ImapMutationStatus::Pending, ImapMutationStatus::Conflict] {
+        require_imap_mutation_transition(
+            status, VerifiedImapMutationEvent::Cancel, ImapMutationStatus::Cancelled,
+        )?;
+    }
+    connection.execute(
+        "UPDATE imap_mutations SET status = 'cancelled', completed_at = ?1, updated_at = ?1,
+             last_error = COALESCE(last_error, 'The account connection changed')
+         WHERE account_id = ?2 AND status IN ('pending', 'conflict')",
+        (now, account.to_string()),
+    ).await?;
+    connection.execute(
+        "UPDATE imap_mutation_conflicts SET resolved_at = ?1 WHERE resolved_at IS NULL
+         AND mutation_id IN (SELECT id FROM imap_mutations WHERE account_id = ?2 AND status = 'cancelled')",
+        (now, account.to_string()),
+    ).await?;
+    Ok(())
+}
+
 pub(crate) async fn trash_folder_on(
     connection: &turso::Connection,
     account_id: AccountId,
 ) -> Result<FolderId> {
     let mut rows = connection
         .query(
-            "SELECT f.id, s.attributes_json FROM folders f JOIN imap_mailbox_state s ON s.folder_id = f.id WHERE f.account_id = ?1 AND f.kind = 'remote' AND s.remote_present = 1 AND s.selectable = 1 ORDER BY f.id",
+            r#"SELECT f.id FROM folders f WHERE f.account_id = ?1 AND f.kind = 'remote' AND (
+                EXISTS (SELECT 1 FROM imap_mailbox_state s JOIN json_each(s.attributes_json) flag
+                        WHERE s.folder_id = f.id AND s.remote_present = 1 AND s.selectable = 1
+                          AND flag.value = '\Trash' COLLATE NOCASE)
+                OR EXISTS (SELECT 1 FROM jmap_mailboxes j WHERE j.folder_id = f.id AND j.present = 1 AND j.role = 'trash')
+            ) ORDER BY f.id"#,
             (account_id.to_string(),),
         )
         .await?;
     let mut matches = Vec::new();
     while let Some(row) = rows.next().await? {
-        let attributes: Vec<String> = serde_json::from_str(&row.get::<String>(1)?)?;
-        if attributes
-            .iter()
-            .any(|attribute| attribute.eq_ignore_ascii_case("\\Trash"))
-        {
-            matches.push(parse_folder_id(row.get::<String>(0)?)?);
-        }
+        matches.push(parse_folder_id(row.get::<String>(0)?)?);
     }
     match matches.as_slice() {
         [folder] => Ok(*folder),
@@ -575,31 +609,7 @@ impl ImapMutations {
 
     async fn trash_folder(&self, account_id: AccountId) -> Result<FolderId> {
         let connection = self.0.inner.connection.lock().await;
-        let mut rows = connection
-            .query(
-                "SELECT f.id, s.attributes_json FROM folders f JOIN imap_mailbox_state s ON s.folder_id = f.id WHERE f.account_id = ?1 AND f.kind = 'remote' AND s.remote_present = 1 AND s.selectable = 1 ORDER BY f.id",
-                (account_id.to_string(),),
-            )
-            .await?;
-        let mut matches = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let attributes: Vec<String> = serde_json::from_str(&row.get::<String>(1)?)?;
-            if attributes
-                .iter()
-                .any(|attribute| attribute.eq_ignore_ascii_case("\\Trash"))
-            {
-                matches.push(parse_folder_id(row.get::<String>(0)?)?);
-            }
-        }
-        match matches.as_slice() {
-            [folder] => Ok(*folder),
-            [] => Err(BackendError::Conflict(
-                "the account does not advertise a unique Trash mailbox".into(),
-            )),
-            _ => Err(BackendError::Conflict(
-                "the account advertises more than one Trash mailbox".into(),
-            )),
-        }
+        trash_folder_on(&connection, account_id).await
     }
 
     async fn get_without_lock(
@@ -1011,7 +1021,7 @@ async fn validate_destination_on(
     }
     let mut rows = connection
         .query(
-            "SELECT f.account_id, f.kind, f.remote_name, s.selectable, s.remote_present FROM folders f LEFT JOIN imap_mailbox_state s ON s.folder_id = f.id WHERE f.id = ?1",
+            "SELECT f.account_id, f.kind, f.remote_name, COALESCE(s.selectable, j.present), COALESCE(s.remote_present, j.present) FROM folders f LEFT JOIN imap_mailbox_state s ON s.folder_id = f.id LEFT JOIN jmap_mailboxes j ON j.folder_id = f.id WHERE f.id = ?1",
             (destination.to_string(),),
         )
         .await?;

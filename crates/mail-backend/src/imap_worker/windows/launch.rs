@@ -69,7 +69,7 @@ pub(super) fn native_error(operation: &str) -> io::Error {
 struct Package(PSID);
 
 impl Package {
-    fn name(profile: &Path) -> io::Result<Vec<u16>> {
+    fn name(profile: &Path, purpose: &str) -> io::Result<Vec<u16>> {
         let mut hash = Sha256::new();
         for unit in profile.as_os_str().encode_wide() {
             hash.update(unit.to_le_bytes());
@@ -78,16 +78,16 @@ impl Package {
         // identity even if an older profile kept its ACLs after a move.
         hash.update(acl::profile_identity(profile)?);
         Ok(wide(format!(
-            "Lizard.Mail.Imap.{}",
+            "Lizard.Mail.{purpose}.{}",
             hex::encode(&hash.finalize()[..20])
         )))
     }
 
-    fn derive(profile: &Path) -> io::Result<Self> {
+    fn derive(profile: &Path, purpose: &str) -> io::Result<Self> {
         let mut sid = null_mut();
         // SAFETY: The input is terminated and the output is owned by FreeSid on success.
         let status = unsafe {
-            DeriveAppContainerSidFromAppContainerName(Self::name(profile)?.as_ptr(), &mut sid)
+            DeriveAppContainerSidFromAppContainerName(Self::name(profile, purpose)?.as_ptr(), &mut sid)
         };
         if status < 0 || sid.is_null() {
             return Err(io::Error::other(format!(
@@ -97,14 +97,14 @@ impl Package {
         Ok(Self(sid))
     }
 
-    fn register(profile: &Path) -> io::Result<Self> {
+    fn register(profile: &Path, purpose: &str) -> io::Result<Self> {
         let mut sid = null_mut();
         // SAFETY: The string parameters are terminated and no capability array is supplied.
         let status = unsafe {
             CreateAppContainerProfile(
-                Self::name(profile)?.as_ptr(),
-                wide("Lizard Mail IMAP").as_ptr(),
-                wide("Isolated IMAP synchronization").as_ptr(),
+                Self::name(profile, purpose)?.as_ptr(),
+                wide(format!("Lizard Mail {purpose}")).as_ptr(),
+                wide("Isolated mail synchronization").as_ptr(),
                 null(),
                 0,
                 &mut sid,
@@ -119,7 +119,7 @@ impl Package {
                 "register IMAP AppContainer: {status:#010x}"
             )));
         }
-        Self::derive(profile)
+        Self::derive(profile, purpose)
     }
 }
 
@@ -277,8 +277,9 @@ pub(super) fn spawn(
     mode: &str,
     broker: RawHandle,
 ) -> io::Result<(Child, File, File, Option<File>)> {
-    let package = Package::register(profile)?;
-    acl::prepare(executable, profile, package.0)?;
+    let jmap = mode == crate::jmap::WORKER_MODE;
+    let package = Package::register(profile, if jmap { "Jmap" } else { "Imap" })?;
+    acl::prepare(executable, (!jmap).then_some(profile), package.0)?;
     let job = job(limits)?;
     let (input, to_worker) = pipe()?;
     let (from_worker, output) = pipe()?;
@@ -478,7 +479,7 @@ pub(super) fn verify(profile: Option<&Path>) -> io::Result<()> {
         ));
     }
     if let Some(profile) = profile {
-        let expected = Package::derive(profile)?;
+        let expected = Package::derive(profile, "Imap")?;
         if unsafe {
             GetTokenInformation(
                 token.as_raw_handle(),

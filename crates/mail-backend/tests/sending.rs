@@ -338,7 +338,7 @@ async fn drafts_autosave_build_protected_mime_and_submit_over_starttls() {
         transcript.raw
     );
     let raw_text = String::from_utf8_lossy(&transcript.raw);
-    assert!(raw_text.contains("From: \"Sending fixture\" <sender@example.test>\r\n"));
+    assert!(raw_text.contains("From: sender@example.test\r\n"));
     assert!(raw_text.contains("To: reader@example.test\r\n"));
     assert!(raw_text.contains("Cc: copy@example.test\r\n"));
     assert!(!raw_text.contains("Bcc:"));

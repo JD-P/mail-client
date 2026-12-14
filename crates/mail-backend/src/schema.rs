@@ -36,6 +36,34 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 last_error TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS jmap_sync_state (
+                account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                remote_account_id TEXT NOT NULL,
+                email_state TEXT,
+                synchronized_at INTEGER,
+                can_submit INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS jmap_mailboxes (
+                folder_id TEXT PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+                role TEXT,
+                subscribed INTEGER NOT NULL DEFAULT 0,
+                present INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS jmap_email (
+                placement_key INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                email_id TEXT NOT NULL,
+                blob_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+                scan_id TEXT,
+                UNIQUE(account_id, email_id)
+            );
+            CREATE INDEX IF NOT EXISTS jmap_email_message ON jmap_email(message_id);
+
             CREATE TABLE IF NOT EXISTS calendar_accounts (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,

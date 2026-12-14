@@ -5,7 +5,7 @@ use lizard_mail_backend::{
     SmtpSecurity, SmtpSettings, ThreadWorkStatus, WarmRoute, WorkflowView,
 };
 use lizard_mail_tui::app::{
-    AppCommand, CalendarAccountField, ComposeMode, MailApp, Screen, WarmListMode,
+    AccountField, AppCommand, CalendarAccountField, ComposeMode, MailApp, Screen, WarmListMode,
 };
 use lizard_mail_tui::{HtmlRenderIsolationConfig, IsolatedHtmlRenderer, Limits};
 use ratatui::backend::TestBackend;
@@ -1122,6 +1122,49 @@ async fn accounts_menu_edits_syncs_and_confirms_destructive_removal() {
         .unwrap();
     assert_eq!(app.screen, Screen::AccountEdit);
     assert!(backend.accounts().list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn editing_a_saved_account_can_switch_protocol_without_overwriting_it_on_failure() {
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let account = backend
+        .accounts()
+        .add(NewAccount {
+            name: "Personal".into(),
+            kind: AccountKind::Imap,
+            credential_ref: None,
+            imap: Some(ImapSettings {
+                host: "imap.example.test".into(),
+                port: 993,
+                username: "reader@example.test".into(),
+                security: ImapSecurity::ImplicitTls,
+            }),
+        })
+        .await
+        .unwrap();
+    let mut app = MailApp::open(backend.clone()).await.unwrap();
+    app.dispatch(AppCommand::Accounts).await.unwrap();
+    app.dispatch(AppCommand::AccountEdit).await.unwrap();
+    app.dispatch(AppCommand::EditPreviousField).await.unwrap();
+    assert_eq!(
+        app.account_editor.as_ref().unwrap().selected_field,
+        AccountField::Protocol
+    );
+    app.dispatch(AppCommand::EditToggleChoice).await.unwrap();
+    let editor = app.account_editor.as_mut().unwrap();
+    assert!(editor.jmap);
+    assert_eq!(editor.secret_label(), "required");
+    editor.jmap_url = "http://example.test/jmap".into();
+    editor.selected_field = AccountField::Secret;
+    app.dispatch(AppCommand::EditCharacter('x')).await.unwrap();
+    app.dispatch(AppCommand::AccountSave).await.unwrap();
+    assert_eq!(app.screen, Screen::AccountEdit);
+    assert!(app.status.as_deref().unwrap().contains("HTTPS"));
+    assert_eq!(backend.accounts().get(account.id).await.unwrap(), account);
+    assert_eq!(backend.accounts().list().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

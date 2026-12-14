@@ -727,10 +727,12 @@ impl Outbox {
                 "a submission requires at least one recipient".into(),
             ));
         }
-        self.0
-            .sending()
-            .smtp_account(draft.content.account_id)
-            .await?;
+        let account = self.0.accounts().get(draft.content.account_id).await?;
+        if account.kind != crate::AccountKind::Jmap
+            || !self.0.jmap().can_submit(account.id).await?
+        {
+            self.0.sending().smtp_account(account.id).await?;
+        }
         let identity = self
             .0
             .account_identities()
@@ -981,7 +983,10 @@ impl Outbox {
         let connection = self.0.inner.connection.lock().await;
         let mut rows = connection
             .query(
-                "SELECT id FROM submissions WHERE status IN ('pending', 'retry_scheduled') AND next_attempt_at <= ?1 ORDER BY next_attempt_at, created_at, id LIMIT ?2",
+                "SELECT id FROM submissions WHERE status IN ('pending', 'retry_scheduled') AND next_attempt_at <= ?1
+                 AND (EXISTS (SELECT 1 FROM smtp_accounts s WHERE s.account_id = submissions.account_id)
+                      OR EXISTS (SELECT 1 FROM jmap_sync_state j WHERE j.account_id = submissions.account_id AND j.can_submit = 1))
+                 ORDER BY next_attempt_at, created_at, id LIMIT ?2",
                 (now, limit as i64),
             )
             .await?;

@@ -43,6 +43,7 @@ impl App {
         use UiMessage::*;
         let requires = match message {
             AccountNew
+            | AccountToggleTransport
             | AccountEdit(_)
             | AccountSelectOAuth(_)
             | AccountSave

@@ -8,6 +8,7 @@ use lizard_mail_backend::{
 #[derive(Clone)]
 pub(super) enum SyncOutput {
     Regular(ImapAccountSyncReport),
+    Jmap(lizard_mail_backend::JmapSyncReport),
     Import {
         step: InitialImportStep,
         report: InitialImportReport,
@@ -56,6 +57,9 @@ async fn sync_account_inner(
     backend: Backend,
     id: AccountId,
 ) -> lizard_mail_backend::Result<SyncOutput> {
+    if backend.accounts().get(id).await?.kind == AccountKind::Jmap {
+        return backend.jmap().sync_once(id).await.map(SyncOutput::Jmap);
+    }
     let worker = backend.managed_imap_account_engine(ImapAccountEngineConfig::default())?;
     if backend.is_remote() { return worker.sync_once(id).await.map(SyncOutput::Regular); }
     let key = format!("gui.imap.import.{id}");

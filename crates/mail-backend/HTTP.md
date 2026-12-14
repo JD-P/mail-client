@@ -63,6 +63,21 @@ loopback address and sends the one-time authorization code to the backend,
 which performs the token exchange and stores the refresh credential. Both
 the frontend and backend need the new RPC for remote browser sign-in.
 
+To connect a JMAP mailbox in the desktop client, open Accounts and choose
+**Use JMAP instead** in the new account form. In the TUI, press capital J
+from Accounts. Enter the provider's HTTPS session URL, usually ending in
+`/.well-known/jmap`, along with the login and credential. A remote backend
+must be able to reach that origin and have the mail sync worker installed.
+Creating or changing JMAP credentials requires an admin device.
+
+To switch a saved account, open its edit screen. Select **Use IMAP instead** or
+**Use JMAP instead** in the GUI, or change the **Protocol** field in the TUI.
+Enter the new server settings and credential before saving. Lizard signs in
+first, then starts a fresh sync on the same account. Cached messages stay in
+local folders prefixed **Previous IMAP** or **Previous JMAP**. The account
+keeps its drafts and outbox. Pending mailbox changes belong to the previous
+connection and are retired when the switch succeeds.
+
 The account label identifies the mailbox in Lizard. New accounts use a separate
 optional sender name for their first sending identity. The GUI requires a
 backend that supports this distinction when setting up a new account remotely.

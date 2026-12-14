@@ -21,6 +21,73 @@ pub enum CalDavClient {
 pub struct SmtpClient(Option<SmtpEngine>);
 
 impl MailClient {
+    pub async fn remote_account_state(&self, account: &Account) -> Result<Option<ImapAccountSyncState>> {
+        match account.kind {
+            AccountKind::Jmap => self.jmap().state(account.id).await.map(Some),
+            AccountKind::Imap => self
+                .managed_imap_account_engine_in_process(Default::default())?
+                .state(account.id)
+                .await
+                .map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    pub async fn remote_mailbox_states(&self, account: &Account) -> Result<Vec<ImapMailboxSyncState>> {
+        match account.kind {
+            AccountKind::Jmap => self.jmap().mailbox_states(account.id).await,
+            AccountKind::Imap => self
+                .managed_imap_account_engine_in_process(Default::default())?
+                .mailbox_states(account.id)
+                .await,
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn create_remote_mailbox(&self, account: AccountId, name: String) -> Result<Folder> {
+        if self.accounts().get(account).await?.kind == AccountKind::Jmap {
+            self.jmap().create_mailbox(account, name).await
+        } else {
+            self.managed_imap_account_engine(Default::default())?.create_mailbox(account, name).await
+        }
+    }
+
+    pub async fn rename_remote_mailbox(&self, account: AccountId, folder: FolderId, name: String) -> Result<Folder> {
+        if self.accounts().get(account).await?.kind == AccountKind::Jmap {
+            self.jmap().rename_mailbox(account, folder, name).await
+        } else {
+            self.managed_imap_account_engine(Default::default())?.rename_mailbox(account, folder, name).await
+        }
+    }
+
+    pub async fn delete_remote_mailbox(&self, account: AccountId, folder: FolderId, disposition: FolderDeleteDisposition) -> Result<()> {
+        if self.accounts().get(account).await?.kind == AccountKind::Jmap {
+            self.jmap().delete_mailbox(account, folder).await
+        } else {
+            self.managed_imap_account_engine(Default::default())?.delete_mailbox_with_disposition(account, folder, disposition).await
+        }
+    }
+
+    pub async fn subscribe_remote_mailbox(&self, account: AccountId, folder: FolderId, subscribed: bool) -> Result<()> {
+        if self.accounts().get(account).await?.kind == AccountKind::Jmap {
+            self.jmap().set_mailbox_subscription(account, folder, subscribed).await
+        } else {
+            self.managed_imap_account_engine(Default::default())?.set_mailbox_subscription(account, folder, subscribed).await
+        }
+    }
+
+    pub async fn fetch_remote_message_content(&self, id: MessageId) -> Result<MessageContentStatus> {
+        let jmap = match self {
+            Self::Embedded(backend) => backend.jmap().owns_message(id).await?,
+            Self::Http(http) => http.call_if_supported::<bool>("jmap/owns_message", &(id,)).await?.unwrap_or(false),
+        };
+        if jmap {
+            self.jmap().fetch_message_content(id).await
+        } else {
+            self.managed_imap_account_engine(Default::default())?.fetch_message_content(id).await
+        }
+    }
+
     pub fn managed_imap_account_engine(
         &self,
         config: ImapAccountEngineConfig,

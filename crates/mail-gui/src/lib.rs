@@ -390,9 +390,12 @@ impl AccountAuthentication {
 #[derive(Clone)]
 struct AccountEditor {
     account_id: Option<AccountId>,
+    original_kind: Option<AccountKind>,
     name: String,
     sender_name: String,
     username: String,
+    kind: AccountKind,
+    jmap_url: String,
     imap_host: String,
     imap_port: String,
     imap_security: ImapSecurity,
@@ -408,16 +411,23 @@ struct AccountEditor {
     smtp_host: String,
     smtp_port: String,
     smtp_security: SmtpSecurity,
-    had_smtp: bool,
+    original_smtp_settings: Option<SmtpSettings>,
 }
 
 impl AccountEditor {
+    fn switching_connection(&self) -> bool {
+        self.original_kind.is_some_and(|kind| kind != self.kind)
+    }
+
     fn new() -> Self {
         Self {
             account_id: None,
+            original_kind: None,
             name: "Personal".into(),
             sender_name: String::new(),
             username: String::new(),
+            kind: AccountKind::Imap,
+            jmap_url: String::new(),
             imap_host: String::new(),
             imap_port: "993".into(),
             imap_security: ImapSecurity::ImplicitTls,
@@ -433,7 +443,7 @@ impl AccountEditor {
             smtp_host: String::new(),
             smtp_port: "465".into(),
             smtp_security: SmtpSecurity::ImplicitTls,
-            had_smtp: false,
+            original_smtp_settings: None,
         }
     }
 
@@ -442,12 +452,34 @@ impl AccountEditor {
         authentication: AccountAuthentication,
         smtp: Option<&SmtpAccount>,
     ) -> Option<Self> {
+        if let Some(settings) = &account.jmap {
+            return Some(Self {
+                account_id: Some(account.id),
+                original_kind: Some(AccountKind::Jmap),
+                name: account.name.clone(),
+                username: settings.username.clone(),
+                kind: AccountKind::Jmap,
+                jmap_url: settings.session_url.clone(),
+                authentication,
+                original_authentication: Some(authentication),
+                credential_ref: account.credential_ref.clone(),
+                trusted_authserv_ids: account.trusted_authserv_ids.join(", "),
+                smtp_host: smtp.map(|value| value.settings.host.clone()).unwrap_or_default(),
+                smtp_port: smtp.map(|value| value.settings.port.to_string()).unwrap_or_else(|| "465".into()),
+                smtp_security: smtp.map(|value| value.settings.security).unwrap_or(SmtpSecurity::ImplicitTls),
+                original_smtp_settings: smtp.map(|value| value.settings.clone()),
+                ..Self::new()
+            });
+        }
         let imap = account.imap.as_ref()?;
         Some(Self {
             account_id: Some(account.id),
+            original_kind: Some(AccountKind::Imap),
             name: account.name.clone(),
             sender_name: String::new(),
             username: imap.username.clone(),
+            kind: AccountKind::Imap,
+            jmap_url: String::new(),
             imap_host: imap.host.clone(),
             imap_port: imap.port.to_string(),
             imap_security: imap.security,
@@ -469,7 +501,7 @@ impl AccountEditor {
             smtp_security: smtp
                 .map(|value| value.settings.security)
                 .unwrap_or(SmtpSecurity::ImplicitTls),
-            had_smtp: smtp.is_some(),
+            original_smtp_settings: smtp.map(|value| value.settings.clone()),
         })
     }
 }
@@ -479,6 +511,7 @@ enum AccountField {
     Name,
     SenderName,
     Username,
+    JmapUrl,
     ImapHost,
     ImapPort,
     Secret,
@@ -1295,6 +1328,7 @@ struct Bootstrap {
     backend: Backend,
     accounts: Vec<Account>,
     smtp_accounts: HashMap<AccountId, SmtpAccount>,
+    jmap_submission_accounts: HashSet<AccountId>,
     account_states: HashMap<AccountId, ImapAccountSyncState>,
     folders: Vec<Folder>,
     contacts: Vec<Contact>,
@@ -1322,6 +1356,7 @@ struct App {
     screen: Screen,
     accounts: Vec<Account>,
     smtp_accounts: HashMap<AccountId, SmtpAccount>,
+    jmap_submission_accounts: HashSet<AccountId>,
     account_states: HashMap<AccountId, ImapAccountSyncState>,
     account_sync_errors: HashMap<AccountId, String>,
     initial_contacts: Option<initial_setup::Review>,
@@ -1473,6 +1508,7 @@ impl App {
             screen: Screen::Mail,
             accounts: Vec::new(),
             smtp_accounts: HashMap::new(),
+            jmap_submission_accounts: HashSet::new(),
             account_states: HashMap::new(),
             account_sync_errors: HashMap::new(),
             initial_contacts: None,
@@ -1808,6 +1844,7 @@ enum UiMessage {
     AccountEditorLoaded(Result<AccountEditor, String>),
     AccountCancel,
     AccountFieldChanged(AccountField, String),
+    AccountToggleTransport,
     AccountToggleImapSecurity,
     AccountToggleSmtpSecurity,
     AccountToggleAuthentication,
@@ -2309,7 +2346,7 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             if !app.syncing_accounts.is_empty() {
                 if let Some(backend) = app.backend.clone() {
-                    let accounts = app.accounts.iter().map(|account| account.id).collect();
+                    let accounts = app.accounts.clone();
                     tasks.push(Task::perform(
                         load_account_states(backend, accounts),
                         UiMessage::AccountStatesLoaded,
@@ -2339,6 +2376,7 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 Ok(data) => {
                     app.accounts = data.accounts;
                     app.smtp_accounts = data.smtp_accounts;
+                    app.jmap_submission_accounts = data.jmap_submission_accounts;
                     app.account_states = data.account_states;
                     app.folders = data.folders;
                     app.contacts = data.contacts;
@@ -2476,6 +2514,7 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     AccountField::Name => editor.name = value,
                     AccountField::SenderName => editor.sender_name = value,
                     AccountField::Username => editor.username = value,
+                    AccountField::JmapUrl => editor.jmap_url = value,
                     AccountField::ImapHost => editor.imap_host = value,
                     AccountField::ImapPort => editor.imap_port = value,
                     AccountField::Secret => editor.secret = Zeroizing::new(value),
@@ -2497,6 +2536,19 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     ImapSecurity::ImplicitTls => "993".into(),
                     ImapSecurity::StartTls => "143".into(),
                 };
+            }
+            Task::none()
+        }
+        UiMessage::AccountToggleTransport => {
+            if let Some(editor) = app.account_editor.as_mut().filter(|_| !app.account_saving) {
+                editor.kind = if editor.kind == AccountKind::Jmap {
+                    AccountKind::Imap
+                } else {
+                    AccountKind::Jmap
+                };
+                editor.oauth_provider = None;
+                editor.oauth_client_id.clear();
+                editor.secret.clear();
             }
             Task::none()
         }
@@ -2562,7 +2614,9 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             app.account_saving = true;
             let cancel = CancellationToken::new();
-            app.status = if editor.oauth_provider.is_some() {
+            app.status = if editor.switching_connection() {
+                "Checking the new mail connection…".into()
+            } else if editor.oauth_provider.is_some() {
                 app.account_oauth_cancel = Some(cancel.clone());
                 "Complete sign-in in your browser…".into()
             } else {
@@ -2580,6 +2634,9 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 Ok(output) => {
                     let id = output.account.id;
                     app.account_sync_errors.remove(&id);
+                    if output.account.kind != AccountKind::Jmap {
+                        app.jmap_submission_accounts.remove(&id);
+                    }
                     app.accounts.retain(|account| account.id != id);
                     app.accounts.push(output.account);
                     app.accounts
@@ -2592,7 +2649,7 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.account_editor = None;
                     app.screen = Screen::Accounts;
                     app.status = output.warning.map_or_else(
-                        || "Account saved · starting isolated synchronization".into(),
+                        || "Account saved · starting synchronization".into(),
                         |warning| format!("Account saved with a warning: {warning}"),
                     );
                     queue_account_sync(app, id);
@@ -2611,7 +2668,7 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             queue_account_sync(app, id);
             if app.syncing_accounts.is_empty() {
-                app.status = "Starting isolated mail synchronization…".into();
+                app.status = "Starting mail synchronization…".into();
             } else {
                 app.status = "Synchronization queued behind the active account".into();
             }
@@ -2631,6 +2688,22 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                         report.folders.len(),
                         report.offline_downloaded_messages
                     )
+                }
+                Ok(initial_setup::SyncOutput::Jmap(report)) => {
+                    if report.can_submit {
+                        app.jmap_submission_accounts.insert(id);
+                    } else {
+                        app.jmap_submission_accounts.remove(&id);
+                    }
+                    refresh_filtered = report.applied_mutations + report.messages + report.removed > 0;
+                    app.account_sync_errors.remove(&id);
+                    app.status = format!(
+                        "JMAP synchronized · {} message changes · {} bodies verified · {} pending retry",
+                        report.messages + report.removed, report.downloaded, report.download_failures
+                    );
+                    if !report.incremental && app.accounts.len() == 1 && app.contacts.is_empty() {
+                        review = initial_setup::begin(app, id);
+                    }
                 }
                 Ok(initial_setup::SyncOutput::Import {
                     step,
@@ -2671,10 +2744,9 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
-            let account_ids = app.accounts.iter().map(|account| account.id).collect();
             let mut tasks = vec![
                 Task::perform(
-                    load_account_states(backend.clone(), account_ids),
+                    load_account_states(backend.clone(), app.accounts.clone()),
                     UiMessage::AccountStatesLoaded,
                 ),
                 Task::perform(load_folders(backend.clone()), UiMessage::FoldersReloaded),
@@ -2792,6 +2864,7 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 Ok(()) => {
                     app.accounts.retain(|account| account.id != id);
                     app.smtp_accounts.remove(&id);
+                    app.jmap_submission_accounts.remove(&id);
                     app.account_states.remove(&id);
                     app.account_sync_errors.remove(&id);
                     app.sync_queue.retain(|candidate| *candidate != id);
@@ -4311,7 +4384,7 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             let candidates = app
                 .accounts
                 .iter()
-                .filter(|account| account.kind == AccountKind::Imap && account.imap.is_some())
+                .filter(|account| matches!(account.kind, AccountKind::Imap | AccountKind::Jmap))
                 .map(|account| account.id)
                 .collect::<Vec<_>>();
             if candidates.is_empty() {
@@ -4642,7 +4715,7 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.submissions.insert(0, submission);
                     app.composer = None;
                     app.screen = app.compose_return_screen;
-                    app.status = "Message queued for encrypted SMTP submission".into();
+                    app.status = "Message queued for encrypted submission".into();
                 }
                 Err(error) => app.status = format!("Could not queue message: {error}"),
             }
@@ -4965,6 +5038,17 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 Ok(impact) => {
                     app.folder_delete_impact = Some(impact);
                     let folder = app.folders.iter().find(|folder| folder.id == id);
+                    let jmap = folder.is_some_and(|folder| in_jmap_account(app, folder));
+                    if jmap {
+                        if impact.messages == 0 {
+                            app.folder_delete_disposition = Some(FolderDeleteDisposition::KeepInInbox);
+                            app.status = "Type the mailbox name to confirm deletion".into();
+                        } else {
+                            app.folder_delete_pending = None;
+                            app.status = "Move the messages out of this mailbox before deleting it".into();
+                        }
+                        return Task::none();
+                    }
                     let can_keep_in_inbox = folder.is_some_and(|folder| {
                         folder.kind == FolderKind::Local
                             || !folder
@@ -7982,6 +8066,7 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
         let imap = account.imap.as_ref();
         let address = imap
             .map(|settings| settings.username.as_str())
+            .or_else(|| account.jmap.as_ref().map(|settings| settings.username.as_str()))
             .unwrap_or("local account");
         let server = imap
             .map(|settings| {
@@ -7992,6 +8077,7 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
                     imap_security_label(settings.security)
                 )
             })
+            .or_else(|| account.jmap.as_ref().map(|settings| format!("JMAP · {}", settings.session_url)))
             .unwrap_or_else(|| "Local storage".into());
         let state = app.account_states.get(&account.id);
         let reconnect = app
@@ -8116,14 +8202,19 @@ fn accounts_view(app: &App) -> Element<'_, UiMessage> {
                         ]
                         .spacing(3),
                         Space::with_width(Length::Fill),
-                        text(if app.smtp_accounts.contains_key(&account.id) {
+                        text(if app.jmap_submission_accounts.contains(&account.id) {
+                            "JMAP with sending"
+                        } else if account.kind == AccountKind::Jmap {
+                            "JMAP"
+                        } else if app.smtp_accounts.contains_key(&account.id) {
                             "IMAP + SMTP"
                         } else {
                             "IMAP only"
                         })
                         .size(10)
                         .color(
-                            if app.smtp_accounts.contains_key(&account.id) {
+                            if app.smtp_accounts.contains_key(&account.id)
+                                || app.jmap_submission_accounts.contains(&account.id) {
                                 SUCCESS
                             } else {
                                 FYI
@@ -8223,7 +8314,8 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
     } else {
         "Connect mail account"
     };
-    let secret_placeholder = if editor.account_id.is_some() {
+    let switching = editor.switching_connection();
+    let secret_placeholder = if editor.account_id.is_some() && !switching {
         "Leave blank to keep the stored credential"
     } else {
         match editor.authentication {
@@ -8315,17 +8407,59 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
             false,
         ));
     }
-    let form = column![
-        names,
-        form_field(
+    let mut form = column![names].spacing(11);
+    let editing_jmap = editor.account_id.is_some() && editor.kind == AccountKind::Jmap && !switching;
+    if !editing_jmap {
+        form = form.push(form_field(
             "Email / username",
             "Enter the sign-in name your provider gave you. It’s usually your full email address.",
             "you@example.com",
             &editor.username,
             AccountField::Username,
-            false
-        ),
-        browser_choices,
+            false,
+        ));
+    }
+    form = form.push(setting_button(
+        if editor.kind == AccountKind::Jmap { "Use IMAP instead" } else { "Use JMAP instead" }.into(),
+        app.action(UiMessage::AccountToggleTransport).filter(|_| !app.account_saving),
+        COLD,
+    ));
+    if switching {
+        form = form.push(text(
+            "Saving checks the new connection, keeps cached mail in local archive folders, and cancels pending mailbox changes on the previous connection.",
+        ).size(12).color(MUTED));
+    }
+    if editor.kind == AccountKind::Jmap {
+        form = if editing_jmap {
+            form.push(text(format!("JMAP · {} · {}", editor.username, editor.jmap_url)).size(12).color(MUTED))
+        } else {
+            form.push(form_field(
+                "JMAP session URL",
+                "Use the HTTPS session URL from your provider. Most servers use /.well-known/jmap.",
+                "https://mail.example.com/.well-known/jmap",
+                &editor.jmap_url,
+                AccountField::JmapUrl,
+                false,
+            ))
+        };
+        form = form
+            .push(setting_button(
+                format!("Authentication · {}", editor.authentication.label()),
+                UiMessage::AccountToggleAuthentication,
+                FYI,
+            ))
+            .push(credential_fields)
+            .push(form_field(
+                "Trusted delivery authentication services (optional)",
+                "Leave this blank unless your mail provider lists trusted service IDs for delivery-time authentication. Separate multiple IDs with commas.",
+                "mx.example.com",
+                &editor.trusted_authserv_ids,
+                AccountField::TrustedAuthservIds,
+                false,
+            ));
+    } else {
+        form = form.push(column![
+        if switching { row![] } else { browser_choices },
         row![
             form_field(
                 "IMAP server",
@@ -8419,8 +8553,9 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
             ),
             SECURITY_HELP,
         ),
-    ]
-    .spacing(11);
+        ]
+        .spacing(11));
+    }
     let mut save = button(
         text(if app.account_saving {
             if editor.oauth_provider.is_some() {
@@ -8543,7 +8678,7 @@ fn compose_account_view(app: &App) -> Element<'_, UiMessage> {
     column![
         management_header(
             "Choose sending account",
-            "The draft will use this account's identity and SMTP configuration."
+            "The draft will use this account's sending identity."
         ),
         container(choices)
             .padding(24)
@@ -8826,9 +8961,9 @@ fn compose_review_view(app: &App) -> Element<'_, UiMessage> {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let smtp_ready = app
-        .smtp_accounts
-        .contains_key(&composer.draft.content.account_id);
+    let account_id = composer.draft.content.account_id;
+    let submission_ready = app.smtp_accounts.contains_key(&account_id)
+        || app.jmap_submission_accounts.contains(&account_id);
     let ineligible_signing_key = app
         .draft_security
         .as_ref()
@@ -8851,7 +8986,7 @@ fn compose_review_view(app: &App) -> Element<'_, UiMessage> {
     )
     .padding([11, 18])
     .style(nav_button(true, SUCCESS));
-    if !composer.busy && smtp_ready && composer.identity().is_some() && app.draft_security.is_some()
+    if !composer.busy && submission_ready && composer.identity().is_some() && app.draft_security.is_some()
     {
         send = send.on_press_maybe(app.action(UiMessage::ComposeSend));
     }
@@ -8859,10 +8994,10 @@ fn compose_review_view(app: &App) -> Element<'_, UiMessage> {
         security.sender_key_detail.as_deref().unwrap_or(
             "The selected OpenPGP signing key is revoked or expired. Sending confirms that you want to sign with it anyway.",
         )
-    } else if smtp_ready {
-        "A durable MIME snapshot will enter the outbox. The SMTP worker retries transient failures without duplicating successful delivery."
+    } else if submission_ready {
+        "The outbox stores a copy of the message and retries temporary failures."
     } else {
-        "Sending is disabled because this account has no SMTP server. Go to Accounts to configure one."
+        "Sending is unavailable for this account. Check your outgoing settings under Accounts."
     };
     column![
         management_header("Review before sending", "Verify recipients—especially Bcc—and attachment names before the message leaves your computer."),
@@ -8892,7 +9027,7 @@ fn compose_review_view(app: &App) -> Element<'_, UiMessage> {
         container(
             row![
                 button(text("← Edit").size(12)).padding([10, 14]).style(nav_button(false, MUTED)).on_press(UiMessage::ComposeBack),
-                text(warning).size(10).color(if smtp_ready && ineligible_signing_key.is_none() { MUTED } else { DANGER }),
+                text(warning).size(10).color(if submission_ready && ineligible_signing_key.is_none() { MUTED } else { DANGER }),
                 Space::with_width(Length::Fill),
                 send,
             ]
@@ -9234,7 +9369,7 @@ fn folders_view(app: &App) -> Element<'_, UiMessage> {
     for account in app
         .accounts
         .iter()
-        .filter(|account| account.kind == AccountKind::Imap && account.imap.is_some())
+        .filter(|account| matches!(account.kind, AccountKind::Imap | AccountKind::Jmap))
     {
         create = create.push(
             button(text(format!("+ {} mailbox", shorten(&account.name, 18))).size(11))
@@ -9326,6 +9461,7 @@ fn folders_view(app: &App) -> Element<'_, UiMessage> {
         ]
         .spacing(8);
         if app.folder_delete_pending == Some(folder.id) {
+            let jmap = in_jmap_account(app, folder);
             let mut choices = column![].spacing(5);
             let can_keep_in_inbox = folder.kind == FolderKind::Local
                 || !folder
@@ -9380,6 +9516,9 @@ fn folders_view(app: &App) -> Element<'_, UiMessage> {
             let impact = app.folder_delete_impact.map_or_else(
                 || "Counting messages…".to_owned(),
                 |impact| {
+                    if jmap {
+                        return "This mailbox is empty".into();
+                    }
                     format!(
                         "This folder contains {} message(s); {} exist nowhere else and need an explicit destination or deletion choice.",
                         impact.messages, impact.uniquely_owned_messages
@@ -9395,7 +9534,7 @@ fn folders_view(app: &App) -> Element<'_, UiMessage> {
                         ))
                         .size(11)
                         .color(DANGER),
-                        choices,
+                        if jmap { column![] } else { choices },
                         row![
                             text_input("Folder name", &app.folder_delete_text)
                                 .on_input(UiMessage::FolderDeleteTextChanged)
@@ -10520,7 +10659,7 @@ fn submission_row(
         .last_error
         .as_deref()
         .or(submission.smtp_response.as_deref())
-        .unwrap_or("Awaiting the SMTP worker");
+        .unwrap_or("Awaiting delivery");
     let mut controls = row![].spacing(6);
     if reconnect && can_reconnect {
         controls = controls.push(small_button(
@@ -14289,9 +14428,45 @@ async fn save_account(
     mut editor: AccountEditor,
     cancel: CancellationToken,
 ) -> Result<AccountSaveOutput, String> {
+    if editor.switching_connection() {
+        return save_changed_connection(backend, editor).await;
+    }
     let name = editor.name.trim().to_owned();
     let sender_name = editor.account_id.is_none().then_some(editor.sender_name);
     let username = editor.username.trim().to_owned();
+    if editor.kind == AccountKind::Jmap {
+        let trusted_authserv_ids = parse_trusted_authserv_ids(&editor.trusted_authserv_ids)?;
+        if editor.secret.is_empty()
+            && editor.original_authentication.is_some_and(|previous| previous != editor.authentication)
+        {
+            return Err("Enter a credential to change the sign-in method".into());
+        }
+        let credential = (!editor.secret.is_empty()).then(|| {
+            editor.authentication.credential(std::mem::take(&mut *editor.secret))
+        });
+        let account = if let Some(id) = editor.account_id {
+            backend.jmap().update_account(id, name, credential).await
+        } else {
+            let credential = credential.ok_or_else(|| "Enter your JMAP credential".to_owned())?;
+            backend.jmap().add_account(lizard_mail_backend::NewJmapAccount {
+                name,
+                settings: lizard_mail_backend::JmapSettings {
+                    session_url: editor.jmap_url.trim().into(), username,
+                },
+                sender_name,
+            }, credential).await
+        }.map_err(|error| error.to_string())?;
+        let mut warning = None;
+        let account = match backend.accounts().set_trusted_authserv_ids(account.id, trusted_authserv_ids).await {
+            Ok(account) => account,
+            Err(error) => {
+                record_warning(&mut warning, format!("Trusted authentication services were not saved: {error}"));
+                account
+            }
+        };
+        let smtp = backend.sending().smtp_account(account.id).await.ok();
+        return Ok(AccountSaveOutput { account, smtp, warning });
+    }
     let host = editor.imap_host.trim().to_owned();
     if name.is_empty() || username.is_empty() || host.is_empty() {
         return Err("Account label, email/username, and IMAP server are required".into());
@@ -14413,7 +14588,7 @@ async fn save_account(
         }
     };
     let smtp = if smtp_host.is_empty() {
-        if editor.had_smtp {
+        if editor.original_smtp_settings.is_some() {
             if let Err(error) = backend.sending().remove_smtp(account.id).await {
                 record_warning(&mut warning, format!("SMTP removal failed: {error}"));
                 let smtp = backend.sending().smtp_account(account.id).await.ok();
@@ -14460,6 +14635,64 @@ async fn save_account(
         smtp,
         warning,
     })
+}
+
+async fn save_changed_connection(
+    backend: Backend,
+    mut editor: AccountEditor,
+) -> Result<AccountSaveOutput, String> {
+    use lizard_mail_backend::{JmapSettings, MailConnectionChange, MailConnectionSettings};
+
+    let id = editor.account_id.ok_or("Open a saved account to switch protocols")?;
+    let expected_kind = editor.original_kind.ok_or("The saved account protocol is unavailable")?;
+    if editor.secret.is_empty() {
+        return Err("Enter the credential for the new connection".into());
+    }
+    let username = editor.username.trim();
+    let settings = if editor.kind == AccountKind::Jmap {
+        MailConnectionSettings::Jmap(JmapSettings {
+            session_url: editor.jmap_url.trim().into(),
+            username: username.into(),
+        })
+    } else {
+        MailConnectionSettings::Imap(ImapSettings {
+            host: editor.imap_host.trim().into(),
+            port: parse_port(&editor.imap_port, "IMAP")?,
+            username: username.into(),
+            security: editor.imap_security,
+        })
+    };
+    let smtp_host = editor.smtp_host.trim();
+    let smtp = if editor.kind == AccountKind::Imap && !smtp_host.is_empty() {
+        Some(SmtpSettings {
+            host: smtp_host.into(),
+            port: parse_port(&editor.smtp_port, "SMTP")?,
+            username: username.into(),
+            security: editor.smtp_security,
+            auth: match editor.authentication {
+                AccountAuthentication::Password => SmtpAuthMethod::Password,
+                AccountAuthentication::OAuthAccessToken => SmtpAuthMethod::XOAuth2,
+            },
+        })
+    } else {
+        None
+    }.filter(|settings| {
+        editor.original_smtp_settings.as_ref().is_none_or(|saved| {
+            saved.host != settings.host || saved.port != settings.port || saved.security != settings.security
+        })
+    });
+    let change = MailConnectionChange {
+        expected_kind,
+        name: editor.name,
+        settings,
+        trusted_authserv_ids: parse_trusted_authserv_ids(&editor.trusted_authserv_ids)?,
+        smtp,
+    };
+    let secret = std::mem::take(&mut *editor.secret);
+    let account = backend.accounts().change_connection(id, change, editor.authentication.credential(secret))
+        .await.map_err(|error| error.to_string())?;
+    let smtp = backend.sending().smtp_account(id).await.ok();
+    Ok(AccountSaveOutput { account, smtp, warning: None })
 }
 
 fn record_warning(warning: &mut Option<String>, message: impl Into<String>) {
@@ -14516,15 +14749,17 @@ async fn load_account_editor(
 
 async fn load_account_states(
     backend: Backend,
-    account_ids: Vec<AccountId>,
+    accounts: Vec<Account>,
 ) -> Result<HashMap<AccountId, ImapAccountSyncState>, String> {
-    let engine = backend
-        .managed_imap_account_engine_in_process(ImapAccountEngineConfig::default())
-        .map_err(|error| error.to_string())?;
     let mut states = HashMap::new();
-    for id in account_ids {
-        let state = engine.state(id).await.map_err(|error| error.to_string())?;
-        states.insert(id, state);
+    for account in &accounts {
+        if let Some(state) = backend
+            .remote_account_state(account)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            states.insert(account.id, state);
+        }
     }
     Ok(states)
 }
@@ -14835,13 +15070,18 @@ async fn bootstrap_backend(backend: Backend) -> Result<Bootstrap, String> {
     )
     .map_err(|error| error.to_string())?;
     let mut smtp_accounts = HashMap::new();
+    let mut jmap_submission_accounts = HashSet::new();
     for account in &accounts {
+        if account.kind == AccountKind::Jmap
+            && backend.jmap().can_submit(account.id).await.map_err(|error| error.to_string())?
+        {
+            jmap_submission_accounts.insert(account.id);
+        }
         if let Ok(smtp) = backend.sending().smtp_account(account.id).await {
             smtp_accounts.insert(account.id, smtp);
         }
     }
-    let account_ids = accounts.iter().map(|account| account.id).collect();
-    let account_states = load_account_states(backend.clone(), account_ids).await?;
+    let account_states = load_account_states(backend.clone(), accounts.clone()).await?;
     let smtp_engine = backend
         .managed_smtp_engine(SmtpEngineConfig::default())
         .await
@@ -14910,6 +15150,7 @@ async fn bootstrap_backend(backend: Backend) -> Result<Bootstrap, String> {
         backend,
         accounts,
         smtp_accounts,
+        jmap_submission_accounts,
         account_states,
         folders,
         contacts,
@@ -15364,6 +15605,14 @@ async fn load_message(
         .load_reader(id)
         .await
         .map_err(|error| error.to_string())?;
+    if message.summary.content_availability != lizard_mail_backend::MessageContentAvailability::Complete
+        && !backend.is_read_only()
+        && message.instances.iter().any(|instance| instance.uid_validity == 0)
+    {
+        backend.jmap().fetch_message_content(id).await.map_err(|error| error.to_string())?;
+        let (message, actionable_once, preference) = backend.load_reader(id).await.map_err(|error| error.to_string())?;
+        return Ok((Box::new(message), actionable_once, preference));
+    }
     Ok((Box::new(message), actionable_once, preference))
 }
 
@@ -15937,6 +16186,12 @@ fn account_sync_pending(app: &App, account_id: AccountId) -> bool {
         })
 }
 
+fn in_jmap_account(app: &App, folder: &Folder) -> bool {
+    folder.kind == FolderKind::Remote && app.accounts.iter().any(|account| {
+        Some(account.id) == folder.account_id && account.jmap.is_some()
+    })
+}
+
 async fn load_folder_management(
     backend: Backend,
     accounts: Vec<Account>,
@@ -15954,16 +16209,10 @@ async fn load_folder_management(
         .into_iter()
         .map(|shortcut| (shortcut.digit, shortcut.folder_id))
         .collect();
-    let engine = backend
-        .managed_imap_account_engine_in_process(ImapAccountEngineConfig::default())
-        .map_err(|error| error.to_string())?;
     let mut states = HashMap::new();
-    for account in accounts
-        .into_iter()
-        .filter(|account| account.kind == AccountKind::Imap && account.imap.is_some())
-    {
-        for state in engine
-            .mailbox_states(account.id)
+    for account in &accounts {
+        for state in backend
+            .remote_mailbox_states(account)
             .await
             .map_err(|error| error.to_string())?
         {
@@ -16017,9 +16266,7 @@ async fn save_folder(backend: Backend, editor: FolderEditor) -> Result<String, S
                 .account_id
                 .ok_or_else(|| "remote folder has no account".to_owned())?;
             backend
-                .managed_imap_account_engine(ImapAccountEngineConfig::default())
-                .map_err(|error| error.to_string())?
-                .create_mailbox(account_id, name.clone())
+                .create_remote_mailbox(account_id, name.clone())
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(format!("Created server mailbox {name}"))
@@ -16029,9 +16276,7 @@ async fn save_folder(backend: Backend, editor: FolderEditor) -> Result<String, S
                 .account_id
                 .ok_or_else(|| "remote folder has no account".to_owned())?;
             backend
-                .managed_imap_account_engine(ImapAccountEngineConfig::default())
-                .map_err(|error| error.to_string())?
-                .rename_mailbox(account_id, id, name.clone())
+                .rename_remote_mailbox(account_id, id, name.clone())
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(format!("Renamed server mailbox to {name}"))
@@ -16066,9 +16311,7 @@ async fn delete_folder(
                 .account_id
                 .ok_or_else(|| "remote folder has no account".to_owned())?;
             backend
-                .managed_imap_account_engine(ImapAccountEngineConfig::default())
-                .map_err(|error| error.to_string())?
-                .delete_mailbox_with_disposition(account_id, folder.id, disposition)
+                .delete_remote_mailbox(account_id, folder.id, disposition)
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -16083,9 +16326,7 @@ async fn set_folder_subscription(
     subscribed: bool,
 ) -> Result<String, String> {
     backend
-        .managed_imap_account_engine(ImapAccountEngineConfig::default())
-        .map_err(|error| error.to_string())?
-        .set_mailbox_subscription(account_id, folder_id, subscribed)
+        .subscribe_remote_mailbox(account_id, folder_id, subscribed)
         .await
         .map_err(|error| error.to_string())?;
     Ok(if subscribed {

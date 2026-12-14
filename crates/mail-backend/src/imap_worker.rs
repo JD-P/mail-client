@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 #[cfg(windows)]
 pub(crate) mod windows;
 
@@ -71,7 +71,7 @@ impl Default for ImapSyncIsolationConfig {
     }
 }
 
-fn default_worker_path() -> PathBuf {
+pub(crate) fn default_worker_path() -> PathBuf {
     let name = if cfg!(windows) {
         "lizard-mail-sync-worker.exe"
     } else {
@@ -130,6 +130,24 @@ impl IsolatedImapAccountEngine {
 
     pub async fn mailbox_states(&self, account_id: AccountId) -> Result<Vec<ImapMailboxSyncState>> {
         self.engine.mailbox_states(account_id).await
+    }
+
+    pub(crate) async fn check_connection(
+        &self,
+        account_id: AccountId,
+        settings: &ImapSettings,
+        credential: &ImapCredential,
+    ) -> Result<()> {
+        let budget = self.engine_config.connect_timeout.saturating_add(
+            self.engine_config.command_timeout.saturating_mul(5),
+        );
+        match self.execute_for_settings(
+            account_id, settings, "connection-check", credential,
+            WorkerOperation::CheckConnection, budget.min(self.isolation.operation_timeout),
+        ).await.map_err(WorkerFailure::into_backend_error)? {
+            WorkerResult::Done => Ok(()),
+            _ => Err(BackendError::Imap("isolated IMAP worker returned the wrong result type".into())),
+        }
     }
 
     pub async fn create_mailbox(
@@ -430,11 +448,11 @@ impl IsolatedImapAccountEngine {
         operation: WorkerOperation,
         wall_timeout: Duration,
     ) -> std::result::Result<WorkerResult, WorkerFailure> {
-        let worker_path = std::fs::canonicalize(&self.isolation.worker_path).map_err(|error| {
-            WorkerFailure::infrastructure(format!(
-                "IMAP sync worker is unavailable. Install a complete Lizard Mail build ({error})."
-            ))
-        })?;
+        let _connection = if matches!(operation, WorkerOperation::WaitForChange) {
+            None
+        } else {
+            Some(self.backend.read_mail_connection(account_id).await)
+        };
         let account = self
             .engine
             .load_imap_account(account_id)
@@ -470,6 +488,23 @@ impl IsolatedImapAccountEngine {
                 return Err(WorkerFailure::operation(error));
             }
         };
+        self.execute_for_settings(account_id, settings, reference, &credential, operation, wall_timeout).await
+    }
+
+    async fn execute_for_settings(
+        &self,
+        account_id: AccountId,
+        settings: &ImapSettings,
+        reference: &str,
+        credential: &ImapCredential,
+        operation: WorkerOperation,
+        wall_timeout: Duration,
+    ) -> std::result::Result<WorkerResult, WorkerFailure> {
+        let worker_path = std::fs::canonicalize(&self.isolation.worker_path).map_err(|error| {
+            WorkerFailure::infrastructure(format!(
+                "IMAP sync worker is unavailable. Install a complete Lizard Mail build ({error})."
+            ))
+        })?;
         let mut addresses = timeout(
             self.engine_config.connect_timeout,
             lookup_host((settings.host.as_str(), settings.port)),
@@ -527,7 +562,7 @@ impl IsolatedImapAccountEngine {
             engine: self.engine_config.clone(),
             account_id,
             credential_reference: reference.to_owned(),
-            credential: WireCredential::from(&credential),
+            credential: WireCredential::from(credential),
             imap_settings: settings.clone(),
             resolved_addresses: addresses,
             operation,
@@ -540,7 +575,7 @@ impl IsolatedImapAccountEngine {
             observed_storage,
         };
         let result = self.spawn_worker(&worker_path, request, wall_timeout).await;
-        if let (Err(error), ImapCredential::OAuth2 { access_token }) = (&result, &credential) {
+        if let (Err(error), ImapCredential::OAuth2 { access_token }) = (&result, credential) {
             if error.oauth_error == Some(ErrorCode::OAuthAccessRejected) {
                 self.credentials
                     .invalidate_oauth_access(reference, access_token)
@@ -574,6 +609,7 @@ impl IsolatedImapAccountEngine {
                     addresses: &resolved_addresses,
                     connect_timeout: engine.connect_timeout,
                     mode: "--worker-v1",
+                    response_limit: MAX_WORKER_RESPONSE_BYTES,
                 },
                 payload,
                 wall_timeout,
@@ -833,6 +869,7 @@ pub(crate) struct WorkerLimits {
 
 #[derive(Serialize, Deserialize)]
 enum WorkerOperation {
+    CheckConnection,
     SyncOnce,
     InitialImport(InitialImportStep),
     FetchMessageContent {
@@ -995,6 +1032,9 @@ pub(crate) fn run_worker_process() -> std::result::Result<(), String> {
     let mut arguments = std::env::args_os();
     let _program = arguments.next();
     let mode = arguments.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new(crate::jmap::WORKER_MODE)) {
+        return crate::jmap::run_worker_process(arguments.next());
+    }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--sandbox-self-test")) {
         let profile = arguments
             .next()
@@ -1224,20 +1264,26 @@ async fn run_worker_request(
         broker.clone(),
     )
     .await?;
-    let account = backend.accounts().get(request.account_id).await?;
-    let current = account.imap.as_ref().ok_or_else(|| {
-        BackendError::InvalidInput("isolated worker account is no longer IMAP".into())
-    })?;
-    if current != &request.imap_settings {
-        return Err(BackendError::Conflict(
-            "IMAP account settings changed while the isolated worker was starting".into(),
-        ));
+    if !matches!(request.operation, WorkerOperation::CheckConnection) {
+        let account = backend.accounts().get(request.account_id).await?;
+        let current = account.imap.as_ref().ok_or_else(|| {
+            BackendError::InvalidInput("isolated worker account is no longer IMAP".into())
+        })?;
+        if current != &request.imap_settings {
+            return Err(BackendError::Conflict(
+                "IMAP account settings changed while the isolated worker was starting".into(),
+            ));
+        }
     }
     let engine = ImapAccountEngine::new(backend, credential, request.engine)?
         .with_resolved_addresses(request.resolved_addresses)?;
     #[cfg(windows)]
     let engine = engine.with_windows_broker(broker);
     match request.operation {
+        WorkerOperation::CheckConnection => engine
+            .check_connection(&request.imap_settings, &request.credential_reference)
+            .await
+            .map(|()| WorkerResult::Done),
         WorkerOperation::SyncOnce => engine
             .sync_once(request.account_id)
             .await

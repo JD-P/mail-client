@@ -1001,6 +1001,24 @@ impl ImapAccountEngine {
         let credential_reference = account.credential_ref.as_deref().ok_or_else(|| {
             BackendError::InvalidInput("IMAP account has no credential reference".into())
         })?;
+        self.authenticate_settings(settings, credential_reference).await
+    }
+
+    pub(crate) async fn check_connection(
+        &self,
+        settings: &crate::ImapSettings,
+        reference: &str,
+    ) -> Result<()> {
+        let (mut session, _) = self.authenticate_settings(settings, reference).await?;
+        let _ = timeout(self.config.command_timeout, session.logout()).await;
+        Ok(())
+    }
+
+    async fn authenticate_settings(
+        &self,
+        settings: &crate::ImapSettings,
+        credential_reference: &str,
+    ) -> Result<(Session<ImapTransport>, Capabilities)> {
         let credential = timeout(
             self.config.command_timeout,
             self.credentials

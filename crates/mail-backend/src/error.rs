@@ -18,6 +18,7 @@ pub enum ErrorCode {
     Parse,
     Query,
     Imap,
+    Jmap,
     CalDav,
     CredentialStore,
     OAuthReconnectRequired,
@@ -64,6 +65,8 @@ pub enum BackendError {
     Query(#[from] QueryParseError),
     #[error("IMAP protocol error: {0}")]
     Imap(String),
+    #[error("JMAP protocol error: {0}")]
+    Jmap(String),
     #[error("CalDAV protocol error: {0}")]
     CalDav(String),
     #[error("credential store error: {0}")]
@@ -104,6 +107,7 @@ impl BackendError {
             Self::Parse => ErrorCode::Parse,
             Self::Query(_) => ErrorCode::Query,
             Self::Imap(_) => ErrorCode::Imap,
+            Self::Jmap(_) => ErrorCode::Jmap,
             Self::CalDav(_) => ErrorCode::CalDav,
             Self::CredentialStore(_) => ErrorCode::CredentialStore,
             Self::OAuthReconnectRequired => ErrorCode::OAuthReconnectRequired,

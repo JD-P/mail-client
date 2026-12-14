@@ -16,6 +16,18 @@ mail_operations! {
         Local cancel_oauth_mail(attempt: uuid::Uuid) -> ();
         Local oauth_mail_status(reference: &str => String) -> Option<OAuthAccountStatus>;
     }
+    jmap JmapClient {
+        Read can_submit(id: AccountId) -> bool;
+        Read owns_message(id: MessageId) -> bool;
+        Read mailbox_states(id: AccountId) -> Vec<ImapMailboxSyncState>;
+        Read state(id: AccountId) -> ImapAccountSyncState;
+        Write sync_once(id: AccountId) -> JmapSyncReport;
+        Write fetch_message_content(message_id: MessageId) -> MessageContentStatus;
+        Write create_mailbox(id: AccountId, name: String) -> Folder;
+        Write rename_mailbox(id: AccountId, folder: FolderId, name: String) -> Folder;
+        Write set_mailbox_subscription(id: AccountId, folder: FolderId, subscribed: bool) -> ();
+        Write delete_mailbox(id: AccountId, folder: FolderId) -> ();
+    }
     folders Folders {
         Write add(folder: NewFolder) -> Folder;
         Read list(account_id: Option<AccountId>) -> Vec<Folder>;

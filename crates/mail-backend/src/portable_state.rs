@@ -1,4 +1,4 @@
-//! Versioned, private IMAP keyword projection for user-authored organization.
+//! Versioned remote keyword projection for user-authored organization.
 //!
 //! These keywords are deliberately incapable of establishing sender trust,
 //! changing Warm/Cold/Spam classification, or granting Actionable Once.
@@ -185,10 +185,11 @@ async fn stage_message_instances_on(
     let mut rows = connection
         .query(
             r#"SELECT mi.folder_id, mi.account_id, mi.uid_validity, mi.imap_uid,
-                ims.custom_keywords_supported
+                COALESCE(ims.custom_keywords_supported, jm.present)
             FROM message_instances mi
-            JOIN imap_mailbox_state ims ON ims.folder_id = mi.folder_id
-            WHERE mi.message_id = ?1
+            LEFT JOIN imap_mailbox_state ims ON ims.folder_id = mi.folder_id
+            LEFT JOIN jmap_mailboxes jm ON jm.folder_id = mi.folder_id
+            WHERE mi.message_id = ?1 AND (ims.folder_id IS NOT NULL OR jm.folder_id IS NOT NULL)
             ORDER BY mi.folder_id, mi.uid_validity, mi.imap_uid"#,
             (message_id.to_string(),),
         )
@@ -330,7 +331,8 @@ pub(crate) async fn reconcile_ingested_on(
 ) -> Result<Option<crate::BackendEvent>> {
     let mut rows = connection
         .query(
-            "SELECT custom_keywords_supported FROM imap_mailbox_state WHERE folder_id = ?1",
+            "SELECT custom_keywords_supported FROM imap_mailbox_state WHERE folder_id = ?1
+             UNION ALL SELECT present FROM jmap_mailboxes WHERE folder_id = ?1",
             (folder_id.to_string(),),
         )
         .await?;
@@ -416,8 +418,9 @@ async fn import_user_tags_on(
         .query(
             r#"SELECT mi.account_id, mi.flags_json
             FROM message_instances mi
-            JOIN imap_mailbox_state ims ON ims.folder_id = mi.folder_id
-            WHERE mi.message_id = ?1 AND ims.custom_keywords_supported = 1
+            LEFT JOIN imap_mailbox_state ims ON ims.folder_id = mi.folder_id
+            LEFT JOIN jmap_mailboxes jm ON jm.folder_id = mi.folder_id
+            WHERE mi.message_id = ?1 AND COALESCE(ims.custom_keywords_supported, jm.present) = 1
             ORDER BY mi.account_id, mi.folder_id, mi.uid_validity, mi.imap_uid"#,
             (message_id.to_string(),),
         )
@@ -553,8 +556,9 @@ async fn import_thread_state_on(
               )
               AND EXISTS (
                   SELECT 1 FROM message_instances mi
-                  JOIN imap_mailbox_state ims ON ims.folder_id = mi.folder_id
-                  WHERE mi.message_id = m.id AND ims.custom_keywords_supported = 1
+                  LEFT JOIN imap_mailbox_state ims ON ims.folder_id = mi.folder_id
+                  LEFT JOIN jmap_mailboxes jm ON jm.folder_id = mi.folder_id
+                  WHERE mi.message_id = m.id AND COALESCE(ims.custom_keywords_supported, jm.present) = 1
               )
             ORDER BY m.received_at, m.id"#,
             (thread_id.to_string(),),
@@ -702,8 +706,9 @@ async fn supported_keyword_sets_on(
     let mut rows = connection
         .query(
             r#"SELECT mi.flags_json FROM message_instances mi
-            JOIN imap_mailbox_state ims ON ims.folder_id = mi.folder_id
-            WHERE mi.message_id = ?1 AND ims.custom_keywords_supported = 1
+            LEFT JOIN imap_mailbox_state ims ON ims.folder_id = mi.folder_id
+            LEFT JOIN jmap_mailboxes jm ON jm.folder_id = mi.folder_id
+            WHERE mi.message_id = ?1 AND COALESCE(ims.custom_keywords_supported, jm.present) = 1
             ORDER BY mi.folder_id, mi.uid_validity, mi.imap_uid"#,
             (message_id.to_string(),),
         )
@@ -788,8 +793,9 @@ async fn remote_thread_keywords_conflict_on(
                 mi.flags_json
             FROM messages m
             JOIN message_instances mi ON mi.message_id = m.id
-            JOIN imap_mailbox_state ims ON ims.folder_id = mi.folder_id
-            WHERE m.thread_id = ?1 AND ims.custom_keywords_supported = 1
+            LEFT JOIN imap_mailbox_state ims ON ims.folder_id = mi.folder_id
+            LEFT JOIN jmap_mailboxes jm ON jm.folder_id = mi.folder_id
+            WHERE m.thread_id = ?1 AND COALESCE(ims.custom_keywords_supported, jm.present) = 1
             ORDER BY m.id, mi.folder_id, mi.uid_validity, mi.imap_uid"#,
             (thread_id.to_string(),),
         )
@@ -882,11 +888,12 @@ pub(crate) async fn materialize_projections(
             .query(
                 r#"SELECT p.message_id, p.folder_id, p.uid_validity, p.imap_uid,
                     p.desired_keywords_json, p.mutation_id,
-                    ims.custom_keywords_supported, mi.mod_sequence, mi.flags_json,
+                    COALESCE(ims.custom_keywords_supported, jm.present), mi.mod_sequence, mi.flags_json,
                     pm.status
                 FROM portable_keyword_projection p
                 JOIN folders f ON f.id = p.folder_id
-                JOIN imap_mailbox_state ims ON ims.folder_id = p.folder_id
+                LEFT JOIN imap_mailbox_state ims ON ims.folder_id = p.folder_id
+                LEFT JOIN jmap_mailboxes jm ON jm.folder_id = p.folder_id
                 JOIN message_instances mi ON mi.folder_id = p.folder_id
                     AND mi.uid_validity = p.uid_validity AND mi.imap_uid = p.imap_uid
                 LEFT JOIN imap_mutations pm ON pm.id = p.mutation_id
@@ -949,7 +956,9 @@ pub(crate) async fn materialize_projections(
         }
         let desired = canonical_keywords(row.desired.clone());
         let observed = canonical_keywords(row.flags.clone());
-        if observed == desired {
+        if observed.len() == desired.len()
+            && observed.iter().zip(&desired).all(|(left, right)| left.eq_ignore_ascii_case(right))
+        {
             delete_projection(backend, &row).await?;
             continue;
         }

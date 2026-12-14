@@ -94,6 +94,7 @@ impl Default for IngestLimits {
 #[serde(rename_all = "snake_case")]
 pub enum AccountKind {
     Imap,
+    Jmap,
     Local,
 }
 
@@ -114,12 +115,56 @@ pub struct ImapSettings {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct JmapSettings {
+    /// HTTPS Session resource, usually `https://host/.well-known/jmap`.
+    pub session_url: String,
+    pub username: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailConnectionSettings {
+    Imap(ImapSettings),
+    Jmap(JmapSettings),
+}
+
+impl MailConnectionSettings {
+    pub fn kind(&self) -> AccountKind {
+        match self {
+            Self::Imap(_) => AccountKind::Imap,
+            Self::Jmap(_) => AccountKind::Jmap,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MailConnectionChange {
+    pub expected_kind: AccountKind,
+    pub name: String,
+    pub settings: MailConnectionSettings,
+    pub trusted_authserv_ids: Vec<String>,
+    /// An optional outgoing server for IMAP using the new credential.
+    /// Leaving this blank keeps any existing SMTP configuration.
+    pub smtp: Option<SmtpSettings>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NewJmapAccount {
+    pub name: String,
+    pub settings: JmapSettings,
+    /// Used to initialize the local sending identity when username is an address.
+    pub sender_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Account {
     pub id: AccountId,
     pub name: String,
     pub kind: AccountKind,
     pub credential_ref: Option<String>,
     pub imap: Option<ImapSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jmap: Option<JmapSettings>,
     /// Exact, case-insensitive RFC 8601 authserv-ids which this account's
     /// authenticated delivery provider is configured to own.
     #[serde(default)]

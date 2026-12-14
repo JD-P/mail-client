@@ -294,18 +294,42 @@ mailbox membership. Ordinary user-created IMAP folders continue to synchronize
 normally and remain available to rules and manual organization, but they are
 independent of the product's security workflows.
 
-### Deferred JMAP transport
+### JMAP transport
 
-JMAP support is desired but deliberately not part of the current implementation
-phase. A future account adapter should perform standard session discovery,
-negotiate capabilities, synchronize Mailbox/Email/Thread changes and keywords,
-support submission where advertised, and lower all of that into the existing
-account, message, mutation-outbox and change-stream APIs rather than creating a
-second backend model. JMAP mailbox membership and keywords can carry the same
-portable workflow metadata described above, but remain subject to the same rule:
-server state can synchronize organization and must never establish identity,
-contact membership or security trust. JMAP support must not turn the local
-red/blue or Action/FYI/Cold views into server-owned mailboxes.
+JMAP accounts use RFC 8620 HTTPS session discovery and the provider's primary
+RFC 8621 mail account. The first sync retrieves headers in received-date order.
+Later passes use a durable Email state token and fall back to a full query if
+the server can no longer calculate changes. Message bodies are copied from the
+server's RFC 5322 blobs under the normal offline and on-demand policies.
+
+The adapter retains the server's opaque email, thread and mailbox IDs. One
+email can appear in multiple mailboxes with one local identity. JMAP shares the
+existing mail ingestion, search, mutation outbox and portable workflow keywords.
+Local threading and phishing protections use Lizard's existing evidence and
+contact rules. Remote folders and keywords carry organization state only.
+
+When the account supports EmailSubmission, the durable outbox uploads and
+imports composed MIME, submits it with the explicit envelope, and reconciles
+the Sent copy. Sending needs a server identity matching the draft's From
+address, along with a Drafts and a Sent mailbox. An uncertain acceptance is
+recorded for review. JMAP folder deletion requires an empty mailbox.
+
+The desktop and terminal clients accept the provider's session URL, username
+and a password, app password or externally obtained bearer token. Browser
+OAuth setup for arbitrary JMAP providers, push events and additional shared
+accounts in a Session are future work.
+
+The existing mail sync worker performs each JMAP HTTPS exchange. It receives
+one credential and a pinned address set for the configured HTTPS origin, with
+bounded input, output and time. JMAP workers have no grant to the profile
+database, index, blobs, or credential store. The backend validates each
+response and applies changes. IMAP and JMAP ship in the same worker executable.
+
+Run the real-server suite with Docker, Python and OpenSSL available.
+
+    python3 tools/jmap_integration.py
+
+Use `--server stalwart` or `--server cyrus` to run one fixture.
 
 ## Ingestion pipeline
 
@@ -1250,9 +1274,8 @@ a fail-closed conservative bound until a delayed exact census completes.
    transport. Workflow metadata, capability reporting, conflict behavior and
    quiet local-only fallback are implemented; general user-tag CRUD remains.
 10. POP3 and import/export adapters.
-11. A capability-driven JMAP adapter reusing the existing backend model,
-    including portable workflow keywords. This is explicitly deferred; IMAP
-    interoperability remains the current priority.
+11. JMAP push, shared accounts, and provider-specific browser OAuth. The mail
+    transport, native submission and portable organization are implemented.
 
 ## Research references
 

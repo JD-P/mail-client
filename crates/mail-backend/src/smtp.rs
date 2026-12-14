@@ -115,11 +115,33 @@ impl SmtpEngine {
             // state to in-flight. Keychain/OAuth failures mean no SMTP attempt
             // happened and must not strand or ambiguously classify the row.
             let due_submission = self.backend.outbox().get(id).await?;
-            let account = self
+            let _connection = tokio::select! {
+                _ = cancellation.cancelled() => break,
+                guard = self.backend.read_mail_connection(due_submission.account_id) => guard,
+            };
+            let mail_account = self.backend.accounts().get(due_submission.account_id).await?;
+            if mail_account.kind == crate::AccountKind::Jmap {
+                let jmap = self.backend.jmap_with_config(crate::JmapEngineConfig {
+                    additional_root_certificates_der: self.config.additional_root_certificates_der.clone(),
+                    ..Default::default()
+                });
+                if jmap.can_submit(mail_account.id).await? {
+                    if let Some(submission) = jmap.submit_queued(&due_submission, cancellation).await? {
+                        completed.push(submission);
+                    }
+                    continue;
+                }
+            }
+            let account = match self
                 .backend
                 .sending()
                 .smtp_account(due_submission.account_id)
-                .await?;
+                .await
+            {
+                Ok(account) => account,
+                Err(BackendError::NotFound { .. }) => continue,
+                Err(error) => return Err(error),
+            };
             let credential = tokio::select! {
                 _ = cancellation.cancelled() => break,
                 result = timeout(

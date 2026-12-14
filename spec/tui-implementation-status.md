@@ -166,10 +166,12 @@ not implemented merely because it is described there.
   Composer temporary files are create-new, owner-only on Unix, bounded, and
   removed after the editor returns.
 
-## Deliberately deferred
+## JMAP accounts
 
-- JMAP account transport. It is specified as deferred work and is not part of
-  the current implementation phase.
+- Open Accounts, then press capital J to connect a JMAP mailbox with the
+  provider's HTTPS session URL and credentials. Header sync, search, folder
+  membership, portable workflow state, and advertised native submission use
+  the common mail views. The same mail sync worker handles IMAP and JMAP.
 
 ## Known remaining TUI work
 

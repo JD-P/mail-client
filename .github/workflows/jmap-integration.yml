@@ -1,0 +1,31 @@
+name: jmap-integration
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jmap-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  interoperability:
+    name: JMAP against ${{ matrix.server }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [stalwart, cyrus]
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Run the real-server JMAP integration
+        run: python3 tools/jmap_integration.py --server "${{ matrix.server }}"
