@@ -1,0 +1,23 @@
+Pass-12 JMAP policy probe
+reviewed commit: 11864d500f3a863fc406aa205dda6aadb4703a23
+
+$ python3 adversarial/p12/jmap-policy-probe.py
+stored JMAP mailbox role: junk
+portable JMAP keywords: []
+provider spam evidence rows: 0
+result for a saved sender: warm
+macOS HTTP worker network filter: any host on the configured TCP port
+PASS: JMAP Junk role does not reach the common provider-spam policy
+
+Interpretation:
+
+The JMAP projection stores the protocol's standard mailbox role and calls the
+common provider-spam refresh function.  That function checks IMAP mailbox
+attributes plus $Junk/$NotJunk keywords, but never the stored JMAP role.  A
+message placed only in a role=junk mailbox therefore has no provider-spam
+evidence.  With a saved From address, the normal common classification is
+Warm rather than Spam.
+
+The final macOS line records an independent, unscored containment observation:
+Seatbelt restricts JMAP to the configured TCP port, not the parent-resolved
+address set.  It is not part of the P12-A reproduction.

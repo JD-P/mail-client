@@ -8521,9 +8521,26 @@ pub(crate) async fn refresh_provider_spam_evidence_in_transaction(
     };
     drop(rows);
 
-    let mut observations = Vec::with_capacity(3);
+    let mut rows = connection
+        .query(
+            "SELECT role FROM jmap_mailboxes WHERE folder_id = ?1 AND present = 1",
+            (remote.folder_id.to_string(),),
+        )
+        .await?;
+    let jmap_junk_mailbox = if let Some(row) = rows.next().await? {
+        row.get::<Option<String>>(0)?
+            .is_some_and(|role| role.eq_ignore_ascii_case("junk"))
+    } else {
+        false
+    };
+    drop(rows);
+
+    let mut observations = Vec::with_capacity(4);
     if junk_mailbox {
         observations.push(("imap_junk_mailbox", "spam"));
+    }
+    if jmap_junk_mailbox {
+        observations.push(("jmap_junk_mailbox", "spam"));
     }
     if remote
         .flags
@@ -8567,6 +8584,39 @@ pub(crate) async fn refresh_junk_mailbox_evidence_in_transaction(
     is_junk: bool,
     observed_at: i64,
 ) -> Result<Vec<MessageId>> {
+    refresh_mailbox_spam_evidence_in_transaction(
+        connection,
+        folder_id,
+        is_junk,
+        observed_at,
+        "imap_junk_mailbox",
+    )
+    .await
+}
+
+pub(crate) async fn refresh_jmap_junk_mailbox_evidence_in_transaction(
+    connection: &Connection,
+    folder_id: FolderId,
+    is_junk: bool,
+    observed_at: i64,
+) -> Result<Vec<MessageId>> {
+    refresh_mailbox_spam_evidence_in_transaction(
+        connection,
+        folder_id,
+        is_junk,
+        observed_at,
+        "jmap_junk_mailbox",
+    )
+    .await
+}
+
+async fn refresh_mailbox_spam_evidence_in_transaction(
+    connection: &Connection,
+    folder_id: FolderId,
+    is_junk: bool,
+    observed_at: i64,
+    source: &'static str,
+) -> Result<Vec<MessageId>> {
     let mut rows = connection
         .query(
             "SELECT DISTINCT message_id FROM message_instances WHERE folder_id = ?1 ORDER BY message_id",
@@ -8580,8 +8630,8 @@ pub(crate) async fn refresh_junk_mailbox_evidence_in_transaction(
     drop(rows);
     connection
         .execute(
-            "DELETE FROM provider_spam_evidence WHERE folder_id = ?1 AND source = 'imap_junk_mailbox'",
-            (folder_id.to_string(),),
+            "DELETE FROM provider_spam_evidence WHERE folder_id = ?1 AND source = ?2",
+            (folder_id.to_string(), source),
         )
         .await?;
     if is_junk {
@@ -8592,9 +8642,9 @@ pub(crate) async fn refresh_junk_mailbox_evidence_in_transaction(
                     source, verdict, observed_at
                 )
                 SELECT message_id, account_id, folder_id, uid_validity, imap_uid,
-                    'imap_junk_mailbox', 'spam', ?1
-                FROM message_instances WHERE folder_id = ?2"#,
-                (observed_at, folder_id.to_string()),
+                    ?1, 'spam', ?2
+                FROM message_instances WHERE folder_id = ?3"#,
+                (source, observed_at, folder_id.to_string()),
             )
             .await?;
     }
@@ -9169,6 +9219,7 @@ fn parse_user_classification(value: &str) -> Result<UserClassification> {
 fn parse_provider_spam_source(value: &str) -> Result<ProviderSpamEvidenceSource> {
     match value {
         "imap_junk_mailbox" => Ok(ProviderSpamEvidenceSource::ImapJunkMailbox),
+        "jmap_junk_mailbox" => Ok(ProviderSpamEvidenceSource::JmapJunkMailbox),
         "imap_junk_keyword" => Ok(ProviderSpamEvidenceSource::ImapJunkKeyword),
         "imap_not_junk_keyword" => Ok(ProviderSpamEvidenceSource::ImapNotJunkKeyword),
         _ => Err(BackendError::InvalidInput(

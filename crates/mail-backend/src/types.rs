@@ -674,6 +674,9 @@ pub enum RouteOverrideSource {
 pub enum ProviderSpamEvidenceSource {
     /// The message has an instance in an RFC 6154 `\\Junk` mailbox.
     ImapJunkMailbox,
+    /// The message has an instance in a JMAP mailbox whose standard role is
+    /// `junk`.
+    JmapJunkMailbox,
     /// The server attached the registered `$Junk` IMAP keyword.
     ImapJunkKeyword,
     /// The server attached the registered `$NotJunk` IMAP keyword.

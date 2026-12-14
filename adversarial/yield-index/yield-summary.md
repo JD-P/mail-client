@@ -1,4 +1,4 @@
-# Mail-client adversarial yield — Passes 1–11
+# Mail-client adversarial yield — Passes 1–12
 
 This summary covers only the Lizard mail-client index. No httpd-rs search,
 finding, duration or point total is included.
@@ -57,6 +57,12 @@ a high unauthenticated pairing-body admission denial of service. All three
 were remediated in the Pass-11 worktree. Its retained segment begins at the
 first explicit UTC timestamp after pulling and source review had already
 started, so its duration is a lower bound and its rates are upper bounds.
+Pass 12 confirmed one medium integrity violation: the JMAP adapter persists
+the standard Junk mailbox role but does not translate it into common
+provider-spam evidence. It was remediated after review. The retained segment begins
+at the first explicit UTC timestamp after pulling and source review had
+already started, so its duration is a lower bound and its rates are upper
+bounds.
 
 ## Formula
 
@@ -314,9 +320,30 @@ No model token or dollar counters were exposed for this interactive session,
 so Pass 11 records neither guessed token attribution nor a fabricated cost.
 The negative origin/TLS/authorization/OAuth observations remain unscored.
 
+## Pass-12 calculation
+
+The recoverable Pass-12 segment runs from
+`2026-12-14T06:30:16.731743888Z` (first retained UTC timestamp after the pull
+and initial source review) through `2026-12-14T07:08:10.527785644Z`, or
+2,273.796 seconds / **0.631610 hours**. The prompt, pull and initial review
+preceded the first retained timestamp, so this duration is a lower bound and
+its rates are upper bounds.
+
+| Claim | Severity | Behaviors | Factor | Adjusted points |
+|---|---:|---:|---:|---:|
+| P12-A | medium (10) | 1 | 1.0 | 10.0 |
+| **Pass-12 total** |  |  |  | **10.0** |
+
+- Confirmed findings per recoverable search-hour: **1.58**
+- Adjusted points per recoverable search-hour: **15.83**
+
+No model token or dollar counters were exposed for this interactive session,
+so Pass 12 records neither guessed token attribution nor a fabricated cost.
+The macOS egress and submission-preparation observations remain unscored.
+
 ## Cumulative calculation
 
-The twelve retained segments total 31,037.326 seconds / **8.621479 hours**.
+The thirteen retained segments total 33,311.122 seconds / **9.253089 hours**.
 
 | Pass | Confirmed findings | Adjusted points |
 |---|---:|---:|
@@ -331,12 +358,13 @@ The twelve retained segments total 31,037.326 seconds / **8.621479 hours**.
 | Pass 9 | 2 | 200.0 |
 | Pass 10 | 2 | 11.0 |
 | Pass 11 | 3 | 210.0 |
-| **Total** | **18** | **972.0** |
+| Pass 12 | 1 | 10.0 |
+| **Total** | **19** | **982.0** |
 
-- Confirmed findings per recoverable search-hour: **2.09**
-- Adjusted points per recoverable search-hour: **112.74**
+- Confirmed findings per recoverable search-hour: **2.05**
+- Adjusted points per recoverable search-hour: **106.13**
 
-Eleven searches are still not a trend. Pass 2's through Pass 11's unavailable
+Twelve searches are still not a trend. Pass 2's through Pass 12's unavailable
 pre-timestamp intervals prevent their rates from being
 compared naively with Pass 1. Pass 3's single scored finding is an
 availability defect in a fail-closed control rather than an

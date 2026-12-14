@@ -1,0 +1,22 @@
+Pass 12 reviewed state
+
+Branch: main
+Commit: 11864d500f3a863fc406aa205dda6aadb4703a23
+Commit subject: Add JMAP sync, submission, and account switching
+Commit date: 2026-12-13T22:20:05-08:00
+Baseline worktree: clean (`git status --short` produced no output)
+Pull: `git pull --ff-only` fast-forwarded main to the commit above before review
+
+Reviewed source SHA-256:
+
+31ce4e3e116f9ff31060f49cd5db2052a4596f0f51bc968a81f82363ccb3de8b  crates/mail-backend/src/jmap.rs
+8941319faf3133fcc481274aab8fa0336920ebf7c5ad09c61123485105dbad19  crates/mail-backend/src/jmap/client.rs
+910a02bee70a6d6a18e154a0c1695658012adcc8e1e984bfcf7e9ef1a6bc0515  crates/mail-backend/src/jmap/projection.rs
+c847922291e84d60b25e97984691709f5330c3698c07cc4d18403ce63162c8d0  crates/mail-backend/src/jmap/submission.rs
+1858fb844a515044641984a95d70a55bebfe9f44e4995ab265bb12deec29d33f  crates/mail-backend/src/jmap/transport.rs
+06a435d0a8101654e98dd642a9519cfd6e160d553dc66146230552ccb245c531  crates/mail-backend/src/imap_worker/macos.rs
+7e0bae256897b5706412f9dd39a6944ccbebcfff06832a85b15480aa9a3c7984  crates/mail-backend/src/backend.rs
+791ccc6fca535a7876fe780da54506964e13f6ede707fa953928182c681f08e4  crates/mail-backend/src/schema.rs
+
+Review artifacts were added only after this baseline was captured.  No
+product source was modified during Pass 12.

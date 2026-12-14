@@ -1,12 +1,13 @@
 use super::{client, protocol_error, Email, Get, JmapEngine, Mailbox, Session, Set, MAX_MAILBOXES};
 use crate::backend::{
     canonical_flags, enqueue_search_on, insert_event, not_found, parse_id,
+    refresh_jmap_junk_mailbox_evidence_in_transaction,
     refresh_provider_spam_evidence_in_transaction,
 };
 use crate::{
-    AccountId, BackendError, FolderId, ImapFetchedHeaders, ImapMailboxCompleteness,
-    ImapMailboxSyncState, ImapMutation, ImapMutationConflictKind, ImapMutationOperation,
-    ImapMutationStatus, MessageId, RemoteMessageIdentity, Result,
+    AccountId, FolderId, ImapFetchedHeaders, ImapMailboxCompleteness, ImapMailboxSyncState,
+    ImapMutation, ImapMutationConflictKind, ImapMutationOperation, ImapMutationStatus, MessageId,
+    RemoteMessageIdentity, Result,
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -80,35 +81,43 @@ impl JmapEngine {
             }
         }
         let now = Utc::now().timestamp();
+        let _search = self.backend.inner.search_sync.write().await;
         let mut connection = self.backend.inner.connection.lock().await;
         let tx = connection.transaction().await?;
+        let mut rows = tx
+            .query(
+                "SELECT f.remote_name, f.id, f.name, j.role, j.present
+                 FROM folders f JOIN jmap_mailboxes j ON j.folder_id = f.id
+                 WHERE f.account_id = ?1 AND f.remote_name IS NOT NULL",
+                (id.to_string(),),
+            )
+            .await?;
+        let mut existing = BTreeMap::new();
+        while let Some(row) = rows.next().await? {
+            existing.insert(
+                row.get::<String>(0)?,
+                (
+                    parse_id::<FolderId>(row.get(1)?, "folder")?,
+                    row.get::<String>(2)?,
+                    row.get::<Option<String>>(3)?,
+                    row.get::<bool>(4)?,
+                ),
+            );
+        }
+        drop(rows);
         tx.execute(
             "UPDATE jmap_mailboxes SET present = 0 WHERE folder_id IN (SELECT id FROM folders WHERE account_id = ?1)",
             (id.to_string(),),
         ).await?;
         let mut events = Vec::new();
         let mut result = BTreeMap::new();
+        let mut evidence_changed = false;
         for (remote_id, mailbox) in &by_id {
             let path = mailbox_path(mailbox, &by_id)?;
-            let mut rows = tx
-                .query(
-                    "SELECT id, name FROM folders WHERE account_id = ?1 AND remote_name = ?2",
-                    (id.to_string(), remote_id.as_str()),
-                )
-                .await?;
-            let prior = rows
-                .next()
-                .await?
-                .map(|row| {
-                    Ok::<_, BackendError>((
-                        parse_id::<FolderId>(row.get(0)?, "folder")?,
-                        row.get::<String>(1)?,
-                    ))
-                })
-                .transpose()?;
-            drop(rows);
-            let folder = if let Some((folder, old_name)) = prior {
-                if old_name != path {
+            let prior = existing.get(remote_id);
+            let folder = if let Some((folder, old_name, _, _)) = prior {
+                let folder = *folder;
+                if old_name != &path {
                     tx.execute(
                         "UPDATE folders SET name = ?1 WHERE id = ?2",
                         (path.as_str(), folder.to_string()),
@@ -155,10 +164,68 @@ impl JmapEngine {
                  ON CONFLICT(folder_id) DO UPDATE SET role = excluded.role, subscribed = excluded.subscribed, present = 1",
                 (folder.to_string(), mailbox.role.as_deref(), mailbox.is_subscribed),
             ).await?;
+            let old_junk = prior.is_some_and(|(_, _, role, present)| {
+                *present && role.as_deref().is_some_and(is_junk_role)
+            });
+            let new_junk = mailbox.role.as_deref().is_some_and(is_junk_role);
+            if old_junk != new_junk {
+                evidence_changed = true;
+                for message_id in
+                    refresh_jmap_junk_mailbox_evidence_in_transaction(&tx, folder, new_junk, now)
+                        .await?
+                {
+                    events.push(
+                        insert_event(
+                            &tx,
+                            now,
+                            "provider_spam_evidence_changed",
+                            message_id.to_string(),
+                            json!({
+                                "message_id": message_id,
+                                "folder_id": folder,
+                                "source": "jmap_junk_mailbox",
+                                "present": new_junk,
+                            }),
+                        )
+                        .await?,
+                    );
+                }
+            }
             result.insert(remote_id.clone(), folder);
+        }
+        for (remote_id, (folder, _, role, present)) in &existing {
+            if *present
+                && role.as_deref().is_some_and(is_junk_role)
+                && !by_id.contains_key(remote_id)
+            {
+                evidence_changed = true;
+                for message_id in
+                    refresh_jmap_junk_mailbox_evidence_in_transaction(&tx, *folder, false, now)
+                        .await?
+                {
+                    events.push(
+                        insert_event(
+                            &tx,
+                            now,
+                            "provider_spam_evidence_changed",
+                            message_id.to_string(),
+                            json!({
+                                "message_id": message_id,
+                                "folder_id": folder,
+                                "source": "jmap_junk_mailbox",
+                                "present": false,
+                            }),
+                        )
+                        .await?,
+                    );
+                }
+            }
         }
         tx.commit().await?;
         drop(connection);
+        if evidence_changed {
+            self.backend.flush_search_projection().await?;
+        }
         for event in events {
             let _ = self.backend.inner.events.send(event);
         }
@@ -353,15 +420,17 @@ impl JmapEngine {
                 (is_read, is_starred, message.to_string()),
             )
             .await?;
-            let remote = RemoteMessageIdentity {
-                account_id: account,
-                folder_id: folder,
-                uid_validity: JMAP_PLACEMENT,
-                uid: key,
-                mod_sequence: None,
-                flags,
-            };
-            refresh_provider_spam_evidence_in_transaction(&tx, message, &remote).await?;
+            for folder in desired {
+                let remote = RemoteMessageIdentity {
+                    account_id: account,
+                    folder_id: *folder,
+                    uid_validity: JMAP_PLACEMENT,
+                    uid: key,
+                    mod_sequence: None,
+                    flags: flags.clone(),
+                };
+                refresh_provider_spam_evidence_in_transaction(&tx, message, &remote).await?;
+            }
             if let Some(event) =
                 crate::portable_state::reconcile_ingested_on(&tx, message, folder, now).await?
             {
@@ -721,6 +790,10 @@ fn mailbox_path(mailbox: &Mailbox, by_id: &BTreeMap<String, Mailbox>) -> Result<
     Ok(parts.join("/"))
 }
 
+fn is_junk_role(role: &str) -> bool {
+    role.eq_ignore_ascii_case("junk")
+}
+
 fn header_bytes(email: &Email, limit: usize) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     for header in &email.headers {
@@ -787,6 +860,213 @@ fn as_keyword(flag: &str) -> Option<&str> {
         "\\Draft" => Some("$draft"),
         spelling if valid_keyword(spelling) => Some(spelling),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ContactAddress, InboxClass, IngestMessage, NewContact, ProviderSpamEvidenceSource,
+        ProviderSpamVerdict, UserClassification,
+    };
+
+    fn mailbox(id: &str, name: &str, role: Option<&str>) -> Mailbox {
+        Mailbox {
+            id: id.into(),
+            name: name.into(),
+            role: role.map(str::to_owned),
+            parent_id: None,
+            is_subscribed: true,
+        }
+    }
+
+    async fn jmap_account(backend: &crate::Backend) -> AccountId {
+        let account = AccountId::new();
+        let connection = backend.inner.connection.lock().await;
+        connection
+            .execute(
+                "INSERT INTO accounts(id, name, kind, created_at) VALUES (?1, 'JMAP test', 'jmap', 1)",
+                (account.to_string(),),
+            )
+            .await
+            .unwrap();
+        account
+    }
+
+    async fn ingest(
+        backend: &crate::Backend,
+        account: AccountId,
+        folder: FolderId,
+        uid: u32,
+        flags: Vec<String>,
+    ) -> MessageId {
+        let message = backend
+            .messages()
+            .ingest(IngestMessage {
+                raw: format!(
+                    "From: Saved Sender <saved@example.test>\r\nSubject: JMAP junk role {uid}\r\nMessage-ID: <jmap-junk-{uid}@example.test>\r\n\r\nordinary message\r\n"
+                )
+                .into_bytes(),
+                remote: Some(RemoteMessageIdentity {
+                    account_id: account,
+                    folder_id: folder,
+                    uid_validity: JMAP_PLACEMENT,
+                    uid,
+                    mod_sequence: None,
+                    flags,
+                }),
+                received_at: Some(1_800_000_000 + i64::from(uid)),
+                user_classification: None,
+            })
+            .await
+            .unwrap();
+        // This test isolates provider evidence from the independent local
+        // Bayesian classifier.
+        let connection = backend.inner.connection.lock().await;
+        connection
+            .execute(
+                "DELETE FROM local_spam_assessments WHERE message_id = ?1",
+                (message.to_string(),),
+            )
+            .await
+            .unwrap();
+        message
+    }
+
+    async fn add_saved_sender(backend: &crate::Backend) {
+        backend
+            .contacts()
+            .add(NewContact {
+                display_name: "Saved Sender".into(),
+                addresses: vec![ContactAddress {
+                    address: "saved@example.test".into(),
+                    accepted_name: None,
+                }],
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn jmap_junk_role_changes_reclassify_existing_mail_and_respect_user_override() {
+        let profile = tempfile::tempdir().unwrap();
+        let backend = crate::Backend::open(crate::BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        add_saved_sender(&backend).await;
+        let account = jmap_account(&backend).await;
+        let engine = backend.jmap();
+        let folders = engine
+            .project_mailboxes(account, vec![mailbox("box", "Review", None)])
+            .await
+            .unwrap();
+        let folder = folders["box"];
+        let message = ingest(&backend, account, folder, 1, Vec::new()).await;
+        assert_eq!(
+            backend
+                .messages()
+                .get(message)
+                .await
+                .unwrap()
+                .summary
+                .inbox_class,
+            InboxClass::Warm
+        );
+
+        engine
+            .project_mailboxes(account, vec![mailbox("box", "Review", Some("junk"))])
+            .await
+            .unwrap();
+        let classified = backend.messages().get(message).await.unwrap();
+        assert_eq!(classified.summary.inbox_class, InboxClass::Spam);
+        assert_eq!(classified.provider_spam.verdict, ProviderSpamVerdict::Spam);
+        assert_eq!(classified.provider_spam.evidence.len(), 1);
+        assert_eq!(
+            classified.provider_spam.evidence[0].source,
+            ProviderSpamEvidenceSource::JmapJunkMailbox
+        );
+
+        backend
+            .messages()
+            .classify(message, Some(UserClassification::NotSpam))
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .messages()
+                .get(message)
+                .await
+                .unwrap()
+                .summary
+                .inbox_class,
+            InboxClass::Warm,
+            "an explicit user correction still wins over provider evidence"
+        );
+
+        engine
+            .project_mailboxes(account, vec![mailbox("box", "Review", None)])
+            .await
+            .unwrap();
+        let unmarked = backend.messages().get(message).await.unwrap();
+        assert_eq!(unmarked.provider_spam.verdict, ProviderSpamVerdict::Unknown);
+        assert!(unmarked.provider_spam.evidence.is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_jmap_placement_contributes_evidence_and_not_junk_keeps_precedence() {
+        let profile = tempfile::tempdir().unwrap();
+        let backend = crate::Backend::open(crate::BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        add_saved_sender(&backend).await;
+        let account = jmap_account(&backend).await;
+        let engine = backend.jmap();
+        let folders = engine
+            .project_mailboxes(
+                account,
+                vec![
+                    mailbox("inbox", "Inbox", Some("inbox")),
+                    mailbox("junk", "Junk", Some("junk")),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let message = ingest(&backend, account, folders["inbox"], 2, Vec::new()).await;
+        engine
+            .project_memberships(
+                account,
+                "email-2",
+                2,
+                message,
+                &[],
+                &[folders["inbox"], folders["junk"]].into_iter().collect(),
+            )
+            .await
+            .unwrap();
+        let multi = backend.messages().get(message).await.unwrap();
+        assert_eq!(multi.summary.inbox_class, InboxClass::Spam);
+        assert!(multi
+            .provider_spam
+            .evidence
+            .iter()
+            .any(|item| item.source == ProviderSpamEvidenceSource::JmapJunkMailbox));
+
+        let not_junk = ingest(
+            &backend,
+            account,
+            folders["junk"],
+            3,
+            vec!["$NotJunk".into()],
+        )
+        .await;
+        let corrected = backend.messages().get(not_junk).await.unwrap();
+        assert_eq!(corrected.summary.inbox_class, InboxClass::Warm);
+        assert_eq!(
+            corrected.provider_spam.verdict,
+            ProviderSpamVerdict::Conflicting
+        );
     }
 }
 

@@ -12,7 +12,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 version INTEGER NOT NULL
             );
             INSERT INTO schema_meta(version)
-                SELECT 37 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
+                SELECT 38 WHERE NOT EXISTS (SELECT 1 FROM schema_meta);
 
             CREATE TABLE IF NOT EXISTS maintenance_jobs (
                 name TEXT PRIMARY KEY,
@@ -314,6 +314,7 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 imap_uid INTEGER NOT NULL,
                 source TEXT NOT NULL CHECK(source IN (
                     'imap_junk_mailbox',
+                    'jmap_junk_mailbox',
                     'imap_junk_keyword',
                     'imap_not_junk_keyword'
                 )),
@@ -2189,7 +2190,77 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             .await?;
         version = 37;
     }
-    if version != 37 {
+    if version == 37 {
+        // JMAP uses the standard Mailbox/role value `junk` independently of
+        // the optional $Junk keyword. Extend the provider-evidence source
+        // contract and recover role evidence for already projected mail.
+        let migration = format!(
+            r#"
+                BEGIN IMMEDIATE;
+                ALTER TABLE provider_spam_evidence
+                    RENAME TO provider_spam_evidence_v37;
+                CREATE TABLE provider_spam_evidence (
+                    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    folder_id TEXT NOT NULL,
+                    uid_validity INTEGER NOT NULL,
+                    imap_uid INTEGER NOT NULL,
+                    source TEXT NOT NULL CHECK(source IN (
+                        'imap_junk_mailbox',
+                        'jmap_junk_mailbox',
+                        'imap_junk_keyword',
+                        'imap_not_junk_keyword'
+                    )),
+                    verdict TEXT NOT NULL CHECK(verdict IN ('spam', 'not_spam')),
+                    observed_at INTEGER NOT NULL,
+                    PRIMARY KEY(folder_id, uid_validity, imap_uid, source),
+                    FOREIGN KEY(folder_id, uid_validity, imap_uid)
+                        REFERENCES message_instances(folder_id, uid_validity, imap_uid)
+                        ON DELETE CASCADE
+                );
+                INSERT INTO provider_spam_evidence(
+                    message_id, account_id, folder_id, uid_validity, imap_uid,
+                    source, verdict, observed_at
+                )
+                    SELECT message_id, account_id, folder_id, uid_validity,
+                        imap_uid, source, verdict, observed_at
+                    FROM provider_spam_evidence_v37;
+                DROP TABLE provider_spam_evidence_v37;
+                CREATE INDEX provider_spam_evidence_message
+                    ON provider_spam_evidence(message_id, verdict, source);
+                INSERT OR IGNORE INTO provider_spam_evidence(
+                    message_id, account_id, folder_id, uid_validity, imap_uid,
+                    source, verdict, observed_at
+                )
+                    SELECT mi.message_id, mi.account_id, mi.folder_id,
+                        mi.uid_validity, mi.imap_uid,
+                        'jmap_junk_mailbox', 'spam', unixepoch()
+                    FROM message_instances mi
+                    JOIN jmap_mailboxes mailbox ON mailbox.folder_id = mi.folder_id
+                    WHERE mailbox.present = 1
+                      AND mailbox.role = 'junk' COLLATE NOCASE;
+                INSERT INTO search_index_queue(message_id, revision)
+                    SELECT DISTINCT message_id, 1 FROM provider_spam_evidence
+                    WHERE source = 'jmap_junk_mailbox'
+                    ON CONFLICT(message_id) DO UPDATE
+                    SET revision = search_index_queue.revision + 1;
+                UPDATE messages AS m SET spam_since = CASE
+                    WHEN {spam_predicate} THEN COALESCE(spam_since, unixepoch())
+                    ELSE NULL
+                END
+                WHERE m.id IN (
+                    SELECT message_id FROM provider_spam_evidence
+                    WHERE source = 'jmap_junk_mailbox'
+                );
+                UPDATE schema_meta SET version = 38;
+                COMMIT;
+            "#,
+            spam_predicate = crate::backend::SPAM_PREDICATE,
+        );
+        connection.execute_batch(&migration).await?;
+        version = 38;
+    }
+    if version != 38 {
         return Err(crate::BackendError::InvalidInput(format!(
             "unsupported database schema version {version}"
         )));
@@ -2577,6 +2648,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn version_thirty_eight_recovers_existing_jmap_junk_role_evidence() {
+        let profile = tempfile::tempdir().unwrap();
+        let backend = crate::Backend::open(crate::BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let account = crate::AccountId::new();
+        let folder = crate::FolderId::new();
+        {
+            let connection = backend.inner.connection.lock().await;
+            connection
+                .execute(
+                    "INSERT INTO accounts(id, name, kind, created_at) VALUES (?1, 'JMAP migration', 'jmap', 1)",
+                    (account.to_string(),),
+                )
+                .await
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO folders(id, account_id, name, kind, remote_name, created_at) VALUES (?1, ?2, 'Junk', 'remote', 'junk-id', 1)",
+                    (folder.to_string(), account.to_string()),
+                )
+                .await
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO jmap_mailboxes(folder_id, role, subscribed, present) VALUES (?1, 'junk', 1, 1)",
+                    (folder.to_string(),),
+                )
+                .await
+                .unwrap();
+        }
+        let message = backend
+            .messages()
+            .ingest(crate::IngestMessage {
+                raw: b"From: Existing <existing@example.test>\r\nSubject: old JMAP junk\r\n\r\nbody\r\n"
+                    .to_vec(),
+                remote: Some(crate::RemoteMessageIdentity {
+                    account_id: account,
+                    folder_id: folder,
+                    uid_validity: 0,
+                    uid: 17,
+                    mod_sequence: None,
+                    flags: Vec::new(),
+                }),
+                received_at: Some(1_800_000_000),
+                user_classification: None,
+            })
+            .await
+            .unwrap();
+        drop(backend);
+
+        let path = profile.path().join("mail.db");
+        let database = turso::Builder::new_local(path.to_str().unwrap())
+            .experimental_index_method(true)
+            .build()
+            .await
+            .unwrap();
+        let connection = database.connect().unwrap();
+        connection
+            .execute_batch(
+                r#"
+                DROP INDEX provider_spam_evidence_message;
+                ALTER TABLE provider_spam_evidence RENAME TO provider_spam_evidence_v38;
+                CREATE TABLE provider_spam_evidence (
+                    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    folder_id TEXT NOT NULL,
+                    uid_validity INTEGER NOT NULL,
+                    imap_uid INTEGER NOT NULL,
+                    source TEXT NOT NULL CHECK(source IN (
+                        'imap_junk_mailbox',
+                        'imap_junk_keyword',
+                        'imap_not_junk_keyword'
+                    )),
+                    verdict TEXT NOT NULL CHECK(verdict IN ('spam', 'not_spam')),
+                    observed_at INTEGER NOT NULL,
+                    PRIMARY KEY(folder_id, uid_validity, imap_uid, source),
+                    FOREIGN KEY(folder_id, uid_validity, imap_uid)
+                        REFERENCES message_instances(folder_id, uid_validity, imap_uid)
+                        ON DELETE CASCADE
+                );
+                INSERT INTO provider_spam_evidence
+                    SELECT * FROM provider_spam_evidence_v38
+                    WHERE source != 'jmap_junk_mailbox';
+                DROP TABLE provider_spam_evidence_v38;
+                CREATE INDEX provider_spam_evidence_message
+                    ON provider_spam_evidence(message_id, verdict, source);
+                UPDATE messages SET spam_since = NULL;
+                UPDATE schema_meta SET version = 37;
+                "#,
+            )
+            .await
+            .unwrap();
+        drop(connection);
+        drop(database);
+
+        let reopened = crate::Backend::open(crate::BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let loaded = reopened.messages().get(message).await.unwrap();
+        assert_eq!(loaded.summary.inbox_class, crate::InboxClass::Spam);
+        assert_eq!(
+            loaded.provider_spam.verdict,
+            crate::ProviderSpamVerdict::Spam
+        );
+        assert_eq!(loaded.provider_spam.evidence.len(), 1);
+        assert_eq!(
+            loaded.provider_spam.evidence[0].source,
+            crate::ProviderSpamEvidenceSource::JmapJunkMailbox
+        );
+        let connection = reopened.inner.connection.lock().await;
+        let mut rows = connection
+            .query(
+                "SELECT version, spam_since FROM schema_meta, messages WHERE messages.id = ?1",
+                (message.to_string(),),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<i64>(0).unwrap(), 38);
+        assert!(row.get::<Option<i64>>(1).unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn sync_worker_connection_can_stage_ingest_batches() {
         let profile = tempfile::tempdir().unwrap();
         let parent = crate::Backend::open(crate::BackendConfig::new(profile.path()))
@@ -2676,7 +2871,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 37);
+        assert_eq!(row.get::<i64>(0).unwrap(), 38);
         assert_eq!(row.get::<String>(1).unwrap(), r#"{"received_at":123}"#);
         drop(rows);
 
@@ -2719,7 +2914,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            37
+            38
         );
         drop(rows);
 
@@ -2856,7 +3051,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 37);
+        assert_eq!(row.get::<i64>(0).unwrap(), 38);
         assert_eq!(row.get::<String>(1).unwrap(), "CaseSensitive@example.test");
         assert!(row.get::<bool>(2).unwrap());
         assert!(row.get::<bool>(3).unwrap());
@@ -2905,7 +3100,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 37);
+        assert_eq!(row.get::<i64>(0).unwrap(), 38);
         assert_eq!(row.get::<String>(1).unwrap(), "action");
         assert_eq!(row.get::<String>(2).unwrap(), "manual");
         assert_eq!(row.get::<Option<String>>(3).unwrap(), None);
@@ -2961,7 +3156,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            37
+            38
         );
         drop(rows);
         let mut rows = connection
@@ -3023,7 +3218,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 37);
+        assert_eq!(row.get::<i64>(0).unwrap(), 38);
         assert_eq!(row.get::<String>(1).unwrap(), "folder-one");
     }
 
@@ -3081,7 +3276,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 37);
+        assert_eq!(row.get::<i64>(0).unwrap(), 38);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
     }
 
@@ -3135,7 +3330,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            37
+            38
         );
     }
 
@@ -3276,7 +3471,7 @@ mod tests {
         let row = rows.next().await.unwrap().unwrap();
         assert!(row.get::<i64>(0).unwrap() >= migration_started_at);
         assert_eq!(row.get::<i64>(1).unwrap(), 1);
-        assert_eq!(row.get::<i64>(2).unwrap(), 37);
+        assert_eq!(row.get::<i64>(2).unwrap(), 38);
     }
 
     #[tokio::test]
@@ -3369,7 +3564,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-            37
+            38
         );
     }
 }

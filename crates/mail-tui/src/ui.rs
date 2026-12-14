@@ -2084,6 +2084,9 @@ fn draw_spam_explanation(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     for evidence in &message.provider_spam.evidence {
         let source = match evidence.source {
             ProviderSpamEvidenceSource::ImapJunkMailbox => "message is in the server Junk mailbox",
+            ProviderSpamEvidenceSource::JmapJunkMailbox => {
+                "message is in the server's JMAP Junk mailbox"
+            }
             ProviderSpamEvidenceSource::ImapJunkKeyword => "server attached the $Junk keyword",
             ProviderSpamEvidenceSource::ImapNotJunkKeyword => {
                 "server attached the $NotJunk keyword"

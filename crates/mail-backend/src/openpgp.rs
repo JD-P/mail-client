@@ -4474,7 +4474,7 @@ mod tests {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 36);
+        assert_eq!(row.get::<i64>(0).unwrap(), 38);
         assert_eq!(row.get::<i64>(1).unwrap(), expected_rows);
         assert_eq!(row.get::<i64>(2).unwrap(), 0);
     }
