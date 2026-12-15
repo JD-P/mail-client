@@ -64,7 +64,7 @@ async fn a_missing_worker_is_recorded_in_account_sync_state() {
         .add(NewAccount {
             name: "Missing IMAP worker".into(),
             kind: AccountKind::Imap,
-            credential_ref: None,
+            credential_ref: Some("test-only:isolated-worker".into()),
             imap: Some(ImapSettings {
                 host: "127.0.0.1".into(),
                 port: 993,
