@@ -45,7 +45,7 @@ concurrency:
 
 jobs:
   signed-bundle:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 55
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
