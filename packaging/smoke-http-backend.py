@@ -56,7 +56,19 @@ def check_local(executable, profile):
 
 
 def check_remote(executable, profile):
-    command = [executable, "--backend", "--profile", profile, "--port", "0"]
+    # Production remote deployments reserve the loopback listener through a
+    # service manager so another local process cannot capture device tokens
+    # during backend downtime. This isolated smoke test deliberately binds an
+    # ephemeral, unreserved port and must opt out of that production invariant.
+    command = [
+        executable,
+        "--backend",
+        "--profile",
+        profile,
+        "--port",
+        "0",
+        "--allow-unreserved-loopback",
+    ]
     with subprocess.Popen(command, stderr=subprocess.PIPE) as server:
         try:
             address = startup_line(server.stderr).removeprefix("Lizard Mail server listening on ")
