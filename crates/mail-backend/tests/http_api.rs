@@ -520,6 +520,12 @@ async fn local_mode_requires_the_startup_token_and_reads_mail() {
     let reused = HttpClient::local(Path::new("no-second-backend-to-launch"), profile.path())
         .await
         .unwrap();
+    let build = lizard_mail_backend::http_api::MailClient::Http(reused.clone())
+        .build_identity()
+        .await
+        .unwrap();
+    assert_eq!(build.version, env!("CARGO_PKG_VERSION"));
+    assert!(!build.commit.is_empty());
     let accounts: Vec<lizard_mail_backend::Account> =
         reused.call("accounts/list", &()).await.unwrap();
     assert!(accounts.is_empty());

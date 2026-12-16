@@ -1,5 +1,7 @@
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 mod initial_setup;
+mod account_focus;
+mod account_text_menu;
 use iced::{
     alignment, border, event, font, keyboard, time, window,
     widget::{
@@ -70,6 +72,7 @@ mod delayed_tooltip;
 mod file_picker;
 mod identities;
 mod keyboard_row_outline;
+mod keyboard_button;
 mod message_list_scroll;
 mod message_move;
 mod notifications;
@@ -387,6 +390,10 @@ impl AccountAuthentication {
     }
 }
 
+fn build_identity(component: &str, version: &str, commit: &str) -> String {
+    format!("{component}: {version} ({commit})")
+}
+
 #[derive(Clone)]
 struct AccountEditor {
     account_id: Option<AccountId>,
@@ -519,6 +526,60 @@ enum AccountField {
     SmtpHost,
     SmtpPort,
     OAuthClientId,
+}
+
+impl AccountField {
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::SenderName => "sender-name",
+            Self::Username => "username",
+            Self::JmapUrl => "jmap-url",
+            Self::ImapHost => "imap-host",
+            Self::ImapPort => "imap-port",
+            Self::Secret => "secret",
+            Self::TrustedAuthservIds => "trusted-authserv-ids",
+            Self::SmtpHost => "smtp-host",
+            Self::SmtpPort => "smtp-port",
+            Self::OAuthClientId => "oauth-client-id",
+        }
+    }
+}
+
+fn account_field_value(editor: &AccountEditor, field: AccountField) -> &str {
+    match field {
+        AccountField::Name => &editor.name,
+        AccountField::SenderName => &editor.sender_name,
+        AccountField::Username => &editor.username,
+        AccountField::JmapUrl => &editor.jmap_url,
+        AccountField::ImapHost => &editor.imap_host,
+        AccountField::ImapPort => &editor.imap_port,
+        AccountField::Secret => editor.secret.as_str(),
+        AccountField::TrustedAuthservIds => &editor.trusted_authserv_ids,
+        AccountField::SmtpHost => &editor.smtp_host,
+        AccountField::SmtpPort => &editor.smtp_port,
+        AccountField::OAuthClientId => &editor.oauth_client_id,
+    }
+}
+
+fn set_account_field(editor: &mut AccountEditor, field: AccountField, value: String) {
+    match field {
+        AccountField::Name => editor.name = value,
+        AccountField::SenderName => editor.sender_name = value,
+        AccountField::Username => editor.username = value,
+        AccountField::JmapUrl => editor.jmap_url = value,
+        AccountField::ImapHost => editor.imap_host = value,
+        AccountField::ImapPort => editor.imap_port = value,
+        AccountField::Secret => editor.secret = Zeroizing::new(value),
+        AccountField::TrustedAuthservIds => editor.trusted_authserv_ids = value,
+        AccountField::SmtpHost => editor.smtp_host = value,
+        AccountField::SmtpPort => editor.smtp_port = value,
+        AccountField::OAuthClientId => editor.oauth_client_id = value,
+    }
+}
+
+fn account_field_input_id(field: AccountField) -> text_input::Id {
+    text_input::Id::new(format!("account-field-{}", field.key()))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1326,6 +1387,7 @@ struct OrganizationData {
 #[derive(Clone)]
 struct Bootstrap {
     backend: Backend,
+    backend_build: lizard_mail_backend::http_api::BuildIdentity,
     accounts: Vec<Account>,
     smtp_accounts: HashMap<AccountId, SmtpAccount>,
     jmap_submission_accounts: HashSet<AccountId>,
@@ -1353,6 +1415,7 @@ struct App {
     connection: Option<connection::Editor>,
     identity_management: Option<identities::Management>,
     backend: Option<Backend>,
+    backend_build: Option<lizard_mail_backend::http_api::BuildIdentity>,
     screen: Screen,
     accounts: Vec<Account>,
     smtp_accounts: HashMap<AccountId, SmtpAccount>,
@@ -1505,6 +1568,7 @@ impl App {
             connection: None,
             identity_management: None,
             backend: None,
+            backend_build: None,
             screen: Screen::Mail,
             accounts: Vec::new(),
             smtp_accounts: HashMap::new(),
@@ -1844,6 +1908,12 @@ enum UiMessage {
     AccountEditorLoaded(Result<AccountEditor, String>),
     AccountCancel,
     AccountFieldChanged(AccountField, String),
+    AccountFocusCounted {
+        reverse: bool,
+        count: iced::advanced::widget::operation::focusable::Count,
+    },
+    AccountTextAction(AccountField, account_text_menu::Action, (usize, usize)),
+    AccountTextPasted(AccountField, (usize, usize), Option<String>),
     AccountToggleTransport,
     AccountToggleImapSecurity,
     AccountToggleSmtpSecurity,
@@ -2392,6 +2462,7 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     app.smtp_worker = Some(data.smtp_worker);
                     app.event_worker = Some(data.event_worker);
                     app.live_events = Some(data.live_events);
+                    app.backend_build = Some(data.backend_build);
                     app.backend = Some(data.backend);
                     app.reset_to_queue();
                     app.trace_reader_state("startup");
@@ -2418,6 +2489,16 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                             begin_sync = true;
                             format!("Ready · {} messages need action", app.messages.len())
                         };
+                    if app.backend.as_ref().is_some_and(Backend::is_remote)
+                        && app.backend_build.as_ref().is_some_and(|build| {
+                            build.version != env!("CARGO_PKG_VERSION")
+                                || build.commit != env!("LIZARD_GIT_COMMIT")
+                        })
+                    {
+                        app.status.push_str(
+                            " · Remote backend differs from this client; see Help for versions",
+                        );
+                    }
                     if let Some(account) = data.initial_review_account.filter(|_| {
                         app.action(UiMessage::InitialContacts(initial_setup::Message::Open))
                             .is_some()
@@ -2510,21 +2591,77 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
         }
         UiMessage::AccountFieldChanged(field, value) => {
             if let Some(editor) = app.account_editor.as_mut() {
-                match field {
-                    AccountField::Name => editor.name = value,
-                    AccountField::SenderName => editor.sender_name = value,
-                    AccountField::Username => editor.username = value,
-                    AccountField::JmapUrl => editor.jmap_url = value,
-                    AccountField::ImapHost => editor.imap_host = value,
-                    AccountField::ImapPort => editor.imap_port = value,
-                    AccountField::Secret => editor.secret = Zeroizing::new(value),
-                    AccountField::TrustedAuthservIds => editor.trusted_authserv_ids = value,
-                    AccountField::SmtpHost => editor.smtp_host = value,
-                    AccountField::SmtpPort => editor.smtp_port = value,
-                    AccountField::OAuthClientId => editor.oauth_client_id = value,
-                }
+                set_account_field(editor, field, value);
             }
             Task::none()
+        }
+        UiMessage::AccountFocusCounted { reverse, count } => {
+            account_focus::focus_and_reveal(count, reverse)
+        }
+        UiMessage::AccountTextAction(field, action, selection) => {
+            let Some(value) = app
+                .account_editor
+                .as_ref()
+                .map(|editor| account_field_value(editor, field).to_owned())
+            else {
+                return Task::none();
+            };
+            let graphemes = value.graphemes(true).collect::<Vec<_>>();
+            let start = selection.0.min(graphemes.len());
+            let end = selection.1.min(graphemes.len());
+            match action {
+                account_text_menu::Action::Copy => {
+                    iced::clipboard::write(graphemes[start..end].concat())
+                }
+                account_text_menu::Action::Cut => {
+                    let copied = graphemes[start..end].concat();
+                    let changed = format!(
+                        "{}{}",
+                        graphemes[..start].concat(),
+                        graphemes[end..].concat()
+                    );
+                    if let Some(editor) = app.account_editor.as_mut() {
+                        set_account_field(editor, field, changed);
+                    }
+                    Task::batch([
+                        iced::clipboard::write(copied),
+                        text_input::move_cursor_to(account_field_input_id(field), start),
+                    ])
+                }
+                account_text_menu::Action::Paste => iced::clipboard::read()
+                    .map(move |value| UiMessage::AccountTextPasted(field, (start, end), value)),
+                account_text_menu::Action::SelectAll => {
+                    text_input::select_all(account_field_input_id(field))
+                }
+            }
+        }
+        UiMessage::AccountTextPasted(field, selection, pasted) => {
+            let Some(value) = app
+                .account_editor
+                .as_ref()
+                .map(|editor| account_field_value(editor, field).to_owned())
+            else {
+                return Task::none();
+            };
+            let graphemes = value.graphemes(true).collect::<Vec<_>>();
+            let start = selection.0.min(graphemes.len());
+            let end = selection.1.min(graphemes.len());
+            let pasted = pasted
+                .unwrap_or_default()
+                .chars()
+                .filter(|character| !character.is_control())
+                .collect::<String>();
+            let cursor = start + pasted.graphemes(true).count();
+            let changed = format!(
+                "{}{}{}",
+                graphemes[..start].concat(),
+                pasted,
+                graphemes[end..].concat()
+            );
+            if let Some(editor) = app.account_editor.as_mut() {
+                set_account_field(editor, field, changed);
+            }
+            text_input::move_cursor_to(account_field_input_id(field), cursor)
         }
         UiMessage::AccountToggleImapSecurity => {
             if let Some(editor) = app.account_editor.as_mut() {
@@ -8297,12 +8434,14 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
                 "Browser sign-in",
                 "Complete sign-in in your default browser."
             ),
-            container(
+            container(keyboard_button::focusable(
+                "cancel-sign-in",
                 button(text("Cancel sign-in").size(12))
                     .padding([10, 14])
                     .style(nav_button(false, MUTED))
-                    .on_press(UiMessage::AccountCancel)
-            )
+                    .on_press(UiMessage::AccountCancel),
+                Some(UiMessage::AccountCancel),
+            ))
             .padding(24),
         ]
         .into();
@@ -8325,7 +8464,8 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
     };
     let browser_choices = row![
         delayed_tooltip::help(
-            setting_button(
+            account_button(
+                "google-sign-in",
                 "Google sign-in".into(),
                 app.action(UiMessage::AccountSelectOAuth(OAuthProvider::Google)),
                 if editor.oauth_provider == Some(OAuthProvider::Google) {
@@ -8337,7 +8477,8 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
             "Fill in Gmail’s server settings for browser sign-in. You’ll need a Google desktop OAuth registration.",
         ),
         delayed_tooltip::help(
-            setting_button(
+            account_button(
+                "microsoft-sign-in",
                 "Microsoft sign-in".into(),
                 app.action(UiMessage::AccountSelectOAuth(OAuthProvider::Microsoft)),
                 if editor.oauth_provider == Some(OAuthProvider::Microsoft) {
@@ -8419,7 +8560,8 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
             false,
         ));
     }
-    form = form.push(setting_button(
+    form = form.push(account_button(
+        "toggle-transport",
         if editor.kind == AccountKind::Jmap { "Use IMAP instead" } else { "Use JMAP instead" }.into(),
         app.action(UiMessage::AccountToggleTransport).filter(|_| !app.account_saving),
         COLD,
@@ -8443,7 +8585,8 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
             ))
         };
         form = form
-            .push(setting_button(
+            .push(account_button(
+                "toggle-authentication",
                 format!("Authentication · {}", editor.authentication.label()),
                 UiMessage::AccountToggleAuthentication,
                 FYI,
@@ -8481,7 +8624,8 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
         .spacing(10),
         row![
             delayed_tooltip::help(
-                setting_button(
+                account_button(
+                    "imap-security",
                     format!(
                         "IMAP security · {}",
                         imap_security_label(editor.imap_security)
@@ -8492,7 +8636,8 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
                 SECURITY_HELP,
             ),
             delayed_tooltip::help(
-                setting_button(
+                account_button(
+                    "authentication",
                     if editor.oauth_provider.is_some() {
                         "Use password instead".into()
                     } else {
@@ -8543,7 +8688,8 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
         ]
         .spacing(10),
         delayed_tooltip::help(
-            setting_button(
+            account_button(
+                "smtp-security",
                 format!(
                     "SMTP security · {}",
                     smtp_security_label(editor.smtp_security)
@@ -8556,7 +8702,10 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
         ]
         .spacing(11));
     }
-    let mut save = button(
+    let save_message = (!app.account_saving)
+        .then(|| app.action(UiMessage::AccountSave))
+        .flatten();
+    let save = button(
         text(if app.account_saving {
             if editor.oauth_provider.is_some() {
                 "Waiting for browser…"
@@ -8571,23 +8720,30 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
         .size(12),
     )
     .padding([10, 16])
-    .style(nav_button(true, SUCCESS));
-    if !app.account_saving {
-        save = save.on_press_maybe(app.action(UiMessage::AccountSave));
-    }
+    .style(nav_button(true, SUCCESS))
+    .on_press_maybe(save_message.clone());
+    let cancel_message = (!app.account_saving).then_some(UiMessage::AccountCancel);
+    let backend_message = (!app.account_saving)
+        .then_some(UiMessage::Connection(connection::Event::Open));
     let controls = row![
-        button(text("Cancel").size(12))
-            .padding([10, 14])
-            .style(nav_button(false, MUTED))
-            .on_press_maybe((!app.account_saving).then_some(UiMessage::AccountCancel)),
-        button(text("Connect to a backend…").size(12))
-            .padding([10, 14])
-            .style(nav_button(false, COLD))
-            .on_press_maybe(
-                (!app.account_saving).then_some(UiMessage::Connection(connection::Event::Open))
-            ),
+        keyboard_button::focusable(
+            "cancel",
+            button(text("Cancel").size(12))
+                .padding([10, 14])
+                .style(nav_button(false, MUTED))
+                .on_press_maybe(cancel_message.clone()),
+            cancel_message,
+        ),
+        keyboard_button::focusable(
+            "connect-backend",
+            button(text("Connect to a backend…").size(12))
+                .padding([10, 14])
+                .style(nav_button(false, COLD))
+                .on_press_maybe(backend_message.clone()),
+            backend_message,
+        ),
         Space::with_width(Length::Fill),
-        save,
+        keyboard_button::focusable("save", save, save_message),
     ];
     column![
         management_header(
@@ -8600,6 +8756,7 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
                 .max_width(850)
                 .width(Length::Fill)
         )
+        .id(account_focus::scroll_id())
         .height(Length::Fill),
     ]
     .width(Length::Fill)
@@ -8615,6 +8772,13 @@ fn form_field<'a>(
     field: AccountField,
     secure: bool,
 ) -> Element<'a, UiMessage> {
+    let input = text_input(placeholder, value)
+        .id(account_field_input_id(field))
+        .on_input(move |value| UiMessage::AccountFieldChanged(field, value))
+        .secure(secure)
+        .padding(9)
+        .size(13)
+        .style(search_style);
     column![
         delayed_tooltip::help(
             row![
@@ -8625,12 +8789,7 @@ fn form_field<'a>(
             .align_y(alignment::Vertical::Center),
             explanation,
         ),
-        text_input(placeholder, value)
-            .on_input(move |value| UiMessage::AccountFieldChanged(field, value))
-            .secure(secure)
-            .padding(9)
-            .size(13)
-            .style(search_style),
+        account_text_menu::wrap(field, secure, value, input),
     ]
     .spacing(4)
     .width(Length::Fill)
@@ -8647,6 +8806,23 @@ fn setting_button(
         .style(nav_button(false, accent))
         .on_press_maybe(message.into())
         .into()
+}
+
+fn account_button(
+    id: impl Into<String>,
+    label: String,
+    message: impl Into<Option<UiMessage>>,
+    accent: Color,
+) -> Element<'static, UiMessage> {
+    let message = message.into();
+    keyboard_button::focusable(
+        id,
+        button(text(label).size(11))
+            .padding([9, 12])
+            .style(nav_button(false, accent))
+            .on_press_maybe(message.clone()),
+        message,
+    )
 }
 
 fn compose_account_view(app: &App) -> Element<'_, UiMessage> {
@@ -12210,7 +12386,34 @@ fn preferences_view(app: &App) -> Element<'_, UiMessage> {
     .into()
 }
 
-fn help_view(_app: &App) -> Element<'_, UiMessage> {
+fn help_view(app: &App) -> Element<'_, UiMessage> {
+    let client_build = build_identity(
+        "Desktop client",
+        env!("CARGO_PKG_VERSION"),
+        env!("LIZARD_GIT_COMMIT"),
+    );
+    let backend_build = app.backend_build.as_ref().map_or_else(
+        || "Backend: unavailable".into(),
+        |build| build_identity("Backend", &build.version, &build.commit),
+    );
+    let remote_mismatch = app.backend.as_ref().is_some_and(Backend::is_remote)
+        && app.backend_build.as_ref().is_some_and(|build| {
+            build.version != env!("CARGO_PKG_VERSION")
+                || build.commit != env!("LIZARD_GIT_COMMIT")
+        });
+    let mut builds = column![
+        section_title("Build information"),
+        text(client_build).size(11).color(Color::WHITE),
+        text(backend_build).size(11).color(Color::WHITE),
+    ]
+    .spacing(5);
+    if remote_mismatch {
+        builds = builds.push(
+            text("This remote backend differs from the desktop client. Upgrade it separately before relying on newly added protocol or security behavior.")
+                .size(11)
+                .color(FYI),
+        );
+    }
     column![
         management_header(
             "Keyboard and search help",
@@ -12231,6 +12434,7 @@ fn help_view(_app: &App) -> Element<'_, UiMessage> {
                     text("Cold mail leads with the full sender address. High-risk findings remain intrusive. Restricted messages expose neither interactive links nor attacker-authored HTML as trustworthy application UI.")
                         .size(11)
                         .color(FYI),
+                    builds,
                     small_button("← Mail", MUTED, UiMessage::ReturnToMail),
                 ]
                 .spacing(14)
@@ -14087,6 +14291,11 @@ fn subscription(_: &App) -> Subscription<UiMessage> {
                 None
             }
             iced::Event::Keyboard(key_event) => {
+                if matches!(&key_event, keyboard::Event::KeyPressed { key, .. }
+                    if key.as_ref() == keyboard::Key::Named(keyboard::key::Named::Tab))
+                {
+                    return Some(UiMessage::Keyboard(key_event));
+                }
                 if status == event::Status::Captured
                     && matches!(&key_event, keyboard::Event::KeyPressed { key, .. }
                         if key.as_ref() == keyboard::Key::Named(keyboard::key::Named::Escape))
@@ -14180,6 +14389,11 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
     }
     if modifiers.control() || modifiers.alt() || modifiers.logo() {
         return Task::none();
+    }
+    if app.screen == Screen::AccountEdit
+        && matches!(key.as_ref(), Key::Named(Named::Tab))
+    {
+        return account_focus::count(modifiers.shift());
     }
     if app.screen == Screen::Mail && app.reader_task_editor.is_some() {
         return if matches!(key.as_ref(), Key::Named(Named::Escape)) {
@@ -14985,6 +15199,10 @@ async fn bootstrap(profile: PathBuf) -> Result<Bootstrap, String> {
 }
 
 async fn bootstrap_backend(backend: Backend) -> Result<Bootstrap, String> {
+    let backend_build = backend
+        .build_identity()
+        .await
+        .map_err(|error| format!("Could not identify the backend build: {error}"))?;
     while !backend.is_remote()
         && backend
             .threads()
@@ -15148,6 +15366,7 @@ async fn bootstrap_backend(backend: Backend) -> Result<Bootstrap, String> {
     let initial_review_account = initial_setup::pending_review(&backend, &accounts).await?;
     Ok(Bootstrap {
         backend,
+        backend_build,
         accounts,
         smtp_accounts,
         jmap_submission_accounts,

@@ -143,6 +143,41 @@ Description: security-first graphical mail client
  workflows. Hostile IMAP, CalDAV, ZIP and HTML inputs are handled by isolated
  worker processes.
 EOF
+cat >"$deb_root/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -eu
+
+# A local backend outlives the client that launched it so other local clients
+# can share it. Retire installed GUI/TUI local backends after an upgrade;
+# remote backends use --backend and are deliberately untouched.
+stopped=0
+for process in /proc/[0-9]*; do
+    [ -r "$process/cmdline" ] || continue
+    executable=$(readlink "$process/exe" 2>/dev/null || true)
+    case "$executable" in
+        /usr/bin/lizard-mail-gui|'/usr/bin/lizard-mail-gui (deleted)'|\
+        /usr/bin/lizard-mail-tui|'/usr/bin/lizard-mail-tui (deleted)') ;;
+        *) continue ;;
+    esac
+    arguments=$(tr '\000' '\n' <"$process/cmdline" 2>/dev/null || true)
+    first=$(printf '%s\n' "$arguments" | sed -n '1p')
+    second=$(printf '%s\n' "$arguments" | sed -n '2p')
+    case "$first" in
+        /usr/bin/lizard-mail-gui|/usr/bin/lizard-mail-tui) ;;
+        *) continue ;;
+    esac
+    [ "$second" = --backend-local ] || continue
+    pid=${process##*/}
+    if kill -TERM "$pid" 2>/dev/null; then
+        stopped=1
+    fi
+done
+if [ "$stopped" -eq 1 ]; then
+    echo 'Stopped an older local Lizard Mail backend; reopen Lizard Mail to use the updated backend.'
+fi
+exit 0
+EOF
+chmod 0755 "$deb_root/DEBIAN/postinst"
 find "$deb_root" -depth -exec touch -h -d "@$source_date_epoch" -- {} +
 dpkg-deb --root-owner-group -Zxz -z6 --build "$deb_root" "$output/$deb_name"
 
@@ -210,6 +245,33 @@ install -Dm 0644 %{SOURCE11} %{buildroot}/usr/share/licenses/lizard-mail-gui/ruz
 install -Dm 0644 %{SOURCE12} %{buildroot}/usr/share/doc/lizard-mail-gui/THIRD-PARTY.md
 install -Dm 0644 %{SOURCE13} %{buildroot}/usr/share/licenses/lizard-mail-gui/NotoSans-OFL.txt
 find %{buildroot} -depth -exec touch -h -d '@${source_date_epoch}' -- {} +
+
+%posttrans
+stopped=0
+for process in /proc/[0-9]*; do
+    [ -r "\$process/cmdline" ] || continue
+    executable=\$(readlink "\$process/exe" 2>/dev/null || true)
+    case "\$executable" in
+        /usr/bin/lizard-mail-gui|'/usr/bin/lizard-mail-gui (deleted)'|\
+        /usr/bin/lizard-mail-tui|'/usr/bin/lizard-mail-tui (deleted)') ;;
+        *) continue ;;
+    esac
+    arguments=\$(tr '\\000' '\\n' <"\$process/cmdline" 2>/dev/null || true)
+    first=\$(printf '%%s\\n' "\$arguments" | sed -n '1p')
+    second=\$(printf '%%s\\n' "\$arguments" | sed -n '2p')
+    case "\$first" in
+        /usr/bin/lizard-mail-gui|/usr/bin/lizard-mail-tui) ;;
+        *) continue ;;
+    esac
+    [ "\$second" = --backend-local ] || continue
+    pid=\${process##*/}
+    if kill -TERM "\$pid" 2>/dev/null; then
+        stopped=1
+    fi
+done
+if [ "\$stopped" -eq 1 ]; then
+    echo 'Stopped an older local Lizard Mail backend; reopen Lizard Mail to use the updated backend.'
+fi
 
 %files
 /usr/bin/lizard-mail-gui

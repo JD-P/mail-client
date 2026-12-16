@@ -24,3 +24,16 @@ struct Failure {
     code: crate::ErrorCode,
     message: String,
 }
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BuildIdentity {
+    pub version: String,
+    pub commit: String,
+}
+
+pub fn build_identity() -> BuildIdentity {
+    BuildIdentity {
+        version: env!("CARGO_PKG_VERSION").into(),
+        commit: env!("LIZARD_GIT_COMMIT").into(),
+    }
+}

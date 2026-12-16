@@ -21,6 +21,9 @@ pub(super) async fn dispatch(
     token: &super::Token,
     args: &[u8],
 ) -> Reply {
+    if operation == "build/identity" {
+        return outcome(Ok::<_, BackendError>(super::build_identity()));
+    }
     if operation.starts_with("imap/") || operation.starts_with("caldav/") {
         return super::engines::dispatch(backend, operation, access, args).await;
     }
@@ -349,6 +352,19 @@ async fn reader_metadata(
 }
 
 impl MailClient {
+    pub async fn build_identity(&self) -> Result<super::BuildIdentity> {
+        match self {
+            Self::Embedded(_) => Ok(super::build_identity()),
+            Self::Http(http) => Ok(http
+                .call_if_supported("build/identity", &())
+                .await?
+                .unwrap_or_else(|| super::BuildIdentity {
+                    version: "legacy backend".into(),
+                    commit: "unknown".into(),
+                })),
+        }
+    }
+
     pub async fn load_reader(&self, id: MessageId) -> Result<Reader> {
         match self {
             Self::Embedded(backend) => load_reader(backend, id).await,
