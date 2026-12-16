@@ -1,5 +1,6 @@
-//! The mail worker handles TLS and HTTP. It receives one pinned HTTPS origin
-//! and one credential and has no grant to open the mail profile.
+//! The mail worker handles TLS and HTTP. Each invocation receives one
+//! authenticated Session destination, a pinned address set and one credential,
+//! and has no grant to open the mail profile.
 
 use super::{client, protocol_error, JmapEngineConfig};
 use crate::{imap_worker::WorkerLimits, ImapCredential, Result};
@@ -43,8 +44,7 @@ pub(super) enum Exchange {
 }
 
 pub(super) struct Transport {
-    origin: Url,
-    addresses: Vec<SocketAddr>,
+    allowed_origins: Vec<url::Origin>,
     executable: PathBuf,
     #[cfg(windows)]
     profile: PathBuf,
@@ -106,28 +106,12 @@ impl Failure {
 
 impl Transport {
     pub async fn new(origin: Url, _profile: &Path, config: &JmapEngineConfig) -> Result<Self> {
-        let port = origin
-            .port_or_known_default()
-            .ok_or_else(|| protocol_error("missing HTTPS port"))?;
-        let addresses = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            tokio::net::lookup_host((hostname(&origin), port)),
-        )
-        .await
-        .map_err(|_| protocol_error("JMAP hostname resolution timed out"))?
-        .map_err(|_| protocol_error("could not resolve the configured JMAP hostname"))?
-        .take(16)
-        .collect::<Vec<_>>();
-        if addresses.is_empty() {
-            return Err(protocol_error("configured JMAP hostname has no addresses"));
-        }
         let executable = config
             .worker_path
             .canonicalize()
             .map_err(|_| protocol_error("could not find lizard-mail-sync-worker"))?;
         Ok(Self {
-            origin,
-            addresses,
+            allowed_origins: vec![origin.origin()],
             executable,
             #[cfg(windows)]
             profile: dunce::canonicalize(_profile)
@@ -135,6 +119,20 @@ impl Transport {
             roots: config.additional_root_certificates_der.clone(),
             deadline: config.request_timeout,
         })
+    }
+
+    /// Trust an HTTPS destination explicitly advertised by the authenticated
+    /// JMAP Session resource. Discovery redirects are checked before this is
+    /// called and remain confined to the configured origin.
+    pub fn allow_session_destination(&mut self, url: &Url) -> Result<()> {
+        if !client::safe_url(url) {
+            return Err(protocol_error("invalid URL in JMAP session"));
+        }
+        let origin = url.origin();
+        if !self.allowed_origins.contains(&origin) {
+            self.allowed_origins.push(origin);
+        }
+        Ok(())
     }
 
     pub async fn exchange(
@@ -146,9 +144,13 @@ impl Transport {
         body: Vec<u8>,
         max_bytes: usize,
     ) -> Result<Response> {
-        if !client::safe_url(url) || self.origin.origin() != url.origin() || body.len() > MAX_BODY {
+        if !client::safe_url(url)
+            || !self.allowed_origins.contains(&url.origin())
+            || body.len() > MAX_BODY
+        {
             return Err(protocol_error("invalid or oversized JMAP HTTP request"));
         }
+        let addresses = resolve(url).await?;
         let max_bytes = max_bytes.min(MAX_BODY);
         let authorization = match credential {
             ImapCredential::Password(password) => {
@@ -158,11 +160,11 @@ impl Transport {
             ImapCredential::OAuth2 { access_token } => format!("Bearer {}", access_token.expose()),
         };
         let head = RequestHead {
-            origin: self.origin.to_string(),
+            origin: url.origin().ascii_serialization(),
             url: url.to_string(),
             operation,
             authorization,
-            addresses: self.addresses.clone(),
+            addresses: addresses.clone(),
             roots: self.roots.clone(),
             max_bytes,
         };
@@ -171,13 +173,16 @@ impl Transport {
         drop(head);
         drop(body);
         let reply_limit = max_bytes + MAX_METADATA + 4;
-        let mut reply = self.run(payload, reply_limit).await.map_err(|error| {
-            if error.kind() == io::ErrorKind::TimedOut {
-                protocol_error("JMAP request timed out")
-            } else {
-                protocol_error("could not complete the isolated JMAP HTTP exchange")
-            }
-        })?;
+        let mut reply = self
+            .run(payload, reply_limit, &addresses)
+            .await
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::TimedOut {
+                    protocol_error("JMAP request timed out")
+                } else {
+                    protocol_error("could not complete the isolated JMAP HTTP exchange")
+                }
+            })?;
         let (head, offset) = packet_head::<std::result::Result<ResponseHead, Failure>>(&reply)
             .map_err(|_| protocol_error("invalid JMAP worker response"))?;
         let head = head.map_err(|failure| protocol_error(failure.detail()))?;
@@ -197,15 +202,20 @@ impl Transport {
     }
 
     #[cfg(windows)]
-    async fn run(&self, payload: Zeroizing<Vec<u8>>, reply_limit: usize) -> io::Result<Vec<u8>> {
+    async fn run(
+        &self,
+        payload: Zeroizing<Vec<u8>>,
+        reply_limit: usize,
+        addresses: &[SocketAddr],
+    ) -> io::Result<Vec<u8>> {
         use crate::imap_worker::windows::{exchange, LaunchPolicy};
-        let limits = limits(self.addresses[0].port());
+        let limits = limits(addresses[0].port());
         exchange(
             &self.executable,
             LaunchPolicy {
                 profile: &self.profile,
                 limits: &limits,
-                addresses: &self.addresses,
+                addresses,
                 connect_timeout: CONNECT_TIMEOUT,
                 mode: WORKER_MODE,
                 response_limit: reply_limit,
@@ -221,6 +231,7 @@ impl Transport {
         &self,
         mut payload: Zeroizing<Vec<u8>>,
         reply_limit: usize,
+        addresses: &[SocketAddr],
     ) -> io::Result<Vec<u8>> {
         use std::process::Stdio;
         use tokio::{
@@ -236,7 +247,7 @@ impl Transport {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         #[cfg(target_os = "linux")]
-        let mut child = linux::spawn(command, &self.addresses).await?;
+        let mut child = linux::spawn(command, addresses).await?;
         #[cfg(not(target_os = "linux"))]
         let mut child = command.spawn()?;
         let mut input = child
@@ -272,6 +283,27 @@ impl Transport {
             }
         }
     }
+}
+
+async fn resolve(url: &Url) -> Result<Vec<SocketAddr>> {
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| protocol_error("missing HTTPS port"))?;
+    let mut addresses = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::lookup_host((hostname(url), port)),
+    )
+    .await
+    .map_err(|_| protocol_error("JMAP hostname resolution timed out"))?
+    .map_err(|_| protocol_error("could not resolve a JMAP destination hostname"))?
+    .take(16)
+    .collect::<Vec<_>>();
+    addresses.sort_unstable();
+    addresses.dedup();
+    if addresses.is_empty() {
+        return Err(protocol_error("JMAP destination hostname has no addresses"));
+    }
+    Ok(addresses)
 }
 
 fn limits(port: u16) -> WorkerLimits {

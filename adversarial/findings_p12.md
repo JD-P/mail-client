@@ -134,11 +134,14 @@ configured server can already create or retain arbitrary server-side mail.
 
 ## 4. Negative and bounded observations
 
-- Discovery and every advertised API, upload, download and event endpoint
-  must stay on the exact configured HTTPS origin; URL credentials, fragments
-  and redirects are rejected.
-- The parent resolves once. Linux connects before sandboxing, Windows uses a
-  pinned-address broker, and TLS still authenticates the configured hostname.
+- Discovery redirects must stay on the exact configured HTTPS origin. The
+  authenticated Session resource may explicitly delegate API, upload and
+  download work to other HTTPS origins (as Fastmail does); each destination is
+  independently DNS-pinned and TLS-authenticated. URL credentials and
+  fragments are rejected.
+- The parent resolves and pins each accepted destination. Linux connects before
+  sandboxing, Windows uses a pinned-address broker, and TLS still authenticates
+  that destination hostname.
 - Session JSON is capped at 256 KiB, method JSON at 8 MiB and raw message
   transfer at the backend message limit. Worker packets, identifiers, states,
   mailbox graphs, pagination and change loops all have explicit bounds.

@@ -125,7 +125,7 @@ impl Session {
         validate_settings(settings)?;
         let origin =
             Url::parse(&settings.session_url).map_err(|_| protocol_error("invalid session URL"))?;
-        let transport = Transport::new(origin.clone(), profile, config).await?;
+        let mut transport = Transport::new(origin.clone(), profile, config).await?;
         let mut url = origin.clone();
         let mut response = transport
             .exchange(
@@ -145,7 +145,7 @@ impl Session {
                 .location
                 .as_deref()
                 .ok_or_else(|| protocol_error("session redirect was missing a location"))?;
-            url = endpoint(&origin, &url, location)?;
+            url = discovery_endpoint(&origin, &url, location)?;
             response = transport
                 .exchange(
                     &url,
@@ -178,10 +178,16 @@ impl Session {
         let can_submit = !account.is_read_only
             && document.capabilities.contains_key(SUBMISSION)
             && account.account_capabilities.contains_key(SUBMISSION);
-        // Validate all advertised destinations before persisting or using a session.
-        let api_url = endpoint(&origin, &url, &document.api_url)?;
-        let upload_template = absolute_template(&origin, &url, &document.upload_url)?;
-        let download_template = absolute_template(&origin, &url, &document.download_url)?;
+        // The authenticated Session resource may delegate API and blob work to
+        // other HTTPS origins. Authorize only those exact origins; redirects
+        // used to fetch the Session itself remain confined to the configured
+        // origin above.
+        let api_url = session_endpoint(&url, &document.api_url)?;
+        let (upload_template, upload_url) = absolute_template(&url, &document.upload_url)?;
+        let (download_template, download_url) = absolute_template(&url, &document.download_url)?;
+        transport.allow_session_destination(&api_url)?;
+        transport.allow_session_destination(&upload_url)?;
+        transport.allow_session_destination(&download_url)?;
         let session = Self {
             transport,
             username: settings.username.clone(),
@@ -336,26 +342,38 @@ impl Session {
         if expanded.contains(['{', '}']) {
             return Err(protocol_error("unsupported JMAP blob URL template"));
         }
-        endpoint(&self.origin, &self.origin, &expanded)
+        session_endpoint(&self.origin, &expanded)
     }
 }
 
-fn endpoint(origin: &Url, base: &Url, target: &str) -> Result<Url> {
+fn parse_endpoint(base: &Url, target: &str) -> Result<Url> {
     if target.len() > MAX_URL_BYTES || target.chars().any(char::is_control) {
         return Err(protocol_error("invalid URL in JMAP session"));
     }
     let url = base
         .join(target)
         .map_err(|_| protocol_error("invalid URL in JMAP session"))?;
-    if !safe_url(&url) || url.origin() != origin.origin() {
+    if !safe_url(&url) {
+        return Err(protocol_error("invalid URL in JMAP session"));
+    }
+    Ok(url)
+}
+
+fn discovery_endpoint(origin: &Url, base: &Url, target: &str) -> Result<Url> {
+    let url = parse_endpoint(base, target)?;
+    if url.origin() != origin.origin() {
         return Err(protocol_error(
-            "JMAP destination is outside the configured HTTPS origin",
+            "JMAP session redirect is outside the configured HTTPS origin",
         ));
     }
     Ok(url)
 }
 
-fn absolute_template(origin: &Url, base: &Url, template: &str) -> Result<String> {
+fn session_endpoint(base: &Url, target: &str) -> Result<Url> {
+    parse_endpoint(base, target)
+}
+
+fn absolute_template(base: &Url, template: &str) -> Result<(String, Url)> {
     // URL serialization may percent-encode the braces in a path. Expand only
     // these RFC 8620 variables, even in that representation.
     if !template.contains("{accountId}") {
@@ -363,8 +381,9 @@ fn absolute_template(origin: &Url, base: &Url, template: &str) -> Result<String>
             "JMAP blob URL is missing its account variable",
         ));
     }
-    let url = endpoint(origin, base, template)?;
-    Ok(url.as_str().replace("%7B", "{").replace("%7D", "}"))
+    let url = session_endpoint(base, template)?;
+    let expanded = url.as_str().replace("%7B", "{").replace("%7D", "}");
+    Ok((expanded, url))
 }
 
 fn limit(limits: &Value, name: &str, default: u64) -> u64 {
@@ -384,4 +403,59 @@ fn successful_body(response: Response) -> Result<Vec<u8>> {
         )));
     }
     Ok(response.body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fastmail_session_can_delegate_to_regional_https_origins() {
+        let configured = Url::parse("https://api.fastmail.com/jmap/session").unwrap();
+        let api = session_endpoint(&configured, "https://phl.api.fastmail.com/jmap/api/").unwrap();
+        let (upload, upload_url) = absolute_template(
+            &configured,
+            "https://phl.api.fastmail.com/jmap/upload/{accountId}/",
+        )
+        .unwrap();
+        let (download, download_url) = absolute_template(
+            &configured,
+            "https://phl-www.fastmailusercontent.com/jmap/download/{accountId}/{blobId}/{name}?type={type}",
+        )
+        .unwrap();
+
+        assert_eq!(api.host_str(), Some("phl.api.fastmail.com"));
+        assert_eq!(upload_url.host_str(), Some("phl.api.fastmail.com"));
+        assert_eq!(
+            download_url.host_str(),
+            Some("phl-www.fastmailusercontent.com")
+        );
+        assert!(upload.contains("/{accountId}/"));
+        assert!(download.contains("/{accountId}/{blobId}/{name}"));
+        assert!(download.ends_with("?type={type}"));
+    }
+
+    #[test]
+    fn discovery_redirects_cannot_leave_configured_origin() {
+        let configured = Url::parse("https://api.fastmail.com/jmap/session").unwrap();
+        assert!(discovery_endpoint(
+            &configured,
+            &configured,
+            "https://phl.api.fastmail.com/jmap/session"
+        )
+        .is_err());
+        assert!(discovery_endpoint(&configured, &configured, "/another/session").is_ok());
+    }
+
+    #[test]
+    fn delegated_session_destinations_still_require_safe_https_urls() {
+        let configured = Url::parse("https://api.fastmail.com/jmap/session").unwrap();
+        for target in [
+            "http://phl.api.fastmail.com/jmap/api/",
+            "https://user:secret@phl.api.fastmail.com/jmap/api/",
+            "https://phl.api.fastmail.com/jmap/api/#fragment",
+        ] {
+            assert!(session_endpoint(&configured, target).is_err(), "{target}");
+        }
+    }
 }

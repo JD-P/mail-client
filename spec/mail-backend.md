@@ -319,9 +319,12 @@ and a password, app password or externally obtained bearer token. Browser
 OAuth setup for arbitrary JMAP providers, push events and additional shared
 accounts in a Session are future work.
 
-The existing mail sync worker performs each JMAP HTTPS exchange. It receives
-one credential and a pinned address set for the configured HTTPS origin, with
-bounded input, output and time. JMAP workers have no grant to the profile
+The existing mail sync worker performs each JMAP HTTPS exchange. Discovery
+redirects remain on the configured HTTPS origin. After authenticating the
+Session resource, the parent accepts its explicitly delegated HTTPS API,
+upload and download origins; each exchange receives a freshly resolved and
+pinned address set and verifies TLS for that destination hostname, with bounded
+input, output and time. JMAP workers have no grant to the profile
 database, index, blobs, or credential store. The backend validates each
 response and applies changes. IMAP and JMAP ship in the same worker executable.
 
