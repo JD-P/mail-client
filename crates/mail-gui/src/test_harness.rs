@@ -650,9 +650,9 @@ mod tests {
     #[tokio::test]
     async fn keyboard_browsing_replaces_the_active_tab_and_resumes_at_the_current_row() {
         let profile = tempfile::tempdir().unwrap();
-        let backend = Backend::open(BackendConfig::new(profile.path()))
-            .await
-            .unwrap();
+        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+        gui.press(TestKey::Escape).await.unwrap();
+        let backend = gui.backend().unwrap();
         for index in 0..4 {
             backend
                 .messages()
@@ -669,8 +669,7 @@ mod tests {
                 .unwrap();
         }
         drop(backend);
-        let mut gui = GuiHarness::open(profile.path()).await.unwrap();
-        gui.press(TestKey::Escape).await.unwrap();
+        gui.refresh_mail().await.unwrap();
         for key in [
             TestKey::ArrowDown,
             TestKey::ArrowUp,
