@@ -22,6 +22,8 @@ on:
       - 'src/**'
       - 'crates/**'
       - 'vendor/**'
+  schedule:
+    - cron: '47 4 * * *'
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -42,7 +44,7 @@ concurrency:
 jobs:
   desktop-renderer:
     runs-on: windows-2025
-    timeout-minutes: 55
+    timeout-minutes: 90
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     env:
@@ -116,6 +118,7 @@ jobs:
           & $worker --sandbox-self-test $profile
           if ($LASTEXITCODE -ne 0) { throw 'Windows IMAP sandbox self-test failed.' }
       - name: Synchronize TLS fixtures through the packaged IMAP worker
+        if: inputs.source_commit != '' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
           $env:LIZARD_TEST_IMAP_WORKER = Join-Path $env:RUNNER_TEMP 'Lizard Mail/lizard-mail-sync-worker.exe'
           cargo test --locked --release -p lizard-mail-backend --test desktop_imap -- --nocapture

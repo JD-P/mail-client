@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  schedule:
+    - cron: '17 5 * * *'
   workflow_dispatch:
     inputs:
       release_tag:
@@ -188,6 +190,7 @@ jobs:
 
   portable-linux:
     needs: resolve-source
+    if: needs.resolve-source.outputs.tag != '' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     outputs:

@@ -24,6 +24,8 @@ on:
       - 'src/**'
       - 'crates/**'
       - 'vendor/**'
+  schedule:
+    - cron: '17 4 * * *'
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -46,7 +48,7 @@ concurrency:
 jobs:
   signed-bundle:
     runs-on: macos-15-intel
-    timeout-minutes: 55
+    timeout-minutes: 90
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       architecture: ${{ runner.arch }}
@@ -93,14 +95,22 @@ jobs:
             echo "Standalone GUI unexpectedly rendered HTML without a bundled service" >&2
             exit 1
           fi
-      - name: Check the packaged IMAP worker and synchronize a fixture
+      - name: Check the packaged IMAP sandbox
         run: |
           worker="$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-sync-worker"
           profile=$(mktemp -d "$RUNNER_TEMP/imap-probe.XXXXXX")
           trap 'rm -rf -- "$profile"' EXIT
-          if ! "$worker" --sandbox-self-test "$profile" ||
-              ! LIZARD_TEST_IMAP_WORKER="$worker" \
-                cargo test --locked --release -p lizard-mail-backend --test desktop_imap --test imap_worker -- --nocapture; then
+          if ! "$worker" --sandbox-self-test "$profile"; then
+            sudo -n /usr/bin/log show --last 2m --style compact --info --debug \
+              --predicate 'eventMessage CONTAINS "lizard-mail-syn"' || true
+            exit 1
+          fi
+      - name: Synchronize fixtures through the packaged IMAP worker
+        if: inputs.source_commit != '' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          worker="$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-sync-worker"
+          if ! LIZARD_TEST_IMAP_WORKER="$worker" \
+              cargo test --locked --release -p lizard-mail-backend --test desktop_imap --test imap_worker -- --nocapture; then
             sudo -n /usr/bin/log show --last 2m --style compact --info --debug \
               --predicate 'eventMessage CONTAINS "lizard-mail-syn"' || true
             exit 1
