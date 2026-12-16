@@ -69,6 +69,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod connection;
 mod delayed_tooltip;
+mod double_click;
 mod file_picker;
 mod identities;
 mod keyboard_row_outline;
@@ -88,6 +89,7 @@ mod reader_tabs;
 mod reader_toolbar;
 mod selectable_image;
 mod sender_table;
+mod sync_icon;
 mod waiting;
 
 use sender_table::{Sender, SenderRow, SenderTable};
@@ -1922,6 +1924,7 @@ enum UiMessage {
     AccountSave,
     AccountSaved(Result<AccountSaveOutput, String>),
     AccountSync(AccountId),
+    SyncAllAccounts,
     AccountSynced(AccountId, Result<initial_setup::SyncOutput, String>),
     InitialContacts(initial_setup::Message),
     AccountStatesLoaded(Result<HashMap<AccountId, ImapAccountSyncState>, String>),
@@ -2809,6 +2812,27 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             } else {
                 app.status = "Synchronization queued behind the active account".into();
             }
+            start_next_account_sync(app)
+        }
+        UiMessage::SyncAllAccounts => {
+            let queued = queue_all_account_syncs(app);
+            app.status = if app.accounts.is_empty() {
+                "No mail accounts to synchronize".into()
+            } else if queued == 0 {
+                "Mail synchronization is already in progress".into()
+            } else if app.syncing_accounts.is_empty() {
+                format!(
+                    "Starting synchronization for {} mail account{}…",
+                    queued,
+                    if queued == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "Queued synchronization for {} mail account{}",
+                    queued,
+                    if queued == 1 { "" } else { "s" }
+                )
+            };
             start_next_account_sync(app)
         }
         UiMessage::AccountSynced(id, result) => {
@@ -7914,9 +7938,24 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
     .width(Length::Fill)
     .style(nav_button(true, ACTION))
     .on_press_maybe(app.action(UiMessage::StartCompose));
-    let mut queues = column![text("WORKFLOWS").size(10).color(MUTED)].spacing(5);
+    let workflow_refresh = delayed_tooltip::help(
+        button(sync_icon::view())
+            .padding(4)
+            .style(nav_button(false, MUTED))
+            .on_press_maybe(app.action(UiMessage::SyncAllAccounts)),
+        "Synchronize every mail account now. You can also double-click any workflow below.",
+    );
+    let mut queues = column![
+        row![
+            text("WORKFLOWS").size(10).color(MUTED),
+            Space::with_width(Length::Fill),
+            workflow_refresh,
+        ]
+        .align_y(alignment::Vertical::Center)
+    ]
+    .spacing(5);
     for queue in Queue::ALL {
-        queues = queues.push(
+        queues = queues.push(double_click::on_double_click(
             button(
                 row![
                     text(queue.label()).size(14),
@@ -7932,7 +7971,8 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
                 queue.accent(),
             ))
             .on_press(UiMessage::SelectQueue(queue)),
-        );
+            UiMessage::SyncAllAccounts,
+        ));
     }
     let mut folders = column![row![
         text("FOLDERS").size(10).color(MUTED),
@@ -12426,6 +12466,10 @@ fn help_view(app: &App) -> Element<'_, UiMessage> {
                     text("1 / 2 / 3 / 4   Action / FYI / Cold / Spam\n5 / 6 / 7 / 8 / 9 / 0   Open an assigned folder\n/               Focus search\n↑ ↓ or k j       Move the list cursor or replace the current tab while reading\nEnter           Open the selected message, person, or task\nSpace / a       Toggle one / select all visible messages\nPage Down       Load the next page\nn               New message\nr / f           Reply / forward while reading\nd               Mark the open conversation done\nEsc             Close reader or return to Mail\n?               Open this help")
                         .size(12)
                         .color(Color::WHITE),
+                    section_title("Mouse"),
+                    text("Double-click any workflow in the sidebar to synchronize all mail accounts now.")
+                        .size(11)
+                        .color(MUTED),
                     section_title("Search operators"),
                     text("Plain search terms match subjects and bodies.\nfrom:  to:  cc:  bcc:  subject:  body:  list:  account:  in:  label:\nhas:attachment  has:userlabels  is:read  is:unread  is:starred\nis:done  is:undone  is:waiting  is:muted  is:snoozed\npriority:high|normal|low  larger:10m  smaller:2k  size:1234\nafter:YYYY-MM-DD  before:YYYY-MM-DD  newer:  older:\nhas:security-warning  dkim:pass|fail|unsigned  pgp:encrypted|signed\nspam:provider|local|user  thread:trusted|mixed  tag:name\n\nUse quotes for phrases, a leading - for NOT, braces for OR, and parentheses for grouping.")
                         .size(11)
@@ -14510,6 +14554,19 @@ fn queue_account_sync(app: &mut App, id: AccountId) {
     if !app.syncing_accounts.contains(&id) && !app.sync_queue.contains(&id) {
         app.sync_queue.push_back(id);
     }
+}
+
+fn queue_all_account_syncs(app: &mut App) -> usize {
+    let queued = app
+        .accounts
+        .iter()
+        .map(|account| account.id)
+        .filter(|id| !app.syncing_accounts.contains(id) && !app.sync_queue.contains(id))
+        .collect::<Vec<_>>();
+    for id in &queued {
+        queue_account_sync(app, *id);
+    }
+    queued.len()
 }
 
 fn start_next_account_sync(app: &mut App) -> Task<UiMessage> {
@@ -19056,6 +19113,43 @@ fn rule_style(color: Color) -> impl Fn(&Theme) -> iced::widget::rule::Style {
 
 #[cfg(test)]
 mod tests {
+    use lizard_mail_backend::AccountKind;
+
+    fn account(id: AccountId, name: &str) -> Account {
+        Account {
+            id,
+            name: name.into(),
+            kind: AccountKind::Imap,
+            credential_ref: None,
+            imap: None,
+            jmap: None,
+            trusted_authserv_ids: Vec::new(),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn manual_sync_queues_each_idle_account_once() {
+        let (mut app, _) = App::new(PathBuf::new());
+        let active = AccountId::new();
+        let already_queued = AccountId::new();
+        let idle = AccountId::new();
+        app.accounts = vec![
+            account(active, "Active"),
+            account(already_queued, "Queued"),
+            account(idle, "Idle"),
+        ];
+        app.syncing_accounts.insert(active);
+        app.sync_queue.push_back(already_queued);
+
+        assert_eq!(queue_all_account_syncs(&mut app), 1);
+        assert_eq!(
+            app.sync_queue.iter().copied().collect::<Vec<_>>(),
+            vec![already_queued, idle]
+        );
+        assert_eq!(queue_all_account_syncs(&mut app), 0);
+    }
+
     #[test]
     fn account_sync_failure_survives_a_refresh_and_clears_after_success() {
         let (mut app, _) = App::new(PathBuf::new());

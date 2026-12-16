@@ -79,6 +79,7 @@ impl App {
             }
 
             AccountSync(_)
+            | SyncAllAccounts
             | InitialContacts(
                 initial_setup::Message::Open
                 | initial_setup::Message::Decide(..)
