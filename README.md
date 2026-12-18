@@ -1,4 +1,96 @@
-# Lizard
+# (Codename) "Lizard" Mail
+
+The core idea behind this mail client came to me after I nearly got phished at work.
+I received what appeared to be my employers quarterly password reset email a week or two
+early and assumed I must have lost track of time. It was a startup so losing track of time
+wasn't unusual, and I had gotten so used to acting on these emails that I had become
+complacent about the fact they are emails and therefore easily spoofable. In my mind
+they were an "internal" thing and it had not occurred to me that these emails were
+being sent in that exact format to thousands of Google workspaces. Luckily I happened
+to know that email is fundamentally untrustworthy, so out of caution I decided to quickly
+double check that the mail was legitimate. I leaned forward so I could carefully read
+the tiny print email address underneath the sender's bold and bigger print claimed name,
+then recoiled in horror as I realized I had nearly fallen for a fake.
+
+I was furious and suddenly bewildered that you could copy our password reset email
+word for word, swap out the link, send it from an external email, and my only hint 
+that something was wrong was if I squinted at the tiny little text that tells me the
+senders actual email address. There are moments where having gotten used to something
+being broken we are shaken out of our complacency and able to see the brokenness again
+with fresh eyes, and it was at that moment I realized three very important things about email:
+
+1. I am a relatively paranoid savvy professional who understands that emails are not necessarily from who the "name" field says they are from, and that you should not clink links that you find in emails if you can avoid it. I am probably in the 90th percentile or greater for understanding of how email works and that is not enough to reliably stop me from getting phished.
+2. The fundamental design flaw in email that lets this happen is that emails are presented to the user as an undifferentiated stream of legitimate emails that must be acted on and adversarial mimics that must not be acted on, and if the user ever confuses the two terrible consequences can result.
+3. Despite this, email clients put almost no effort into helping users distinguish between the two, and do not seem to recognize that they have any obligation to do so.
+
+What I realized was that when you open an email inbox you must be on top of your game at all 
+times. You must be in a constant state of paranoia, you must double check and triple check
+the sender of every important email you receive, you must memorize a list of opsec rules 
+that work against the design of the mail client and personally deprecate features like 
+*clicking links(!)* to protect yourself from email's brokenness while using clients which 
+unhelpfully assume that email is not broken. I realized that if you ever slip up in doing
+this, if you open your email while you're distracted or you have a cold or through
+circumstance a spam mail happens to align so strongly with what you expect to see that
+you forego your usual caution, you will get owned and everyone will blame you for being
+stupid instead of blaming email for being stupid. But email is stupid, and it is stupid
+in the specific sense that typical email clients do not present a workflow which prevents
+phishing if followed even in principle. In many cases, as in the handling of the name field
+from unknown senders, your mail client is almost actively conspiring against you to get you
+phished.
+
+So what I have done is refactor the client design so that the default workflow is phishing
+resistant and hopefully prevents phishing in principle even if followed mostly rote while you are
+slightly mentally impaired by a cold or lack of sleep or other circumstances. 
+
+Here is how it works.
+
+## The Three Inboxes: Warm, Cold, and Spam
+
+Most mail clients recognize two basic kinds of email, legitimate and spam.
+
+My client recognizes three basic kinds of email: 
+
+1. Mail from known "warm" contacts.
+2. Mail from unknown "cold" contacts.
+3. Spam.
+
+Correspondingly my client has a warm ("red"), cold ("blue"), and spam inbox.
+The warm inbox presents mail you want to act on from contacts in your address 
+book, while the blue inbox presents mail you want to scrutinize from contacts 
+not in your address book. Spam is of course spam (at least once you've trained 
+your spam filter, until then you might have to rescue a legitimate mail or two). 
+Senders start in the cold inbox and the intended workflow is for you to figure out
+who they are, and then add them to contacts before working with them if you expect
+to have an ongoing relationship with the sender. Consider the example of the password 
+reset phish I described earlier. This was an email I received every three months from
+a known and trusted sender, that is precisely the reason why the phish nearly worked.
+Imagine if the first time I got this email, I checked with my coworkers it was legitimate,
+and then added them to my address book. Then when I get the fake password reset email
+I would have a first strong clue in the fact that it's in my cold inbox rather than my
+warm inbox.
+
+If you are at all familiar with how people use software in practice you are probably
+thinking that this sounds great in theory but nobody habitually adds people to their
+address book and they're not about to start now just because the client expects them
+to. You would of course be correct, which is why I have added several features to the
+cold inbox which double as both security features and intolerable friction to push you
+to add senders to your address book:
+
+1. You cannot open links from cold senders by clicking them. You must scroll to the bottom of the email and copy-paste the relevant links from a list into your browser.
+2. HTML email, which is rendered by a secure Rust reimplementation of [Gecko](https://en.wikipedia.org/wiki/Gecko_(software)), is disabled in the cold inbox. I do this despite the fact that it's both Rust and process isolated with [seccomp](https://en.wikipedia.org/wiki/Seccomp) (or your platform's equivalent) because actually email should be kind of plain and ugly until you affirm that you know the sender. Instead of trying to train users to mentally adjust that the beauty of an HTML email has nothing to do with its trustworthiness, I simply align the security model with the users innate intuition by letting known senders make their mail beautiful while unknown presumed-phishers have to make plaintive appeals in plaintext, making it easier to distinguish the two mentally.
+3. You cannot save or open attachments from a cold sender, because why would you want to? If you don't know or trust this person, you shouldn't be opening any file they send you.
+4. You cannot load remote images from a cold sender, despite the fact that our media decoders are all Rust and also process isolated.
+
+I have also tried to make adding contacts to the address book as simple a process as
+possible. There is a button to do it from an email in the cold inbox and it's 
+a two click operation unless you want to change the contacts name or other details. 
+On first setup the client will try to identify frequent and recent contacts so you 
+can add them quickly as a starter address book and have a functional warm inbox
+right away that you add people to over time.
+
+<this is a good start I will add more in a little bit>
+
+# AI-Generated README
 
 A Rust HTML/CSS email frontend feeding Mozilla WebRender + SWGL. It independently
 parses the original UTF-8 HTML, applies a restricted cascade, lays out static
