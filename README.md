@@ -88,7 +88,9 @@ On first setup the client will try to identify frequent and recent contacts so y
 can add them quickly as a starter address book and have a functional warm inbox
 right away that you add people to over time.
 
-<this is a good start I will add more in a little bit>
+## Cold Inbox Workflow
+
+(this is a good start I will write this section and more in a little bit)
 
 # AI-Generated README
 
