@@ -104,6 +104,7 @@ const MAIL_SIDEBAR_WIDTH: u32 = 220;
 const MESSAGE_LIST_WIDTH: u32 = 400;
 const DEFAULT_RENDER_WIDTH: u32 = DEFAULT_WINDOW_WIDTH - MAIL_SIDEBAR_WIDTH - MESSAGE_LIST_WIDTH;
 const RENDER_HEIGHT: u32 = 3_200;
+const READER_CLASSIFICATION_EDGE_HEIGHT: f32 = 5.0;
 const RAW_VIEW_MAX_BYTES: usize = 2 * 1024 * 1024;
 const EXPORT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const OPENPGP_IMPORT_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -12978,13 +12979,24 @@ fn reader(app: &App) -> Element<'_, UiMessage> {
         } else {
             reader_empty(app)
         };
-    container(column![
-        reader_tabs::view(&app.tabs, app.active_tab),
-        content
-    ])
+    let mut reader = column![reader_tabs::view(&app.tabs, app.active_tab)];
+    if let Some(tab) = app.active_reader_tab() {
+        reader = reader.push(reader_classification_edge(tab.inbox_class));
+    }
+    container(reader.push(content))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(panel(READER_CHROME, LINE))
+        .into()
+}
+
+fn reader_classification_edge(inbox_class: InboxClass) -> Element<'static, UiMessage> {
+    let accent = inbox_accent(inbox_class);
+    container(Space::with_height(Length::Fixed(
+        READER_CLASSIFICATION_EDGE_HEIGHT,
+    )))
     .width(Length::Fill)
-    .height(Length::Fill)
-    .style(panel(READER_CHROME, LINE))
+    .style(move |_| container::background(accent))
     .into()
 }
 
@@ -19255,6 +19267,93 @@ mod tests {
         assert!(!app.loading_reader);
         assert!(app.restricted_overrides.is_empty());
         assert_eq!(app.status, "Closed all reader tabs");
+    }
+
+    #[test]
+    fn reader_classification_edge_follows_the_active_tab() {
+        let (mut app, _) = App::new(PathBuf::new());
+        app.tabs = [InboxClass::Warm, InboxClass::Cold, InboxClass::Spam]
+            .into_iter()
+            .map(|inbox_class| ReaderTab {
+                id: MessageId::new(),
+                thread_id: ThreadId::new(),
+                inbox_class,
+                subject: format!("{inbox_class:?} message"),
+            })
+            .collect();
+
+        for (index, accent) in [ACTION, COLD, SPAM].into_iter().enumerate() {
+            app.active_tab = Some(app.tabs[index].id);
+            assert_eq!(
+                app.active_reader_tab()
+                    .map(|tab| inbox_accent(tab.inbox_class)),
+                Some(accent),
+            );
+        }
+
+        app.active_tab = None;
+        assert!(app.active_reader_tab().is_none());
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[test]
+    fn reader_classification_edge_renders_each_inbox_color_at_fixed_height() {
+        use iced::advanced::{graphics::Viewport, mouse, renderer};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+
+        let viewport = Viewport::with_physical_size(Size::new(80, 12), 1.0);
+        for (inbox_class, accent) in [
+            (InboxClass::Warm, ACTION),
+            (InboxClass::Cold, COLD),
+            (InboxClass::Spam, SPAM),
+        ] {
+            let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+                Font::DEFAULT,
+                iced::Pixels(16.0),
+            ));
+            let mut ui = UserInterface::build(
+                reader_classification_edge(inbox_class),
+                viewport.logical_size(),
+                Cache::default(),
+                &mut renderer,
+            );
+            ui.draw(
+                &mut renderer,
+                &Theme::Dark,
+                &renderer::Style {
+                    text_color: Color::WHITE,
+                },
+                mouse::Cursor::Unavailable,
+            );
+            let iced::Renderer::Secondary(mut renderer) = renderer else {
+                unreachable!()
+            };
+            let mut pixels = tiny_skia::Pixmap::new(80, 12).unwrap();
+            let mut mask = tiny_skia::Mask::new(80, 12).unwrap();
+            renderer.draw::<&str>(
+                &mut pixels.as_mut(),
+                &mut mask,
+                &viewport,
+                &[iced::Rectangle::with_size(viewport.logical_size())],
+                Color::BLACK,
+                &[],
+            );
+
+            let [red, green, blue, alpha] = accent.into_rgba8();
+            let row = |y: usize| pixels.data().chunks_exact(80 * 4).nth(y).unwrap().to_vec();
+            assert!(
+                row((READER_CLASSIFICATION_EDGE_HEIGHT / 2.0) as usize)
+                    .chunks_exact(4)
+                    .all(|pixel| pixel == [blue, green, red, alpha]),
+                "the {inbox_class:?} reader edge should use its inbox color",
+            );
+            assert!(
+                row(READER_CLASSIFICATION_EDGE_HEIGHT as usize)
+                    .chunks_exact(4)
+                    .all(|pixel| pixel == [0, 0, 0, 255]),
+                "the reader edge should remain exactly {READER_CLASSIFICATION_EDGE_HEIGHT}px high",
+            );
+        }
     }
 
     #[tokio::test]
