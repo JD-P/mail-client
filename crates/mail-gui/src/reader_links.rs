@@ -32,16 +32,23 @@ pub(super) struct HitTarget {
 }
 
 pub(super) fn message_link_block(message: &Message) -> Option<&'static str> {
-    if message.summary.inbox_class == InboxClass::Cold {
-        Some("Links in the Blue inbox can be copied. Opening is disabled.")
-    } else if message_is_blocked(message) {
-        Some("Opening links is disabled in restricted messages.")
-    } else if message.provider_dkim_pass().is_some() {
-        Some("Your provider reported a DKIM pass. Lizard could not verify it locally. You can copy link addresses.")
-    } else if message.dkim.status != DkimAuthenticationStatus::Pass {
-        Some("Opening links requires a verified DKIM signature.")
-    } else {
-        None
+    match message.summary.inbox_class {
+        InboxClass::Spam => Some(
+            "Links in Spam can be copied. Opening is disabled; after rescue, normal Blue or Warm restrictions apply.",
+        ),
+        InboxClass::Cold => {
+            Some("Links in the Blue inbox can be copied. Opening is disabled.")
+        }
+        InboxClass::Warm if message_is_blocked(message) => {
+            Some("Opening links is disabled in restricted messages.")
+        }
+        InboxClass::Warm if message.provider_dkim_pass().is_some() => Some(
+            "Your provider reported a DKIM pass. Lizard could not verify it locally. You can copy link addresses.",
+        ),
+        InboxClass::Warm if message.dkim.status != DkimAuthenticationStatus::Pass => {
+            Some("Opening links requires a verified DKIM signature.")
+        }
+        InboxClass::Warm => None,
     }
 }
 

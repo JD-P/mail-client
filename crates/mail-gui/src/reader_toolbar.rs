@@ -124,9 +124,29 @@ fn split(
     more: Vec<reader_menu::Item>,
     align_right: bool,
 ) -> Element<'static, UiMessage> {
+    split_styled(
+        id,
+        label,
+        help,
+        Style::Quiet,
+        message,
+        more,
+        align_right,
+    )
+}
+
+fn split_styled(
+    id: MessageId,
+    label: &'static str,
+    help: &'static str,
+    style: Style,
+    message: UiMessage,
+    more: Vec<reader_menu::Item>,
+    align_right: bool,
+) -> Element<'static, UiMessage> {
     container(
         row![
-            action(label, help, Style::Quiet, message),
+            action(label, help, style, message),
             reader_menu::arrow(id, more, align_right),
         ]
         .align_y(alignment::Vertical::Center),
@@ -142,6 +162,35 @@ fn split(
     .into()
 }
 
+fn rescue(mail: &LoadedMail) -> Element<'static, UiMessage> {
+    let summary = &mail.message.summary;
+    let Some(domain) = summary
+        .from_address
+        .as_deref()
+        .and_then(|address| address.rsplit_once('@').map(|(_, domain)| domain))
+        .filter(|domain| !domain.is_empty())
+    else {
+        return action(
+            "Rescue",
+            "Rescue this message from Spam and train the local spam filter.",
+            Style::Filled(PRIMARY_GREEN),
+            UiMessage::RescueSpam(summary.id),
+        );
+    };
+    split_styled(
+        summary.id,
+        "Rescue",
+        "Rescue only this message from Spam and train the local spam filter.",
+        Style::Filled(PRIMARY_GREEN),
+        UiMessage::RescueSpam(summary.id),
+        vec![reader_menu::Item(
+            format!("Rescue all from {domain}"),
+            UiMessage::ApplySpamRescue(super::SpamRescueTarget::Domain(domain.to_owned())),
+        )],
+        false,
+    )
+}
+
 pub(super) fn reply(id: MessageId) -> Element<'static, UiMessage> {
     split(
         id,
@@ -149,8 +198,8 @@ pub(super) fn reply(id: MessageId) -> Element<'static, UiMessage> {
         "Start a reply and review its recipient. Reply-To can differ from the sender’s address.",
         UiMessage::Reply(id, ReplyAudience::Sender),
         vec![
-            reader_menu::Item("Reply all", UiMessage::Reply(id, ReplyAudience::All)),
-            reader_menu::Item("Forward", UiMessage::Forward(id)),
+            reader_menu::Item("Reply all".into(), UiMessage::Reply(id, ReplyAudience::All)),
+            reader_menu::Item("Forward".into(), UiMessage::Forward(id)),
         ],
         false,
     )
@@ -172,7 +221,10 @@ fn trash(mail: &LoadedMail) -> Element<'static, UiMessage> {
             "Trash",
             help,
             message,
-            vec![reader_menu::Item("Report spam", UiMessage::ReportSpam(id))],
+            vec![reader_menu::Item(
+                "Report spam".into(),
+                UiMessage::ReportSpam(id),
+            )],
             true,
         )
     }
@@ -311,12 +363,7 @@ pub(super) fn workflow(app: &App, mail: &LoadedMail, blocked: bool) -> Element<'
     }
     let mut controls = row![group].spacing(7).align_y(alignment::Vertical::Center);
     if queue == Some(Queue::Spam) {
-        controls = controls.push(action(
-            "Rescue",
-            "Rescue this message or all Spam from its sender’s domain.",
-            Style::Filled(PRIMARY_GREEN),
-            UiMessage::RescueSpam(summary.id),
-        ));
+        controls = controls.push(rescue(mail));
     } else if mail.needs_sender_review() {
         controls = controls.extend(blue_sender_actions(
             app,

@@ -73,8 +73,7 @@ impl RemoteImages {
 }
 
 pub(super) fn eligible(mail: &LoadedMail) -> bool {
-    !mail.needs_sender_review()
-        && mail.message.summary.inbox_class != InboxClass::Spam
+    !mail.uses_plaintext_reader()
         && !super::message_is_blocked(&mail.message)
         && mail.message.provider_dkim_pass().is_none()
         && mail.message.body_html.is_some()

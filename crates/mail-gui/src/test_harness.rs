@@ -452,7 +452,6 @@ fn screen_name(screen: Screen) -> &'static str {
         Screen::MessageMove => "move",
         Screen::TrashConfirm => "trash_confirm",
         Screen::AttachmentReview => "attachment_review",
-        Screen::SpamRescue => "spam_rescue",
         Screen::MessageTags => "tags",
         Screen::SecurityEvidence => "security_evidence",
         Screen::LinkReview => "link_review",
@@ -905,14 +904,22 @@ mod tests {
         let message = gui.app.messages[0].clone();
         gui.dispatch(UiMessage::OpenMessage(message.clone())).await.unwrap();
         gui.dispatch(UiMessage::RescueSpam(message.id)).await.unwrap();
-        assert_eq!(gui.app.screen, Screen::SpamRescue);
-        let (_, domain) = gui.app.rescue_prompt.clone().unwrap();
-        assert_eq!(domain, "domain.example.test");
-        gui.dispatch(UiMessage::ApplySpamRescue(SpamRescueTarget::Domain(domain)))
-            .await
-            .unwrap();
-        assert_eq!(gui.app.mode, ViewMode::Addresses);
+        assert_eq!(gui.app.screen, Screen::Mail);
         let backend = gui.backend().unwrap();
+        assert_eq!(
+            backend.messages().get(ids[many]).await.unwrap().user_classification,
+            Some(ham)
+        );
+        assert_eq!(
+            backend.messages().get(ids[many + 1]).await.unwrap().user_classification,
+            Some(spam)
+        );
+        gui.dispatch(UiMessage::ApplySpamRescue(SpamRescueTarget::Domain(
+            "domain.example.test".into(),
+        )))
+        .await
+        .unwrap();
+        assert_eq!(gui.app.mode, ViewMode::Addresses);
         for (id, expected) in ids[many..many + 4].iter().zip([ham, ham, spam, spam]) {
             assert_eq!(
                 backend.messages().get(*id).await.unwrap().user_classification,

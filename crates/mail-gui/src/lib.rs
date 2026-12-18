@@ -317,7 +317,6 @@ enum Screen {
     Outgoing(OutgoingView),
     RawMessage,
     MessageMove,
-    SpamRescue,
     MessageTags,
     SecurityEvidence,
     LinkReview,
@@ -788,6 +787,10 @@ struct LoadedMail {
 impl LoadedMail {
     fn needs_sender_review(&self) -> bool {
         self.message.summary.inbox_class == InboxClass::Cold && !self.actionable_once
+    }
+
+    fn uses_plaintext_reader(&self) -> bool {
+        self.needs_sender_review() || self.message.summary.inbox_class == InboxClass::Spam
     }
 
     fn can_add_task(&self) -> bool {
@@ -1463,7 +1466,6 @@ struct App {
     trash_confirmation: Option<TrashConfirmation>,
     bulk_selection_request: u64,
     bulk_selection_task: Option<iced::task::Handle>,
-    rescue_prompt: Option<(MessageId, String)>,
     rescuing_spam: bool,
     list_selected: usize,
     message_cursor: Option<usize>,
@@ -1616,7 +1618,6 @@ impl App {
             trash_confirmation: None,
             bulk_selection_request: 0,
             bulk_selection_task: None,
-            rescue_prompt: None,
             rescuing_spam: false,
             list_selected: 0,
             message_cursor: None,
@@ -3046,7 +3047,6 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.pending_link = None;
             app.pending_attachment_export = None;
             app.move_picker = None;
-            app.rescue_prompt = None;
             app.trash_confirmation = None;
             app.screen = Screen::Mail;
             if let Some(id) = app.active_tab {
@@ -3758,7 +3758,7 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 return Task::none();
             };
             let expects_images = !mail.remote.render_images().is_empty();
-            if mail.needs_sender_review() || expects_images != with_remote_images {
+            if mail.uses_plaintext_reader() || expects_images != with_remote_images {
                 return Task::none();
             }
             match result {
@@ -4218,19 +4218,6 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             if mail.message.summary.inbox_class != InboxClass::Spam || app.rescuing_spam {
                 return Task::none();
             }
-            let domain = mail
-                .message
-                .summary
-                .from_address
-                .as_deref()
-                .and_then(|address| address.rsplit_once('@'))
-                .map(|(_, domain)| domain)
-                .filter(|domain| !domain.is_empty());
-            if let Some(domain) = domain {
-                app.rescue_prompt = Some((id, domain.to_owned()));
-                app.screen = Screen::SpamRescue;
-                return Task::none();
-            }
             update(
                 app,
                 UiMessage::ApplySpamRescue(SpamRescueTarget::Messages(vec![id])),
@@ -4243,10 +4230,6 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
             };
-            if app.screen == Screen::SpamRescue {
-                app.screen = Screen::Mail;
-            }
-            app.rescue_prompt = None;
             app.rescuing_spam = true;
             app.status = "Rescuing messages from Spam…".into();
             Task::perform(
@@ -7802,7 +7785,6 @@ fn view(app: &App) -> Element<'_, UiMessage> {
         Screen::Outgoing(view) => outgoing_view(app, view),
         Screen::RawMessage => raw_message_view(app),
         Screen::MessageMove => message_move::view(app),
-        Screen::SpamRescue => spam_rescue_view(app),
         Screen::MessageTags => message_tags_view(app),
         Screen::SecurityEvidence => security_evidence_view(app),
         Screen::LinkReview => link_review_view(app),
@@ -12508,43 +12490,6 @@ fn small_button(
         .into()
 }
 
-fn spam_rescue_view(app: &App) -> Element<'_, UiMessage> {
-    let Some((id, domain)) = &app.rescue_prompt else {
-        return Space::with_width(Length::Fill).into();
-    };
-    column![
-        management_header(
-            "Rescue from Spam",
-            "Rescued messages train your local spam filter.",
-        ),
-        container(
-            row![
-                small_button(
-                    "Rescue this message",
-                    SUCCESS,
-                    app.action(UiMessage::ApplySpamRescue(SpamRescueTarget::Messages(
-                        vec![*id]
-                    ))),
-                ),
-                small_button(
-                    &format!("Rescue all from {domain}"),
-                    SUCCESS,
-                    app.action(UiMessage::ApplySpamRescue(SpamRescueTarget::Domain(
-                        domain.clone()
-                    ))),
-                ),
-                small_button("Cancel", MUTED, UiMessage::ReturnToMail),
-            ]
-            .spacing(8)
-            .wrap(),
-        )
-        .padding([16, 24]),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
-}
-
 fn message_list(app: &App) -> Element<'_, UiMessage> {
     let scope_title = match &app.scope {
         ListScope::Queue => app.mode.label().to_owned(),
@@ -13070,6 +13015,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     let message = &mail.message;
     let id = message.summary.id;
     let blue = mail.needs_sender_review();
+    let restricted_content = mail.uses_plaintext_reader();
     let blocked = message_is_blocked(message) && !app.restricted_overrides.contains(&id);
     let collapsed = app.reader_controls_collapsed;
     let contact = app.warm_sender_contact(message);
@@ -13180,7 +13126,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     let body: Element<'_, UiMessage> = if blocked {
         restricted_view(message)
     } else if let Some(rendered) = app.rendered.get(&message.summary.id).filter(|rendered| {
-        !blue
+        !restricted_content
             && (!rendered.with_remote_images
                 || mail.message.provider_dkim_pass().is_none()
                     && mail.remote.preference.policy != RemoteContentPolicy::Block)
@@ -13214,7 +13160,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
         )
         .height(Length::Fill)
         .into()
-    } else if !blue && app.loading_reader {
+    } else if !restricted_content && app.loading_reader {
         container(
             text("Rendering in an isolated process…")
                 .size(14)
@@ -13239,8 +13185,10 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     };
     // Keep the body widget at the same position in the tree so its scroll
     // position and text selection survive changes in the header's height.
-    let fold_on_hover =
-        !collapsed && !blocked && (!app.loading_reader || blue) && app.reader_task_editor.is_none();
+    let fold_on_hover = !collapsed
+        && !blocked
+        && (!app.loading_reader || restricted_content)
+        && app.reader_task_editor.is_none();
     let mut reader = column![
         header,
         stack![body, reader_hover::trigger(id, fold_on_hover)]
@@ -14120,16 +14068,17 @@ fn maybe_render_active(app: &mut App, id: MessageId) -> Task<UiMessage> {
     if app.active_tab != Some(id) || app.completing_threads.contains(&message.summary.thread_id) {
         return Task::none();
     }
+    if mail.uses_plaintext_reader() {
+        app.cancel_reader_work(id);
+        app.rendered.remove(&id);
+        app.loading_reader = false;
+        trace_reader(format_args!("reader-plain-restricted message={id}"));
+        return Task::none();
+    }
     if message_is_blocked(message) && !app.restricted_overrides.contains(&id) {
         trace_reader(format_args!("render-blocked message={id}"));
         app.cancel_reader_work(id);
         app.loading_reader = false;
-        return Task::none();
-    }
-    if mail.needs_sender_review() {
-        app.cancel_reader_work(id);
-        app.loading_reader = false;
-        trace_reader(format_args!("reader-plain-blue message={id}"));
         return Task::none();
     }
     let images = if reader_remote::eligible(mail)
@@ -14463,7 +14412,6 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
             app.pending_link = None;
             app.pending_attachment_export = None;
             app.move_picker = None;
-            app.rescue_prompt = None;
             app.screen = Screen::Mail;
         } else if let Some(id) = app.active_tab {
             return Task::done(UiMessage::CloseTab(id));
@@ -19148,6 +19096,78 @@ mod tests {
             vec![already_queued, idle]
         );
         assert_eq!(queue_all_account_syncs(&mut app), 0);
+    }
+
+    #[tokio::test]
+    async fn spam_reader_uses_plaintext_and_disables_active_content() {
+        use lizard_mail_backend::IngestMessage;
+
+        let profile = tempfile::tempdir().unwrap();
+        let backend = Backend::open(BackendConfig::new(profile.path()))
+            .await
+            .unwrap();
+        let destination = "https://spam.example.test/track";
+        let id = backend
+            .messages()
+            .ingest(IngestMessage {
+                raw: format!(
+                    "From: Sender <sender@example.test>\r\nTo: reader@example.test\r\nSubject: Restricted Spam\r\nContent-Type: multipart/alternative; boundary=parts\r\n\r\n--parts\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSafe plaintext fallback\r\n--parts\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>HTML presentation</p><a href='{destination}'>Open me</a><img src='https://spam.example.test/pixel.png'>\r\n--parts--\r\n"
+                )
+                .into_bytes(),
+                remote: None,
+                received_at: None,
+                user_classification: Some(UserClassification::Spam),
+            })
+            .await
+            .unwrap();
+        let (message, actionable_once, preference) =
+            load_message(backend.clone(), id).await.unwrap();
+        assert_eq!(message.summary.inbox_class, InboxClass::Spam);
+        assert!(message.body_html.is_some());
+        assert!(message.body_text.contains("Safe plaintext fallback"));
+
+        let mut app = App::new(profile.path().to_path_buf()).0;
+        app.backend = Some(backend);
+        app.active_tab = Some(id);
+        app.loaded.insert(
+            id,
+            LoadedMail {
+                links: reader_links::details(&message),
+                message: *message,
+                actionable_once,
+                fallback_text: OnceCell::new(),
+                remote: reader_remote::RemoteImages::new(preference),
+                toolbar: reader_toolbar::Metadata::default(),
+                toolbar_request: 0,
+            },
+        );
+        app.rendered.insert(
+            id,
+            RenderedMail {
+                handle: iced::widget::image::Handle::from_rgba(1, 1, vec![255; 4]),
+                viewport: app.reader_viewport,
+                display_size: Size::new(1.0, 1.0),
+                selection_text: Arc::default(),
+                selection_fragments: Arc::default(),
+                links: Arc::default(),
+                with_remote_images: false,
+            },
+        );
+
+        let mail = &app.loaded[&id];
+        assert!(mail.uses_plaintext_reader());
+        assert!(!reader_remote::eligible(mail));
+        assert!(mail.links.iter().all(|link| {
+            link.disabled
+                == Some(
+                    "Links in Spam can be copied. Opening is disabled; after rescue, normal Blue or Warm restrictions apply.",
+                )
+        }));
+
+        let _ = maybe_render_active(&mut app, id);
+        assert!(!app.loading_reader);
+        assert!(app.reader_work.is_none());
+        assert!(!app.rendered.contains_key(&id));
     }
 
     #[test]

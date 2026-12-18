@@ -14,16 +14,17 @@ use iced::{
 use lizard_mail_backend::MessageId;
 use std::fmt;
 
-const MENU_WIDTH: f32 = 136.0;
+const MENU_MIN_WIDTH: f32 = 136.0;
+const MENU_MAX_WIDTH: f32 = 280.0;
 pub(super) const CONTROL_BORDER: Color = color!(0xB8B2A8);
 pub(super) const CONTROL_HOVER: Color = color!(0xE9E3DA);
 
 #[derive(Clone)]
-pub(super) struct Item(pub &'static str, pub UiMessage);
+pub(super) struct Item(pub String, pub UiMessage);
 
 impl fmt::Display for Item {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 
@@ -40,10 +41,16 @@ pub(super) fn arrow(
     items: Vec<Item>,
     align_right: bool,
 ) -> Element<'static, UiMessage> {
+    let menu_width = items
+        .iter()
+        .map(|item| item.0.chars().count() as f32 * 8.25 + 20.0)
+        .fold(MENU_MIN_WIDTH, f32::max)
+        .min(MENU_MAX_WIDTH);
     Element::new(Arrow {
         id,
         items,
         align_right,
+        menu_width,
         icon: container(chevron())
             .center_x(28)
             .center_y(reader_toolbar::CONTROL_HEIGHT)
@@ -55,6 +62,7 @@ struct Arrow {
     id: MessageId,
     items: Vec<Item>,
     align_right: bool,
+    menu_width: f32,
     icon: Element<'static, UiMessage>,
 }
 
@@ -246,7 +254,7 @@ impl Widget<UiMessage, Theme, Renderer> for Arrow {
         }
         let bounds = layout.bounds();
         let x = if self.align_right {
-            (bounds.x + bounds.width - MENU_WIDTH).max(0.0)
+            (bounds.x + bounds.width - self.menu_width).max(0.0)
         } else {
             (bounds.x - 56.0).max(0.0)
         };
@@ -263,7 +271,7 @@ impl Widget<UiMessage, Theme, Renderer> for Arrow {
                 None,
                 &state.style,
             )
-            .width(MENU_WIDTH)
+            .width(self.menu_width)
             .font(reader_toolbar::SEMIBOLD)
             .text_size(14)
             .padding([7, 10])
@@ -288,10 +296,10 @@ mod tests {
             id,
             vec![
                 Item(
-                    "Reply all",
+                    "Reply all".into(),
                     UiMessage::Reply(id, lizard_mail_backend::ReplyAudience::All),
                 ),
-                Item("Forward", UiMessage::Forward(id)),
+                Item("Forward".into(), UiMessage::Forward(id)),
             ],
             false,
         );
