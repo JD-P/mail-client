@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101720">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'">
+<title>Trust Issues · Lizard Mail</title>
+<link rel="icon" href="assets/lizard-gecko.png">
+<link rel="stylesheet" href="style.css">
+<script defer src="campaign.js"></script>
+<script defer src="game.js"></script>
+<script defer src="art.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<!-- icons -->
+<div id="desk">
+<header id="hud"></header>
+<nav id="switch" aria-label="Switch windows"></nav>
+<main id="windows">
+  <section id="mail" class="window" aria-label="Lizard Mail">
+    <div class="bar" id="mailbar"></div>
+    <div id="client">
+      <nav id="rail" aria-label="Mailboxes"></nav>
+      <section id="list" aria-label="Message list"></section>
+      <article id="reader" aria-label="Message reader"></article>
+    </div>
+  </section>
+  <section id="browser" class="window" aria-label="Simulated browser">
+    <div class="bar" id="webbar"></div>
+    <div id="location"></div>
+    <div id="page"></div>
+    <div id="destination" hidden></div>
+  </section>
+</main>
+<footer id="foot"></footer>
+</div>
+<div id="toast" role="status" hidden></div>
+<dialog id="modal"></dialog>
+<noscript>Enable JavaScript to play Trust Issues.</noscript>
+</body></html>
