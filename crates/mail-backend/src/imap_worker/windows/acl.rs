@@ -27,7 +27,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::launch::wide;
+use super::{launch::wide, Purpose};
 
 const ALLOW_ACE: u8 = 0;
 const MANDATORY_LABEL_ACE: u8 = 0x11;
@@ -93,7 +93,12 @@ pub(super) fn profile_identity(path: &Path) -> io::Result<[u8; 12]> {
     Ok(identity)
 }
 
-pub(super) fn prepare(executable: &Path, profile: Option<&Path>, sid: PSID) -> io::Result<()> {
+pub(super) fn prepare(
+    executable: &Path,
+    profile: &Path,
+    purpose: Purpose,
+    sid: PSID,
+) -> io::Result<()> {
     grant(
         executable,
         sid,
@@ -101,12 +106,15 @@ pub(super) fn prepare(executable: &Path, profile: Option<&Path>, sid: PSID) -> i
         false,
         false,
     )?;
-    let Some(profile) = profile else {
+    if purpose == Purpose::Jmap {
         return Ok(());
-    };
+    }
     grant(profile, sid, &[(DIRECTORY_READ, 0)], true, false)?;
     for name in ["mail.db", "mail.db-wal", "mail.db-tshm"] {
         grant(&profile.join(name), sid, &[(DATA_FILE, 0)], false, true)?;
+    }
+    if purpose != Purpose::Imap {
+        return Ok(());
     }
     for name in ["blobs", "downloads"] {
         let grants = [
@@ -131,10 +139,7 @@ fn grant(
     grant_inner(path, sid, grants, directory, write).map_err(|error| {
         io::Error::new(
             error.kind(),
-            format!(
-                "configure IMAP worker access to {}: {error}",
-                path.display()
-            ),
+            format!("configure worker access to {}: {error}", path.display()),
         )
     })
 }
@@ -306,7 +311,7 @@ fn label_low(handle: HANDLE, directory: bool) -> io::Result<()> {
         || sacl.is_null()
     {
         return Err(io::Error::other(
-            "could not create the IMAP mail data integrity label",
+            "could not create the mail data integrity label",
         ));
     }
     check(unsafe {

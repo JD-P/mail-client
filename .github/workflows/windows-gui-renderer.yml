@@ -117,12 +117,19 @@ jobs:
           $profile = Join-Path $env:RUNNER_TEMP 'Lizard IMAP sandbox probe'
           & $worker --sandbox-self-test $profile
           if ($LASTEXITCODE -ne 0) { throw 'Windows IMAP sandbox self-test failed.' }
-      - name: Synchronize TLS fixtures through the packaged IMAP worker
+      - name: Check the packaged CalDAV sandbox
+        run: |
+          $worker = Join-Path $env:RUNNER_TEMP 'Lizard Mail/lizard-mail-caldav-worker.exe'
+          $profile = Join-Path $env:RUNNER_TEMP 'Lizard CalDAV sandbox probe'
+          & $worker --sandbox-self-test $profile
+          if ($LASTEXITCODE -ne 0) { throw 'Windows CalDAV sandbox self-test failed.' }
+      - name: Synchronize TLS fixtures through the packaged IMAP and CalDAV workers
         if: inputs.source_commit != '' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
           $env:LIZARD_TEST_IMAP_WORKER = Join-Path $env:RUNNER_TEMP 'Lizard Mail/lizard-mail-sync-worker.exe'
-          cargo test --locked --release -p lizard-mail-backend --test desktop_imap -- --nocapture
-          if ($LASTEXITCODE -ne 0) { throw 'Windows IMAP synchronization test failed.' }
+          $env:LIZARD_TEST_CALDAV_WORKER = Join-Path $env:RUNNER_TEMP 'Lizard Mail/lizard-mail-caldav-worker.exe'
+          cargo test --locked --release -p lizard-mail-backend --test desktop_imap --test caldav_worker -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Windows mail or calendar synchronization test failed.' }
       - name: Archive the Windows release bundle
         if: inputs.source_commit != ''
         run: |

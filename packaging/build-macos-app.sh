@@ -20,7 +20,7 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 cargo build --locked --release -p lizard-mail-gui -p lizard-mail-backend -p lizard-macos-renderer \
     --features lizard-mail-gui/macos-renderer,lizard-macos-renderer/service \
     --bin lizard-mail-gui --bin lizard-mail-render-worker --bin lizard-mail-sync-worker \
-    --bin lizard-mail-renderer-service
+    --bin lizard-mail-caldav-worker --bin lizard-mail-renderer-service
 artifacts=${CARGO_TARGET_DIR:-target}/release
 version=$("$artifacts/lizard-mail-gui" --version)
 
@@ -40,6 +40,7 @@ install -m 0644 vendor/ruzstd/LICENSE "$contents/Resources/ruzstd-LICENSE.txt"
 
 install -m 755 "$artifacts/lizard-mail-gui" "$contents/MacOS/"
 install -m 755 "$artifacts/lizard-mail-sync-worker" "$contents/MacOS/"
+install -m 755 "$artifacts/lizard-mail-caldav-worker" "$contents/MacOS/"
 install -m 755 "$artifacts/lizard-mail-render-worker" "$service_contents/MacOS/"
 install -m 755 "$artifacts/lizard-mail-renderer-service" "$service_contents/MacOS/"
 cp packaging/macos/app-info.plist "$contents/Info.plist"
@@ -51,6 +52,7 @@ done
 
 identity=${LIZARD_MACOS_SIGN_IDENTITY:--}
 codesign --force --sign "$identity" --options runtime "$contents/MacOS/lizard-mail-sync-worker"
+codesign --force --sign "$identity" --options runtime "$contents/MacOS/lizard-mail-caldav-worker"
 codesign --force --sign "$identity" --options runtime "$service_contents/MacOS/lizard-mail-render-worker"
 codesign --force --sign "$identity" --options runtime "$service"
 codesign --force --sign "$identity" --options runtime "$app"

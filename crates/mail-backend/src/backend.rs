@@ -399,7 +399,12 @@ impl Backend {
                 .await?
             }
         };
-        let blobs = BlobStore::open(config.profile_dir.join("blobs"), Arc::clone(&storage)).await?;
+        let blob_dir = config.profile_dir.join("blobs");
+        let blobs = if sync_worker {
+            BlobStore::existing(blob_dir, Arc::clone(&storage))
+        } else {
+            BlobStore::open(blob_dir, Arc::clone(&storage)).await?
+        };
         let credentials = crate::credential::CredentialManager::new(
             &config.profile_dir,
             config.credential_storage,

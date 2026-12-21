@@ -4,9 +4,9 @@
 //! credential, then launches a fresh worker for each operation. The worker is
 //! allowed to mutate the shared Turso database, but it cannot read the
 //! credential tree, blobs, search index, unrelated profile paths, or the
-//! surrounding filesystem. Linux network authority is restricted to outbound
-//! TCP on the configured CalDAV port; reqwest is additionally pinned to the
-//! supervisor-resolved address set so DNS rebinding cannot widen that policy.
+//! surrounding filesystem. Linux and macOS restrict outbound TCP to the
+//! configured port. Windows uses a dedicated LPAC and supervisor TCP relay.
+//! Connections use only the addresses resolved by the supervisor.
 
 use crate::{
     caldav::validated_endpoint, Backend, BackendConfig, BackendError, CalDavCredentialProvider,
@@ -20,15 +20,21 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(not(windows))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::lookup_host;
+#[cfg(not(windows))]
 use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(windows)]
+use crate::imap_worker::windows::{self, Purpose};
 
 const WORKER_PROTOCOL_VERSION: u32 = 1;
 const MAX_WORKER_REQUEST_BYTES: usize = 4 * 1024 * 1024;
@@ -340,7 +346,7 @@ impl IsolatedCalDavEngine {
         .map_err(WorkerFailure::operation)?;
         let mut addresses = timeout(
             self.isolation.dns_timeout,
-            lookup_host((hostname.as_str(), port)),
+            lookup_host((hostname.trim_matches(['[', ']']), port)),
         )
         .await
         .map_err(|_| WorkerFailure::infrastructure("CalDAV hostname lookup timed out"))?
@@ -410,17 +416,68 @@ impl IsolatedCalDavEngine {
         &self,
         request: WorkerRequest,
     ) -> std::result::Result<WorkerResult, WorkerFailure> {
-        let worker_current_dir = request.backend.profile_dir.clone();
-        let mut payload = Zeroizing::new(
+        let payload = Zeroizing::new(
             serde_json::to_vec(&request)
                 .map_err(|error| WorkerFailure::operation_detail(error.to_string()))?,
         );
-        drop(request);
         if payload.len() > MAX_WORKER_REQUEST_BYTES {
             return Err(WorkerFailure::infrastructure(
                 "isolated CalDAV worker request exceeds its protocol limit",
             ));
         }
+        #[cfg(windows)]
+        let response = {
+            // Only the zeroizing IPC buffer needs to retain the secret.
+            drop(request.credential);
+            let WorkerRequest {
+                backend,
+                limits,
+                resolved_addresses,
+                engine,
+                ..
+            } = request;
+            windows::exchange(
+                &self.isolation.worker_path,
+                windows::LaunchPolicy {
+                    purpose: Purpose::CalDav,
+                    profile: &backend.profile_dir,
+                    limits: &limits,
+                    addresses: &resolved_addresses,
+                    connect_timeout: Duration::from_secs(engine.request_timeout_seconds),
+                    mode: "--worker-v1",
+                    response_limit: MAX_WORKER_RESPONSE_BYTES,
+                },
+                payload,
+                self.isolation.operation_timeout,
+            )
+            .await
+            .map_err(|error| {
+                WorkerFailure::infrastructure(format!("Windows CalDAV worker: {error}"))
+            })?
+        };
+        #[cfg(not(windows))]
+        let response = {
+            let dir = request.backend.profile_dir.clone();
+            drop(request);
+            self.exchange_stdio(dir, payload).await?
+        };
+        let response: WorkerResponse = serde_json::from_slice(&response).map_err(|error| {
+            WorkerFailure::infrastructure(format!("invalid CalDAV worker response: {error}"))
+        })?;
+        if response.protocol != WORKER_PROTOCOL_VERSION {
+            return Err(WorkerFailure::infrastructure(
+                "CalDAV worker protocol version mismatch",
+            ));
+        }
+        response.result.map_err(WorkerFailure::operation_wire)
+    }
+
+    #[cfg(not(windows))]
+    async fn exchange_stdio(
+        &self,
+        worker_current_dir: PathBuf,
+        mut payload: Zeroizing<Vec<u8>>,
+    ) -> std::result::Result<Vec<u8>, WorkerFailure> {
         let length = u32::try_from(payload.len())
             .map_err(|_| WorkerFailure::infrastructure("worker request length overflow"))?;
         let mut command = Command::new(&self.isolation.worker_path);
@@ -433,6 +490,9 @@ impl IsolatedCalDavEngine {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        // Darwin uses Command's native spawn path, with explicit stdio pipes,
+        // followed by the mandatory Seatbelt installation in the child.
+        #[cfg(not(target_os = "macos"))]
         prepare_worker_command(&mut command).map_err(WorkerFailure::infrastructure)?;
         let mut child = command.spawn().map_err(|error| {
             WorkerFailure::infrastructure(format!("could not start CalDAV worker: {error}"))
@@ -492,15 +552,7 @@ impl IsolatedCalDavEngine {
                 ));
             }
         };
-        let response: WorkerResponse = serde_json::from_slice(&response).map_err(|error| {
-            WorkerFailure::infrastructure(format!("invalid CalDAV worker response: {error}"))
-        })?;
-        if response.protocol != WORKER_PROTOCOL_VERSION {
-            return Err(WorkerFailure::infrastructure(
-                "CalDAV worker protocol version mismatch",
-            ));
-        }
-        response.result.map_err(WorkerFailure::operation_wire)
+        Ok(response)
     }
 }
 
@@ -751,9 +803,18 @@ pub(crate) fn run_worker_process() -> std::result::Result<(), String> {
     if mode.as_deref() == Some(std::ffi::OsStr::new("--seccomp-process-self-test")) {
         return crate::imap_worker::seccomp_process_self_test();
     }
+    #[cfg(windows)]
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--windows-sandbox-probe")) {
+        return windows::probe(arguments.next(), Purpose::CalDav);
+    }
     if mode.as_deref() != Some(std::ffi::OsStr::new("--worker-v1")) {
         return Err("this executable is an internal isolated CalDAV worker".into());
     }
+    #[cfg(windows)]
+    let broker_handle = {
+        windows::verify(None, Purpose::CalDav)?;
+        windows::broker_handle(arguments.next())?
+    };
     let mut length = [0_u8; 4];
     std::io::stdin()
         .read_exact(&mut length)
@@ -782,7 +843,18 @@ pub(crate) fn run_worker_process() -> std::result::Result<(), String> {
     // body. Keep a zeroizing copy solely to scrub the bounded response frame.
     let credential_for_redaction = Zeroizing::new(request.credential.secret.clone());
     install_worker_sandbox(&request)?;
-    let response = runtime.block_on(run_worker_request(request));
+    let response = runtime.block_on(async {
+        #[cfg(windows)]
+        let broker = windows::open_broker(broker_handle)
+            .await
+            .map_err(|error| BackendError::CalDav(format!("open inherited TCP relay: {error}")))?;
+        run_worker_request(
+            request,
+            #[cfg(windows)]
+            broker,
+        )
+        .await
+    });
     let response = WorkerResponse {
         protocol: WORKER_PROTOCOL_VERSION,
         result: response.map_err(|error| {
@@ -828,12 +900,19 @@ fn validate_worker_request(request: &WorkerRequest) -> std::result::Result<(), S
     Ok(())
 }
 
-async fn run_worker_request(mut request: WorkerRequest) -> Result<WorkerResult> {
+async fn run_worker_request(
+    mut request: WorkerRequest,
+    #[cfg(windows)] broker: windows::ConnectionBroker,
+) -> Result<WorkerResult> {
     let credentials = Arc::new(WorkerCredentialProvider {
         reference: request.credential_reference.clone(),
         kind: request.credential.kind,
         secret: Zeroizing::new(std::mem::take(&mut request.credential.secret)),
     });
+    // The shared database constructor also builds an unused DKIM resolver.
+    // Use its static configuration so it never needs system DNS settings
+    // inside the calendar sandbox. No DKIM lookups run in this process.
+    request.backend.dkim_dns = crate::DkimDnsResolver::Quad9Tls;
     let backend = Backend::open_sync_worker(request.backend, request.observed_storage).await?;
     let account = backend.calendar_accounts().get(request.account_id).await?;
     if account.base_url != request.configured_base_url
@@ -843,6 +922,18 @@ async fn run_worker_request(mut request: WorkerRequest) -> Result<WorkerResult> 
             "CalDAV account changed while the isolated worker was starting".into(),
         ));
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    let engine = CalDavEngine::new_desktop_worker(
+        backend,
+        credentials,
+        request.engine,
+        validated_endpoint(&request.configured_base_url)?,
+        #[cfg(windows)]
+        broker,
+        #[cfg(target_os = "macos")]
+        request.resolved_addresses,
+    )?;
+    #[cfg(not(any(windows, target_os = "macos")))]
     let engine = CalDavEngine::new_with_resolved_addresses(
         backend,
         credentials,
@@ -887,7 +978,17 @@ fn install_worker_sandbox(request: &WorkerRequest) -> std::result::Result<(), St
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn install_worker_sandbox(request: &WorkerRequest) -> std::result::Result<(), String> {
+    crate::imap_worker::macos::install_caldav(&request.backend.profile_dir, &request.limits)
+}
+
+#[cfg(windows)]
+fn install_worker_sandbox(request: &WorkerRequest) -> std::result::Result<(), String> {
+    windows::verify(Some(&request.backend.profile_dir), Purpose::CalDav)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn install_worker_sandbox(_request: &WorkerRequest) -> std::result::Result<(), String> {
     Err("isolated CalDAV synchronization has no fail-closed sandbox on this platform".into())
 }
@@ -989,7 +1090,17 @@ fn sandbox_self_test(profile: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn sandbox_self_test(profile: &Path) -> std::result::Result<(), String> {
+    crate::imap_worker::macos::caldav_self_test(profile)
+}
+
+#[cfg(windows)]
+fn sandbox_self_test(profile: &Path) -> std::result::Result<(), String> {
+    windows::self_test(profile, Purpose::CalDav)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn sandbox_self_test(_profile: &Path) -> std::result::Result<(), String> {
     Err("isolated CalDAV sandbox self-test is unavailable on this platform".into())
 }
@@ -1016,7 +1127,7 @@ pub(crate) fn prepare_worker_command(command: &mut Command) -> std::result::Resu
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn prepare_worker_command(_command: &mut Command) -> std::result::Result<(), String> {
     Err("isolated CalDAV processing is not implemented on this platform".into())
 }

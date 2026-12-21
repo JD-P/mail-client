@@ -1179,7 +1179,7 @@ impl ImapAccountEngine {
     async fn connect_transport(&self, settings: &crate::ImapSettings) -> io::Result<ImapStream> {
         #[cfg(windows)]
         if let Some(broker) = &self.broker {
-            return Ok(Box::new(broker.connect_imap().await?));
+            return Ok(Box::new(broker.connect_account().await?));
         }
         let stream = if let Some(addresses) = &self.resolved_addresses {
             TcpStream::connect(addresses.as_slice()).await?

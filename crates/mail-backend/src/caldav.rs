@@ -27,6 +27,9 @@ use turso::Connection;
 use url::Url;
 use uuid::Uuid;
 
+#[cfg(any(target_os = "macos", windows, test))]
+mod desktop;
+
 const MAX_NAME_BYTES: usize = 512;
 const MAX_URL_BYTES: usize = 8 * 1024;
 const MAX_USERNAME_BYTES: usize = 2 * 1024;
@@ -421,6 +424,7 @@ impl CalDavEngine {
         Self::new_inner(backend, credentials, config, None)
     }
 
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub(crate) fn new_with_resolved_addresses(
         backend: Backend,
         credentials: Arc<dyn CalDavCredentialProvider>,
@@ -505,7 +509,7 @@ impl CalDavEngine {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "macos", windows))]
     fn with_transport(
         backend: Backend,
         credentials: Arc<dyn CalDavCredentialProvider>,
@@ -1419,6 +1423,36 @@ struct CalDavHttpRequest {
     max_response_bytes: usize,
 }
 
+impl CalDavHttpRequest {
+    fn headers(&self) -> Result<header::HeaderMap> {
+        let mut headers = header::HeaderMap::new();
+        for (name, value) in [
+            (
+                header::HeaderName::from_static("depth"),
+                self.depth.as_deref(),
+            ),
+            (header::CONTENT_TYPE, self.content_type.as_deref()),
+            (
+                if self.if_match.as_deref() == Some("*") {
+                    header::IF_NONE_MATCH
+                } else {
+                    header::IF_MATCH
+                },
+                self.if_match.as_deref(),
+            ),
+        ] {
+            if let Some(value) = value {
+                headers.insert(
+                    name,
+                    header::HeaderValue::from_str(value)
+                        .map_err(|_| BackendError::CalDav("invalid CalDAV header value".into()))?,
+                );
+            }
+        }
+        Ok(headers)
+    }
+}
+
 struct CalDavHttpResponse {
     status: StatusCode,
     final_url: Url,
@@ -1449,9 +1483,11 @@ impl CalDavTransport for ReqwestCalDavTransport {
         timeout: Duration,
     ) -> BoxFuture<'a, Result<CalDavHttpResponse>> {
         Box::pin(async move {
+            let headers = request.headers()?;
             let mut builder = self
                 .client
                 .request(request.method, request.url)
+                .headers(headers)
                 .timeout(timeout);
             builder = match credential {
                 ImapCredential::Password(password) => {
@@ -1461,19 +1497,6 @@ impl CalDavTransport for ReqwestCalDavTransport {
                     builder.bearer_auth(access_token.expose())
                 }
             };
-            if let Some(depth) = request.depth {
-                builder = builder.header("Depth", depth);
-            }
-            if let Some(content_type) = request.content_type {
-                builder = builder.header(header::CONTENT_TYPE, content_type);
-            }
-            if let Some(if_match) = request.if_match {
-                if if_match == "*" {
-                    builder = builder.header(header::IF_NONE_MATCH, "*");
-                } else {
-                    builder = builder.header(header::IF_MATCH, if_match);
-                }
-            }
             if let Some(body) = request.body {
                 builder = builder.body(body);
             }
@@ -1481,47 +1504,55 @@ impl CalDavTransport for ReqwestCalDavTransport {
                 .send()
                 .await
                 .map_err(|error| BackendError::CalDav(format!("HTTP request failed: {error}")))?;
-            let status = response.status();
             let final_url = response.url().clone();
-            if response
-                .content_length()
-                .is_some_and(|size| size > request.max_response_bytes as u64)
-            {
-                return Err(BackendError::CalDav(format!(
-                    "response exceeds the {}-byte limit",
-                    request.max_response_bytes
-                )));
-            }
-            let mut headers = std::collections::HashMap::new();
-            for name in [header::ETAG, header::LOCATION] {
-                if let Some(value) = response.headers().get(&name) {
-                    if let Ok(value) = value.to_str() {
-                        headers.insert(name.as_str().to_owned(), value.to_owned());
-                    }
-                }
-            }
-            let mut body = Vec::new();
-            let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|error| {
-                    BackendError::CalDav(format!("could not read HTTP response: {error}"))
-                })?;
-                if body.len().saturating_add(chunk.len()) > request.max_response_bytes {
-                    return Err(BackendError::CalDav(format!(
-                        "response exceeds the {}-byte limit",
-                        request.max_response_bytes
-                    )));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(CalDavHttpResponse {
-                status,
-                final_url,
-                headers,
-                body,
-            })
+            read_response(response, final_url, request.max_response_bytes).await
         })
     }
+}
+
+async fn read_response(
+    response: reqwest::Response,
+    final_url: Url,
+    max_response_bytes: usize,
+) -> Result<CalDavHttpResponse> {
+    let status = response.status();
+    if response
+        .content_length()
+        .is_some_and(|size| size > max_response_bytes as u64)
+    {
+        return Err(BackendError::CalDav(format!(
+            "response exceeds the {}-byte limit",
+            max_response_bytes
+        )));
+    }
+    let mut headers = std::collections::HashMap::new();
+    for name in [header::ETAG, header::LOCATION] {
+        if let Some(value) = response.headers().get(&name) {
+            if let Ok(value) = value.to_str() {
+                headers.insert(name.as_str().to_owned(), value.to_owned());
+            }
+        }
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| {
+            BackendError::CalDav(format!("could not read HTTP response: {error}"))
+        })?;
+        if body.len().saturating_add(chunk.len()) > max_response_bytes {
+            return Err(BackendError::CalDav(format!(
+                "response exceeds the {}-byte limit",
+                max_response_bytes
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(CalDavHttpResponse {
+        status,
+        final_url,
+        headers,
+        body,
+    })
 }
 
 #[derive(Clone, Debug)]

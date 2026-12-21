@@ -1,4 +1,4 @@
-use super::acl;
+use super::{acl, Purpose};
 use crate::imap_worker::WorkerLimits;
 use sha2::{Digest, Sha256};
 use std::{
@@ -87,11 +87,14 @@ impl Package {
         let mut sid = null_mut();
         // SAFETY: The input is terminated and the output is owned by FreeSid on success.
         let status = unsafe {
-            DeriveAppContainerSidFromAppContainerName(Self::name(profile, purpose)?.as_ptr(), &mut sid)
+            DeriveAppContainerSidFromAppContainerName(
+                Self::name(profile, purpose)?.as_ptr(),
+                &mut sid,
+            )
         };
         if status < 0 || sid.is_null() {
             return Err(io::Error::other(format!(
-                "derive IMAP AppContainer SID: {status:#010x}"
+                "derive worker AppContainer SID: {status:#010x}"
             )));
         }
         Ok(Self(sid))
@@ -116,7 +119,7 @@ impl Package {
         const ALREADY_REGISTERED: i32 = (0x8007_0000 | ERROR_ALREADY_EXISTS) as i32;
         if status < 0 && status != ALREADY_REGISTERED {
             return Err(io::Error::other(format!(
-                "register IMAP AppContainer: {status:#010x}"
+                "register worker AppContainer: {status:#010x}"
             )));
         }
         Self::derive(profile, purpose)
@@ -138,14 +141,14 @@ impl Attributes {
         // SAFETY: The initial call queries the size, then the aligned buffer stays live until drop.
         unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes) };
         if io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-            return Err(native_error("size IMAP process attributes"));
+            return Err(native_error("size process attributes"));
         }
         let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
         if unsafe {
             InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut bytes)
         } == 0
         {
-            return Err(native_error("initialize IMAP process attributes"));
+            return Err(native_error("initialize process attributes"));
         }
         Ok(Self(storage))
     }
@@ -168,9 +171,7 @@ impl Attributes {
             )
         } == 0
         {
-            return Err(native_error(&format!(
-                "set IMAP process attribute {kind:#x}"
-            )));
+            return Err(native_error(&format!("set process attribute {kind:#x}")));
         }
         Ok(())
     }
@@ -188,11 +189,11 @@ fn job(limits: &WorkerLimits) -> io::Result<OwnedHandle> {
     let cpu = i64::try_from(limits.cpu_seconds)
         .ok()
         .and_then(|value| value.checked_mul(10_000_000))
-        .ok_or_else(|| io::Error::other("IMAP worker CPU limit is out of range"))?;
+        .ok_or_else(|| io::Error::other("Worker CPU limit is out of range"))?;
     // SAFETY: A null security descriptor and name create a private unnamed job.
     let handle = unsafe { CreateJobObjectW(null(), null()) };
     if handle.is_null() {
-        return Err(native_error("create IMAP worker job"));
+        return Err(native_error("create worker job"));
     }
     let job = unsafe { OwnedHandle::from_raw_handle(handle) };
     let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
@@ -217,7 +218,7 @@ fn job(limits: &WorkerLimits) -> io::Result<OwnedHandle> {
         )
     } == 0
     {
-        return Err(native_error("set IMAP worker job limits"));
+        return Err(native_error("set worker job limits"));
     }
     Ok(job)
 }
@@ -227,7 +228,7 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     let mut output = null_mut();
     // SAFETY: CreatePipe returns distinct, owned, non-inheritable handles on success.
     if unsafe { CreatePipe(&mut input, &mut output, null(), 0) } == 0 {
-        return Err(native_error("create IMAP worker pipe"));
+        return Err(native_error("create worker pipe"));
     }
     Ok(unsafe {
         (
@@ -254,16 +255,16 @@ impl Child {
                 windows_sys::Win32::Foundation::WAIT_TIMEOUT => {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await
                 }
-                _ => return Err(native_error("wait for IMAP worker")),
+                _ => return Err(native_error("wait for worker")),
             }
         }
         let mut status = 0;
         if unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut status) } == 0 {
-            return Err(native_error("read IMAP worker exit status"));
+            return Err(native_error("read worker exit status"));
         }
         if status != 0 {
             return Err(io::Error::other(format!(
-                "IMAP worker exited with {status:#010x}"
+                "Worker exited with {status:#010x}"
             )));
         }
         Ok(())
@@ -274,12 +275,12 @@ pub(super) fn spawn(
     executable: &Path,
     profile: &Path,
     limits: &WorkerLimits,
+    purpose: Purpose,
     mode: &str,
     broker: RawHandle,
 ) -> io::Result<(Child, File, File, Option<File>)> {
-    let jmap = mode == crate::jmap::WORKER_MODE;
-    let package = Package::register(profile, if jmap { "Jmap" } else { "Imap" })?;
-    acl::prepare(executable, (!jmap).then_some(profile), package.0)?;
+    let package = Package::register(profile, purpose.name())?;
+    acl::prepare(executable, profile, purpose, package.0)?;
     let job = job(limits)?;
     let (input, to_worker) = pipe()?;
     let (from_worker, output) = pipe()?;
@@ -301,7 +302,7 @@ pub(super) fn spawn(
     for handle in handles {
         // SAFETY: Only the child endpoints and diagnostic sink are inherited, through the handle list below.
         if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
-            return Err(native_error("make IMAP worker handle inheritable"));
+            return Err(native_error("make worker handle inheritable"));
         }
     }
     let capabilities = SECURITY_CAPABILITIES {
@@ -374,12 +375,12 @@ pub(super) fn spawn(
         )
     } == 0
     {
-        return Err(native_error("launch IMAP AppContainer"));
+        return Err(native_error("launch worker AppContainer"));
     }
     let process_handle = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
     let thread_handle = unsafe { OwnedHandle::from_raw_handle(process.hThread) };
     if unsafe { ResumeThread(thread_handle.as_raw_handle()) } == u32::MAX {
-        return Err(native_error("resume IMAP worker"));
+        return Err(native_error("resume worker"));
     }
     Ok((
         Child {
@@ -392,12 +393,12 @@ pub(super) fn spawn(
     ))
 }
 
-pub(super) fn verify(profile: Option<&Path>) -> io::Result<()> {
+pub(super) fn verify(profile: Option<&Path>, purpose: Purpose) -> io::Result<()> {
     let current = unsafe { GetCurrentProcess() };
     let mut token = null_mut();
     // SAFETY: OpenProcessToken and subsequent queries use the current process only.
     if unsafe { OpenProcessToken(current, TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) } == 0 {
-        return Err(native_error("open IMAP worker token"));
+        return Err(native_error("open worker token"));
     }
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
     let mut container = 0u32;
@@ -419,9 +420,7 @@ pub(super) fn verify(profile: Option<&Path>) -> io::Result<()> {
         || bytes < size_of::<u32>() as u32
         || bytes > 65_536
     {
-        return Err(io::Error::other(
-            "could not inspect IMAP worker capabilities",
-        ));
+        return Err(io::Error::other("could not inspect worker capabilities"));
     }
     let mut groups = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
     if unsafe {
@@ -446,7 +445,7 @@ pub(super) fn verify(profile: Option<&Path>) -> io::Result<()> {
         || container == 0
     {
         return Err(io::Error::other(
-            "IMAP worker requires a capability-free AppContainer",
+            "Worker requires a capability-free AppContainer",
         ));
     }
     verify_lpac(&token)?;
@@ -475,11 +474,11 @@ pub(super) fn verify(profile: Option<&Path>) -> io::Result<()> {
         || in_job == 0
     {
         return Err(io::Error::other(
-            "IMAP worker requires Win32k lockdown, child-process restrictions and a Job Object",
+            "Worker requires Win32k lockdown, child-process restrictions and a Job Object",
         ));
     }
     if let Some(profile) = profile {
-        let expected = Package::derive(profile, "Imap")?;
+        let expected = Package::derive(profile, purpose.name())?;
         if unsafe {
             GetTokenInformation(
                 token.as_raw_handle(),
@@ -493,7 +492,7 @@ pub(super) fn verify(profile: Option<&Path>) -> io::Result<()> {
             || bytes < size_of::<TOKEN_APPCONTAINER_INFORMATION>() as u32
             || bytes > 4096
         {
-            return Err(native_error("size IMAP AppContainer SID"));
+            return Err(native_error("size worker AppContainer SID"));
         }
         let mut information = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
         if unsafe {
@@ -506,7 +505,7 @@ pub(super) fn verify(profile: Option<&Path>) -> io::Result<()> {
             )
         } == 0
         {
-            return Err(native_error("inspect IMAP AppContainer SID"));
+            return Err(native_error("inspect worker AppContainer SID"));
         }
         let sid = unsafe {
             (*information
@@ -516,7 +515,7 @@ pub(super) fn verify(profile: Option<&Path>) -> io::Result<()> {
         };
         if sid.is_null() || unsafe { EqualSid(sid, expected.0) } == 0 {
             return Err(io::Error::other(
-                "IMAP worker identity does not match this profile",
+                "worker identity does not match this profile and purpose",
             ));
         }
     }
@@ -539,7 +538,7 @@ fn verify_lpac(token: &OwnedHandle) -> io::Result<()> {
         )
     } == 0
     {
-        return Err(native_error("duplicate IMAP token for LPAC access check"));
+        return Err(native_error("duplicate token for LPAC access check"));
     }
     let impersonation = unsafe { OwnedHandle::from_raw_handle(impersonation) };
     let descriptor = acl::descriptor("O:SYG:SYD:(A;;0x3;;;WD)(A;;0x1;;;AC)(A;;0x2;;;S-1-15-2-2)")?;
@@ -560,10 +559,10 @@ fn verify_lpac(token: &OwnedHandle) -> io::Result<()> {
         )
     } == 0
     {
-        return Err(native_error("check IMAP LPAC access"));
+        return Err(native_error("check LPAC access"));
     }
     if allowed == 0 || granted != 2 {
-        return Err(io::Error::other("IMAP worker token must be an LPAC"));
+        return Err(io::Error::other("Worker token must be an LPAC"));
     }
     Ok(())
 }

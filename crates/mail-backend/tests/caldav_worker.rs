@@ -6,7 +6,8 @@ use caldav_fixture::CalDavServer;
 use futures_util::future::BoxFuture;
 use lizard_mail_backend::{
     Backend, BackendConfig, CalDavCredentialProvider, CalDavEngineConfig, CalDavIsolationConfig,
-    CredentialStoragePolicy, ImapCredential, NewCalendarAccount, SecretValue,
+    CalendarEventDraft, CalendarMoment, CredentialStoragePolicy, ImapCredential,
+    NewCalendarAccount, SecretValue,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,7 +33,9 @@ impl CalDavCredentialProvider for FixedCredentials {
 }
 
 fn worker_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_lizard-mail-caldav-worker"))
+    std::env::var_os("LIZARD_TEST_CALDAV_WORKER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_lizard-mail-caldav-worker")))
 }
 
 #[cfg(unix)]
@@ -186,11 +189,22 @@ fn worker_seccomp_denies_descendants_but_allows_threads() {
 
 #[tokio::test]
 async fn worker_crash_is_contained_and_never_falls_back_in_process() {
-    let worker = if cfg!(windows) {
-        PathBuf::from("C:\\Windows\\System32\\where.exe")
-    } else {
-        PathBuf::from("/bin/false")
+    // The Windows launcher grants access to its executable. Use an isolated
+    // copy of an ordinary program so no system file ACL changes.
+    #[cfg(windows)]
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    let worker = {
+        let path = directory.path().join("not-a-worker.exe");
+        std::fs::copy(
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/where.exe"),
+            &path,
+        )
+        .unwrap();
+        path
     };
+    #[cfg(not(windows))]
+    let worker = PathBuf::from("/bin/false");
     let (_profile, backend, account_id, engine) =
         crash_fixture(worker, Duration::from_secs(5)).await;
 
@@ -233,7 +247,7 @@ async fn parent_rejects_malformed_and_timed_out_worker_protocols() {
     assert!(started.elapsed() < Duration::from_secs(3));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disposable_worker_discovers_and_syncs_over_private_tls() {
     if !sandbox_available() {
@@ -241,7 +255,10 @@ async fn disposable_worker_discovers_and_syncs_over_private_tls() {
         return;
     }
     let server = CalDavServer::start().await;
-    let profile = tempfile::tempdir().unwrap();
+    let profile = tempfile::Builder::new()
+        .prefix("CalDAV worker ")
+        .tempdir()
+        .unwrap();
     let mut backend_config = BackendConfig::new(profile.path());
     backend_config.credential_storage = CredentialStoragePolicy::ProfileOnly;
     let backend = Backend::open(backend_config).await.unwrap();
@@ -290,6 +307,44 @@ async fn disposable_worker_discovers_and_syncs_over_private_tls() {
         .unwrap();
     assert_eq!(events.items.len(), 1);
     assert_eq!(events.items[0].summary.as_deref(), Some("Remote meeting"));
+    let mut draft = CalendarEventDraft {
+        uid: None,
+        summary: "Workshop".into(),
+        description: None,
+        location: None,
+        starts_at: Some(CalendarMoment::Date {
+            value: "2026-12-12".parse().unwrap(),
+        }),
+        ends_at: Some(CalendarMoment::Date {
+            value: "2026-12-13".parse().unwrap(),
+        }),
+        attendees: vec![],
+        status: None,
+        source_message_id: None,
+    };
+    let event = engine
+        .create_event(discovery.calendars[0].id, draft.clone())
+        .await
+        .unwrap();
+    assert_eq!(event.etag.as_deref(), Some("\"created\""));
+    draft.summary = "Updated workshop".into();
+    let edited = engine.update_event(event.id, draft).await.unwrap();
+    assert_eq!(edited.summary.as_deref(), Some("Updated workshop"));
+    assert_eq!(edited.etag.as_deref(), Some("\"edited\""));
+    engine.delete_event(event.id).await.unwrap();
+    assert!(matches!(
+        backend.calendars().get_event(event.id).await,
+        Err(lizard_mail_backend::BackendError::NotFound { .. })
+    ));
+    let requests = server.requests();
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|r| matches!(r.method.as_str(), "PUT" | "DELETE"))
+        .collect();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[2].method, "DELETE");
+    assert_eq!(writes[2].if_match.as_deref(), Some("\"edited\""));
+    assert!(writes.iter().all(|r| r.path == writes[0].path));
     assert!(server.requests().iter().all(|request| {
         request.authorization.as_deref() == Some("Bearer calendar-oauth-token")
     }));

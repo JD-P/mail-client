@@ -105,14 +105,22 @@ jobs:
               --predicate 'eventMessage CONTAINS "lizard-mail-syn"' || true
             exit 1
           fi
-      - name: Synchronize fixtures through the packaged IMAP worker
+      - name: Check the signed CalDAV sandbox
+        run: |
+          worker="$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-caldav-worker"
+          profile=$(mktemp -d "$RUNNER_TEMP/caldav-probe.XXXXXX")
+          trap 'rm -rf -- "$profile"' EXIT
+          codesign --verify --strict "$worker"
+          "$worker" --sandbox-self-test "$profile"
+      - name: Synchronize fixtures through the packaged IMAP and CalDAV workers
         if: inputs.source_commit != '' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
           worker="$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-sync-worker"
+          export LIZARD_TEST_CALDAV_WORKER="$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-caldav-worker"
           if ! LIZARD_TEST_IMAP_WORKER="$worker" \
-              cargo test --locked --release -p lizard-mail-backend --test desktop_imap --test imap_worker -- --nocapture; then
+              cargo test --locked --release -p lizard-mail-backend --test desktop_imap --test imap_worker --test caldav_worker -- --nocapture; then
             sudo -n /usr/bin/log show --last 2m --style compact --info --debug \
-              --predicate 'eventMessage CONTAINS "lizard-mail-syn"' || true
+              --predicate 'eventMessage CONTAINS "lizard-mail-syn" OR eventMessage CONTAINS "lizard-mail-cal"' || true
             exit 1
           fi
       - name: Archive the signed bundle

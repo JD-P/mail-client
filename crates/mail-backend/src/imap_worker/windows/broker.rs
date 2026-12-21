@@ -1,6 +1,7 @@
 //! A disposable worker requests one of five fixed routes over an inherited
 //! control pipe. The supervisor chooses the endpoint and returns a connected
-//! pipe, keeping TLS and all IMAP and DNS parsing in the worker.
+//! pipe, keeping TLS and all protocol parsing in the worker. Only IMAP
+//! receives the additional fixed DNS routes.
 
 use super::{
     acl,
@@ -41,7 +42,7 @@ use windows_sys::Win32::{
     System::Threading::GetCurrentProcess,
 };
 
-const IMAP_ROUTE: u8 = 0;
+const ACCOUNT_ROUTE: u8 = 0;
 const MAX_CONNECTIONS: usize = 8;
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -85,7 +86,7 @@ pub(super) async fn pipe_pair() -> io::Result<(NamedPipeServer, OwnedHandle)> {
         )
     };
     if client == INVALID_HANDLE_VALUE {
-        return Err(native_error("open IMAP worker relay endpoint"));
+        return Err(native_error("open worker relay endpoint"));
     }
     let client = unsafe { OwnedHandle::from_raw_handle(client) };
     server.connect().await?;
@@ -95,8 +96,8 @@ pub(super) async fn pipe_pair() -> io::Result<(NamedPipeServer, OwnedHandle)> {
 pub(super) async fn serve(
     mut control: NamedPipeServer,
     worker: &OwnedHandle,
-    imap_addresses: &[SocketAddr],
-    imap_timeout: Duration,
+    addresses: &[SocketAddr],
+    connect_timeout: Duration,
     allow_dkim: bool,
 ) -> io::Result<()> {
     let mut streams = JoinSet::new();
@@ -118,8 +119,8 @@ pub(super) async fn serve(
             control.write_u64_le(0).await?;
             continue;
         }
-        let connection = if route == IMAP_ROUTE {
-            timeout(imap_timeout, TcpStream::connect(imap_addresses)).await
+        let connection = if route == ACCOUNT_ROUTE {
+            timeout(connect_timeout, TcpStream::connect(addresses)).await
         } else if let Some(address) = QUAD9.ips.get(usize::from(route) - 1).filter(|_| allow_dkim) {
             timeout(
                 DNS_TIMEOUT,
@@ -158,7 +159,7 @@ fn duplicate_pipe(peer: OwnedHandle, worker: &OwnedHandle) -> io::Result<u64> {
         )
     } == 0
     {
-        return Err(native_error("pass connected IMAP relay pipe to worker"));
+        return Err(native_error("pass connected relay pipe to worker"));
     }
     Ok(duplicate as usize as u64)
 }
@@ -205,9 +206,7 @@ impl ConnectionBroker {
                 }
                 .await;
                 let pipe = match handle {
-                    Ok(0) => Err(io::Error::other(
-                        "IMAP worker TCP route refused or unavailable",
-                    )),
+                    Ok(0) => Err(io::Error::other("Worker TCP route refused or unavailable")),
                     Ok(handle) => {
                         // SAFETY: A nonzero handle was duplicated into this process by the supervisor.
                         unsafe { NamedPipeClient::from_raw_handle(handle as usize as RawHandle) }
@@ -226,8 +225,8 @@ impl ConnectionBroker {
         })
     }
 
-    pub(crate) async fn connect_imap(&self) -> io::Result<NamedPipeClient> {
-        self.dial(IMAP_ROUTE).await
+    pub(crate) async fn connect_account(&self) -> io::Result<NamedPipeClient> {
+        self.dial(ACCOUNT_ROUTE).await
     }
 
     pub(super) async fn dial(&self, route: u8) -> io::Result<NamedPipeClient> {
@@ -235,10 +234,10 @@ impl ConnectionBroker {
         self.requests
             .send(Dial { route, reply })
             .await
-            .map_err(|_| io::Error::other("IMAP TCP broker closed"))?;
+            .map_err(|_| io::Error::other("TCP broker closed"))?;
         response
             .await
-            .map_err(|_| io::Error::other("IMAP TCP broker closed"))?
+            .map_err(|_| io::Error::other("TCP broker closed"))?
     }
 }
 

@@ -208,11 +208,12 @@ impl Transport {
         reply_limit: usize,
         addresses: &[SocketAddr],
     ) -> io::Result<Vec<u8>> {
-        use crate::imap_worker::windows::{exchange, LaunchPolicy};
+        use crate::imap_worker::windows::{exchange, LaunchPolicy, Purpose};
         let limits = limits(addresses[0].port());
         exchange(
             &self.executable,
             LaunchPolicy {
+                purpose: Purpose::Jmap,
                 profile: &self.profile,
                 limits: &limits,
                 addresses,
@@ -349,7 +350,7 @@ pub(crate) fn run_worker_process(
     #[cfg(windows)]
     let broker = {
         use crate::imap_worker::windows;
-        windows::verify(None)?;
+        windows::verify(None, windows::Purpose::Jmap)?;
         windows::broker_handle(_broker_argument)?
     };
     let mut input = std::io::stdin().lock();
@@ -391,7 +392,7 @@ pub(crate) fn run_worker_process(
             let broker = crate::imap_worker::windows::open_broker(broker)
                 .await
                 .map_err(|_| Failure::Sandbox)?;
-            broker.connect_imap().await.map_err(|_| Failure::Connect)?
+            broker.connect_account().await.map_err(|_| Failure::Connect)?
         };
         #[cfg(not(any(windows, target_os = "linux")))]
         let stream = tokio::time::timeout(

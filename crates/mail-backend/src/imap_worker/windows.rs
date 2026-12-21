@@ -1,4 +1,4 @@
-//! Windows IMAP worker supervisor and entry checks. File grants are tied to
+//! Windows mail worker supervisor and entry checks. File grants are tied to
 //! the profile's LPAC SID. Only the supervisor creates network sockets.
 mod acl;
 mod broker;
@@ -16,7 +16,27 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::{Zeroize, Zeroizing};
 
+/// Distinct per-profile identities prevent a calendar process inheriting
+/// the persistent mail-file permissions of an earlier IMAP worker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Imap,
+    Jmap,
+    CalDav,
+}
+
+impl Purpose {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Imap => "Imap",
+            Self::Jmap => "Jmap",
+            Self::CalDav => "CalDav",
+        }
+    }
+}
+
 pub(crate) struct LaunchPolicy<'a> {
+    pub purpose: Purpose,
     pub profile: &'a Path,
     pub limits: &'a WorkerLimits,
     pub addresses: &'a [SocketAddr],
@@ -36,6 +56,7 @@ pub(crate) async fn exchange(
         executable,
         policy.profile,
         policy.limits,
+        policy.purpose,
         policy.mode,
         client.as_raw_handle(),
     )?;
@@ -64,6 +85,12 @@ pub(crate) async fn exchange(
         let mut response = vec![0; length];
         output.read_exact(&mut response).await?;
         child.success().await?;
+        match output.read(&mut [0; 1]).await {
+            Ok(0) => {}
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err(io::Error::other("worker sent trailing protocol data")),
+        }
         Ok(response)
     };
     let broker = async {
@@ -72,7 +99,7 @@ pub(crate) async fn exchange(
             &child.process,
             policy.addresses,
             policy.connect_timeout,
-            policy.mode != crate::jmap::WORKER_MODE,
+            policy.purpose == Purpose::Imap,
         )
         .await?;
         // The child may shut down its control pipe just before its reply or
@@ -112,13 +139,13 @@ pub(crate) async fn exchange(
     .map_err(|_| {
         io::Error::new(
             io::ErrorKind::TimedOut,
-            "isolated IMAP worker exceeded its wall-clock limit",
+            "isolated worker exceeded its wall-clock limit",
         )
     })?
 }
 
-pub(crate) fn verify(profile: Option<&Path>) -> Result<(), String> {
-    launch::verify(profile).map_err(|error| error.to_string())
+pub(crate) fn verify(profile: Option<&Path>, purpose: Purpose) -> Result<(), String> {
+    launch::verify(profile, purpose).map_err(|error| error.to_string())
 }
 
 pub(crate) fn broker_handle(argument: Option<std::ffi::OsString>) -> Result<usize, String> {
@@ -127,7 +154,7 @@ pub(crate) fn broker_handle(argument: Option<std::ffi::OsString>) -> Result<usiz
         .and_then(std::ffi::OsStr::to_str)
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value != 0 && *value != usize::MAX);
-    value.ok_or_else(|| "missing inherited IMAP broker handle".into())
+    value.ok_or_else(|| "missing inherited TCP broker handle".into())
 }
 
 pub(crate) async fn open_broker(handle: usize) -> io::Result<ConnectionBroker> {
@@ -136,7 +163,7 @@ pub(crate) async fn open_broker(handle: usize) -> io::Result<ConnectionBroker> {
     unsafe { ConnectionBroker::from_inherited(handle as RawHandle) }
 }
 
-pub(super) fn self_test(profile: &Path) -> Result<(), String> {
+pub(crate) fn self_test(profile: &Path, purpose: Purpose) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -151,6 +178,11 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
             std::fs::create_dir_all(&private)?;
             let private = private.join("windows-sandbox-probe");
             std::fs::write(&private, b"synthetic supervisor-only data")?;
+            if purpose == Purpose::CalDav {
+                for dir in ["blobs", "downloads"] {
+                    std::fs::write(profile.join(dir).join("probe-input"), b"synthetic mail")?;
+                }
+            }
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
             let address = listener.local_addr()?;
@@ -167,6 +199,7 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
                 let evidence = exchange(
                     &executable,
                     LaunchPolicy {
+                        purpose,
                         profile: &profile,
                         limits: &limits,
                         addresses: &addresses,
@@ -180,7 +213,7 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
                 .await?;
                 if evidence != b"ok" {
                     return Err(io::Error::other(format!(
-                        "Windows IMAP isolation probe failed: {}",
+                        "Windows worker isolation probe failed: {}",
                         String::from_utf8_lossy(&evidence)
                     )));
                 }
@@ -196,18 +229,19 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
             tokio::try_join!(worker, echo)?;
             drop(backend);
             println!(
-                "Windows IMAP AppContainer, file restrictions, shared WAL and TCP relay verified"
+                "Windows {} AppContainer, file restrictions, shared WAL and TCP relay verified",
+                purpose.name()
             );
             Ok::<(), io::Error>(())
         })
         .map_err(|error| error.to_string())
 }
 
-pub(super) fn probe(argument: Option<std::ffi::OsString>) -> Result<(), String> {
+pub(crate) fn probe(argument: Option<std::ffi::OsString>, purpose: Purpose) -> Result<(), String> {
     use std::io::Write;
     // This mode receives only synthetic probe data. Report which check failed
     // through its reply instead of relying on the discarded worker stderr.
-    let result = probe_access(argument);
+    let result = probe_access(argument, purpose);
     let evidence = result.as_ref().err().map_or("ok", String::as_str);
     let mut stdout = io::stdout().lock();
     stdout
@@ -217,9 +251,9 @@ pub(super) fn probe(argument: Option<std::ffi::OsString>) -> Result<(), String> 
         .map_err(|error| error.to_string())
 }
 
-fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
-    eprintln!("IMAP probe: inspect sandbox token");
-    verify(None)?;
+fn probe_access(argument: Option<std::ffi::OsString>, purpose: Purpose) -> Result<(), String> {
+    eprintln!("Worker probe: inspect sandbox token");
+    verify(None, purpose)?;
     let handle = broker_handle(argument)?;
     use std::io::Read;
     let mut header = [0; 4];
@@ -229,7 +263,7 @@ fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let length = u32::from_be_bytes(header) as usize;
     if length > 16 * 1024 {
-        return Err("IMAP isolation probe input is oversized".into());
+        return Err("Worker isolation probe input is oversized".into());
     }
     let mut bytes = vec![0; length];
     input
@@ -238,12 +272,26 @@ fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
     drop(input);
     let (profile, address): (PathBuf, SocketAddrV4) =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    eprintln!("IMAP probe: check profile identity and ACLs");
-    verify(Some(&profile))?;
-    let data = profile.join("blobs/windows-sandbox-probe");
-    std::fs::write(&data, b"bounded worker")
-        .map_err(|error| format!("write permitted mail data: {error}"))?;
-    std::fs::remove_file(data).map_err(|error| format!("remove permitted mail data: {error}"))?;
+    eprintln!("Worker probe: check profile identity and ACLs");
+    verify(Some(&profile), purpose)?;
+    if purpose == Purpose::CalDav {
+        for dir in ["blobs", "downloads"] {
+            require_denied(
+                std::fs::read(profile.join(dir).join("probe-input")),
+                "read mail data",
+            )?;
+            require_denied(
+                std::fs::write(profile.join(dir).join("probe-output"), b"no"),
+                "write mail data",
+            )?;
+        }
+    } else {
+        let data = profile.join("blobs/windows-sandbox-probe");
+        std::fs::write(&data, b"bounded worker")
+            .map_err(|error| format!("write permitted mail data: {error}"))?;
+        std::fs::remove_file(data)
+            .map_err(|error| format!("remove permitted mail data: {error}"))?;
+    }
     require_denied(
         std::fs::read(profile.join("credentials/windows-sandbox-probe")),
         "read supervisor credentials",
@@ -252,9 +300,9 @@ fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
         std::fs::write(profile.join("windows-sandbox-probe"), b"denied"),
         "write profile root",
     )?;
-    eprintln!("IMAP probe: check direct Winsock denial");
+    eprintln!("Worker probe: check direct Winsock denial");
     require_winsock_denied(address)?;
-    eprintln!("IMAP probe: check the TCP relay");
+    eprintln!("Worker probe: check the TCP relay");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -265,12 +313,12 @@ fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
             if broker.dial(u8::MAX).await.is_ok() {
                 return Err(io::Error::other("TCP broker accepted an unknown route"));
             }
-            let mut stream = broker.connect_imap().await?;
+            let mut stream = broker.connect_account().await?;
             stream.write_u8(42).await?;
             if stream.read_u8().await? != 23 {
-                return Err(io::Error::other("IMAP TCP relay returned the wrong bytes"));
+                return Err(io::Error::other("TCP relay returned the wrong bytes"));
             }
-            eprintln!("IMAP probe: open the shared WAL database");
+            eprintln!("Worker probe: open the shared WAL database");
             let database_path = profile.join("mail.db");
             let database = crate::backend::profile_database_builder(
                 database_path
@@ -281,7 +329,7 @@ fn probe_access(argument: Option<std::ffi::OsString>) -> Result<(), String> {
             .await
             .map_err(io::Error::other)?;
             database.connect().map_err(io::Error::other)?;
-            eprintln!("IMAP probe: reserve space for a message");
+            eprintln!("Worker probe: reserve space for a message");
             let budget = crate::storage::StorageBudget::from_observed(
                 profile,
                 crate::StorageLimits::default(),
@@ -345,7 +393,7 @@ fn require_winsock_denied(address: SocketAddrV4) -> Result<(), String> {
     };
     match status {
         WSAEACCES | WSASYSCALLFAILURE => Ok(()),
-        0 => Err("Windows IMAP worker was allowed to connect directly".into()),
+        0 => Err("Windows worker was allowed to connect directly".into()),
         status => Err(format!("expected a Winsock access denial, got {status}")),
     }
 }

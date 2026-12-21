@@ -155,8 +155,11 @@ deny-by-default Seatbelt policy that limits file access to the mail database,
 blobs and partial downloads. The sandbox permits outbound TCP on the account's
 IMAP port and the encrypted DKIM resolver port. The IMAP client uses the
 account addresses resolved by the parent. CI checks the sandbox denials and
-imports a test message over TLS using XOAUTH2. CalDAV and archive workers
-currently require their Linux sandboxes.
+imports a test message over TLS using XOAUTH2. The separately signed CalDAV
+worker runs with a Seatbelt policy permitting the profile database and its
+WAL files, plus outbound TCP on the configured calendar port. The parent
+resolves the server address. Mail blobs and downloads are outside this policy.
+Archive processing still requires Linux.
 
 ## Windows GUI
 
@@ -204,4 +207,14 @@ per-profile AppContainer access to the mail database and downloaded-message
 files and relays only the configured IMAP connection and Quad9 DNS-over-TLS
 traffic. Keep the profile on a local volume that supports Windows ACLs and
 shared-WAL locking. Native CI checks the packaged worker and synchronizes a
-TLS fixture. CalDAV and archive workers require their existing Linux sandboxes.
+TLS fixture. The CalDAV worker has a distinct per-profile AppContainer with
+database and shared WAL access. It receives a relay to the configured HTTPS
+endpoint only. It has no IMAP, DKIM, mail blob or download grants.
+Archive processing still requires Linux.
+
+On both desktop platforms, calendar TLS and HTTP processing run inside the
+worker. The worker uses WebPKI trust anchors and configured additional DER
+roots. A private CA installed only in the OS trust store must also be supplied
+to the CalDAV engine. Native CI runs the packaged sandbox check on every
+build and exercises calendar discovery, sync and event changes against a
+private TLS fixture on scheduled, manual and release runs.

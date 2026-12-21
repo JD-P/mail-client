@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 #[path = "../../mail-gui/tests/support/caldav.rs"]
 #[allow(dead_code)]

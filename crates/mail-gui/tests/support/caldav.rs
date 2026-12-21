@@ -16,6 +16,8 @@ pub struct CalDavRequest {
     pub method: String,
     pub path: String,
     pub authorization: Option<String>,
+    pub if_match: Option<String>,
+    pub if_none_match: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -29,6 +31,7 @@ pub struct CalDavServer {
 #[derive(Clone, Copy)]
 enum Mode {
     Ordinary,
+    Password,
     OversizedListing,
     CrossOriginRedirect,
 }
@@ -36,6 +39,11 @@ enum Mode {
 impl CalDavServer {
     pub async fn start() -> Self {
         Self::start_with_mode(Mode::Ordinary).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn start_with_password() -> Self {
+        Self::start_with_mode(Mode::Password).await
     }
 
     pub async fn start_oversized() -> Self {
@@ -93,12 +101,16 @@ impl Drop for CalDavServer {
 }
 
 fn route(request: &CalDavRequest, mode: Mode) -> Vec<u8> {
-    assert_eq!(
-        request.authorization.as_deref(),
-        Some("Bearer calendar-oauth-token"),
-        "CalDAV fixture requires the OAuth mock token"
-    );
+    let expected = match mode {
+        // reader@example.test:calendar-password
+        Mode::Password => "Basic cmVhZGVyQGV4YW1wbGUudGVzdDpjYWxlbmRhci1wYXNzd29yZA==",
+        _ => "Bearer calendar-oauth-token",
+    };
+    assert_eq!(request.authorization.as_deref(), Some(expected));
     let body = match (request.method.as_str(), request.path.as_str()) {
+        ("PROPFIND", "/redirect/") => {
+            return b"HTTP/1.1 301 Moved Permanently\r\nLocation: /dav/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        }
         ("PROPFIND", "/dav/" | "/.well-known/caldav")
             if matches!(mode, Mode::CrossOriginRedirect) =>
         {
@@ -143,6 +155,21 @@ fn route(request: &CalDavRequest, mode: Mode) -> Vec<u8> {
         }
         ("REPORT", "/calendars/person/primary/") => {
             r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:sync-token>token-2</d:sync-token></d:multistatus>"#.to_owned()
+        }
+        ("PUT", path) if path.starts_with("/calendars/person/primary/") && path.ends_with(".ics") => {
+            if !request.body.starts_with(b"BEGIN:VCALENDAR") {
+                return http_response(400, "Bad Request", b"", "text/plain");
+            }
+            if request.if_none_match.as_deref() == Some("*") {
+                return b"HTTP/1.1 201 Created\r\nETag: \"created\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+            }
+            if request.if_match.as_deref() == Some("\"created\"") {
+                return b"HTTP/1.1 204 No Content\r\nETag: \"edited\"\r\nConnection: close\r\n\r\n".to_vec();
+            }
+            return http_response(412, "Precondition Failed", b"", "text/plain");
+        }
+        ("DELETE", path) if path.ends_with(".ics") && request.if_match.as_deref() == Some("\"edited\"") => {
+            return b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec();
         }
         _ => return http_response(404, "Not Found", b"not found", "text/plain"),
     };
@@ -197,6 +224,8 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<C
     let path = first.next().unwrap_or_default().to_owned();
     let mut content_length = 0_usize;
     let mut authorization = None;
+    let mut if_match = None;
+    let mut if_none_match = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -206,6 +235,12 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<C
         }
         if name.eq_ignore_ascii_case("authorization") {
             authorization = Some(value.trim().to_owned());
+        }
+        if name.eq_ignore_ascii_case("if-match") {
+            if_match = Some(value.trim().to_owned());
+        }
+        if name.eq_ignore_ascii_case("if-none-match") {
+            if_none_match = Some(value.trim().to_owned());
         }
     }
     if content_length > MAX_REQUEST_BYTES.saturating_sub(header_end) {
@@ -226,6 +261,8 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<C
         method,
         path,
         authorization,
+        if_match,
+        if_none_match,
         body: bytes[header_end..header_end + content_length].to_vec(),
     })
 }
@@ -244,12 +281,16 @@ fn tls_acceptor() -> (TlsAcceptor, Vec<u8>) {
     server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let key = KeyPair::generate().unwrap();
     let certificate = server_params.signed_by(&key, &root).unwrap();
-    let tls = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(certificate.der().to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-        )
-        .unwrap();
+    let tls = ServerConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(certificate.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+    )
+    .unwrap();
     (TlsAcceptor::from(Arc::new(tls)), root.der().to_vec())
 }

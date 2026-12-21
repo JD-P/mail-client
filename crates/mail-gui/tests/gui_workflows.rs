@@ -35,16 +35,21 @@ fn caldav_worker_path() -> Option<PathBuf> {
         .parent()
         .into_iter()
         .flat_map(std::path::Path::ancestors)
-        .map(|directory| directory.join("lizard-mail-caldav-worker"))
+        .map(|directory| {
+            directory.join(format!(
+                "lizard-mail-caldav-worker{}",
+                std::env::consts::EXE_SUFFIX
+            ))
+        })
         .find(|candidate| candidate.is_file())
 }
 
 fn caldav_worker_sandbox_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             eprintln!(
-                "the fail-closed CalDAV worker is Linux-only; using the explicit integration-test adapter"
+                "no CalDAV sandbox on this target; using the explicit integration-test adapter"
             );
             return false;
         }

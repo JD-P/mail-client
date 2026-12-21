@@ -1,9 +1,9 @@
 # CalDAV synchronization isolation
 
-Status: protocol hardening, disposable Linux worker, backend isolation tests,
-and GUI/TUI end-to-end coverage implemented. Unsupported kernels and
-non-Linux platforms fail closed; embedders must explicitly select the named
-in-process escape hatch if they accept a weaker boundary.
+The managed engine requires Linux with Landlock and seccomp, macOS with
+Seatbelt, or Windows with LPAC and shared WAL support. If the worker cannot
+establish isolation, the operation fails closed. Only embedders can select
+the explicit in-process adapter.
 
 ## Current boundary
 
@@ -18,30 +18,52 @@ can add DER trust anchors or explicitly use only those anchors. There is no
 
 The GUI and TUI integration suites drive discovery and full synchronization
 through a real certificate-validating HTTPS server and an OAuth bearer-token
-mock. On a capable Linux kernel those operations cross the disposable worker.
-On a kernel without the required Landlock ABI, the suites first prove that the
-worker failed closed; only the GUI's feature-gated harness then uses the
-explicit in-process adapter to retain protocol-UI coverage. A hostile fixture
-advertises an over-budget XML response and proves that it is rejected before
-calendar state reaches the GUI.
+mock. With a packaged worker on a supported system those operations cross
+the disposable worker. On Linux without the required Landlock ABI, the tests
+check that the worker fails closed. The GUI's feature-gated harness then
+uses the explicit in-process adapter to exercise the interface. One fixture
+checks that the client rejects an oversized XML response before calendar
+state reaches the GUI.
 
 ## Disposable-worker boundary
 
 The managed CalDAV API launches one fresh `lizard-mail-caldav-worker` for
 each discovery, sync, create, update, or delete operation. Its supervisor must
 retain the credential store, frontend event stream, Tantivy writer, retry
-policy, and process lifecycle. As with IMAP, the request and response need a
-versioned, length-prefixed protocol, fixed wall/CPU/address-space/file limits,
-cleared environment, bounded stderr, and zeroized credential copies.
+policy, and process lifecycle. The worker uses a versioned, length-prefixed
+protocol with bounded frames, time and memory limits, a minimal environment,
+suppressed production stderr, and zeroized credential copies.
 
-Before launch the parent resolves the configured hostname, binds every
-server-controlled URL to the configured origin, and passes only the resolved
-addresses and the configured TLS server name. The worker's HTTP client uses
-only those addresses on the configured HTTPS port; redirects and hrefs are
-revalidated in the child. This prevents DNS rebinding during ordinary
-execution without pretending that Landlock's port rule is an IP allowlist.
+Before launch the parent resolves the configured hostname. It passes the
+resolved addresses and the configured TLS server name to the worker. The
+HTTP client uses only those addresses on the configured HTTPS port. The
+worker checks redirects and hrefs against the configured origin.
 
-The Linux sandbox reuses the IMAP worker's fail-closed guarantees:
+### macOS and Windows
+
+On macOS the child installs a deny-by-default Seatbelt policy before
+opening the database or a network connection. It can access metadata on
+the profile path, read and write the database and its WAL files, and make
+outbound TCP connections on the configured HTTPS port. It shares the IMAP
+worker's resource limits. It has no mail blob or download permissions.
+
+Windows starts the worker in a capability-free Less Privileged AppContainer
+with a separate calendar identity for each profile. The supervisor grants
+profile traversal and listing, access to the executable, and read/write
+access to the database and its WAL files. The worker checks its restrictions
+before reading the request and verifies the profile identity before opening
+the database. A single-process Job Object enforces CPU and memory limits.
+Windows has no equivalent of the Unix per-file size limit.
+
+The Windows worker has no direct network capability. A supervisor relay
+connects only to the resolved account addresses and port. It accepts no DNS
+routes. TLS, HTTP and calendar parsing run in the worker on both platforms.
+The desktop worker uses WebPKI roots by default. Private installations must
+supply additional DER trust anchors explicitly.
+
+### Linux
+
+The Linux sandbox reuses the IMAP worker's fail-closed guarantees.
 
 - Landlock ABI 6 filesystem, TCP-connect, signal, and abstract-Unix-socket
   restrictions;
@@ -54,23 +76,23 @@ The Linux sandbox reuses the IMAP worker's fail-closed guarantees:
 - fail-closed behavior on unsupported kernels, with an explicit in-process
   escape hatch only for embedders making that security decision themselves.
 
-The worker must publish durable change events through the parent's existing
-change cursor after exit. Crashes, malformed worker output, limit violations,
-and timeouts must leave already-cached mail and calendars usable and report a
-retryable account error without silently falling back in process.
+### Limits of isolation
 
-Landlock can restrict TCP destination ports but not destination addresses.
-Fully compromised worker code would therefore retain outbound TCP authority
-to other addresses on that one CalDAV port even though the ordinary HTTP stack
-is address-pinned. Filesystem policy likewise cannot grant table-level rights
-inside the shared Turso files. The boundary contains arbitrary filesystem,
-execution, signal, IPC, socket-family, and cross-port authority; database
-state returned by the child is bounded and checked, but remains recoverable
-state rather than a trusted security oracle.
+Landlock and Seatbelt restrict TCP destination ports here. The destination
+address check on those systems runs in the worker. A compromised worker
+could therefore connect to another address on that port. On all platforms
+the filesystem policy grants access to the shared Turso database as a whole.
+It cannot restrict access to individual tables.
+
+After the worker exits, the parent publishes durable changes through its
+existing change cursor and validates the response against database state.
+Crashes, malformed worker output, limit violations and timeouts must leave
+cached mail and calendars usable. The client reports a failure and never
+silently retries in process.
 
 ## Isolation tests
 
-The automated suite proves:
+The automated suite covers the following behavior across supported systems.
 
 - credential files, unrelated profile paths, outside paths, execution, UDP,
   and unlisted ports are denied while bounded calendar database writes work;
@@ -78,12 +100,18 @@ The automated suite proves:
   descendants while preserving ordinary worker threads, and applies its
   native denylist, while crashes, malformed frames, and wall-clock overruns
   remain ordinary bounded parent errors;
-- certificate-validated HTTPS discovery and synchronization work with the
-  credential supplied only in the bounded stdin frame;
+- certificate-validated HTTPS discovery, synchronization, event creation,
+  conditional updates and deletion use a credential supplied only in the
+  bounded stdin frame;
 - redirects and absolute hrefs cannot escape the configured origin, while
   DNS is resolved in the supervisor and pinned in the child; and
 - the GUI and TUI use the managed worker API rather than separate network
   implementations.
+
+The native desktop jobs run a sandbox probe on the packaged executable.
+Manual, scheduled and release jobs additionally exercise that executable
+against a private TLS server. The desktop HTTP transport can also be tested
+directly on Unix without requiring a native sandbox.
 
 Mutation infrastructure failures are deliberately reported as an unknown
 outcome and direct the caller to synchronize before retrying. A create request

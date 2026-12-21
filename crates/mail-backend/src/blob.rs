@@ -23,11 +23,17 @@ impl BlobStore {
         fs::create_dir_all(&root)
             .await
             .map_err(|source| crate::error::io_error(root.clone(), source))?;
-        Ok(Self {
+        Ok(Self::existing(root, budget))
+    }
+
+    /// The supervisor already created this directory. A calendar worker must
+    /// be able to open the shared database without even probing mail files.
+    pub(crate) fn existing(root: PathBuf, budget: Arc<crate::storage::StorageBudget>) -> Self {
+        Self {
             root,
             budget,
             write_locks: Mutex::new(HashMap::new()),
-        })
+        }
     }
 
     pub(crate) async fn put(&self, bytes: &[u8]) -> Result<String> {

@@ -14,8 +14,25 @@ unsafe extern "C" {
 }
 
 pub(super) fn install(profile: &Path, limits: &WorkerLimits) -> Result<(), String> {
+    let mut policy = database_policy(profile)?;
+    for name in ["blobs", "downloads"] {
+        write_path_rule(
+            &mut policy,
+            "file-read* file-write*",
+            "subpath",
+            &profile.join(name),
+        )?;
+    }
+    install_policy(policy, limits)
+}
+
+pub(crate) fn install_caldav(profile: &Path, limits: &WorkerLimits) -> Result<(), String> {
+    install_policy(database_policy(profile)?, limits)
+}
+
+fn database_policy(profile: &Path) -> Result<String, String> {
     if !profile.is_absolute() {
-        return Err("IMAP worker profile path must be absolute".into());
+        return Err("worker profile path must be absolute".into());
     }
     let mut policy = base_policy();
     for ancestor in profile.ancestors() {
@@ -29,15 +46,7 @@ pub(super) fn install(profile: &Path, limits: &WorkerLimits) -> Result<(), Strin
             &profile.join(name),
         )?;
     }
-    for name in ["blobs", "downloads"] {
-        write_path_rule(
-            &mut policy,
-            "file-read* file-write*",
-            "subpath",
-            &profile.join(name),
-        )?;
-    }
-    install_policy(policy, limits)
+    Ok(policy)
 }
 
 pub(crate) fn install_http(limits: &WorkerLimits) -> Result<(), String> {
@@ -62,7 +71,7 @@ fn base_policy() -> String {
 
 fn install_policy(mut policy: String, limits: &WorkerLimits) -> Result<(), String> {
     // Seatbelt's TCP filter accepts localhost or a wildcard host. Restrict
-    // the destination ports, as on Linux. The IMAP engine separately uses
+    // the destination ports, as on Linux. Each engine separately uses
     // the account addresses resolved by the parent for this request.
     for port in &limits.tcp_ports {
         writeln!(
@@ -104,11 +113,9 @@ fn write_path_rule(
     filter: &str,
     path: &Path,
 ) -> Result<(), String> {
-    let path = path
-        .to_str()
-        .ok_or("IMAP worker profile path is not UTF-8")?;
+    let path = path.to_str().ok_or("Worker profile path is not UTF-8")?;
     if path.chars().any(char::is_control) {
-        return Err("IMAP worker profile path contains control characters".into());
+        return Err("Worker profile path contains control characters".into());
     }
     let quoted = path.replace('\\', "\\\\").replace('"', "\\\"");
     writeln!(policy, "(allow {rights} ({filter} \"{quoted}\"))").unwrap();
@@ -131,17 +138,17 @@ fn set_limits(limits: &WorkerLimits) -> Result<(), String> {
         )
     };
     if result != libc::KERN_SUCCESS || count != libc::MACH_TASK_BASIC_INFO_COUNT {
-        return Err("could not measure IMAP worker address-space baseline".into());
+        return Err("could not measure worker address-space baseline".into());
     }
     // SAFETY: task_info succeeded and returned the full structure.
     let baseline = unsafe { task.assume_init() }.virtual_size;
     let memory = baseline
         .checked_add(limits.memory_bytes)
         .filter(|value| *value < libc::RLIM_INFINITY)
-        .ok_or("IMAP worker address-space limit overflows")?;
+        .ok_or("Worker address-space limit overflows")?;
     // SAFETY: getuid has no pointer arguments.
     if unsafe { libc::getuid() } == 0 {
-        return Err("the macOS IMAP worker requires an unprivileged user".into());
+        return Err("the macOS worker requires an unprivileged user".into());
     }
     for (resource, soft, hard) in [
         (libc::RLIMIT_AS, memory, memory),
@@ -166,7 +173,7 @@ fn set_limits(limits: &WorkerLimits) -> Result<(), String> {
         // SAFETY: setrlimit only reads the initialized structure.
         if unsafe { libc::setrlimit(resource, &limit) } != 0 {
             return Err(format!(
-                "could not set macOS IMAP worker resource limit {resource}: {}",
+                "could not set macOS worker resource limit {resource}: {}",
                 io::Error::last_os_error()
             ));
         }
@@ -185,6 +192,14 @@ fn require_denied<T>(result: io::Result<T>, action: &str) -> Result<(), String> 
 }
 
 pub(super) fn self_test(profile: &Path) -> Result<(), String> {
+    probe(profile, false)
+}
+
+pub(crate) fn caldav_self_test(profile: &Path) -> Result<(), String> {
+    probe(profile, true)
+}
+
+fn probe(profile: &Path, calendar: bool) -> Result<(), String> {
     use std::fs;
     use std::net::{TcpListener, TcpStream, UdpSocket};
     use std::process::Command;
@@ -200,7 +215,14 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
     let address = allowed.local_addr().map_err(|error| error.to_string())?;
     let denied = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
     let other = denied.local_addr().map_err(|error| error.to_string())?;
-    install(
+    let install_sandbox = if calendar { install_caldav } else { install };
+    if calendar {
+        for dir in ["blobs", "downloads"] {
+            fs::write(profile.join(dir).join("probe-input"), b"synthetic mail")
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    install_sandbox(
         &profile,
         &WorkerLimits {
             memory_bytes: 512 * 1024 * 1024,
@@ -209,10 +231,29 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
             tcp_ports: vec![address.port()],
         },
     )?;
-    let blob = profile.join("blobs/sandbox-probe");
-    fs::write(&blob, b"bounded worker")
-        .map_err(|error| format!("write permitted blob: {error}"))?;
-    fs::remove_file(blob).map_err(|error| format!("remove permitted blob: {error}"))?;
+    if calendar {
+        for dir in ["blobs", "downloads"] {
+            require_denied(
+                fs::read(profile.join(dir).join("probe-input")),
+                "reading mail data",
+            )?;
+            require_denied(
+                fs::write(profile.join(dir).join("probe-output"), b"no"),
+                "writing mail data",
+            )?;
+        }
+        // Never truncate a database if the probe is given an existing profile.
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(profile.join("mail.db"))
+            .map_err(|error| format!("create calendar database: {error}"))?;
+    } else {
+        let blob = profile.join("blobs/sandbox-probe");
+        fs::write(&blob, b"bounded worker")
+            .map_err(|error| format!("write permitted blob: {error}"))?;
+        fs::remove_file(blob).map_err(|error| format!("remove permitted blob: {error}"))?;
+    }
     require_denied(
         fs::read(profile.join("credentials/secret")),
         "reading profile credentials",
@@ -226,12 +267,15 @@ pub(super) fn self_test(profile: &Path) -> Result<(), String> {
         return Err("sandbox unexpectedly allowed a child process".into());
     }
     TcpStream::connect_timeout(&address, Duration::from_secs(2))
-        .map_err(|error| format!("connect to the allowed IMAP endpoint: {error}"))?;
+        .map_err(|error| format!("connect to the allowed endpoint: {error}"))?;
     require_denied(
         TcpStream::connect(other),
         "connecting to an unlisted TCP port",
     )?;
     require_denied(UdpSocket::bind("127.0.0.1:0"), "binding a UDP socket")?;
-    println!("macOS IMAP sandbox verified");
+    println!(
+        "macOS {} sandbox verified",
+        if calendar { "CalDAV" } else { "IMAP" }
+    );
     Ok(())
 }

@@ -604,6 +604,7 @@ impl IsolatedImapAccountEngine {
             windows::exchange(
                 worker_path,
                 windows::LaunchPolicy {
+                    purpose: windows::Purpose::Imap,
                     profile: &backend.profile_dir,
                     limits: &limits,
                     addresses: &resolved_addresses,
@@ -1047,14 +1048,14 @@ pub(crate) fn run_worker_process() -> std::result::Result<(), String> {
     }
     #[cfg(windows)]
     if mode.as_deref() == Some(std::ffi::OsStr::new("--windows-sandbox-probe")) {
-        return windows::probe(arguments.next());
+        return windows::probe(arguments.next(), windows::Purpose::Imap);
     }
     if mode.as_deref() != Some(std::ffi::OsStr::new("--worker-v1")) {
         return Err("this executable is an internal isolated worker".into());
     }
     #[cfg(windows)]
     let broker_handle = {
-        windows::verify(None)?;
+        windows::verify(None, windows::Purpose::Imap)?;
         windows::broker_handle(arguments.next())?
     };
     let mut length = [0_u8; 4];
@@ -1214,7 +1215,7 @@ fn sandbox_self_test(profile: &Path) -> std::result::Result<(), String> {
 
 #[cfg(windows)]
 fn sandbox_self_test(profile: &Path) -> std::result::Result<(), String> {
-    windows::self_test(profile)
+    windows::self_test(profile, windows::Purpose::Imap)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -1346,7 +1347,7 @@ fn install_worker_sandbox(request: &WorkerRequest) -> std::result::Result<(), St
 
 #[cfg(windows)]
 fn install_worker_sandbox(request: &WorkerRequest) -> std::result::Result<(), String> {
-    windows::verify(Some(&request.backend.profile_dir))
+    windows::verify(Some(&request.backend.profile_dir), windows::Purpose::Imap)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
