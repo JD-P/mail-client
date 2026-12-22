@@ -255,6 +255,7 @@ pub(crate) struct Inner {
     pub(crate) events: broadcast::Sender<BackendEvent>,
     download_locks: Mutex<HashMap<MessageId, Weak<Mutex<()>>>>,
     connection_locks: Mutex<HashMap<AccountId, Weak<RwLock<()>>>>,
+    pub(crate) carddav_gate: Mutex<()>,
     automation_reevaluation: Mutex<()>,
     automation_reevaluation_requested: AtomicBool,
 }
@@ -440,6 +441,7 @@ impl Backend {
                 events,
                 download_locks: Mutex::new(HashMap::new()),
                 connection_locks: Mutex::new(HashMap::new()),
+                carddav_gate: Mutex::new(()),
                 automation_reevaluation: Mutex::new(()),
                 automation_reevaluation_requested: AtomicBool::new(false),
             }),
@@ -1111,7 +1113,7 @@ impl Backend {
         }
         let mut rows = connection
             .query(
-                "SELECT EXISTS(SELECT 1 FROM accounts WHERE credential_ref = ?1), EXISTS(SELECT 1 FROM smtp_accounts WHERE credential_ref = ?1), EXISTS(SELECT 1 FROM calendar_accounts WHERE credential_ref = ?1), EXISTS(SELECT 1 FROM openpgp_secret_key_providers WHERE credential_ref = ?1)",
+                "SELECT EXISTS(SELECT 1 FROM accounts WHERE credential_ref = ?1), EXISTS(SELECT 1 FROM smtp_accounts WHERE credential_ref = ?1), EXISTS(SELECT 1 FROM calendar_accounts WHERE credential_ref = ?1), EXISTS(SELECT 1 FROM openpgp_secret_key_providers WHERE credential_ref = ?1), EXISTS(SELECT 1 FROM carddav_accounts WHERE credential_ref = ?1)",
                 (reference,),
             )
             .await?;
@@ -1121,7 +1123,8 @@ impl Backend {
         let shared = row.get::<bool>(0)?
             || row.get::<bool>(1)?
             || row.get::<bool>(2)?
-            || row.get::<bool>(3)?;
+            || row.get::<bool>(3)?
+            || row.get::<bool>(4)?;
         drop(rows);
         if shared {
             return Ok(false);
@@ -6151,6 +6154,22 @@ impl Contacts {
             transaction.rollback().await?;
             return Err(not_found("contact", id));
         }
+        // An explicitly edited contact now belongs to the user. A later
+        // directory sync may neither discard it nor re-add removed addresses.
+        transaction
+            .execute(
+                "DELETE FROM carddav_automatic WHERE contact_id = ?1",
+                (id.to_string(),),
+            )
+            .await?;
+        for previous in previous_addresses.keys().filter(|a| !unique.contains(*a)) {
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO carddav_ignored(address) VALUES (?1)",
+                    (previous.clone(),),
+                )
+                .await?;
+        }
         transaction
             .execute(
                 "DELETE FROM contact_addresses WHERE contact_id = ?1",
@@ -6296,6 +6315,12 @@ impl Contacts {
                 r#"INSERT OR IGNORE INTO meta_contact_remote_members(meta_contact_id, contact_id)
                 SELECT meta_contact_id, ?1
                 FROM meta_contact_remote_members WHERE contact_id = ?2"#,
+                (target_id.to_string(), source_id.to_string()),
+            )
+            .await?;
+        transaction
+            .execute(
+                "DELETE FROM carddav_automatic WHERE contact_id IN (?1,?2)",
                 (target_id.to_string(), source_id.to_string()),
             )
             .await?;
@@ -6461,6 +6486,10 @@ impl Contacts {
             affected.push(parse_id(row.get::<String>(0)?, "message")?);
         }
         drop(rows);
+        transaction.execute(
+            "INSERT OR IGNORE INTO carddav_ignored(address) SELECT address FROM contact_addresses WHERE contact_id = ?1",
+            (id.to_string(),),
+        ).await?;
         let changed = transaction
             .execute("DELETE FROM contacts WHERE id = ?1", (id.to_string(),))
             .await?;
@@ -8949,7 +8978,7 @@ fn parse_vcards(bytes: &[u8]) -> Result<Vec<NewContact>> {
     Ok(contacts)
 }
 
-fn unescape_vcard(value: &str) -> Result<String> {
+pub(crate) fn unescape_vcard(value: &str) -> Result<String> {
     let mut output = String::with_capacity(value.len());
     let mut characters = value.chars();
     while let Some(character) = characters.next() {
@@ -8973,7 +9002,7 @@ fn unescape_vcard(value: &str) -> Result<String> {
     Ok(output)
 }
 
-fn escape_vcard(value: &str) -> String {
+pub(crate) fn escape_vcard(value: &str) -> String {
     value
         .replace('\\', "\\\\")
         .replace('\n', "\\n")
@@ -8982,7 +9011,7 @@ fn escape_vcard(value: &str) -> String {
         .replace(';', "\\;")
 }
 
-async fn insert_contact_history_on(
+pub(crate) async fn insert_contact_history_on(
     connection: &Connection,
     contact_id: ContactId,
     address: &ContactAddress,

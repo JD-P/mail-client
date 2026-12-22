@@ -59,7 +59,7 @@ artifacts contain the same Linux formats and are retained for 30 days.
 
 There is deliberately no loose `lizard-mail-tui` download. A functioning and
 secure installation is a matched set of five executables: the interactive
-client plus the HTML-render, IMAP-sync, CalDAV-sync and ZIP-inspection workers.
+client plus the HTML-render, IMAP-sync, shared CalDAV/CardDAV and ZIP-inspection workers.
 Publishing the client alone would invite version skew at the process
 boundaries. The portable archive keeps all five executables together:
 

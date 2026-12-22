@@ -39,6 +39,14 @@ mail_operations! {
         Read shortcuts() -> Vec<FolderShortcut>;
         Local bind_shortcut(digit: u8, folder_id: FolderId) -> FolderShortcut;
     }
+    carddav CardDavClient {
+        Read directory() -> CardDavDirectory;
+        Admin remove_account(id: CardDavId) -> ();
+        Admin set_mode(book: CardDavId, mode: CardDavMode) -> ();
+        Write review(card: CardDavId, address: String, approve: bool) -> ();
+        Write sync(id: CardDavId) -> ();
+        Write change(id: CardDavId, change: CardDavChange) -> ();
+    }
     contacts Contacts {
         Write add(contact: NewContact) -> Contact;
         Write add_with_relationship(contact: NewContact, relationship: crate::NewContactRelationship) -> Contact;

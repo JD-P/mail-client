@@ -46,6 +46,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::{IsolatedHtmlRenderer, RenderedPage};
+pub mod carddav;
 
 /// Default interval between automatic background synchronizations.
 const DEFAULT_AUTO_SYNC_INTERVAL: StdDuration = StdDuration::from_secs(5 * 60);
@@ -96,6 +97,7 @@ pub enum Screen {
     SavedViews,
     SavedViewEdit,
     Contacts,
+    CardDav,
     ContactEdit,
     ContactHistory,
     ContactMerge,
@@ -1034,6 +1036,10 @@ struct ReaderHtmlTask {
 }
 
 pub enum AppCommand {
+    AddressBooks,
+    DirectoryKey(crossterm::event::KeyEvent),
+    DirectoryPaste(Zeroizing<String>),
+    CompleteRecipient(usize),
     Quit,
     Next,
     Previous,
@@ -1318,6 +1324,7 @@ pub struct MailApp {
     pub similarity_selected: usize,
     similarity_return_screen: Option<Screen>,
     pub contacts: Vec<Contact>,
+    pub directory: carddav::State,
     pub contact_relationships: HashMap<ContactId, ContactRelationship>,
     pub contact_editor: Option<ContactEditor>,
     pub meta_contacts: Vec<MetaContact>,
@@ -1492,8 +1499,10 @@ impl MailApp {
             .unwrap_or(false);
         let server_events =
             matches!(backend, Backend::Http(_)).then(|| backend.events().subscribe());
+        let directory = carddav::State::open(&backend).await;
         let mut app = Self {
             backend,
+            directory,
             screen,
             previous_screen: Screen::Queue(WorkflowView::WarmAction),
             threads: Vec::new(),
@@ -1649,6 +1658,7 @@ impl MailApp {
 
     pub async fn refresh(&mut self) -> Result<()> {
         match self.screen {
+            Screen::CardDav => self.directory.reload(&self.backend).await?,
             Screen::Queue(workflow) => {
                 self.threads = self
                     .backend
@@ -1794,6 +1804,13 @@ impl MailApp {
         }
         self.status = None;
         match command {
+            AppCommand::AddressBooks => {
+                self.directory.reload(&self.backend).await?;
+                self.screen = Screen::CardDav;
+            }
+            AppCommand::DirectoryKey(key) => self.directory_key(key).await?,
+            AppCommand::DirectoryPaste(value) => self.directory.paste(&value),
+            AppCommand::CompleteRecipient(i) => self.complete_recipient(i),
             AppCommand::Quit => {
                 if let Some(worker) = &self.smtp_worker {
                     worker.cancellation.cancel();
@@ -2127,9 +2144,20 @@ impl MailApp {
     /// Collect a finished synchronization, schedule the next automatic sync
     /// when its interval has elapsed, and start the next queued account.
     pub async fn poll_background_tasks(&mut self) -> Result<()> {
+        self.poll_directory().await?;
         if let Some(events) = &mut self.server_events {
             let mut changed = false;
+            let mut directory_changed = false;
+            let mut directory_status = false;
             while let Some(event) = events.try_recv() {
+                directory_status |= self.screen == Screen::CardDav
+                    && event
+                        .as_ref()
+                        .is_ok_and(|event| event.kind == "carddav_status");
+                directory_changed |= event.as_ref().map_or(true, |event| {
+                    event.kind.starts_with("contact_")
+                        || matches!(event.kind.as_str(), "carddav_changed" | "contacts_merged")
+                });
                 changed |= event.map_or(true, |event| {
                     [
                         "message_",
@@ -2144,7 +2172,13 @@ impl MailApp {
                     .any(|prefix| event.kind.starts_with(prefix))
                 });
             }
-            if changed
+            if directory_changed {
+                self.refresh_contacts().await?;
+            }
+            if directory_changed || directory_status {
+                self.directory.reload(&self.backend).await?;
+            }
+            if (changed || directory_changed)
                 && matches!(
                     self.screen,
                     Screen::Queue(_)
@@ -9596,6 +9630,7 @@ impl MailApp {
                 self.refresh_meta_contacts().await?;
                 self.clamp_selection();
             }
+            Screen::CardDav => self.screen = Screen::Contacts,
             Screen::Reader | Screen::Contacts | Screen::Help | Screen::Accounts => {
                 if self.screen == Screen::Reader {
                     self.cancel_reader_tasks();

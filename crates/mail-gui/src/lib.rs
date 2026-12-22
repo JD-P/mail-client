@@ -1,5 +1,6 @@
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 mod initial_setup;
+mod carddav;
 mod account_focus;
 mod account_text_menu;
 use iced::{
@@ -326,6 +327,7 @@ enum Screen {
     Folders,
     FolderEdit,
     Contacts,
+    CardDav,
     ContactEdit,
     ContactHistory,
     ContactKeys,
@@ -1429,6 +1431,7 @@ struct App {
     account_states: HashMap<AccountId, ImapAccountSyncState>,
     account_sync_errors: HashMap<AccountId, String>,
     initial_contacts: Option<initial_setup::Review>,
+    carddav: carddav::State,
     syncing_accounts: HashSet<AccountId>,
     sync_queue: VecDeque<AccountId>,
     last_auto_sync: Instant,
@@ -1581,6 +1584,7 @@ impl App {
             account_states: HashMap::new(),
             account_sync_errors: HashMap::new(),
             initial_contacts: None,
+            carddav: carddav::State::default(),
             syncing_accounts: HashSet::new(),
             sync_queue: VecDeque::new(),
             last_auto_sync: Instant::now(),
@@ -2120,6 +2124,7 @@ enum UiMessage {
     FolderToggleSubscription(FolderId),
     FolderBindShortcut(FolderId, u8),
     OpenContacts,
+    CardDav(carddav::Event),
     ContactManagementLoaded(Result<ContactManagementData, String>),
     ContactManagementRefreshed(Screen, Result<ContactManagementData, String>),
     ContactNew,
@@ -2364,6 +2369,9 @@ fn update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
     if app.screen != Screen::OpenPgpSettings {
         app.key_export = None;
     }
+    if app.screen != Screen::CardDav {
+        app.carddav.leave();
+    }
     task
 }
 
@@ -2516,10 +2524,11 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                     return connection::open(app, Some(error));
                 }
             }
+            let directory = carddav::refresh(app, false);
             if begin_sync {
-                Task::batch([review, start_next_account_sync(app)])
+                Task::batch([review, start_next_account_sync(app), directory])
             } else {
-                Task::none()
+                directory
             }
         }
         UiMessage::Connection(event) => connection::update(app, event),
@@ -4642,18 +4651,23 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             Task::none()
         }
         UiMessage::ComposeToChanged(value) => {
+            app.carddav.recipient = Some(0);
             update_composer_text(app, |composer| composer.to = value)
         }
         UiMessage::ComposeCcChanged(value) => {
+            app.carddav.recipient = Some(1);
             update_composer_text(app, |composer| composer.cc = value)
         }
         UiMessage::ComposeBccChanged(value) => {
+            app.carddav.recipient = Some(2);
             update_composer_text(app, |composer| composer.bcc = value)
         }
         UiMessage::ComposeSubjectChanged(value) => {
+            app.carddav.recipient = None;
             update_composer_text(app, |composer| composer.subject = value)
         }
         UiMessage::ComposeBodyAction(action) => {
+            app.carddav.recipient = None;
             if let Some(composer) = app.composer.as_mut() {
                 composer.body.perform(action);
                 composer.dirty = true;
@@ -5305,6 +5319,7 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 UiMessage::FolderChanged,
             )
         }
+        UiMessage::CardDav(event) => carddav::update(app, event),
         UiMessage::OpenContacts => {
             let Some(backend) = app.backend.clone() else {
                 return Task::none();
@@ -7605,6 +7620,17 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 .map(|event| event.kind.as_str())
                 .collect::<HashSet<_>>();
             let mut tasks = vec![app.notifications.handle(backend.clone(), &events)];
+            if kinds.contains("carddav_changed") {
+                tasks.push(carddav::refresh(app, true));
+                tasks.push(refresh_active_reader_toolbar(app));
+                tasks.extend(reload_all_queues(app));
+            } else if app.screen == Screen::CardDav
+                && kinds.iter().any(|k| {
+                    k.starts_with("contact_") || matches!(*k, "contacts_merged" | "carddav_status")
+                })
+            {
+                tasks.push(carddav::refresh(app, false));
+            }
             let reconciled = events
                 .iter()
                 .filter(|event| event.kind == "message_copies_reconciled")
@@ -7707,6 +7733,7 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             }
             if kinds.iter().any(|kind| {
                 kind.starts_with("contact_")
+                    || kind == &"carddav_changed"
                     || kind == &"contacts_merged"
                     || kind.starts_with("meta_contact_")
             }) && matches!(
@@ -7794,6 +7821,7 @@ fn view(app: &App) -> Element<'_, UiMessage> {
         Screen::Folders => folders_view(app),
         Screen::FolderEdit => folder_editor_view(app),
         Screen::Contacts => contacts_view(app),
+        Screen::CardDav => carddav::view(app),
         Screen::ContactEdit => contact_editor_view(app),
         Screen::ContactHistory => contact_history_view(app),
         Screen::ContactKeys => contact_keys_view(app),
@@ -8081,6 +8109,7 @@ fn sidebar(app: &App) -> Element<'_, UiMessage> {
                     | Screen::MetaContactEdit
                     | Screen::MetaContactMembers
                     | Screen::MailingListSuggestions
+                    | Screen::CardDav
             ),
             SUCCESS,
         ))
@@ -8920,6 +8949,7 @@ fn compose_view(app: &App) -> Element<'_, UiMessage> {
             .padding(9)
             .size(13)
             .style(search_style),
+        carddav::suggestions(app, composer),
         text_input("Subject", &composer.subject)
             .on_input(UiMessage::ComposeSubjectChanged)
             .padding(10)
@@ -9856,6 +9886,10 @@ fn contacts_view(app: &App) -> Element<'_, UiMessage> {
         .padding([8, 10])
         .style(nav_button(false, FYI))
         .on_press(UiMessage::OpenMailingListSuggestions),
+        button(text("CardDAV").size(11))
+            .padding([8, 10])
+            .style(nav_button(false, COLD))
+            .on_press(UiMessage::CardDav(carddav::Event::Open)),
         button(text("Import / export").size(11))
             .padding([8, 10])
             .style(nav_button(false, COLD))
@@ -14395,7 +14429,7 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
     if modifiers.control() || modifiers.alt() || modifiers.logo() {
         return Task::none();
     }
-    if app.screen == Screen::AccountEdit
+    if matches!(app.screen, Screen::AccountEdit | Screen::CardDav)
         && matches!(key.as_ref(), Key::Named(Named::Tab))
     {
         return account_focus::count(modifiers.shift());
@@ -14412,7 +14446,10 @@ fn handle_keyboard(app: &mut App, event: keyboard::Event) -> Task<UiMessage> {
         return Task::none();
     }
     if matches!(key.as_ref(), Key::Named(Named::Escape)) {
-        if app.screen == Screen::OpenPgpSettings && app.key_export.is_some() {
+        if app.screen == Screen::CardDav {
+            let event = app.carddav.escape();
+            return update(app, event);
+        } else if app.screen == Screen::OpenPgpSettings && app.key_export.is_some() {
             return update(app, UiMessage::CancelSecretKeyExport);
         } else if app.screen == Screen::Waiting {
             return waiting::update(app, waiting::Event::Dismiss);

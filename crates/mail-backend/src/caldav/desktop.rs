@@ -243,6 +243,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn carddav_desktop_tls_discovers_and_fetches_only_changed_cards() {
+        let server = CalDavServer::start().await;
+        let (_dir, engine, _) = setup(&server, config(&server)).await;
+        let books = engine.backend.carddav();
+        let id = books
+            .add_account(
+                "People".into(),
+                server.base_url.replace("/dav/", "/book/"),
+                "reader@example.test".into(),
+                ImapCredential::OAuth2 {
+                    access_token: SecretValue::new("calendar-oauth-token"),
+                },
+            )
+            .await
+            .unwrap();
+        let endpoint = books.endpoint(id).await.unwrap();
+        engine.run_carddav(endpoint.clone(), None).await.unwrap();
+        engine.run_carddav(endpoint, None).await.unwrap();
+        let data = books.directory().await.unwrap();
+        assert_eq!(data.cards[0].emails[0].address, "alice@example.test");
+        assert!(!data.cards[0].emails[0].trusted);
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| String::from_utf8_lossy(&r.body).contains("addressbook-multiget"))
+                .count(),
+            1
+        );
+        assert!(requests
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains("<d:sync-token>abc")));
+    }
+
+    #[tokio::test]
     async fn desktop_https_preserves_dav_methods_and_preconditions() {
         let server = CalDavServer::start().await;
         let (_dir, engine, id) = setup(&server, config(&server)).await;

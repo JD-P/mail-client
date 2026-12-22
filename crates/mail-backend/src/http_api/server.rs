@@ -642,6 +642,8 @@ async fn run_server_with_listener(
         let _ = smtp.run(tokio_util::sync::CancellationToken::new()).await;
     });
     let sync_gate = Arc::new(tokio::sync::Mutex::new(()));
+    let directory = backend.carddav();
+    tokio::spawn(async move { directory.poll().await });
     if !local {
         tokio::spawn(sync_remote_profile(backend.clone(), sync_gate.clone()));
     }
@@ -1005,6 +1007,7 @@ impl Server {
 fn expensive_operation(operation: &str) -> bool {
     (operation.starts_with("imap/") && !matches!(operation, "imap/state" | "imap/mailbox_states"))
         || operation.starts_with("caldav/")
+        || operation.starts_with("carddav/")
         || matches!(
             operation,
             "filter_rules/preview"

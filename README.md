@@ -108,6 +108,10 @@ renderer. Local frontends launch its authenticated loopback HTTP service
 automatically; see [remote backend deployment](docs/remote-backend.md) for the
 explicit pairing and reverse-proxy model.
 
+Connect a [CardDAV address book](spec/carddav.md) from **Contacts → CardDAV**
+in the GUI or press `s` in Contacts in the TUI. Synced addresses appear in
+recipient suggestions. By default, you choose which addresses enter Warm.
+
 This is a working initial engine, **not a finished implementation of the entire
 requested profile**. All 155 requested Support/Bounded entries are mapped in
 [implementation status](docs/implementation-status.md), with a machine-readable

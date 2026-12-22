@@ -92,6 +92,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &MailApp) {
         Screen::SavedViews => draw_saved_views(frame, app, areas[1]),
         Screen::SavedViewEdit => draw_saved_view_editor(frame, app, areas[1]),
         Screen::Contacts => draw_contacts(frame, app, areas[1]),
+        Screen::CardDav => app.directory.draw(frame, areas[1]),
         Screen::ContactEdit => draw_contact_editor(frame, app, areas[1]),
         Screen::MetaContacts => draw_meta_contacts(frame, app, areas[1]),
         Screen::MetaContactEdit => draw_meta_contact_editor(frame, app, areas[1]),
@@ -1377,6 +1378,27 @@ fn draw_compose(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     let Some(editor) = &app.compose_editor else {
         frame.render_widget(Paragraph::new("No draft is open"), area);
         return;
+    };
+    let suggestions = app.directory.suggestions(editor);
+    let area = if !suggestions.is_empty() && area.height >= 21 {
+        let count = suggestions.len().min((area.height - 20) as usize);
+        let [fields, choices] =
+            Layout::vertical([Constraint::Min(20), Constraint::Length(count as u16)]).areas(area);
+        let lines = suggestions
+            .iter()
+            .take(count)
+            .enumerate()
+            .map(|(i, (name, address))| {
+                Line::from(format!("F{}  {address}    {name}  ·  CardDAV", i + 1))
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().fg(Color::Cyan)),
+            choices,
+        );
+        fields
+    } else {
+        area
     };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -6138,7 +6160,8 @@ fn draw_footer(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         Screen::OnboardingEdit => {
             "type name · Ctrl-R route · Ctrl-K kind · Ctrl-N notify · Ctrl-O remote images · Enter save"
         }
-        Screen::Contacts => "j/k move · n new · Enter/e edit · b memberships · g groups/lists · Esc back",
+        Screen::Contacts => "s CardDAV · j/k move · n new · Enter/e edit · b memberships · g groups/lists · Esc back",
+        Screen::CardDav => app.directory.help(),
         Screen::ContactGroups => "j/k move · Space/Enter toggle membership · Esc contacts",
         Screen::MetaContacts => {
             "j/k move · n group · l list · Enter/e edit · m members · s suggestions · d remove · Esc"
@@ -6420,6 +6443,7 @@ fn screen_title(app: &MailApp) -> &'static str {
         Screen::SavedViews => "SEARCH / SAVED VIEWS",
         Screen::SavedViewEdit => "SEARCH / SAVED VIEW EDITOR",
         Screen::Contacts => "CONTACTS",
+        Screen::CardDav => "CARDDAV ADDRESS BOOKS",
         Screen::MetaContacts => "CONTACTS / GROUPS AND LISTS",
         Screen::MetaContactEdit => "CONTACTS / META-CONTACT EDITOR",
         Screen::MetaContactMembers => "CONTACTS / META-CONTACT MEMBERS",

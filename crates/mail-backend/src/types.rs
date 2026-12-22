@@ -2277,6 +2277,7 @@ pub enum ContactProvenanceKind {
     #[default]
     Manual,
     VcardImport,
+    CardDav,
     OnboardingSuggestion,
 }
 

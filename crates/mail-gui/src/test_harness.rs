@@ -290,6 +290,20 @@ impl GuiHarness {
         self.dispatch(UiMessage::ReadRestricted(id)).await
     }
 
+    /// Exercise the Contacts entry point and the CardDAV account form.
+    pub async fn open_address_books(&mut self) -> Result<(), String> {
+        self.dispatch(UiMessage::OpenContacts).await?;
+        self.dispatch(UiMessage::CardDav(carddav::Event::Open))
+            .await
+    }
+
+    pub async fn start_carddav_account(&mut self) -> Result<(), String> {
+        self.dispatch(UiMessage::CardDav(carddav::Event::Add))
+            .await?;
+        self.dispatch(UiMessage::CardDav(carddav::Event::Save))
+            .await
+    }
+
     /// Open the calendar-management screen and settle its backend load.
     pub async fn open_calendars(&mut self) -> Result<(), String> {
         self.dispatch(UiMessage::OpenCalendars).await
@@ -482,6 +496,7 @@ fn screen_name(screen: Screen) -> &'static str {
         Screen::Storage => "storage",
         Screen::Preferences => "preferences",
         Screen::Help => "help",
+        Screen::CardDav => "carddav",
     }
 }
 

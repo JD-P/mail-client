@@ -1,4 +1,4 @@
-//! Disposable process boundary for hostile CalDAV servers and calendar data.
+//! Shared disposable DAV process boundary for calendars and address books.
 //!
 //! The supervisor resolves the explicitly configured HTTPS origin and one
 //! credential, then launches a fresh worker for each operation. The worker is
@@ -89,6 +89,35 @@ pub struct IsolatedCalDavEngine {
 }
 
 impl IsolatedCalDavEngine {
+    /// Synchronize the selected CardDAV account with explicit worker and TLS settings.
+    pub async fn sync_address_books(&self, id: crate::CardDavId) -> Result<()> {
+        let _guard = self.backend.inner.carddav_gate.lock().await;
+        self.carddav(id, None).await
+    }
+
+    pub(crate) async fn carddav(
+        &self,
+        id: uuid::Uuid,
+        change: Option<crate::CardDavChange>,
+    ) -> Result<()> {
+        let op = WorkerOperation::CardDav {
+            change: change.clone(),
+        };
+        let account = CalendarAccountId::from_uuid(id);
+        let result = if change.is_some() {
+            self.execute_mutation(account, op).await?
+        } else {
+            self.execute_read(account, op).await?
+        };
+        let WorkerResult::AddressBooks { changed } = result else {
+            return Err(wrong_result());
+        };
+        if changed {
+            self.backend.schedule_heuristic_reevaluation();
+        }
+        Ok(())
+    }
+
     pub fn new(
         backend: Backend,
         credentials: Arc<dyn CalDavCredentialProvider>,
@@ -310,7 +339,7 @@ impl IsolatedCalDavEngine {
         match (outcome, publish) {
             (Ok(result), Ok(())) => Ok(result),
             (Err(error), Ok(())) if error.infrastructure => Err(BackendError::Conflict(format!(
-                "calendar server mutation outcome is unknown; synchronize before retrying: {}",
+                "DAV server mutation outcome is unknown; synchronize before retrying: {}",
                 error.detail
             ))),
             (Err(error), Ok(())) => Err(error.into_backend_error()),
@@ -323,10 +352,8 @@ impl IsolatedCalDavEngine {
         account_id: CalendarAccountId,
         operation: WorkerOperation,
     ) -> std::result::Result<WorkerResult, WorkerFailure> {
-        let account = self
-            .backend
-            .calendar_accounts()
-            .get(account_id)
+        let account = operation
+            .account(&self.backend, account_id)
             .await
             .map_err(WorkerFailure::operation)?;
         let endpoint = validated_endpoint(&account.base_url).map_err(WorkerFailure::operation)?;
@@ -645,6 +672,9 @@ struct WorkerRequest {
 
 #[derive(Serialize, Deserialize)]
 enum WorkerOperation {
+    CardDav {
+        change: Option<crate::CardDavChange>,
+    },
     Discover,
     SyncCalendar {
         calendar_id: CalendarId,
@@ -662,9 +692,23 @@ enum WorkerOperation {
     },
 }
 
+impl WorkerOperation {
+    async fn account(
+        &self,
+        backend: &Backend,
+        id: CalendarAccountId,
+    ) -> Result<crate::CalendarAccount> {
+        match self {
+            Self::CardDav { .. } => backend.carddav().endpoint(id.as_uuid()).await,
+            _ => backend.calendar_accounts().get(id).await,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 enum WorkerResult {
     Done,
+    AddressBooks { changed: bool },
     Sync(CalendarSyncReport),
     Event(CalendarEventId),
 }
@@ -914,7 +958,21 @@ async fn run_worker_request(
     // inside the calendar sandbox. No DKIM lookups run in this process.
     request.backend.dkim_dns = crate::DkimDnsResolver::Quad9Tls;
     let backend = Backend::open_sync_worker(request.backend, request.observed_storage).await?;
-    let account = backend.calendar_accounts().get(request.account_id).await?;
+    // Worker connections skip schema migration. CardDAV depends on the
+    // same cascading deletes as the main connection when a card disappears.
+    if matches!(&request.operation, WorkerOperation::CardDav { .. }) {
+        backend
+            .inner
+            .connection
+            .lock()
+            .await
+            .execute("PRAGMA foreign_keys = ON", ())
+            .await?;
+    }
+    let account = request
+        .operation
+        .account(&backend, request.account_id)
+        .await?;
     if account.base_url != request.configured_base_url
         || account.credential_ref != request.credential_reference
     {
@@ -942,6 +1000,10 @@ async fn run_worker_request(
         request.resolved_addresses,
     )?;
     match request.operation {
+        WorkerOperation::CardDav { change } => engine
+            .run_carddav(account, change)
+            .await
+            .map(|changed| WorkerResult::AddressBooks { changed }),
         WorkerOperation::Discover => engine
             .discover(request.account_id)
             .await

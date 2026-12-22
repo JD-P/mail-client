@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 #[cfg(any(target_os = "macos", windows, test))]
 mod desktop;
+pub(crate) mod carddav;
 
 const MAX_NAME_BYTES: usize = 512;
 const MAX_URL_BYTES: usize = 8 * 1024;

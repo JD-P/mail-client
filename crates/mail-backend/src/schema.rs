@@ -64,6 +64,35 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
             );
             CREATE INDEX IF NOT EXISTS jmap_email_message ON jmap_email(message_id);
 
+            CREATE TABLE IF NOT EXISTS carddav_accounts (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL,
+                username TEXT NOT NULL, credential_ref TEXT NOT NULL,
+                last_error TEXT, last_sync INTEGER, created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS carddav_books (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES carddav_accounts(id) ON DELETE CASCADE,
+                url TEXT NOT NULL, name TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'review' CHECK(mode IN ('review','directory','automatic')),
+                token TEXT, revision INTEGER NOT NULL DEFAULT 0, last_sync INTEGER,
+                UNIQUE(account_id, url)
+            );
+            CREATE TABLE IF NOT EXISTS carddav_cards (
+                id TEXT PRIMARY KEY,
+                book_id TEXT NOT NULL REFERENCES carddav_books(id) ON DELETE CASCADE,
+                url TEXT NOT NULL, etag TEXT NOT NULL, raw TEXT NOT NULL, name TEXT NOT NULL,
+                UNIQUE(book_id, url)
+            );
+            CREATE TABLE IF NOT EXISTS carddav_emails (
+                card_id TEXT NOT NULL REFERENCES carddav_cards(id) ON DELETE CASCADE,
+                address TEXT NOT NULL COLLATE BINARY,
+                PRIMARY KEY(card_id, address)
+            );
+            CREATE INDEX IF NOT EXISTS carddav_address ON carddav_emails(address);
+            CREATE TABLE IF NOT EXISTS carddav_ignored (
+                address TEXT PRIMARY KEY COLLATE BINARY
+            );
+
             CREATE TABLE IF NOT EXISTS calendar_accounts (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -494,6 +523,10 @@ pub(crate) async fn migrate(connection: &turso::Connection) -> Result<()> {
                 updated_at INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS carddav_automatic (
+                address TEXT PRIMARY KEY COLLATE BINARY,
+                contact_id TEXT NOT NULL UNIQUE REFERENCES contacts(id) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS contact_addresses (
                 contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
                 address TEXT PRIMARY KEY COLLATE BINARY,

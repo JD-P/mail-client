@@ -87,6 +87,12 @@ async fn run(
             continue;
         }
         let command = match event::read()? {
+            Event::Paste(value) if app.screen == Screen::CardDav => {
+                Some(AppCommand::DirectoryPaste(Zeroizing::new(value)))
+            }
+            Event::Key(key) if app.screen == Screen::CardDav && key.kind == KeyEventKind::Press => {
+                Some(AppCommand::DirectoryKey(key))
+            }
             Event::Key(key)
                 if key.kind == KeyEventKind::Press
                     && app.screen == Screen::Compose
@@ -727,6 +733,7 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
     }
     if screen == Screen::Compose {
         return match (key.code, key.modifiers) {
+            (KeyCode::F(n @ 1..=5), _) => Some(AppCommand::CompleteRecipient(usize::from(n - 1))),
             (KeyCode::Esc, _) => Some(AppCommand::Back),
             (KeyCode::Tab | KeyCode::Down, _) => Some(AppCommand::EditNextField),
             (KeyCode::BackTab | KeyCode::Up, _) => Some(AppCommand::EditPreviousField),
@@ -1079,6 +1086,7 @@ fn command_for(screen: Screen, key: KeyEvent) -> Option<AppCommand> {
     }
     if screen == Screen::Contacts {
         return match key.code {
+            KeyCode::Char('s' | 'S') => Some(AppCommand::AddressBooks),
             KeyCode::Char('q') => Some(AppCommand::Quit),
             KeyCode::Esc => Some(AppCommand::Back),
             KeyCode::Down | KeyCode::Char('j') => Some(AppCommand::Next),

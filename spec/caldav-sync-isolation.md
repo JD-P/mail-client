@@ -1,4 +1,4 @@
-# CalDAV synchronization isolation
+# CalDAV and CardDAV synchronization isolation
 
 The managed engine requires Linux with Landlock and seccomp, macOS with
 Seatbelt, or Windows with LPAC and shared WAL support. If the worker cannot
@@ -27,12 +27,18 @@ state reaches the GUI.
 
 ## Disposable-worker boundary
 
-The managed CalDAV API launches one fresh `lizard-mail-caldav-worker` for
+The managed CalDAV and [CardDAV](carddav.md) APIs launch one fresh `lizard-mail-caldav-worker` for
 each discovery, sync, create, update, or delete operation. Its supervisor must
 retain the credential store, frontend event stream, Tantivy writer, retry
 policy, and process lifecycle. The worker uses a versioned, length-prefixed
 protocol with bounded frames, time and memory limits, a minimal environment,
 suppressed production stderr, and zeroized credential copies.
+
+CardDAV has its own account and credential references. The supervisor
+resolves the account by operation type. CardDAV discovery, collection sync,
+and conditional vCard writes use the same origin checks and pinned HTTPS
+transport as calendars. A CardDAV job can discover and update multiple books
+on one account. An accepted write is followed by a refresh of that book.
 
 Before launch the parent resolves the configured hostname. It passes the
 resolved addresses and the configured TLS server name to the worker. The

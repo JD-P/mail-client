@@ -56,6 +56,60 @@ async fn wait_for_calendar_task(app: &mut MailApp) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tui_carddav_form_masks_credentials_and_cancel_keeps_contacts_local() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let profile = tempfile::tempdir().unwrap();
+    let backend = Backend::open(BackendConfig::new(profile.path()))
+        .await
+        .unwrap();
+    let mut app = MailApp::open(backend.clone()).await.unwrap();
+    app.dispatch(AppCommand::Contacts).await.unwrap();
+    app.dispatch(AppCommand::AddressBooks).await.unwrap();
+    assert_eq!(app.screen, Screen::CardDav);
+    let key = |code| AppCommand::DirectoryKey(KeyEvent::new(code, KeyModifiers::NONE));
+    app.dispatch(key(KeyCode::Char('a'))).await.unwrap();
+    for field in ["Team directory", "https://contacts.example.test/", "reader"] {
+        app.dispatch(AppCommand::DirectoryPaste(zeroize::Zeroizing::new(
+            field.into(),
+        )))
+        .await
+        .unwrap();
+        app.dispatch(key(KeyCode::Tab)).await.unwrap();
+    }
+    app.dispatch(key(KeyCode::F(2))).await.unwrap();
+    app.dispatch(AppCommand::DirectoryPaste(zeroize::Zeroizing::new(
+        "secret-test-token".into(),
+    )))
+    .await
+    .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    terminal
+        .draw(|frame| lizard_mail_tui::ui::draw(frame, &app))
+        .unwrap();
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(rendered.contains("Team directory"));
+    assert!(rendered.contains("OAuth access token"));
+    assert!(rendered.contains("********"));
+    assert!(!rendered.contains("secret-test-token"));
+    app.dispatch(key(KeyCode::Esc)).await.unwrap();
+    app.dispatch(key(KeyCode::Esc)).await.unwrap();
+    assert_eq!(app.screen, Screen::Contacts);
+    assert!(backend
+        .carddav()
+        .directory()
+        .await
+        .unwrap()
+        .accounts
+        .is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tui_calendar_workflow_uses_the_disposable_worker_or_fails_closed() {
     let worker = worker_path();
     let sandbox_available = sandbox_available(&worker);

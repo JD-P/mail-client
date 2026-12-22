@@ -715,6 +715,29 @@ async fn gui_composition_reaches_smtp_xoauth2_and_sent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn carddav_account_form_requires_credentials_and_returns_to_contacts() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut gui = GuiHarness::open(profile.path()).await.unwrap();
+    gui.stop_smtp_worker();
+    gui.open_address_books().await.unwrap();
+    assert_eq!(gui.snapshot().screen, "carddav");
+    gui.start_carddav_account().await.unwrap();
+    assert_eq!(gui.snapshot().status, "Enter a password or OAuth token");
+    gui.press(TestKey::Escape).await.unwrap();
+    assert_eq!(gui.snapshot().screen, "carddav");
+    gui.press(TestKey::Escape).await.unwrap();
+    assert_eq!(gui.snapshot().screen, "contacts");
+    let backend = gui.backend().unwrap();
+    assert!(backend
+        .carddav()
+        .directory()
+        .await
+        .unwrap()
+        .accounts
+        .is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gui_discovers_and_syncs_caldav_with_oauth_and_private_tls() {
     let server = CalDavServer::start().await;
     let profile = tempfile::tempdir().unwrap();

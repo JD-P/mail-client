@@ -66,6 +66,10 @@ pub use attachment_policy::{
 pub use automation::{FilterRules, Heuristics};
 pub use backend::{Accounts, Backend, Contacts, Events, Folders, Messages, Search, Sync};
 pub use caldav::{CalDavCredentialProvider, CalDavEngine, CalendarAccounts, Calendars};
+pub use caldav::carddav::{
+    CardDav, CardDavAccount, CardDavBook, CardDavCard, CardDavChange, CardDavDirectory,
+    CardDavEmail, CardDavId, CardDavMode,
+};
 pub use caldav_worker::{CalDavIsolationConfig, IsolatedCalDavEngine};
 pub use credential::{CredentialStorageKind, Credentials};
 pub use error::{BackendError, ErrorCode, Result};

@@ -196,6 +196,16 @@ pub(super) async fn dispatch(
                     .await,
             )
         }
+        "local/add_carddav_account" if local || access == Access::Admin => {
+            let (name, url, username, credential) =
+                arguments!((String, String, String, WireCredential));
+            outcome(
+                backend
+                    .carddav()
+                    .add_account(name, url, username, credential.into_credential())
+                    .await,
+            )
+        }
         "local/add_calendar_account" if local || access == Access::Admin => {
             let (name, base_url, username, credential) =
                 arguments!((String, String, String, WireCredential));
@@ -754,6 +764,37 @@ impl operations::Sending<'_> {
                 http.call(
                     "local/configure_smtp",
                     &(id, settings, WireCredential::from_credential(credential)),
+                )
+                .await
+            }
+        }
+    }
+}
+
+impl operations::CardDavClient<'_> {
+    pub async fn add_account(
+        &self,
+        name: String,
+        url: String,
+        username: String,
+        credential: ImapCredential,
+    ) -> Result<CardDavId> {
+        match self.0 {
+            MailClient::Embedded(backend) => {
+                backend
+                    .carddav()
+                    .add_account(name, url, username, credential)
+                    .await
+            }
+            MailClient::Http(http) => {
+                http.call(
+                    "local/add_carddav_account",
+                    &(
+                        name,
+                        url,
+                        username,
+                        WireCredential::from_credential(credential),
+                    ),
                 )
                 .await
             }

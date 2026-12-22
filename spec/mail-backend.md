@@ -95,7 +95,7 @@ server.
 The initial boundary is VEVENT CRUD and synchronization. Recurrence rules and
 provider extensions remain lossless in the raw resource but are not expanded
 into occurrences locally. Scheduling replies, automatic invitation acceptance,
-VTODO, CardDAV and provider-specific Google APIs are outside this layer. Google
+VTODO and provider-specific Google APIs are outside this layer. Google
 Calendar integration therefore uses its CalDAV endpoint and a broker-issued
 OAuth token with calendar access rather than introducing Google-only backend
 objects.
@@ -1104,7 +1104,7 @@ and answers mail consistently; SMTP usernames are used only to authenticate.
 - local contacts and exact address membership;
 - explicit aliases and locally chosen display names;
 - associated OpenPGP fingerprints and locally verified key transitions;
-- import/export, with CardDAV or other synchronization considered later; and
+- vCard import/export and [CardDAV address book sync](carddav.md); and
 - provenance for manually created, imported and inferred data.
 
 Contact membership is the source for Warm/Cold views, while signature evidence
@@ -1119,6 +1119,10 @@ when any of its normalized addresses already belongs to the address book,
 rather than silently merging identities. The private
 `X-LIZARD-ACCEPTED-NAME` vCard extension makes accepted per-address aliases
 round-trip without turning them into standard identity claims.
+
+CardDAV stores a separate directory of provider cards. Each book starts in
+review mode. Only approved or automatically trusted addresses join the local
+contact list. Remote cards cannot set mail permissions or OpenPGP trust.
 
 ### Saved views and lifecycle management
 

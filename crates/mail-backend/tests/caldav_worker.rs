@@ -348,4 +348,33 @@ async fn disposable_worker_discovers_and_syncs_over_private_tls() {
     assert!(server.requests().iter().all(|request| {
         request.authorization.as_deref() == Some("Bearer calendar-oauth-token")
     }));
+
+    let directory = backend.carddav();
+    let id = directory
+        .add_account(
+            "Contacts".into(),
+            server.base_url.replace("/dav/", "/book/"),
+            "reader@example.test".into(),
+            ImapCredential::OAuth2 {
+                access_token: SecretValue::new("calendar-oauth-token"),
+            },
+        )
+        .await
+        .unwrap();
+    engine.sync_address_books(id).await.unwrap();
+    let snapshot = directory.directory().await.unwrap();
+    assert_eq!(snapshot.cards[0].name, "Alice");
+    assert!(!snapshot.cards[0].emails[0].trusted);
+    directory
+        .set_mode(
+            snapshot.books[0].id,
+            lizard_mail_backend::CardDavMode::Automatic,
+        )
+        .await
+        .unwrap();
+    engine.sync_address_books(id).await.unwrap();
+    assert_eq!(backend.contacts().list().await.unwrap().len(), 1);
+    assert!(server.requests().iter().any(
+        |r| r.path == "/book/" && String::from_utf8_lossy(&r.body).contains("sync-collection")
+    ));
 }

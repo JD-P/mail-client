@@ -206,7 +206,7 @@ fn catalog_routes() -> Vec<(String, RoutePermission)> {
         let method = signature.split_once('(').unwrap().0;
         routes.push((format!("{}/{}", service.unwrap(), method), permission));
     }
-    assert_eq!(routes.len(), 198, "catalog parser must cover every RPC");
+    assert_eq!(routes.len(), 204, "catalog parser must cover every RPC");
     routes
 }
 
@@ -247,6 +247,7 @@ fn all_rpc_routes() -> Vec<(String, RoutePermission)> {
                 RoutePermission::LocalOrAdmin,
             ),
             ("local/configure_smtp", RoutePermission::LocalOrAdmin),
+            ("local/add_carddav_account", RoutePermission::LocalOrAdmin),
             ("local/add_calendar_account", RoutePermission::LocalOrAdmin),
             (
                 "local/set_calendar_credential",
@@ -277,7 +278,7 @@ fn all_rpc_routes() -> Vec<(String, RoutePermission)> {
         .into_iter()
         .map(|(route, permission)| (route.to_owned(), permission)),
     );
-    assert_eq!(routes.len(), 245, "manual RPC inventory changed");
+    assert_eq!(routes.len(), 252, "manual RPC inventory changed");
     routes
 }
 
@@ -529,6 +530,29 @@ async fn local_mode_requires_the_startup_token_and_reads_mail() {
     let accounts: Vec<lizard_mail_backend::Account> =
         reused.call("accounts/list", &()).await.unwrap();
     assert!(accounts.is_empty());
+    let client = lizard_mail_backend::http_api::MailClient::Http(reused.clone());
+    let books = client.carddav();
+    let id = books
+        .add_account(
+            "Directory fixture".into(),
+            "https://directory.example.test/dav/".into(),
+            "reader".into(),
+            lizard_mail_backend::ImapCredential::Password(lizard_mail_backend::SecretValue::new(
+                "carddav-test-password",
+            )),
+        )
+        .await
+        .unwrap();
+    let snapshot = books.directory().await.unwrap();
+    assert_eq!(snapshot.accounts.len(), 1);
+    assert_eq!(snapshot.accounts[0].id, id);
+    assert!(snapshot.cards.is_empty());
+    let wire: Value = reused.call("carddav/directory", &()).await.unwrap();
+    let wire = wire.to_string();
+    assert!(!wire.contains("carddav-test-password"));
+    assert!(!wire.contains("credential_ref"));
+    books.remove_account(id).await.unwrap();
+    assert!(books.directory().await.unwrap().accounts.is_empty());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

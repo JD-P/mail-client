@@ -108,6 +108,18 @@ fn route(request: &CalDavRequest, mode: Mode) -> Vec<u8> {
     };
     assert_eq!(request.authorization.as_deref(), Some(expected));
     let body = match (request.method.as_str(), request.path.as_str()) {
+        ("PROPFIND", "/book/") if String::from_utf8_lossy(&request.body).contains("getetag") => String::from(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/book/</d:href><d:propstat><d:prop><d:sync-token>abc</d:sync-token></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/book/user.vcf</d:href><d:propstat><d:prop><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+        ),
+        ("PROPFIND", "/book/") => multistatus("/book/", r#"<d:resourcetype><d:collection/><a:addressbook xmlns:a="urn:ietf:params:xml:ns:carddav"/></d:resourcetype><d:displayname>People</d:displayname>"#),
+        ("REPORT", "/book/") if String::from_utf8_lossy(&request.body).contains("addressbook-multiget") => multistatus("/book/user.vcf", r#"<d:getetag>"v1"</d:getetag><a:address-data xmlns:a="urn:ietf:params:xml:ns:carddav">BEGIN:VCARD
+VERSION:3.0
+UID:test-card
+FN:Alice
+EMAIL:alice@example.test
+END:VCARD
+</a:address-data>"#),
+        ("REPORT", "/book/") => r#"<d:multistatus xmlns:d="DAV:"><d:sync-token>def</d:sync-token></d:multistatus>"#.to_owned(),
         ("PROPFIND", "/redirect/") => {
             return b"HTTP/1.1 301 Moved Permanently\r\nLocation: /dav/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
         }
