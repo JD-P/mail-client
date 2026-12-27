@@ -80,13 +80,15 @@ jobs:
       - name: Build and sign the app and XPC service
         run: |
           rustup show active-toolchain
-          bash packaging/build-macos-app.sh "$RUNNER_TEMP/Lizard Mail.app" "$RUNNER_TEMP/dejavu-fonts-ttf-2.37"
-          /usr/libexec/PlistBuddy -c 'Print :LSFileQuarantineEnabled' "$RUNNER_TEMP/Lizard Mail.app/Contents/Info.plist" | grep -qx true
+          bash packaging/build-macos-app.sh "$RUNNER_TEMP/Parr Mail.app" "$RUNNER_TEMP/dejavu-fonts-ttf-2.37"
+          /usr/libexec/PlistBuddy -c 'Print :LSFileQuarantineEnabled' "$RUNNER_TEMP/Parr Mail.app/Contents/Info.plist" | grep -qx true
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$RUNNER_TEMP/Parr Mail.app/Contents/Info.plist" | grep -qx 'Parr Mail'
+          test -s "$RUNNER_TEMP/Parr Mail.app/Contents/Resources/ParrMail.icns"
       - name: Check authenticated backend startup in the signed app
-        run: python3 packaging/smoke-http-backend.py "$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-gui"
+        run: python3 packaging/smoke-http-backend.py "$RUNNER_TEMP/Parr Mail.app/Contents/MacOS/lizard-mail-gui"
       - name: Check bundled text and image rendering and fail-closed standalone launch
         run: |
-          if ! "$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-gui" --renderer-self-test; then
+          if ! "$RUNNER_TEMP/Parr Mail.app/Contents/MacOS/lizard-mail-gui" --renderer-self-test; then
             /usr/bin/log show --last 2m --style compact \
               --predicate 'process BEGINSWITH "lizard-mail-render" OR eventMessage CONTAINS "lizard-mail-render"'
             exit 1
@@ -97,7 +99,7 @@ jobs:
           fi
       - name: Check the packaged IMAP sandbox
         run: |
-          worker="$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-sync-worker"
+          worker="$RUNNER_TEMP/Parr Mail.app/Contents/MacOS/lizard-mail-sync-worker"
           profile=$(mktemp -d "$RUNNER_TEMP/imap-probe.XXXXXX")
           trap 'rm -rf -- "$profile"' EXIT
           if ! "$worker" --sandbox-self-test "$profile"; then
@@ -107,7 +109,7 @@ jobs:
           fi
       - name: Check the signed CalDAV sandbox
         run: |
-          worker="$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-caldav-worker"
+          worker="$RUNNER_TEMP/Parr Mail.app/Contents/MacOS/lizard-mail-caldav-worker"
           profile=$(mktemp -d "$RUNNER_TEMP/caldav-probe.XXXXXX")
           trap 'rm -rf -- "$profile"' EXIT
           codesign --verify --strict "$worker"
@@ -115,8 +117,8 @@ jobs:
       - name: Synchronize fixtures through the packaged IMAP and CalDAV workers
         if: inputs.source_commit != '' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
-          worker="$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-sync-worker"
-          export LIZARD_TEST_CALDAV_WORKER="$RUNNER_TEMP/Lizard Mail.app/Contents/MacOS/lizard-mail-caldav-worker"
+          worker="$RUNNER_TEMP/Parr Mail.app/Contents/MacOS/lizard-mail-sync-worker"
+          export LIZARD_TEST_CALDAV_WORKER="$RUNNER_TEMP/Parr Mail.app/Contents/MacOS/lizard-mail-caldav-worker"
           if ! LIZARD_TEST_IMAP_WORKER="$worker" \
               cargo test --locked --release -p lizard-mail-backend --test desktop_imap --test imap_worker --test caldav_worker -- --nocapture; then
             sudo -n /usr/bin/log show --last 2m --style compact --info --debug \
@@ -125,7 +127,7 @@ jobs:
           fi
       - name: Archive the signed bundle
         run: |
-          ditto -c -k --keepParent "$RUNNER_TEMP/Lizard Mail.app" "$RUNNER_TEMP/lizard-mail-macos.zip"
+          ditto -c -k --keepParent "$RUNNER_TEMP/Parr Mail.app" "$RUNNER_TEMP/lizard-mail-macos.zip"
       - name: Upload macOS desktop artifact
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -6055,7 +6055,7 @@ impl MailApp {
                     id: None,
                     name: String::new(),
                     enabled: true,
-                    source: "# Lizard Rules (compiled, not Python)\n".into(),
+                    source: "# Parr Mail Rules (compiled, not Python)\n".into(),
                     selected_field: 0,
                     preview: None,
                 });

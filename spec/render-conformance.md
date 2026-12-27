@@ -23,7 +23,7 @@ accepts `EXACT`.
 ## Hard gates
 
 Each fixture's original bytes are independently supplied to pinned Gecko and
-Lizard. An equivalent result still requires all of the following:
+Parr Mail. An equivalent result still requires all of the following:
 
 1. The canonical DOM node kinds, text, attributes, parent links and child
    ordering are identical.
@@ -51,7 +51,7 @@ execution inside Gecko.
 
 A fixture may identify one or more non-overlapping rectangles that contain only
 authored raster media. The rectangles come from the fixture, never from
-Lizard's boxes or from the observed difference image. Each annotation states a
+Parr Mail's boxes or from the observed difference image. Each annotation states a
 reason and separate limits for:
 
 - flat image pixels;
@@ -60,7 +60,7 @@ reason and separate limits for:
 
 The edge mask is derived only from Gecko's reference image using the declared
 contrast threshold and dilation radius. This allows narrowly bounded sampling
-or compositing precision at actual image edges without allowing Lizard to
+or compositing precision at actual image edges without allowing Parr Mail to
 choose where the permissive pixels are. Alpha remains exact inside the region.
 A missing, shifted, mirrored, clipped, overpainted, or materially recolored
 image must still fail.

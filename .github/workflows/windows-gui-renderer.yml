@@ -88,12 +88,16 @@ jobs:
           tar.exe -xjf $archive -C $env:RUNNER_TEMP
       - name: Build the GUI and configure the worker ACL
         run: |
-          ./packaging/build-windows-app.ps1 (Join-Path $env:RUNNER_TEMP 'Lizard Mail') (Join-Path $env:RUNNER_TEMP 'dejavu-fonts-ttf-2.37')
+          ./packaging/build-windows-app.ps1 (Join-Path $env:RUNNER_TEMP 'Parr Mail') (Join-Path $env:RUNNER_TEMP 'dejavu-fonts-ttf-2.37')
+          $version = (Get-Item (Join-Path $env:RUNNER_TEMP 'Parr Mail/lizard-mail-gui.exe')).VersionInfo
+          if ($version.ProductName -ne 'Parr Mail' -or $version.FileDescription -ne 'Parr Mail desktop client') {
+            throw 'Parr Mail branding resource is missing from the Windows executable.'
+          }
       - name: Check authenticated backend startup in the packaged app
-        run: python packaging/smoke-http-backend.py (Join-Path $env:RUNNER_TEMP 'Lizard Mail/lizard-mail-gui.exe')
+        run: python packaging/smoke-http-backend.py (Join-Path $env:RUNNER_TEMP 'Parr Mail/lizard-mail-gui.exe')
       - name: Check isolated rendering and access denials
         run: |
-          $app = Join-Path $env:RUNNER_TEMP 'Lizard Mail'
+          $app = Join-Path $env:RUNNER_TEMP 'Parr Mail'
           $privateFile = Join-Path $env:RUNNER_TEMP 'private-mail-probe.txt'
           Set-Content -LiteralPath $privateFile -Value 'Synthetic private mail'
           $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -104,7 +108,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           & (Join-Path $app 'lizard-mail-windows-render-worker.exe') --sandbox-probe
           if ($LASTEXITCODE -eq 0) { throw 'The worker accepted input before verifying its sandbox.' }
-          $standalone = Join-Path $env:RUNNER_TEMP 'Lizard without worker'
+          $standalone = Join-Path $env:RUNNER_TEMP 'Parr Mail without worker'
           New-Item -ItemType Directory -Path $standalone | Out-Null
           Copy-Item (Join-Path $app 'lizard-mail-gui.exe') $standalone
           & (Join-Path $standalone 'lizard-mail-gui.exe') --renderer-self-test $privateFile
@@ -112,28 +116,28 @@ jobs:
           exit 0
       - name: Check the packaged IMAP sandbox
         run: |
-          $app = Join-Path $env:RUNNER_TEMP 'Lizard Mail'
+          $app = Join-Path $env:RUNNER_TEMP 'Parr Mail'
           $worker = Join-Path $app 'lizard-mail-sync-worker.exe'
-          $profile = Join-Path $env:RUNNER_TEMP 'Lizard IMAP sandbox probe'
+          $profile = Join-Path $env:RUNNER_TEMP 'Parr Mail IMAP sandbox probe'
           & $worker --sandbox-self-test $profile
           if ($LASTEXITCODE -ne 0) { throw 'Windows IMAP sandbox self-test failed.' }
       - name: Check the packaged CalDAV sandbox
         run: |
-          $worker = Join-Path $env:RUNNER_TEMP 'Lizard Mail/lizard-mail-caldav-worker.exe'
-          $profile = Join-Path $env:RUNNER_TEMP 'Lizard CalDAV sandbox probe'
+          $worker = Join-Path $env:RUNNER_TEMP 'Parr Mail/lizard-mail-caldav-worker.exe'
+          $profile = Join-Path $env:RUNNER_TEMP 'Parr Mail CalDAV sandbox probe'
           & $worker --sandbox-self-test $profile
           if ($LASTEXITCODE -ne 0) { throw 'Windows CalDAV sandbox self-test failed.' }
       - name: Synchronize TLS fixtures through the packaged IMAP and CalDAV workers
         if: inputs.source_commit != '' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
-          $env:LIZARD_TEST_IMAP_WORKER = Join-Path $env:RUNNER_TEMP 'Lizard Mail/lizard-mail-sync-worker.exe'
-          $env:LIZARD_TEST_CALDAV_WORKER = Join-Path $env:RUNNER_TEMP 'Lizard Mail/lizard-mail-caldav-worker.exe'
+          $env:LIZARD_TEST_IMAP_WORKER = Join-Path $env:RUNNER_TEMP 'Parr Mail/lizard-mail-sync-worker.exe'
+          $env:LIZARD_TEST_CALDAV_WORKER = Join-Path $env:RUNNER_TEMP 'Parr Mail/lizard-mail-caldav-worker.exe'
           cargo test --locked --release -p lizard-mail-backend --test desktop_imap --test caldav_worker -- --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'Windows mail or calendar synchronization test failed.' }
       - name: Archive the Windows release bundle
         if: inputs.source_commit != ''
         run: |
-          $app = Join-Path $env:RUNNER_TEMP 'Lizard Mail'
+          $app = Join-Path $env:RUNNER_TEMP 'Parr Mail'
           $archive = Join-Path $env:RUNNER_TEMP 'lizard-mail-windows.zip'
           Compress-Archive -LiteralPath $app -DestinationPath $archive
       - name: Upload Windows desktop artifact
@@ -141,7 +145,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lizard-mail-gui-windows-${{ runner.arch }}-${{ inputs.source_commit || github.sha }}
-          path: ${{ inputs.source_commit && format('{0}/lizard-mail-windows.zip', runner.temp) || format('{0}/Lizard Mail/', runner.temp) }}
+          path: ${{ inputs.source_commit && format('{0}/lizard-mail-windows.zip', runner.temp) || format('{0}/Parr Mail/', runner.temp) }}
           if-no-files-found: error
           retention-days: 30
           overwrite: true

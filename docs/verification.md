@@ -41,7 +41,7 @@ subset extracted from the reviewed `httpd-rs` revision recorded in its NOTICE.
 It contains the single-source executable definitions for strict HTTP/1 request
 head parsing, unambiguous message framing, chunk sizes/extensions/trailers, and
 their byte budgets. Verus reports **76 verified, 0 errors** for this package.
-Lizard uses it as both an independent differential oracle for Hyper and the
+Parr Mail uses it as both an independent differential oracle for Hyper and the
 live request-head admission boundary before Hyper. Hyper still owns connection
 serving and body framing after the kernel has accepted an exact raw head. The
 three commands therefore report **102 verified obligations**, not 102 verified

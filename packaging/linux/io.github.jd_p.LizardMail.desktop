@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Lizard Mail
+Name=Parr Mail
 GenericName=Email Client
 Comment=Read and organize mail with security-first workflows
 Exec=lizard-mail-gui

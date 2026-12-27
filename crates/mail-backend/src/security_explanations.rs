@@ -12,7 +12,7 @@ pub const OPENPGP_KEY_GENERATION_INPUT_LIMIT: usize = 1024;
 pub fn dkim_summary(message: &Message) -> String {
     if let Some(report) = message.provider_dkim_pass() {
         return format!(
-            "{} reports a DKIM pass for {} at delivery. Lizard could not verify the signature locally. {} Links are copy-only.",
+            "{} reports a DKIM pass for {} at delivery. Parr Mail could not verify the signature locally. {} Links are copy-only.",
             report.authserv_id,
             report.signing_domain,
             report.gap.description()
@@ -200,7 +200,7 @@ pub fn finding_summary(finding: &HeuristicFinding) -> String {
         "malformed_sender_header" =>
             "The sender headers are malformed; no sender identity was accepted".into(),
         "oversized_header_block" => format!(
-            "The message header exceeds Lizard's {}-byte safety limit; sender, content, and authentication fields were not processed",
+            "The message header exceeds Parr Mail's {}-byte safety limit; sender, content, and authentication fields were not processed",
             number("limit_bytes").unwrap_or(512 * 1024),
         ),
         "embedded_popular_sender_domain" => format!(
@@ -298,7 +298,7 @@ pub fn finding_summary(finding: &HeuristicFinding) -> String {
             strings("entries").unwrap_or_else(|| "one or more hidden entries".into()),
         ),
         "uninspectable_archive" => format!(
-            "Lizard could not completely inspect this archive: {}",
+            "Parr Mail could not completely inspect this archive: {}",
             string("reason").unwrap_or_else(|| "its contents could not be verified".into()),
         ),
         "warm_sender_name_mismatch" => {
@@ -365,7 +365,7 @@ pub fn finding_summary(finding: &HeuristicFinding) -> String {
             string("from_domain").unwrap_or_else(|| "the visible From domain".into()),
         ),
         "provider_dkim_pass" => format!(
-            "{} reports a DKIM pass for {} at delivery. Lizard could not verify the signature locally. {}",
+            "{} reports a DKIM pass for {} at delivery. Parr Mail could not verify the signature locally. {}",
             string("authserv_id").unwrap_or_else(|| "The receiving provider".into()),
             string("signing_domain").unwrap_or_else(|| "the From domain".into()),
             string("detail").unwrap_or_default(),

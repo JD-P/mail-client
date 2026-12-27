@@ -192,7 +192,7 @@ impl State {
             text.push_str(if matches!(e.form, Form::Account(_)) {
                 "New books require review before senders can enter Warm."
             } else {
-                "Edits update the server. Local mail settings stay in Lizard."
+                "Edits update the server. Local mail settings stay in Parr Mail."
             });
             frame.render_widget(
                 Paragraph::new(text).block(block).wrap(Wrap { trim: false }),

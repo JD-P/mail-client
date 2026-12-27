@@ -60,7 +60,7 @@ em{font-style:normal}
 #foot>span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;border-left:1px solid #475163;padding-left:16px}
 #foot .next,#foot button.next{color:#73edc2}
 
-/* Lizard workspace */
+/* Parr Mail workspace */
 #client{display:grid;grid-template-rows:minmax(0,1fr);grid-template-columns:clamp(126px,10.6vw,192px) clamp(202px,17.2vw,325px) minmax(0,1fr);position:relative;flex:1;min-height:0}
 #rail{display:flex;flex-direction:column;padding:24px 9px 12px;gap:4px;background:#111721;border-right:1px solid var(--line);overflow:auto}
 #rail h3{padding:0 7px 10px}

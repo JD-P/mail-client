@@ -1,17 +1,26 @@
 # Release artifacts
 
+The application is named **Parr Mail**. Existing `lizard-mail-*` package
+and executable names, desktop IDs, profile locations and credential identifiers
+are retained so upgrades continue to open existing mail and saved accounts.
+The window, launcher, notifications and desktop bundles use Parr Mail branding.
+The source icon is `crates/mail-gui/assets/parr-mail.svg`. Its PNG, ICO and
+ICNS versions serve Linux, Windows and macOS respectively.
+Run `python3 packaging/generate-mail-icons.py` with Inkscape and Pillow
+installed to regenerate the platform files from the supplied SVG.
+
 The graphical and terminal clients are separate products. Install
 `lizard-mail-gui` for the desktop application or `lizard-mail-tui` for the
 terminal application; they may be installed together.
 
-Each tagged Lizard Mail release publishes:
+Each tagged Parr Mail release publishes:
 
 - `lizard-mail-tui-VERSION-linux-x86_64-musl.tar.gz` — portable terminal client;
 - `lizard-mail-tui_VERSION-1_amd64.deb` — Debian-family terminal package;
 - `lizard-mail-tui-VERSION-1.x86_64.rpm` — RPM-family terminal package;
 - `lizard-mail-gui_VERSION-1_amd64.deb` — Debian/Ubuntu graphical client;
 - `lizard-mail-gui-VERSION-1.x86_64.rpm` — Fedora-family graphical client;
-- `Lizard-Mail-VERSION-x86_64.AppImage` — portable Linux graphical client;
+- `Parr-Mail-VERSION-x86_64.AppImage` — portable Linux graphical client;
 - `lizard-mail-gui-VERSION-linux-x86_64.tar.gz` — plain Linux GUI archive;
 - `lizard-mail-gui-VERSION-macos-arm64.zip` — Apple Silicon app bundle;
 - `lizard-mail-gui-VERSION-windows-x86_64.zip` — Windows desktop bundle; and
@@ -24,7 +33,7 @@ from the default branch and enter the existing tag in `release_tag`.
 
 ## Linux graphical client
 
-The Debian and RPM packages install a `Lizard Mail` launcher, icon and AppStream
+The Debian and RPM packages install a `Parr Mail` launcher, icon and AppStream
 metadata, so the application appears in KDE, GNOME and other freedesktop menus.
 After installation, launch it from the menu or run `lizard-mail-gui`. The GUI's
 private workers live outside `PATH` under `/usr/libexec/lizard-mail-gui/`.
@@ -34,12 +43,12 @@ Debian 12, current Fedora and RHEL 10, but not RHEL 9. The package manager pulls
 in FreeType, X11/keyboard runtime libraries and DejaVu fonts.
 
 The AppImage carries its non-system libraries and does not alter the system.
-It uses the distribution's DejaVu fonts; Lizard reports the appropriate font
+It uses the distribution's DejaVu fonts; Parr Mail reports the appropriate font
 package if they are absent. Run it as:
 
 ```sh
-chmod +x Lizard-Mail-*-x86_64.AppImage
-./Lizard-Mail-*-x86_64.AppImage
+chmod +x Parr-Mail-*-x86_64.AppImage
+./Parr-Mail-*-x86_64.AppImage
 ```
 
 AppImage launchers are intentionally not registered globally. A desktop may
@@ -113,7 +122,7 @@ Release assets only when the tag, checkout and crate versions all agree.
 
 ## macOS GUI bundle
 
-Expand the desktop ZIP from Releases to obtain `Lizard Mail.app`. For a
+Expand the desktop ZIP from Releases to obtain `Parr Mail.app`. For a
 development build, download the artifact from a `macos-gui-renderer` run and
 expand its inner ZIP. The app uses the runner's architecture and an ad hoc
 signature.
@@ -124,9 +133,9 @@ toolchain pinned in the workspace. Extract the official
 The bundle seals the fonts and their license with its signature.
 
 ```sh
-bash packaging/build-macos-app.sh "target/Lizard Mail.app" /path/to/dejavu-fonts-ttf-2.37
-"target/Lizard Mail.app/Contents/MacOS/lizard-mail-gui" --renderer-self-test
-open "target/Lizard Mail.app"
+bash packaging/build-macos-app.sh "target/Parr Mail.app" /path/to/dejavu-fonts-ttf-2.37
+"target/Parr Mail.app/Contents/MacOS/lizard-mail-gui" --renderer-self-test
+open "target/Parr Mail.app"
 ```
 
 The script uses an ad hoc signature for local builds. Set
@@ -170,8 +179,8 @@ The build embeds its approved faces in the worker and includes their license
 in the output.
 
 ```powershell
-.\packaging\build-windows-app.ps1 'target\Lizard Mail' 'C:\path\to\dejavu-fonts-ttf-2.37'
-& '.\target\Lizard Mail\lizard-mail-gui.exe'
+.\packaging\build-windows-app.ps1 'target\Parr Mail' 'C:\path\to\dejavu-fonts-ttf-2.37'
+& '.\target\Parr Mail\lizard-mail-gui.exe'
 ```
 
 Keep the GUI, renderer and IMAP worker executables together. The packaging
@@ -188,7 +197,7 @@ icacls.exe .\lizard-mail-windows-render-worker.exe '/grant:r' "*$($sid):(RX)"
 
 The GUI passes only the job's two pipe handles to a new Less Privileged
 AppContainer with no capabilities. Windows registers a dedicated per-user
-profile for the renderer, separate from Lizard's mail profile. Windows
+profile for the renderer, separate from Parr Mail's mail profile. Windows
 applies Win32k lockdown, prohibits dynamic executable code, and restricts
 child-process creation at launch. A Job Object limits the process count, CPU
 time, and memory. It kills the worker

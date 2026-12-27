@@ -234,7 +234,7 @@ version.
 
 ### Cross-client workflow metadata
 
-Lizard uses ordinary IMAP state for the user-authored organization that
+Parr Mail uses ordinary IMAP state for the user-authored organization that
 people reasonably expect to follow an account between computers. Subject to
 server capability and size limits, the IMAP adapter will map the following to a
 versioned private keyword namespace:
@@ -250,11 +250,11 @@ Implemented workflow keywords use the reserved `$LizardV1` namespace:
 `$LizardV1Done`, `$LizardV1Waiting`, `$LizardV1Snooze<unix-time>`,
 `$LizardV1MessageSnooze<unix-time>`, `$LizardV1Mute`,
 `$LizardV1PriorityLow`, `$LizardV1PriorityHigh`, `$LizardV1RouteAction`, and
-`$LizardV1RouteFyi`. Lizard preserves unrelated flags and keywords exactly.
+`$LizardV1RouteFyi`. Parr Mail preserves unrelated flags and keywords exactly.
 The durable projection uses the same mutation outbox, conditional STORE and
 conflict evidence as other server-side flag changes.
 
-On first synchronization, Lizard imports existing private keywords only after
+On first synchronization, Parr Mail imports existing private keywords only after
 the selected mailbox has advertised `PERMANENTFLAGS` containing `\*`; it never
 publishes local defaults before that import. Conversation completion is encoded
 on every eligible inbound message. Done and Waiting therefore require complete
@@ -288,7 +288,7 @@ created or modified through an IMAP keyword or other server-controlled metadata.
 
 Red/blue workflow folders and the Action/FYI/Cold views remain entirely
 client-side; only the explicit user-authored override metadata described above
-may synchronize. Lizard does not create remote workflow mailboxes, move messages
+may synchronize. Parr Mail does not create remote workflow mailboxes, move messages
 to reflect a trust class, or import trust or relationship state from remote
 mailbox membership. Ordinary user-created IMAP folders continue to synchronize
 normally and remain available to rules and manual organization, but they are
@@ -305,7 +305,7 @@ server's RFC 5322 blobs under the normal offline and on-demand policies.
 The adapter retains the server's opaque email, thread and mailbox IDs. One
 email can appear in multiple mailboxes with one local identity. JMAP shares the
 existing mail ingestion, search, mutation outbox and portable workflow keywords.
-Local threading and phishing protections use Lizard's existing evidence and
+Local threading and phishing protections use Parr Mail's existing evidence and
 contact rules. Remote folders and keywords carry organization state only.
 
 When the account supports EmailSubmission, the durable outbox uploads and
@@ -600,7 +600,7 @@ hundreds-of-rules workloads.
 ## Heuristic programs and findings
 
 Heuristics are not filter predicates. They are bounded evidence-producing
-computations over typed backend features. Lizard Rules uses Python-shaped
+computations over typed backend features. Parr Mail Rules uses Python-shaped
 syntax, parsed by a Python grammar but compiled into a serialized application
 IR. No Python runtime executes it.
 
@@ -748,11 +748,11 @@ plaintext, but copying the complete profile is sufficient to decrypt them.
 Existing native references never acquire a weaker duplicate when their OS
 store is temporarily inaccessible.
 
-Lizard does not claim application-level encryption for downloaded messages,
+Parr Mail does not claim application-level encryption for downloaded messages,
 Turso metadata or the Tantivy index. Those rely on operating-system account and
 full-disk encryption. `ProfileOnly` is available for deterministic tests and
 portable profiles; normal configuration selects native storage automatically.
-Replacing or removing account/SMTP configuration deletes a Lizard-managed
+Replacing or removing account/SMTP configuration deletes a Parr Mail-managed
 credential only after its final database reference disappears. External opaque
 references remain the responsibility of their provider. Failed native-store
 deletions remain in a durable cleanup queue and are retried when the profile is
@@ -974,7 +974,7 @@ Three secret-key providers share that public API:
 
 External-provider processes run off the asynchronous executor, have bounded
 input/output, receive no secret on command-line arguments and are killed after
-a bounded provider-interaction window. Lizard never implements a second PIN
+a bounded provider-interaction window. Parr Mail never implements a second PIN
 cache.
 
 Certificates are many-to-one with email addresses. Discovery and imports create
@@ -1218,7 +1218,7 @@ preview rather than moving mail the user did not review.
 
 Implemented portability exports and imports exact RFC bytes as EML directories,
 Maildir or mboxrd. Bounded streaming imports avoid retaining an entire archive
-in memory; Lizard-generated manifests add hashes, timestamps and read/star state
+in memory; Parr Mail-generated manifests add hashes, timestamps and read/star state
 while the mail data remains readable by standard tools. Profile backups are
 owner-private, checksum every authoritative file, exclude rebuildable Tantivy
 and transient partial downloads, and restore into a no-clobber destination

@@ -358,7 +358,7 @@ async fn backend_export_enforces_opt_in_and_unconditional_filename_blocks() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("Lizard Mail"));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Parr Mail"));
     }
     #[cfg(windows)]
     {

@@ -1,6 +1,6 @@
 # Remote backend deployment
 
-Lizard's backend always accepts connections on IPv4 loopback. Local mode binds
+Parr Mail's backend always accepts connections on IPv4 loopback. Local mode binds
 its own ephemeral listener and receives a fresh 256-bit startup token over a
 private process pipe. Production remote mode inherits a loopback listener
 reserved by the service manager. It has no implicit credential: it returns
@@ -11,11 +11,11 @@ A remote deployment therefore has two separate security boundaries:
 
 1. the public HTTPS reverse proxy terminates TLS, rejects malformed or abusive
    network traffic, and forwards canonical HTTP to loopback; and
-2. Lizard independently authenticates and authorizes every RPC, bounds request
+2. Parr Mail independently authenticates and authorizes every RPC, bounds request
    and response resources, and owns all mail-specific permissions.
 
-The proxy is defense in depth. It does not replace Lizard authentication, and
-Lizard does not trust a proxy-supplied identity header.
+The proxy is defense in depth. It does not replace Parr Mail authentication, and
+Parr Mail does not trust a proxy-supplied identity header.
 
 The loopback service independently admits at most 256 sockets awaiting a
 complete header and 128 established connections. Ordinary authenticated work
@@ -25,7 +25,7 @@ Device administration reserves a separate four-request/four-reader/4 KiB pool
 and caps each Admin device at two such requests, so another paired device
 cannot crowd revocation out. Unauthenticated pairing redemption likewise has
 a separate eight-request/eight-reader/8 KiB admission pool. Before Hyper sees
-a request, Lizard's verified
+a request, Parr Mail's verified
 HTTP/1 kernel validates the exact raw request head and rejects ambiguous or
 noncanonical framing, duplicate routing/hop headers, bare-LF lines, and other
 parser-differential forms. Accepted backend connections serve exactly one
@@ -54,7 +54,7 @@ requests from the trusted reverse proxy and steal a device's bearer credential.
 
 ```systemd
 [Unit]
-Description=Lizard Mail backend listener
+Description=Parr Mail backend listener
 
 [Socket]
 ListenStream=127.0.0.1:7391
@@ -68,7 +68,7 @@ WantedBy=sockets.target
 
 ```systemd
 [Unit]
-Description=Lizard Mail remote backend
+Description=Parr Mail remote backend
 Requires=lizard-mail-backend.socket
 After=lizard-mail-backend.socket
 
@@ -91,7 +91,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now lizard-mail-backend.socket
 ```
 
-Lizard accepts exactly one systemd-activated listener, verifies that it is a
+Parr Mail accepts exactly one systemd-activated listener, verifies that it is a
 TCP loopback socket on the configured port, marks it close-on-exec before any
 worker can be spawned, and rejects inherited public or non-TCP listeners. The
 explicit `--port` is validated against the activated listener.
@@ -114,7 +114,7 @@ reverse proxy should reach it.
 ## Tested httpd-rs configuration
 
 [`httpd-rs`](https://github.com/JD-P/httpd-rs) is a tested reverse-proxy choice
-for Linux remote servers. Lizard's integration job pins the reviewed httpd-rs
+for Linux remote servers. Parr Mail's integration job pins the reviewed httpd-rs
 revision `3a61f6e7907ad0bfd58f0b7624fd8e2785328e78`, builds it independently,
 and exercises unauthenticated rejection, pairing redemption, bearer forwarding,
 and an authenticated RPC through the proxy.
@@ -136,7 +136,7 @@ The essential virtual host is:
 
 Retain httpd-rs's bounded worker, request-read-timeout, TLS-handshake, and
 per-source admission defaults unless a measured deployment requires a change.
-Do not configure response caching for this host. Lizard emits
+Do not configure response caching for this host. Parr Mail emits
 `Cache-Control: no-store`, but omitting a cache is a clearer boundary for a
 private mail API.
 
@@ -146,7 +146,7 @@ The public URL must use HTTPS and end in `/`, for example:
 https://mail.example.net/
 ```
 
-Lizard clients reject a remote HTTP URL, embedded URL credentials, query
+Parr Mail clients reject a remote HTTP URL, embedded URL credentials, query
 parameters, fragments, and a base URL without its trailing slash.
 
 ## Pair the first device
@@ -183,5 +183,5 @@ LIZARD_HTTPD_RS_BIN=/path/to/httpd-rs \
 
 The durable CI definition is
 `.github/workflows/httpd-rs-proxy.yml`. Passing this test establishes the
-documented Lizard/httpd-rs transport and authentication path; it is not a claim
+documented Parr Mail/httpd-rs transport and authentication path; it is not a claim
 that either complete application is formally verified.

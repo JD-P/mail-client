@@ -1,7 +1,7 @@
-# Lizard Rules reference
+# Parr Mail Rules reference
 
-Lizard Rules is a Python-shaped source language for mail heuristics. Source is
-parsed with a Python grammar and compiled into Lizard's bounded, serializable
+Parr Mail Rules is a Python-shaped source language for mail heuristics. Source is
+parsed with a Python grammar and compiled into Parr Mail's bounded, serializable
 intermediate representation. It is never evaluated by Python.
 
 This document describes the currently implemented language and is deliberately

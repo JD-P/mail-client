@@ -1,4 +1,4 @@
-# (Codename) "Lizard" Mail
+# Parr Mail
 
 The core idea behind this mail client came to me after I nearly got phished at work.
 I received what appeared to be my employers quarterly password reset email a week or two
@@ -181,7 +181,7 @@ is deliberately a one-shot conformance tool. A client embedding this API should
 keep it inside a message worker and discard that worker between messages; a
 persistent interactive IPC session is not implemented by the CLI yet.
 
-The Lizard renderer has no account/credential store, MIME reader, network
+The Parr Mail renderer has no account/credential store, MIME reader, network
 fetcher, mailbox/application UI, OS link launcher or send-mail API. The
 separate backend crate owns those mail concerns: local state and search,
 credential-provider boundaries, IMAP synchronization, SMTP submission, MIME,
@@ -208,13 +208,13 @@ The bootstrap verifies pinned archive SHA-256 checksums from
 `spec/toolchains.json` before extraction. The oracle requires stock Firefox
 160.0 build 20261104181552 and geckodriver 0.37.1, forces SWGL, fixes DPR/fonts
 and blocks document scripts and external HTTP/S through its test preferences.
-It loads original fixture files directly. Lizard never preprocesses input for
+It loads original fixture files directly. Parr Mail never preprocesses input for
 Gecko. Raw source hashes, independent DOM/layout traces, screenshots, diffs and
 an HTML report are saved under `results/conformance`.
 
 The runner classifies each case as `EXACT`, `EQUIVALENT`, `MATERIAL` or
 `UNSAFE`. The hard gate requires matching independently parsed DOMs, exact
-app-unit geometry for element boxes Lizard emits, exact canonical painted-text
+app-unit geometry for element boxes Parr Mail emits, exact canonical painted-text
 line coverage and actionable-link traces, a valid bounded worker-output
 contract, exact alpha, and exact pixels outside any annotated raster-media
 region. DOM checks include node kinds,
@@ -227,7 +227,7 @@ most 1/255 per channel in flat fields, 32/255 within one pixel of a
 reference-derived image edge, and 3/255 mean error in each channel over a
 rectangle. These are test-policy allowances for media filtering/compositing,
 not a claim of bit-equivalent media rendering. No rectangle or edge is inferred
-from Lizard's output or an observed diff. All surrounding pixels remain exact,
+from Parr Mail's output or an observed diff. All surrounding pixels remain exact,
 as do DOM, text/link trace, alpha and geometry. The report separates exact
 passes from equivalent media cases and retains the original diffs.
 `--strict-images` disables those allowances. The 1:1 PNG control has no
@@ -330,7 +330,7 @@ Resource exhaustion returns an error; a trusted readable fallback UI is an
 application responsibility.
 
 Third-party rendering sources retain their Mozilla Public License notices;
-Lizard's own code is MIT licensed. To create a source/results archive, run
+Parr Mail's own code is MIT licensed. To create a source/results archive, run
 `python3 tools/package.py /path/to/lizard-source.zip`.
 
 ## Mail-client releases
@@ -348,7 +348,7 @@ For fresh-worker timing on one allowed CPU, run
 `python3 tools/benchmark.py --one-cpu --binary target/release/lizard`.
 Add `--firefox .tools/firefox/firefox --geckodriver .tools/geckodriver` for the
 matched Gecko comparison. The report keeps persistent-browser message latency
-separate from complete Gecko cold startup, records Lizard's disposable-worker
+separate from complete Gecko cold startup, records Parr Mail's disposable-worker
 time separately from total CLI wall time, and measures process-tree PSS in
 dedicated passes so memory sampling does not perturb latency samples. The
 output documents the cloud-hardware and WebDriver/screenshot limitations.

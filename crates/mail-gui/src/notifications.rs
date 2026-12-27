@@ -5,7 +5,7 @@ use lizard_mail_backend::{BackendEvent, MessageId};
 use std::collections::{HashSet, VecDeque};
 
 const RECENT_LIMIT: usize = 4_096;
-const MAIL_APP: &str = "Lizard Mail";
+const MAIL_APP: &str = "Parr Mail";
 
 pub(super) struct Notifications {
     pub(super) enabled: bool,
@@ -111,7 +111,7 @@ mod platform {
                 &(
                     MAIL_APP,
                     0u32,
-                    "mail-unread",
+                    "io.github.jd_p.LizardMail",
                     MAIL_APP,
                     body,
                     Vec::<&str>::new(),
@@ -137,7 +137,7 @@ mod platform {
                 &self,
                 app: &str,
                 _replace_id: u32,
-                _icon: &str,
+                icon: &str,
                 title: &str,
                 body: &str,
                 actions: Vec<String>,
@@ -146,6 +146,7 @@ mod platform {
             ) -> u32 {
                 assert_eq!(app, MAIL_APP);
                 assert_eq!(title, MAIL_APP);
+                assert_eq!(icon, "io.github.jd_p.LizardMail");
                 assert!(actions.is_empty());
                 self.0.lock().unwrap().push(body.into());
                 1
@@ -227,9 +228,16 @@ mod platform {
                     ..Default::default()
                 };
                 write_wide(&mut data.szTip, MAIL_APP);
-                // The handle is valid for this callback and the stock icon is shared.
+                // Both icon handles are shared. Prefer the application's
+                // embedded Parr Mail resource in packaged Windows builds.
                 unsafe {
-                    data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+                    data.hIcon = LoadIconW(
+                        handle.hinstance.map_or(null_mut(), |instance| instance.get() as _),
+                        1usize as *const u16,
+                    );
+                    if data.hIcon.is_null() {
+                        data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+                    }
                     if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
                         return false;
                     }

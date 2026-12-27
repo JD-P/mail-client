@@ -145,7 +145,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &MailApp) {
 
 fn draw_header(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     let accent = accent(app);
-    let title = format!(" LIZARD MAIL · {} ", screen_title(app));
+    let title = format!(" PARR MAIL · {} ", screen_title(app));
     let navigation = header_navigation(app);
     frame.render_widget(
         Paragraph::new(navigation).block(
@@ -229,7 +229,7 @@ fn draw_accounts(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     if app.accounts.is_empty() {
         frame.render_widget(
             Paragraph::new(
-                "No mail account is configured. Press n for IMAP or J for JMAP. Credentials are stored in the operating-system credential store when available and otherwise in Lizard's encrypted profile store.",
+                "No mail account is configured. Press n for IMAP or J for JMAP. Credentials are stored in the operating-system credential store when available and otherwise in Parr Mail's encrypted profile store.",
             )
             .block(Block::default().title("Accounts").borders(Borders::ALL))
             .wrap(Wrap { trim: false }),
@@ -373,7 +373,7 @@ fn draw_account_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     } else if editor.oauth_provider.is_some() {
         "Use your provider's desktop OAuth client ID. Ctrl-S opens the system browser. Leave the SMTP server blank for a receive-only account."
     } else if editor.account_id.is_none() {
-        "Connect an existing mailbox. IMAP receives mail; optional SMTP settings send replies using the same username and credential. Lizard only permits encrypted TLS or STARTTLS connections."
+        "Connect an existing mailbox. IMAP receives mail; optional SMTP settings send replies using the same username and credential. Parr Mail only permits encrypted TLS or STARTTLS connections."
     } else {
         "Update receiving and sending. Leave the secret unchanged to retain the stored credential. Leave SMTP server blank for a receive-only account."
     };
@@ -514,7 +514,7 @@ fn draw_account_delete_confirm(frame: &mut Frame<'_>, app: &MailApp, area: Rect)
         Line::raw(format!("Account: {}", safe_single_line_text(&account.name))),
         Line::raw(""),
         Line::raw(
-            "This removes the account, its local messages and folders, cached bodies, sync state, and Lizard-managed credentials from this profile.",
+            "This removes the account, its local messages and folders, cached bodies, sync state, and Parr Mail-managed credentials from this profile.",
         ),
         Line::raw("Mail stored on the remote server is not deleted."),
         Line::raw(""),
@@ -560,7 +560,7 @@ fn draw_local_delete_confirm(frame: &mut Frame<'_>, _app: &MailApp, area: Rect) 
             ),
             Line::raw(""),
             Line::raw(
-                "This message has no server copy. Its local bytes and metadata will be deleted and cannot be recovered through Lizard.",
+                "This message has no server copy. Its local bytes and metadata will be deleted and cannot be recovered through Parr Mail.",
             ),
             Line::raw(""),
             Line::styled("Press Y/Enter to delete, or N/Esc to cancel.", Style::default().fg(DANGER)),
@@ -1327,7 +1327,7 @@ fn draw_message_export(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
     frame.render_widget(
         Paragraph::new(Text::from(vec![
             Line::raw(format!("Export {label} to this exact path:")),
-            Line::raw("The destination must not already exist; Lizard never overwrites a file."),
+            Line::raw("The destination must not already exist; Parr Mail never overwrites a file."),
             Line::raw(""),
             Line::styled(
                 safe_single_line_text(&editor.destination),
@@ -1573,7 +1573,7 @@ fn draw_compose_attachment_path(frame: &mut Frame<'_>, app: &MailApp, area: Rect
     frame.render_widget(
         Paragraph::new(Text::from(vec![
             Line::raw("Enter the path of a local file to copy into this draft."),
-            Line::raw("Existing files are read only; Lizard never sends a path reference."),
+            Line::raw("Existing files are read only; Parr Mail never sends a path reference."),
             Line::raw(""),
             Line::styled(
                 safe_single_line_text(value),
@@ -3111,7 +3111,7 @@ fn append_restricted_link_explanation(
     width: usize,
 ) {
     let identity_warning = if message.provider_dkim_pass().is_some() {
-        "The provider reported a DKIM pass at delivery. Lizard could not verify the signature locally.".into()
+        "The provider reported a DKIM pass at delivery. Parr Mail could not verify the signature locally.".into()
     } else if aligned_dkim_domain(&message.dkim.signatures).is_none() {
         message
             .summary
@@ -3597,7 +3597,7 @@ fn draw_onboarding(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         .split(area);
     frame.render_widget(
         Paragraph::new(
-            "Lizard found your most frequent correspondents from the last six months. These are suggestions, not trusted identities. Accept, reject, or edit each one; likely automated/list mail defaults to FYI.",
+            "Parr Mail found your most frequent correspondents from the last six months. These are suggestions, not trusted identities. Accept, reject, or edit each one; likely automated/list mail defaults to FYI.",
         )
         .block(
             Block::default()
@@ -4531,7 +4531,7 @@ fn draw_calendar_event_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) 
         .split(area);
     frame.render_widget(
         Paragraph::new(
-            "Email-derived proposal: the subject and body are sender-supplied text, not calendar facts. Lizard never guesses dates or publishes until you verify every field and press Ctrl-S.",
+            "Email-derived proposal: the subject and body are sender-supplied text, not calendar facts. Parr Mail never guesses dates or publishes until you verify every field and press Ctrl-S.",
         )
         .block(
             Block::default()
@@ -5584,7 +5584,7 @@ fn draw_heuristic_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect) {
         area,
         items,
         editor.selected_field,
-        "Restricted Lizard Rules source · compiled and bounded; never Python execution",
+        "Restricted Parr Mail Rules source · compiled and bounded; never Python execution",
     );
 }
 
@@ -5996,7 +5996,7 @@ fn draw_external_editor_editor(frame: &mut Frame<'_>, app: &MailApp, area: Rect)
         .as_deref()
         .unwrap_or_default();
     frame.render_widget(Paragraph::new(Text::from(vec![
-        Line::raw("Enter an absolute executable path. Lizard invokes it directly without a shell and passes one private temporary text file."),
+        Line::raw("Enter an absolute executable path. Parr Mail invokes it directly without a shell and passes one private temporary text file."),
         Line::raw(""),
         Line::styled(format!("Editor: {}", safe_single_line_text(value)), Style::default().add_modifier(Modifier::BOLD)),
         Line::raw(""),

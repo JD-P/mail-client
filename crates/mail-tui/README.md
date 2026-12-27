@@ -1,4 +1,4 @@
-# Lizard mail TUI
+# Parr Mail TUI
 
 This crate now contains both the bounded HTML-email renderer and the first
 working terminal client for the opinionated Warm/Cold/Spam workflow specified
@@ -9,7 +9,7 @@ The Linux worker threat model and failure policy are documented in
 [`../../spec/tui-render-isolation.md`](../../spec/tui-render-isolation.md).
 
 Build the client and all four isolated workers, then run the client. By
-default it opens the platform's per-user Lizard profile (`$XDG_DATA_HOME/lizard-mail`
+default it opens the platform's per-user Parr Mail profile (`$XDG_DATA_HOME/lizard-mail`
 or `~/.local/share/lizard-mail` on Linux):
 
 ```sh
@@ -51,7 +51,7 @@ notifications, and remote-content policy.
 ## HTML renderer
 
 This crate renders the project's bounded HTML-email subset as semantic Ratatui
-text. It is deliberately separate from the graphical Lizard renderer: terminal
+text. It is deliberately separate from the graphical Parr Mail renderer: terminal
 cells are not pixels, and pretending otherwise makes inaccessible, unstable
 mail.
 

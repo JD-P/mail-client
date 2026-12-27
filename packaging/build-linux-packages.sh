@@ -135,12 +135,12 @@ Version: ${version}-${release}
 Section: mail
 Priority: optional
 Architecture: amd64
-Maintainer: Lizard contributors <noreply@github.com>
+Maintainer: Parr Mail contributors <noreply@github.com>
 Homepage: https://github.com/JD-P/mail-client
 Conflicts: lizard-mail (<= ${version}-${release})
 Replaces: lizard-mail (<= ${version}-${release})
 Description: local-first terminal mail client with isolated content workers
- Lizard Mail is an opinionated terminal mail client with warm, cold and spam
+ Parr Mail is an opinionated terminal mail client with warm, cold and spam
  workflows. Hostile IMAP, CalDAV, ZIP and HTML inputs are handled by disposable,
  capability-restricted worker processes.
 EOF
@@ -183,7 +183,7 @@ Provides:       lizard-mail = ${rpm_version}-${release}
 %global __os_install_post %{nil}
 
 %description
-Lizard Mail is an opinionated terminal mail client. Hostile IMAP, CalDAV, ZIP and HTML
+Parr Mail is an opinionated terminal mail client. Hostile IMAP, CalDAV, ZIP and HTML
 inputs are handled by disposable, capability-restricted worker processes.
 
 %prep

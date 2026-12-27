@@ -1,10 +1,10 @@
 # Trust Issues
 
-A three-day, single-player mail investigation game for Lizard Mail. Players cover Beacon Studio’s inbox, check unfamiliar senders in the fictional Lookout browser and decide which contacts to keep. Each shift has five decisions. The decision log explains the evidence and scoring.
+A three-day, single-player mail investigation game for Parr Mail. Players cover Beacon Studio’s inbox, check unfamiliar senders in the fictional Lookout browser and decide which contacts to keep. Each shift has five decisions. The decision log explains the evidence and scoring.
 
 ## Build
 
-Use Node 22.2 or later and a current build of the native Lizard renderer with selection geometry. From the repository root on a machine set up to build Lizard, run
+Use Node 22.2 or later and a current build of the native Parr Mail renderer with selection geometry. From the repository root on a machine set up to build Parr Mail, run
 
 ```sh
 cargo build --locked -p lizard --bin lizard
@@ -24,4 +24,4 @@ Pass a different path to the renderer as the first argument to build.mjs if need
 
 After editing scenarios, rebuild and run the tests. Play through Monday with both a saved sender and a one-time decision. Check Tuesday’s inbox routing and Wednesday’s incident log. Verify the selected text matches the displayed page and that opening a simulated unsafe action twice charges only once.
 
-The site includes Lizard’s logo and Noto Sans assets, Jersey 10 for the game title, and Lucide icons. License files ship in `dist/assets/`.
+The site includes Parr Mail’s logo and Noto Sans assets, Jersey 10 for the game title, and Lucide icons. License files ship in `dist/assets/`.

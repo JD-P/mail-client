@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require one version for every executable shipped as Lizard Mail."""
+"""Require one version for every executable shipped as Parr Mail."""
 
 from __future__ import annotations
 

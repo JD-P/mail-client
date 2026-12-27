@@ -106,7 +106,7 @@ impl Package {
         let status = unsafe {
             CreateAppContainerProfile(
                 Self::name(profile, purpose)?.as_ptr(),
-                wide(format!("Lizard Mail {purpose}")).as_ptr(),
+                wide(format!("Parr Mail {purpose}")).as_ptr(),
                 wide("Isolated mail synchronization").as_ptr(),
                 null(),
                 0,

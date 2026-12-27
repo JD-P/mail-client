@@ -526,7 +526,7 @@ async fn mark_attachment_origin(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let value = format!("0081;{seconds:08x};Lizard Mail;");
+    let value = format!("0081;{seconds:08x};Parr Mail;");
     // SAFETY: the attribute name is NUL-terminated; `value` remains alive for
     // the call; and `file` owns a valid descriptor. The descriptor avoids a
     // path-replacement race between file creation and provenance marking.

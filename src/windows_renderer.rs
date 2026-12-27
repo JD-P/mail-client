@@ -128,7 +128,7 @@ impl RendererSid {
             let status = unsafe {
                 CreateAppContainerProfile(
                     wide(CONTAINER).as_ptr(),
-                    wide("Lizard Mail Renderer").as_ptr(),
+                    wide("Parr Mail Renderer").as_ptr(),
                     wide("Isolated HTML email renderer").as_ptr(),
                     null(),
                     0,

@@ -14,7 +14,7 @@ enum Requires {
 impl Requires {
     fn denial(self, access: Access, remote: bool) -> Option<&'static str> {
         match self {
-            Self::Host if remote => Some("Use Lizard on the backend host for this action"),
+            Self::Host if remote => Some("Use Parr Mail on the backend host for this action"),
             Self::Admin if access != Access::Admin => {
                 Some("This action requires a backend admin device")
             }

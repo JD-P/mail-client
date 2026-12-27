@@ -59,9 +59,9 @@ impl UninspectableArchiveWarning {
 
     pub const fn explanation(&self) -> &'static str {
         if self.encrypted {
-            "Encrypted ZIP files are a common way to get malicious programs past mail filters. Lizard cannot tell what this archive contains. Export it only if you expected it and trust the sender."
+            "Encrypted ZIP files are a common way to get malicious programs past mail filters. Parr Mail cannot tell what this archive contains. Export it only if you expected it and trust the sender."
         } else {
-            "Lizard could not establish that this archive is free of executable content. Export it only if you expected it and trust the sender."
+            "Parr Mail could not establish that this archive is free of executable content. Export it only if you expected it and trust the sender."
         }
     }
 }

@@ -1,4 +1,4 @@
-# Lizard mail workflow and TUI screen specification
+# Parr Mail mail workflow and TUI screen specification
 
 Status: product behavior specification. Implementation status is called out
 separately; a screen appearing here does not by itself mean every operation is
@@ -6,7 +6,7 @@ already wired into the terminal client.
 
 ## Product model
 
-Email is a to-do list onto which other people can propose work. Lizard therefore
+Email is a to-do list onto which other people can propose work. Parr Mail therefore
 keeps these dimensions independent:
 
 - **trust class**: Warm, Cold, or Spam;

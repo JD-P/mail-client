@@ -135,12 +135,12 @@ const COLD: Color = Color::from_rgb(0.20, 0.52, 0.93);
 const SPAM: Color = Color::from_rgb(0.69, 0.49, 0.87);
 const SUCCESS: Color = Color::from_rgb(0.21, 0.68, 0.47);
 const DANGER: Color = Color::from_rgb(0.83, 0.14, 0.18);
-const LIZARD_LOGO_PNG: &[u8] = include_bytes!("../assets/lizard-gecko.png");
+const PARR_LOGO_PNG: &[u8] = include_bytes!("../assets/parr-mail.png");
 
-fn lizard_logo_handle() -> image_widget::Handle {
+fn parr_logo_handle() -> image_widget::Handle {
     static HANDLE: OnceLock<image_widget::Handle> = OnceLock::new();
     HANDLE
-        .get_or_init(|| image_widget::Handle::from_bytes(LIZARD_LOGO_PNG))
+        .get_or_init(|| image_widget::Handle::from_bytes(PARR_LOGO_PNG))
         .clone()
 }
 
@@ -154,9 +154,13 @@ const fn folder_shortcut_rank(digit: u8) -> u8 {
 
 pub fn run() -> iced::Result {
     let profile = profile_from_args();
-    let icon = window::icon::from_file_data(LIZARD_LOGO_PNG, None)
-        .expect("the embedded Lizard Mail icon must be a valid PNG");
-    iced::application("Lizard Mail", update_session, view_session)
+    let icon = window::icon::from_file_data(PARR_LOGO_PNG, None)
+        .expect("the embedded Parr Mail icon must be a valid PNG");
+    iced::application("Parr Mail", update_session, view_session)
+        .settings(iced::Settings {
+            id: Some("io.github.jd_p.LizardMail".into()),
+            ..iced::Settings::default()
+        })
         .theme(|app: &App| app.appearance.theme())
         .antialiasing(true)
         .font(include_bytes!("../assets/NotoSans-Regular.ttf").as_slice())
@@ -7929,11 +7933,11 @@ fn reader_font_alert(warning: &reader_fonts::Warning, checking: bool) -> Element
 
 fn sidebar(app: &App) -> Element<'_, UiMessage> {
     let brand = row![
-        image_widget(lizard_logo_handle())
+        image_widget(parr_logo_handle())
             .width(Length::Fixed(44.0))
             .height(Length::Fixed(44.0)),
         column![
-            text("LIZARD").size(18).color(Color::WHITE),
+            text("PARR").size(18).color(Color::WHITE),
             text("MAIL").size(10).color(MUTED)
         ]
         .spacing(0),
@@ -8583,7 +8587,7 @@ fn account_editor_view(app: &App) -> Element<'_, UiMessage> {
     };
     let mut names = row![form_field(
         "Account label",
-        "Choose a label such as Personal or Work. Lizard uses it to identify this mailbox in Accounts and in the account picker.",
+        "Choose a label such as Personal or Work. Parr Mail uses it to identify this mailbox in Accounts and in the account picker.",
         "Personal",
         &editor.name,
         AccountField::Name,
@@ -10076,7 +10080,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                         text(if adding_sender { "Display name to save" } else { "Trusted display name" })
                             .size(11)
                             .color(MUTED),
-                        "Choose the name Lizard Mail should show for these addresses.",
+                        "Choose the name Parr Mail should show for these addresses.",
                     ),
                     text_input(
                         if adding_sender { "Enter a display name" } else { "Abigail Marie" },
@@ -11366,7 +11370,7 @@ fn heuristic_editor_view(app: &App) -> Element<'_, UiMessage> {
         );
     }
     column![
-        management_header("Heuristic", "Python-shaped Lizard Rules are compiled into a bounded, non-Turing-complete program. They emit typed findings; they do not run Python."),
+        management_header("Heuristic", "Python-shaped Parr Mail Rules are compiled into a bounded, non-Turing-complete program. They emit typed findings; they do not run Python."),
         container(column![
             text_input("Heuristic name", &editor.name).on_input(UiMessage::HeuristicNameChanged).padding(9).style(search_style),
             setting_button(if editor.enabled { "Enabled".to_owned() } else { "Disabled".to_owned() }, UiMessage::HeuristicToggleEnabled, if editor.enabled { SUCCESS } else { MUTED }),
@@ -11721,7 +11725,7 @@ fn calendar_event_editor_view(app: &App) -> Element<'_, UiMessage> {
             } else {
                 "New event"
             },
-            "Use YYYY-MM-DD, YYYY-MM-DD HH:MM (floating), or RFC 3339; Lizard never guesses a timezone."
+            "Use YYYY-MM-DD, YYYY-MM-DD HH:MM (floating), or RFC 3339; Parr Mail never guesses a timezone."
         ),
         scrollable(
             container(
@@ -12021,7 +12025,7 @@ fn openpgp_settings_view(app: &App) -> Element<'_, UiMessage> {
     column![
         management_header(
             "OpenPGP and YubiKey",
-            "Software keys use the managed vault. External providers remain references; Lizard never copies hardware-backed private keys or caches the PIN."
+            "Software keys use the managed vault. External providers remain references; Parr Mail never copies hardware-backed private keys or caches the PIN."
         ),
         scrollable(
             container(
@@ -12081,7 +12085,7 @@ fn openpgp_provider_fields<'a>(app: &App, editor: &'a OpenPgpEditor) -> Element<
             "openpgp-key-path",
             "Secret-key file path",
             &editor.key_path,
-            "Lizard stores the imported key and any supplied passphrase in its managed vault.",
+            "Parr Mail stores the imported key and any supplied passphrase in its managed vault.",
         ),
         RegisterGnuPg => (
             "openpgp-fingerprint",
@@ -13717,7 +13721,7 @@ fn attachment_review_view(app: &App) -> Element<'_, UiMessage> {
     column![
         management_header(
             "Review attachment warning",
-            "Lizard could not verify the contents of this archive before export."
+            "Parr Mail could not verify the contents of this archive before export."
         ),
         container(detail)
             .padding(24)
@@ -18647,6 +18651,8 @@ fn profile_from_args() -> PathBuf {
 }
 
 fn default_profile_dir() -> PathBuf {
+    // Retain the established profile paths so Parr Mail upgrades open
+    // existing mail, contacts, credentials, and device pairings.
     #[cfg(target_os = "windows")]
     if let Some(base) = env::var_os("LOCALAPPDATA") {
         return PathBuf::from(base).join("Lizard Mail");
@@ -19904,9 +19910,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_lizard_logo_decodes_and_reuses_its_image_handle() {
-        assert!(window::icon::from_file_data(LIZARD_LOGO_PNG, None).is_ok());
-        assert_eq!(lizard_logo_handle(), lizard_logo_handle());
+    fn embedded_parr_logo_decodes_and_reuses_its_image_handle() {
+        assert!(window::icon::from_file_data(PARR_LOGO_PNG, None).is_ok());
+        assert_eq!(parr_logo_handle(), parr_logo_handle());
     }
 
     #[test]

@@ -8,9 +8,9 @@ and not an assertion that the dependency graph is vulnerability-free.
 The workspace lockfile now selects `url 2.5.9` and `serde_json 1.0.157`, which
 resolve `RUSTSEC-2026-0592` and `RUSTSEC-2026-0650`, respectively. The `url`
 advisory affected recursive `Url::origin()` handling for nested `blob:` URLs;
-Lizard's origin comparison is confined to its validated HTTPS backend URL.
+Parr Mail's origin comparison is confined to its validated HTTPS backend URL.
 The `serde_json` advisory required the optional `raw_value` feature, which is
-not enabled in Lizard's backend, GUI, or TUI feature graphs. Both packages are
+not enabled in Parr Mail's backend, GUI, or TUI feature graphs. Both packages are
 updated despite that limited reachability so future call sites and feature
 changes inherit the upstream fixes.
 
@@ -33,7 +33,7 @@ graph:
 | `RUSTSEC-2026-0387` | `crypto-bigint 0.5.5` | `pgp -> elliptic-curve/cx448 -> crypto-bigint` | Unresolved upstream; patched crypto-bigint is `>=0.7.6` |
 
 Both advisories concern timing or microarchitectural leakage from secret-key
-arithmetic. Lizard is not an RSA network server and does not expose a direct
+arithmetic. Parr Mail is not an RSA network server and does not expose a direct
 remote decryption/signing timing oracle, which materially limits the published
 Marvin-attack scenario. The pure-software OpenPGP provider does perform local
 secret-key operations, however, so these are real unresolved dependency risks,

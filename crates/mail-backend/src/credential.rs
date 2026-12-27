@@ -207,12 +207,12 @@ impl Credentials {
         ))
     }
 
-    /// Delete a Lizard-managed credential. External provider references are
+    /// Delete a Parr Mail-managed credential. External provider references are
     /// rejected so this API can never erase another application's state.
     pub async fn delete(&self, reference: &str) -> Result<()> {
         if !self.manager.delete_if_managed(reference).await? {
             return Err(BackendError::InvalidInput(
-                "credential reference is not managed by Lizard".into(),
+                "credential reference is not managed by Parr Mail".into(),
             ));
         }
         Ok(())

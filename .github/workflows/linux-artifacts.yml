@@ -123,7 +123,7 @@ jobs:
             --linuxdeploy "$RUNNER_TEMP/linuxdeploy-x86_64.AppImage" \
             --runtime "$RUNNER_TEMP/appimage-runtime-x86_64"
           (cd "$RUNNER_TEMP/gui-release" && sha256sum \
-            "Lizard-Mail-${version}-x86_64.AppImage" >>GUI-SHA256SUMS)
+            "Parr-Mail-${version}-x86_64.AppImage" >>GUI-SHA256SUMS)
           (cd "$RUNNER_TEMP/gui-release" && sha256sum --check GUI-SHA256SUMS)
           desktop-file-validate packaging/linux/io.github.jd_p.LizardMail.desktop
           appstreamcli validate --no-net packaging/linux/io.github.jd_p.LizardMail.metainfo.xml
@@ -145,7 +145,8 @@ jobs:
               /usr/libexec/lizard-mail-gui/lizard-mail-archive-worker \
               /usr/share/applications/io.github.jd_p.LizardMail.desktop \
               /usr/share/metainfo/io.github.jd_p.LizardMail.metainfo.xml \
-              /usr/share/icons/hicolor/256x256/apps/io.github.jd_p.LizardMail.png; do
+              /usr/share/icons/hicolor/256x256/apps/io.github.jd_p.LizardMail.png \
+              /usr/share/icons/hicolor/scalable/apps/io.github.jd_p.LizardMail.svg; do
             printf '%s\n' "$deb_files" | grep -q "${path#\/}$"
             printf '%s\n' "$rpm_files" | grep -q "$path$"
           done
@@ -165,7 +166,7 @@ jobs:
           test "$("$root/lizard-mail-gui" --version)" = \
             "lizard-mail-gui $VERSION"
           appimage_version=$(cd "$scratch" && \
-            "$release/Lizard-Mail-${VERSION}-x86_64.AppImage" \
+            "$release/Parr-Mail-${VERSION}-x86_64.AppImage" \
               --appimage-extract-and-run --version)
           test "$appimage_version" = "lizard-mail-gui $VERSION"
           docker run --rm --volume "$release:/release:ro" --env VERSION="$VERSION" \
@@ -426,7 +427,7 @@ jobs:
             lizard-mail-tui-*.x86_64.rpm
             lizard-mail-gui_*.deb
             lizard-mail-gui-*.x86_64.rpm
-            Lizard-Mail-*-x86_64.AppImage
+            Parr-Mail-*-x86_64.AppImage
             "$linux" "$macos" "$windows"
           )
           sha256sum -- "${assets[@]}" > SHA256SUMS
@@ -435,7 +436,7 @@ jobs:
           else
             gh release create "$RELEASE_TAG" \
               --verify-tag \
-              --title "Lizard Mail $VERSION" \
+              --title "Parr Mail $VERSION" \
               --generate-notes \
               "${assets[@]}" SHA256SUMS
           fi

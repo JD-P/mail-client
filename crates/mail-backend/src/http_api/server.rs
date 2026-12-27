@@ -630,7 +630,7 @@ async fn run_server_with_listener(
             println!("{}", address.port());
             io::stdout().flush()?;
         }
-        Auth::Remote(_) => eprintln!("Lizard Mail server listening on {address}"),
+        Auth::Remote(_) => eprintln!("Parr Mail server listening on {address}"),
     }
     let smtp = backend
         .managed_smtp_engine(crate::SmtpEngineConfig {

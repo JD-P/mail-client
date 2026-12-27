@@ -733,13 +733,13 @@ async fn receive_code(listener: TcpListener, authority: &str, state: &str) -> Ca
             let (status, message) = match callback {
                 Some(Ok(_)) => (
                     StatusCode::OK,
-                    "Sign-in response received. You can close this tab and return to Lizard.",
+                    "Sign-in response received. You can close this tab and return to Parr Mail.",
                 ),
                 Some(Err(_)) => (
                     StatusCode::OK,
-                    "Sign-in was not completed. You can close this tab and return to Lizard.",
+                    "Sign-in was not completed. You can close this tab and return to Parr Mail.",
                 ),
-                None => (StatusCode::BAD_REQUEST, "Invalid Lizard sign-in callback."),
+                None => (StatusCode::BAD_REQUEST, "Invalid Parr Mail sign-in callback."),
             };
             if let Some(callback) = callback {
                 let _ = result.set(callback);

@@ -48,7 +48,7 @@ bin_dir=$(cd -- "$bin_dir" && pwd -P)
 output=$(mkdir -p -- "$output" && cd -- "$output" && pwd -P)
 desktop="$script_dir/linux/io.github.jd_p.LizardMail.desktop"
 metainfo="$script_dir/linux/io.github.jd_p.LizardMail.metainfo.xml"
-icon="$repo_root/crates/mail-gui/assets/lizard-gecko.png"
+icon="$repo_root/crates/mail-gui/assets/parr-mail.png"
 work_dir=$(mktemp -d)
 trap 'rm -rf -- "$work_dir"' EXIT INT TERM
 
@@ -112,6 +112,8 @@ install_payload() {
         "$root/usr/share/metainfo/io.github.jd_p.LizardMail.metainfo.xml"
     install -Dm 0644 "$icon" \
         "$root/usr/share/icons/hicolor/256x256/apps/io.github.jd_p.LizardMail.png"
+    install -Dm 0644 "$repo_root/crates/mail-gui/assets/parr-mail.svg" \
+        "$root/usr/share/icons/hicolor/scalable/apps/io.github.jd_p.LizardMail.svg"
 }
 
 archive_root="$work_dir/$archive_root_name"
@@ -134,12 +136,12 @@ Version: ${version}-${release}
 Section: mail
 Priority: optional
 Architecture: amd64
-Maintainer: Lizard contributors <noreply@github.com>
+Maintainer: Parr Mail contributors <noreply@github.com>
 Homepage: https://github.com/JD-P/mail-client
 Depends: fonts-dejavu-core, libc6 (>= 2.35), libfreetype6, libgcc-s1, libx11-6, libxkbcommon0, libxkbcommon-x11-0
 Recommends: xdg-utils
 Description: security-first graphical mail client
- Lizard Mail is a local-first graphical mail client with warm, cold and spam
+ Parr Mail is a local-first graphical mail client with warm, cold and spam
  workflows. Hostile IMAP, CalDAV, ZIP and HTML inputs are handled by isolated
  worker processes.
 EOF
@@ -173,7 +175,7 @@ for process in /proc/[0-9]*; do
     fi
 done
 if [ "$stopped" -eq 1 ]; then
-    echo 'Stopped an older local Lizard Mail backend; reopen Lizard Mail to use the updated backend.'
+    echo 'Stopped an older local Parr Mail backend; reopen Parr Mail to use the updated backend.'
 fi
 exit 0
 EOF
@@ -188,6 +190,7 @@ for worker in "${workers[@]}"; do install -m 0755 "$bin_dir/$worker" "$rpm_top/S
 install -m 0644 "$desktop" "$rpm_top/SOURCES/io.github.jd_p.LizardMail.desktop"
 install -m 0644 "$metainfo" "$rpm_top/SOURCES/io.github.jd_p.LizardMail.metainfo.xml"
 install -m 0644 "$icon" "$rpm_top/SOURCES/io.github.jd_p.LizardMail.png"
+install -m 0644 "$repo_root/crates/mail-gui/assets/parr-mail.svg" "$rpm_top/SOURCES/io.github.jd_p.LizardMail.svg"
 install -m 0644 "$script_dir/README.md" "$rpm_top/SOURCES/PACKAGING.md"
 install -m 0644 "$repo_root/LICENSE" "$rpm_top/SOURCES/LICENSE"
 install -m 0644 "$repo_root/LICENSE-MPL-2.0.txt" "$rpm_top/SOURCES/LICENSE-MPL-2.0.txt"
@@ -209,6 +212,7 @@ Source3:        lizard-mail-archive-worker
 Source4:        io.github.jd_p.LizardMail.desktop
 Source5:        io.github.jd_p.LizardMail.metainfo.xml
 Source6:        io.github.jd_p.LizardMail.png
+Source14:       io.github.jd_p.LizardMail.svg
 Source7:        PACKAGING.md
 Source8:        LICENSE
 Source9:        LICENSE-MPL-2.0.txt
@@ -224,7 +228,7 @@ Requires:       dejavu-serif-fonts
 %global __os_install_post %{nil}
 
 %description
-Lizard Mail is a local-first graphical mail client with isolated content and
+Parr Mail is a local-first graphical mail client with isolated content and
 synchronization workers.
 
 %prep
@@ -237,6 +241,7 @@ install -Dm 0755 %{SOURCE3} %{buildroot}/usr/libexec/lizard-mail-gui/lizard-mail
 install -Dm 0644 %{SOURCE4} %{buildroot}/usr/share/applications/io.github.jd_p.LizardMail.desktop
 install -Dm 0644 %{SOURCE5} %{buildroot}/usr/share/metainfo/io.github.jd_p.LizardMail.metainfo.xml
 install -Dm 0644 %{SOURCE6} %{buildroot}/usr/share/icons/hicolor/256x256/apps/io.github.jd_p.LizardMail.png
+install -Dm 0644 %{SOURCE14} %{buildroot}/usr/share/icons/hicolor/scalable/apps/io.github.jd_p.LizardMail.svg
 install -Dm 0644 %{SOURCE7} %{buildroot}/usr/share/doc/lizard-mail-gui/PACKAGING.md
 install -Dm 0644 %{SOURCE8} %{buildroot}/usr/share/licenses/lizard-mail-gui/LICENSE
 install -Dm 0644 %{SOURCE9} %{buildroot}/usr/share/licenses/lizard-mail-gui/LICENSE-MPL-2.0.txt
@@ -270,7 +275,7 @@ for process in /proc/[0-9]*; do
     fi
 done
 if [ "\$stopped" -eq 1 ]; then
-    echo 'Stopped an older local Lizard Mail backend; reopen Lizard Mail to use the updated backend.'
+    echo 'Stopped an older local Parr Mail backend; reopen Parr Mail to use the updated backend.'
 fi
 
 %files
@@ -281,6 +286,7 @@ fi
 /usr/share/applications/io.github.jd_p.LizardMail.desktop
 /usr/share/metainfo/io.github.jd_p.LizardMail.metainfo.xml
 /usr/share/icons/hicolor/256x256/apps/io.github.jd_p.LizardMail.png
+/usr/share/icons/hicolor/scalable/apps/io.github.jd_p.LizardMail.svg
 %doc /usr/share/doc/lizard-mail-gui/PACKAGING.md
 %doc /usr/share/doc/lizard-mail-gui/THIRD-PARTY.md
 %license /usr/share/licenses/lizard-mail-gui/*

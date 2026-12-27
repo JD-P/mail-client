@@ -1,8 +1,8 @@
-# Lizard Mail GUI
+# Parr Mail GUI
 
 The Iced desktop client opens the same local profile as `lizard-mail-tui` and
 uses the backend's Action, FYI, Cold, and Spam projections directly. Sender
-HTML is rendered by a one-message disposable Lizard worker with no network,
+HTML is rendered by a one-message disposable Parr Mail worker with no network,
 filesystem, or display authority.
 
 The macOS GUI reader uses the
@@ -80,10 +80,10 @@ an attachment.
 
 For eligible messages, **Load images and send read receipt** appears below the
 reader when the message refers to remote images. The image request can tell
-the sender you opened the message. Lizard loads raster images and image
+the sender you opened the message. Parr Mail loads raster images and image
 backgrounds. External stylesheets stay blocked. A manual approval is saved for
 that message. After approvals on five of the latest 30 messages from an exact
-From address, Lizard can offer to always load images when the address belongs
+From address, Parr Mail can offer to always load images when the address belongs
 to a contact whose preference is Ask. The prompt can be dismissed permanently
 for that contact. Contact preferences also include Always and Block. Blue
 review, spam, and security-restricted messages keep remote images blocked.
@@ -112,7 +112,7 @@ background and retains explicit failed or ambiguous delivery states.
 
 Organization screens cover saved-search CRUD, portable account tags, finite
 filter editing, rule creation from the current search, side-effect-free preview,
-retroactive replay, per-message undo, and bounded Lizard Rules heuristic
+retroactive replay, per-message undo, and bounded Parr Mail Rules heuristic
 editing. Filter and heuristic previews include exact decision traces without
 copying message plaintext into a second cache. Mail tasks can be added, edited,
 completed, or deleted without changing their source messages.

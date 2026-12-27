@@ -34,7 +34,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         || arguments.as_slice() == [OsString::from("-h")]
     {
         println!("usage: lizard-mail-tui [--profile <directory>] [profile-directory]");
-        println!("Without a path, Lizard uses the platform's per-user data directory.");
+        println!("Without a path, Parr Mail uses the platform's per-user data directory.");
         return Ok(());
     }
     if arguments.first().is_some_and(|flag| flag == "--backend") {
@@ -1387,6 +1387,7 @@ fn default_profile_directory() -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     if let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         if base.is_absolute() {
+            // Preserve the existing profile location across the product rename.
             return Ok(base.join("Lizard Mail"));
         }
     }

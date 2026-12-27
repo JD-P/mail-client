@@ -3,8 +3,11 @@ name = "lizard-mail-gui"
 version = "0.3.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Lizard's Iced desktop mail client"
+description = "Parr Mail's Iced desktop mail client"
 default-run = "lizard-mail-gui"
+
+[build-dependencies]
+winresource = { version = "=0.1.34", default-features = false }
 
 [features]
 default = []

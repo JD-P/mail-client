@@ -43,10 +43,12 @@ runtime=$(cd -- "$(dirname -- "$runtime")" && pwd -P)/$(basename -- "$runtime")
 [[ -f "$runtime" ]] || { echo "appimage: runtime is not a file" >&2; exit 1; }
 work_dir=$(mktemp -d)
 trap 'rm -rf -- "$work_dir"' EXIT INT TERM
-appdir="$work_dir/Lizard-Mail.AppDir"
+appdir="$work_dir/Parr-Mail.AppDir"
 
-install -Dm 0644 "$repo_root/crates/mail-gui/assets/lizard-gecko.png" \
+install -Dm 0644 "$repo_root/crates/mail-gui/assets/parr-mail.png" \
     "$appdir/usr/share/icons/hicolor/256x256/apps/io.github.jd_p.LizardMail.png"
+install -Dm 0644 "$repo_root/crates/mail-gui/assets/parr-mail.svg" \
+    "$appdir/usr/share/icons/hicolor/scalable/apps/io.github.jd_p.LizardMail.svg"
 install -Dm 0644 "$script_dir/linux/io.github.jd_p.LizardMail.metainfo.xml" \
     "$appdir/usr/share/metainfo/io.github.jd_p.LizardMail.appdata.xml"
 install -Dm 0644 "$script_dir/README.md" "$appdir/usr/share/doc/lizard-mail-gui/PACKAGING.md"
@@ -58,7 +60,7 @@ install -Dm 0644 "$repo_root/THIRD-PARTY.md" "$appdir/usr/share/doc/lizard-mail-
 install -Dm 0644 "$repo_root/crates/mail-gui/assets/NotoSans-OFL.txt" \
     "$appdir/usr/share/doc/lizard-mail-gui/NotoSans-OFL.txt"
 
-appimage="$output/Lizard-Mail-${version}-x86_64.AppImage"
+appimage="$output/Parr-Mail-${version}-x86_64.AppImage"
 export LDAI_OUTPUT="$appimage"
 export LDAI_RUNTIME_FILE="$runtime"
 export LINUXDEPLOY_OUTPUT_VERSION="$version"

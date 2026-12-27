@@ -5,7 +5,11 @@
     <key>CFBundleIdentifier</key>
     <string>com.lizardmail.gui</string>
     <key>CFBundleName</key>
-    <string>Lizard Mail</string>
+    <string>Parr Mail</string>
+    <key>CFBundleDisplayName</key>
+    <string>Parr Mail</string>
+    <key>CFBundleIconFile</key>
+    <string>ParrMail.icns</string>
     <key>CFBundleExecutable</key>
     <string>lizard-mail-gui</string>
     <key>CFBundlePackageType</key>

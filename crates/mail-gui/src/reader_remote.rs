@@ -24,7 +24,7 @@ pub(super) const fn policy_label(policy: RemoteContentPolicy) -> &'static str {
     }
 }
 
-const HELP: &str = "Loading these images connects your computer to servers chosen by the sender. Assume the sender can tell that you opened the email. That acts like a read receipt. Lizard loads images only, including image backgrounds, and blocks external stylesheets.";
+const HELP: &str = "Loading these images connects your computer to servers chosen by the sender. Assume the sender can tell that you opened the email. That acts like a read receipt. Parr Mail loads images only, including image backgrounds, and blocks external stylesheets.";
 
 pub(super) struct RemoteImages {
     pub preference: RemoteImagePreference,

@@ -1,4 +1,4 @@
-// Build with Node 22+ and a current native Lizard binary. No web server or JS packages required.
+// Build with Node 22+ and a current native Parr Mail renderer. No web server or JS packages required.
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, cpSync, mkdirSync } from 'node:fs';
 import { deflateSync, crc32 } from 'node:zlib';
@@ -12,7 +12,7 @@ const bin = resolve(process.argv[2] || join(repo,'target/debug/lizard'));
 const dist = join(root,'dist');
 mkdirSync(join(dist,'frames'), {recursive:true});
 cpSync(join(root,'web'),dist,{recursive:true});
-for(const asset of ['NotoSans-Regular.ttf','NotoSans-SemiBold.ttf','NotoSans-OFL.txt','lizard-gecko.png'])
+for(const asset of ['NotoSans-Regular.ttf','NotoSans-SemiBold.ttf','NotoSans-OFL.txt','parr-mail.png'])
   cpSync(join(repo,'crates/mail-gui/assets',asset),join(dist,'assets',asset));
 cpSync(join(repo,'LICENSE'),join(dist,'assets/license.txt'));
 const icons=readFileSync(join(dist,'assets/icons.svg'),'utf8').replaceAll('<symbol id="','<symbol id="i-');
@@ -49,7 +49,7 @@ function render(id,source,width) {
   assert(bytes<=16777216 && size+bytes+16===stdout.length);
   const meta=JSON.parse(stdout.subarray(size+16));
   assert(meta.selection_complete && meta.reader_content_height<h+1 && meta.reader_content_height<height,
-    id+' needs a current Lizard build and unclipped selection metadata');
+    id+' needs a current Parr Mail build and unclipped selection metadata');
   assert.equal(meta.remote_image_sources.length,0);
   function box(x,y,w,t) {
     assert([x,y,w,t].every(Number.isSafeInteger) && x>=0 && y>=0 && w>=0 && t>=0 &&
@@ -99,4 +99,4 @@ for(const [id,[url,brand,title,logo,color,desc,headline,copy,subtitle,detail,mor
 writeFileSync(join(dist,'campaign.js'),'window.campaign='+JSON.stringify({days,messages,frames,
   sites:Object.fromEntries(Object.entries(sites).map(([id,[url,name,title,logo,color,desc,,,,,,kind]])=>
     [id,{url,name,title,logo,color,desc,kind}]))})+';\n');
-console.log('Rendered',Object.keys(frames).length,'Lizard frames to',dist);
+console.log('Rendered',Object.keys(frames).length,'Parr Mail frames to',dist);

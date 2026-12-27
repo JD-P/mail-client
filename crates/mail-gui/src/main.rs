@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("--help" | "-h") => {
             println!(
-                "Lizard Mail desktop client\n\nUsage: lizard-mail-gui [--profile PATH]\n       lizard-mail-gui [PATH]\n       lizard-mail-gui --backend --help"
+                "Parr Mail desktop client\n\nUsage: lizard-mail-gui [--profile PATH]\n       lizard-mail-gui [PATH]\n       lizard-mail-gui --backend --help"
             );
             return Ok(());
         }

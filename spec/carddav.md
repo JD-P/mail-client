@@ -38,7 +38,7 @@ independent. A provider changing a card cannot grant these permissions.
 
 ## Edit the right copy
 
-**Contacts** manages the local Lizard contact and mail settings. Lizard
+**Contacts** manages the local Parr Mail contact and mail settings. Parr Mail
 never uploads your local contact list on connection. **+ Synced contact**,
 **Edit** and **Delete** inside CardDAV change the provider's address book
 and therefore affect other devices. Deletion requires confirmation. The
@@ -79,7 +79,7 @@ commits the directory, tokens and trust changes together. An incomplete
 batch cannot advance a token. Creates use `If-None-Match: *`. Edits and
 deletes require a strong current ETag and use `If-Match`.
 
-Lizard accepts bounded UTF-8 vCard 3.0 and 4.0 data. It ignores unsupported
+Parr Mail accepts bounded UTF-8 vCard 3.0 and 4.0 data. It ignores unsupported
 email values for trust and suggestions, and never follows photo or key URLs.
 The raw provider cards are stored in the backend profile. The sync limits
 include 128 books per account, 1 MiB per vCard and 64 MiB of changed card

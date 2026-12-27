@@ -50,7 +50,7 @@ fn wait_for_window(child: &mut Child) -> String {
         if let Some(status) = child.try_wait().expect("inspect GUI process") {
             panic!("the GUI exited before opening its window: {status}");
         }
-        let result = xdotool(&["search", "--onlyvisible", "--name", "^Lizard Mail$"]);
+        let result = xdotool(&["search", "--onlyvisible", "--name", "^Parr Mail$"]);
         if result.status.success() {
             if let Some(window) = String::from_utf8_lossy(&result.stdout)
                 .lines()
@@ -61,7 +61,7 @@ fn wait_for_window(child: &mut Child) -> String {
         }
         assert!(
             Instant::now() < deadline,
-            "the Lizard Mail native window did not appear within 30 seconds"
+            "the Parr Mail native window did not appear within 30 seconds"
         );
         thread::sleep(Duration::from_millis(100));
     }

@@ -1,4 +1,4 @@
-# Lizard mail backend
+# Parr Mail mail backend
 
 This crate is the renderer-independent, local-first backend for the mail
 client. Open a profile with `Backend::open`, then use its typed service handles:
@@ -109,7 +109,7 @@ Current invariants:
   API call returns;
 - IMAP configuration permits TLS or STARTTLS, not plaintext, and stores only an
   opaque credential reference; replacing or removing account/SMTP
-  configuration deletes a Lizard-owned credential after its final reference
+  configuration deletes a Parr Mail-owned credential after its final reference
   disappears;
 - the default managed IMAP engine runs each sync, body fetch and IDLE cycle in
   a disposable Linux sandbox; the parent retains credentials, Tantivy and live
@@ -163,7 +163,7 @@ Current invariants:
   server Sent-folder copy is reconciled by protected Message-ID, account,
   sender identity and `\\Sent` mailbox role without creating a duplicate;
 - EML directories, Maildir and mboxrd import/export preserve exact RFC bytes
-  under caller limits and stream imports in bounded batches. Lizard exports
+  under caller limits and stream imports in bounded batches. Parr Mail exports
   include hashes and local read/star state without making the formats
   nonstandard;
 - checksummed profile backups exclude rebuildable Tantivy and partial-download

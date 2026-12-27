@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+// OS credential lookup must survive the Parr Mail product rename.
 const KEYRING_SERVICE: &str = "Lizard Mail remote backend";
 const CONNECTION: &str = "remote-connection.json";
 const PREFERENCES: &str = "frontend-preferences.json";

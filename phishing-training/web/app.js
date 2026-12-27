@@ -104,7 +104,7 @@ function bars() {
   const resize = id=>button('size:'+id,maximized===id?'minimize-2':'maximize-2','',
     maximized===id?'Restore split view':'Expand '+(id==='mail'?'mail':'browser'),'resize');
   $('mailbar').innerHTML=button('menu','menu','','Mailboxes','compact')+
-    '<img src="assets/lizard-gecko.png" alt=""><strong>Lizard Mail</strong>'+
+    '<img src="assets/parr-mail.png" alt=""><strong>Parr Mail</strong>'+
     button('contacts','contact-round','Contacts','Open address book','compact contacts')+resize('mail');
   $('webbar').innerHTML=icon('globe')+'<strong>Browser</strong>'+
     '<small title="All pages in this game are fictional and local">Simulated web</small>'+resize('browser');
@@ -137,7 +137,7 @@ function listRows() {
       (reviewed?icon('check'):!state.seen.includes(m.id)?'<i></i>':'')+'</button>';
   }).join('') || '<p class="empty">'+(filter?'No matching messages.':'No messages here.')+'</p>';
 }
-// Lizard's selection boxes and links are positioned in the same coordinate space as the PNG.
+// Parr Mail's selection boxes and links are positioned in the same coordinate space as the PNG.
 function frame(id) {
   const {width,height,rows,links}=frames[id];
   const text=rows.map(([x,y,w,h,line])=>'<text x="'+x+'" y="'+(y+h*0.8)+'" textLength="'+w+
@@ -326,7 +326,7 @@ function how() {
     '<h3>Scoring</h3><p>Earn 100 points for the best call. Cautious alternatives may earn partial credit. Trusting a scam costs 50 points, saving it costs 100. Flagging genuine mail costs 50. Triggering an unsafe web action costs 30 the first time.</p>'+
     '<p>'+(saved?'Your progress is saved in this browser.':'Browser storage is unavailable. Keep this tab open to continue.')+
     ' No real email, external browsing or downloads are involved.</p>'+
-    '<p>Built with Lizard Mail. Its renderer drew every email body and website in this game. The security findings are scripted for this exercise.</p><div class="buttons">'+
+    '<p>Built with Parr Mail. Its renderer drew every email body and website in this game. The security findings are scripted for this exercise.</p><div class="buttons">'+
     button('notes','notebook-text','Studio notes')+button('dismiss','check','Play',null,'primary')+'</div>','gamepad-2');
 }
 function security() {
@@ -334,7 +334,7 @@ function security() {
   const explain={
     pass:'This domain signed the message. A signature cannot establish who runs the domain or who used the mailbox.',
     failed:'A signature did not verify. The message may have changed or the sender may be impersonating someone.',
-    provider:'Your provider saw a signature at delivery. Lizard could not independently verify it.',
+    provider:'Your provider saw a signature at delivery. Parr Mail could not independently verify it.',
     unsigned:'There is no verified domain signature. Check the address with a source you already trust.'
   };
   popup('Security details','<h3>Message headers</h3><dl><dt>From</dt><dd>'+esc(m.name)+' &lt;'+esc(m.email)+

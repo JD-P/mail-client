@@ -26,7 +26,7 @@ impl Warning {
 
 #[cfg(target_os = "macos")]
 fn install_hint() -> Option<&'static str> {
-    Some("Open a complete Lizard Mail.app bundle with its renderer and bundled fonts.")
+    Some("Open a complete Parr Mail.app bundle with its renderer and bundled fonts.")
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]

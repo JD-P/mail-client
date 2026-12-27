@@ -374,7 +374,7 @@ pub(super) fn view(app: &App) -> Element<'_, UiMessage> {
             ..
         } => {
             rows=rows.push(text(if existing.is_some(){"Edit synced contact"}else{"New synced contact"}).size(20))
-                .push(text("Saving updates this address book on the server and other devices. Local mail permissions stay in Lizard.").size(12).color(MUTED))
+                .push(text("Saving updates this address book on the server and other devices. Local mail permissions stay in Parr Mail.").size(12).color(MUTED))
                 .push(input("Display name",name,0)).push(input("Email addresses, separated by commas",emails,1))
                 .push(row![cancel(),cmd("Save to server",Save,SUCCESS,write)].spacing(8));
         }
@@ -585,7 +585,7 @@ pub(super) fn view(app: &App) -> Element<'_, UiMessage> {
     column![
         management_header(
             "CardDAV address books",
-            "Sync contacts across devices. Your trust and mail preferences stay in Lizard."
+            "Sync contacts across devices. Your trust and mail preferences stay in Parr Mail."
         ),
         scrollable(container(rows).padding(22).width(Length::Fill))
             .id(account_focus::scroll_id())

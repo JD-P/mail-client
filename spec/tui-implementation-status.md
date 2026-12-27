@@ -1,4 +1,4 @@
-# Lizard terminal client implementation status
+# Parr Mail terminal client implementation status
 
 This document tracks implementation of the product contract in
 [`tui-workflows.md`](tui-workflows.md). A screen in the product specification is

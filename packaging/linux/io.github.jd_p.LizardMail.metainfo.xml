@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>io.github.jd_p.LizardMail</id>
-  <name>Lizard Mail</name>
+  <name>Parr Mail</name>
   <summary>Security-first local mail client</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT AND MPL-2.0 AND BSD-3-Clause</project_license>
   <description>
     <p>
-      Lizard Mail separates known senders, unknown senders and spam into
+      Parr Mail separates known senders, unknown senders and spam into
       distinct workflows. It renders hostile message content in isolated
       workers and keeps mail in a local profile.
     </p>

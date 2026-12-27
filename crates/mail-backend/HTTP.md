@@ -1,10 +1,10 @@
-# Lizard Mail over HTTP
+# Parr Mail over HTTP
 
 The GUI and TUI start a backend automatically when you open a local profile.
 Both can share the same running backend. The launcher hands the server a fresh
 256-bit token through a private pipe and the server listens on a loopback port.
 Same-user clients can find the port and token in `http-runtime/local.json` in
-the profile. Lizard checks a fresh challenge against the server before sending
+the profile. Parr Mail checks a fresh challenge against the server before sending
 a token from that file. The runtime directory is excluded from profile backups.
 
 ## Self-hosted profiles
@@ -72,13 +72,13 @@ Creating or changing JMAP credentials requires an admin device.
 
 To switch a saved account, open its edit screen. Select **Use IMAP instead** or
 **Use JMAP instead** in the GUI, or change the **Protocol** field in the TUI.
-Enter the new server settings and credential before saving. Lizard signs in
+Enter the new server settings and credential before saving. Parr Mail signs in
 first, then starts a fresh sync on the same account. Cached messages stay in
 local folders prefixed **Previous IMAP** or **Previous JMAP**. The account
 keeps its drafts and outbox. Pending mailbox changes belong to the previous
 connection and are retired when the switch succeeds.
 
-The account label identifies the mailbox in Lizard. New accounts use a separate
+The account label identifies the mailbox in Parr Mail. New accounts use a separate
 optional sender name for their first sending identity. The GUI requires a
 backend that supports this distinction when setting up a new account remotely.
 

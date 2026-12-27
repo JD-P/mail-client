@@ -502,7 +502,7 @@ impl IsolatedImapAccountEngine {
     ) -> std::result::Result<WorkerResult, WorkerFailure> {
         let worker_path = std::fs::canonicalize(&self.isolation.worker_path).map_err(|error| {
             WorkerFailure::infrastructure(format!(
-                "IMAP sync worker is unavailable. Install a complete Lizard Mail build ({error})."
+                "IMAP sync worker is unavailable. Install a complete Parr Mail build ({error})."
             ))
         })?;
         let mut addresses = timeout(

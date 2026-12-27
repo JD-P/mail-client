@@ -128,7 +128,7 @@ async fn remote(profile: &Path) -> (Child, String) {
     let line = wait_line(child.stderr.take().unwrap()).await;
     let address = line
         .trim_end()
-        .strip_prefix("Lizard Mail server listening on ")
+        .strip_prefix("Parr Mail server listening on ")
         .expect(&line);
     (child, format!("http://{address}"))
 }

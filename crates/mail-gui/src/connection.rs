@@ -53,7 +53,7 @@ pub(super) fn open(app: &mut App, error: Option<String>) -> Task<UiMessage> {
         existing: None,
         url: String::new(),
         invite: Zeroizing::new(String::new()),
-        label: "Lizard Mail".into(),
+        label: "Parr Mail".into(),
         error,
         pairing: false,
     });
@@ -114,7 +114,7 @@ pub(super) fn update(app: &mut App, event: Event) -> Task<UiMessage> {
             return Task::perform(
                 async {
                     rfd::AsyncFileDialog::new()
-                        .set_title("Open a Lizard Mail profile")
+                        .set_title("Open a Parr Mail profile")
                         .pick_folder()
                         .await
                         .map(|folder| folder.path().to_owned())

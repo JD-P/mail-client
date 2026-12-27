@@ -71,7 +71,7 @@ def check_remote(executable, profile):
     ]
     with subprocess.Popen(command, stderr=subprocess.PIPE) as server:
         try:
-            address = startup_line(server.stderr).removeprefix("Lizard Mail server listening on ")
+            address = startup_line(server.stderr).removeprefix("Parr Mail server listening on ")
             host, port = address.rsplit(":", 1)
             if host != "127.0.0.1" or accounts(int(port))[0] != 401:
                 raise RuntimeError("A fresh standalone backend must require pairing on loopback")

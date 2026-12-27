@@ -45,7 +45,7 @@ pub(super) fn finding_explanation(finding: &HeuristicFinding) -> String {
         "bidi_filename" =>
             "Unicode direction controls can make a filename appear to have a different extension or read in a different order. Treat the displayed name as untrusted.",
         "platform_deceptive_filename" =>
-            "Some filenames materialize as a different file on Windows or another supported operating system. Lizard blocks these names even when executable attachments are enabled.",
+            "Some filenames materialize as a different file on Windows or another supported operating system. Parr Mail blocks these names even when executable attachments are enabled.",
         "double_extension" | "executable_attachment" | "executable_in_archive" =>
             "Opening executable content gives it an opportunity to run with your user account's authority.",
         "uninspectable_archive" =>
