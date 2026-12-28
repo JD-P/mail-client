@@ -1422,11 +1422,18 @@ fn popular_domain_skeletons() -> &'static BTreeMap<String, &'static str> {
 
 fn confusable_popular_domain(domain: &str) -> Option<String> {
     let domain = domain.trim_end_matches('.');
-    let actual = registrable(domain).unwrap_or_else(|| domain.to_owned());
-    popular_domain_skeletons()
-        .get(&skeleton_string(&actual))
-        .filter(|popular| !popular.eq_ignore_ascii_case(&actual))
-        .map(|popular| (*popular).to_owned())
+    let lower = domain.to_ascii_lowercase();
+    let actual = registrable(&lower).unwrap_or(lower);
+    let (label, suffix) = domain[domain.len() - actual.len()..].split_once('.')?;
+    // Lowercasing hides an `I` that reads as `l`, so check that spelling too.
+    let seen = format!("{}.{suffix}", label.replace('I', "l")).to_ascii_lowercase();
+    let popular = [&actual, &seen]
+        .into_iter()
+        // Case folding can yield `m`, itself a lookalike of `rn`, hence two passes.
+        .find_map(|name| {
+            popular_domain_skeletons().get(&skeleton_string(&skeleton_string(name)))
+        })?;
+    (*popular != actual).then(|| (*popular).to_owned())
 }
 
 fn embedded_popular_domain(sender_domain: &str) -> Option<String> {
@@ -1885,6 +1892,17 @@ mod tests {
             vec!["https://tracker.example/open"]
         );
         assert_eq!(evidence.credential_forms.len(), 1);
+    }
+
+    #[test]
+    fn popular_domain_lookalikes_match_in_any_case() {
+        for domain in ["paypa1.COM", "PAYPA1.COM", "paypaI.com", "paypaI.COM"] {
+            let popular = confusable_popular_domain(domain);
+            assert_eq!(popular.as_deref(), Some("paypal.com"), "{domain}");
+        }
+        let popular = confusable_popular_domain("\u{41c}icrosoft.com");
+        assert_eq!(popular.as_deref(), Some("microsoft.com"));
+        assert_eq!(confusable_popular_domain("PAYPAL.COM"), None);
     }
 
     #[test]
