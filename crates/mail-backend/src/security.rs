@@ -30,7 +30,7 @@ const BUILTIN_ID: Uuid = Uuid::from_u128(0x5f01da21_0f79_5f3e_b210_0d96438890ac)
 // Increment whenever native detector semantics change. Stored findings are
 // joined through this version, so a bump hides obsolete evidence immediately
 // and schedules existing messages for background re-evaluation.
-const BUILTIN_VERSION: u32 = 11;
+const BUILTIN_VERSION: u32 = 12;
 const BUILTIN_SOURCE: &str = "native:security-evidence";
 const MAX_FINDINGS: usize = 256;
 const MAX_HTML_TOKENS: usize = 100_000;
@@ -285,6 +285,7 @@ impl FindingCollector {
 }
 
 struct ContactFacts {
+    addresses: Arc<crate::address_similarity::AddressIndex>,
     accepted_names_by_address: HashMap<String, Vec<String>>,
     all_names: Arc<HashSet<String>>,
     all_name_skeletons: Arc<HashSet<String>>,
@@ -293,6 +294,7 @@ struct ContactFacts {
 }
 
 struct ContactContext {
+    near_addresses: Vec<(usize, String)>,
     accepted_names: Option<Vec<String>>,
     all_names: Arc<HashSet<String>>,
     all_name_skeletons: Arc<HashSet<String>>,
@@ -303,6 +305,13 @@ struct ContactContext {
 
 async fn load_contact_facts(backend: &Backend) -> Result<ContactFacts> {
     let connection = backend.inner.connection.lock().await;
+    let mut addresses = connection.query("SELECT address FROM contact_addresses", ()).await?;
+    let mut all_addresses = Vec::new();
+    while let Some(row) = addresses.next().await? {
+        all_addresses.push(row.get::<String>(0)?);
+    }
+    drop(addresses);
+    let addresses = Arc::new(crate::address_similarity::AddressIndex::new(all_addresses));
     let mut rows = connection
         .query(
             "SELECT c.display_name, ca.address, ca.accepted_name FROM contacts c JOIN contact_addresses ca ON ca.contact_id = c.id ORDER BY c.id, ca.address LIMIT ?1",
@@ -342,6 +351,7 @@ async fn load_contact_facts(backend: &Backend) -> Result<ContactFacts> {
         }
     }
     Ok(ContactFacts {
+        addresses,
         accepted_names_by_address,
         all_names: Arc::new(all_names),
         all_name_skeletons: Arc::new(all_name_skeletons),
@@ -359,6 +369,11 @@ fn contact_context(facts: &ContactFacts, from: Option<&str>) -> ContactContext {
         })
         .cloned();
     ContactContext {
+        near_addresses: from
+            .map(normalize_address)
+            .filter(|address| !facts.addresses.contains(address))
+            .map(|address| facts.addresses.nearest(&address, 2))
+            .unwrap_or_default(),
         accepted_names,
         all_names: Arc::clone(&facts.all_names),
         all_name_skeletons: Arc::clone(&facts.all_name_skeletons),
@@ -374,6 +389,18 @@ async fn identity_findings(
     context: &ContactContext,
     collector: &mut FindingCollector,
 ) -> Result<()> {
+    if !context.near_addresses.is_empty() {
+        collector.push(message_finding(
+            "near_contact_address",
+            FindingPresentation::MessageAnnotation,
+            FindingSeverity::Warning,
+            json!({
+                "sender_address": message.summary.from_address,
+                "similar_addresses": context.near_addresses.iter().map(|(edits,address)|
+                    json!({"address":address,"edits":edits})).collect::<Vec<_>>(),
+            }),
+        ));
+    }
     collector.limited |= context.limited;
     if message
         .summary

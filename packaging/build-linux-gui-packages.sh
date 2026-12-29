@@ -97,6 +97,8 @@ install_docs() {
     install -Dm 0644 "$repo_root/THIRD-PARTY.md" "$root/$base/THIRD-PARTY.md"
     install -Dm 0644 "$repo_root/crates/mail-gui/assets/NotoSans-OFL.txt" \
         "$root/$base/NotoSans-OFL.txt"
+    install -Dm 0644 "$repo_root/crates/mail-gui/assets/AtkinsonHyperlegibleMono-OFL.txt" \
+        "$root/$base/AtkinsonHyperlegibleMono-OFL.txt"
 }
 
 install_payload() {
@@ -198,6 +200,7 @@ install -m 0644 "$repo_root/LICENSE-SKIA.txt" "$rpm_top/SOURCES/LICENSE-SKIA.txt
 install -m 0644 "$repo_root/vendor/ruzstd/LICENSE" "$rpm_top/SOURCES/ruzstd-LICENSE.txt"
 install -m 0644 "$repo_root/THIRD-PARTY.md" "$rpm_top/SOURCES/THIRD-PARTY.md"
 install -m 0644 "$repo_root/crates/mail-gui/assets/NotoSans-OFL.txt" "$rpm_top/SOURCES/NotoSans-OFL.txt"
+install -m 0644 "$repo_root/crates/mail-gui/assets/AtkinsonHyperlegibleMono-OFL.txt" "$rpm_top/SOURCES/AtkinsonHyperlegibleMono-OFL.txt"
 cat >"$rpm_top/SPECS/lizard-mail-gui.spec" <<EOF
 Name:           lizard-mail-gui
 Version:        ${rpm_version}
@@ -213,6 +216,7 @@ Source4:        io.github.jd_p.LizardMail.desktop
 Source5:        io.github.jd_p.LizardMail.metainfo.xml
 Source6:        io.github.jd_p.LizardMail.png
 Source14:       io.github.jd_p.LizardMail.svg
+Source15:       AtkinsonHyperlegibleMono-OFL.txt
 Source7:        PACKAGING.md
 Source8:        LICENSE
 Source9:        LICENSE-MPL-2.0.txt
@@ -249,6 +253,7 @@ install -Dm 0644 %{SOURCE10} %{buildroot}/usr/share/licenses/lizard-mail-gui/LIC
 install -Dm 0644 %{SOURCE11} %{buildroot}/usr/share/licenses/lizard-mail-gui/ruzstd-LICENSE.txt
 install -Dm 0644 %{SOURCE12} %{buildroot}/usr/share/doc/lizard-mail-gui/THIRD-PARTY.md
 install -Dm 0644 %{SOURCE13} %{buildroot}/usr/share/licenses/lizard-mail-gui/NotoSans-OFL.txt
+install -Dm 0644 %{SOURCE15} %{buildroot}/usr/share/licenses/lizard-mail-gui/AtkinsonHyperlegibleMono-OFL.txt
 find %{buildroot} -depth -exec touch -h -d '@${source_date_epoch}' -- {} +
 
 %posttrans

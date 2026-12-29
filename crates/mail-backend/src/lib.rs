@@ -8,6 +8,8 @@
 //! outbound mutation queue; it still shares the same ingestion path.
 
 mod archive_worker;
+mod address_similarity;
+pub use address_similarity::{AddressComparison, AddressComparisonColumn, SimilarAddresses};
 mod attachment_policy;
 mod authentication;
 mod automation;

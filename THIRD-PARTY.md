@@ -15,6 +15,11 @@ The desktop reader header embeds Noto Sans Regular and SemiBold from
 `notofonts/noto-fonts` commit `ffebf8c1ee449e544955a7e813c54f9b73848eac`.
 The original fonts and SIL Open Font License 1.1 are in `crates/mail-gui/assets`.
 
+Application-owned email addresses use Atkinson Hyperlegible Mono, distributed
+under the SIL Open Font License 1.1. The bundled weight 400 and 600 static
+instances, copyright notice, license and source provenance are in
+`crates/mail-gui/assets/AtkinsonHyperlegibleMono*`.
+
 `src/software_raster.rs` adapts the fixed-point analytic edge stepping used by
 Skia's anti-aliased path rasterizer into bounded safe Rust. Skia is Copyright
 (c) 2011 Google Inc. and is distributed under its BSD 3-Clause license, included

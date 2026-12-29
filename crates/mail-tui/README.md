@@ -1,5 +1,9 @@
 # Parr Mail TUI
 
+Near-contact address warnings come from the same backend checks as the GUI.
+The terminal controls its font. To use the GUI's address typeface here,
+configure your terminal with Atkinson Hyperlegible Mono.
+
 This crate now contains both the bounded HTML-email renderer and the first
 working terminal client for the opinionated Warm/Cold/Spam workflow specified
 in [`../../spec/tui-workflows.md`](../../spec/tui-workflows.md).

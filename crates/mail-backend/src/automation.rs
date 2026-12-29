@@ -1826,7 +1826,7 @@ impl Heuristics {
         let connection = self.0.inner.connection.lock().await;
         let mut rows = connection
             .query(
-                "SELECT COALESCE(max(sequence), 0) FROM changes WHERE kind IN ('contact_added', 'contact_updated', 'contact_removed')",
+                "SELECT COALESCE(max(sequence), 0) FROM changes WHERE kind IN ('contact_added', 'contact_updated', 'contact_removed', 'contacts_merged', 'carddav_changed')",
                 (),
             )
             .await?;

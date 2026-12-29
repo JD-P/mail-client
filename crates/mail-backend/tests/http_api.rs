@@ -206,7 +206,7 @@ fn catalog_routes() -> Vec<(String, RoutePermission)> {
         let method = signature.split_once('(').unwrap().0;
         routes.push((format!("{}/{}", service.unwrap(), method), permission));
     }
-    assert_eq!(routes.len(), 204, "catalog parser must cover every RPC");
+    assert_eq!(routes.len(), 205, "catalog parser must cover every RPC");
     routes
 }
 
@@ -278,7 +278,7 @@ fn all_rpc_routes() -> Vec<(String, RoutePermission)> {
         .into_iter()
         .map(|(route, permission)| (route.to_owned(), permission)),
     );
-    assert_eq!(routes.len(), 252, "manual RPC inventory changed");
+    assert_eq!(routes.len(), 253, "manual RPC inventory changed");
     routes
 }
 
@@ -592,6 +592,9 @@ async fn local_mode_requires_the_startup_token_and_reads_mail() {
         message.summary.subject.as_deref(),
         Some("Transport fixture")
     );
+    let comparisons = client.contacts().similar_addresses("sender2@example.test".into()).await.unwrap();
+    assert!(comparisons.contacts.is_empty());
+    assert_eq!(comparisons.blue[0].address, "sender@example.test");
     child.kill().await.unwrap();
 }
 

@@ -383,7 +383,7 @@ pub(super) fn view(app: &App) -> Element<'_, UiMessage> {
             rows.push(
                 container(
                     column![
-                        text(address).size(15).color(Color::WHITE),
+                        text(address).font(super::address_review::FONT).size(15).color(Color::WHITE),
                         text(suggestion.suggestion_reasons.join(" · "))
                             .size(12)
                             .color(MUTED),

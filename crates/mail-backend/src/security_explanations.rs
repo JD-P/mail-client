@@ -218,6 +218,17 @@ pub fn finding_summary(finding: &HeuristicFinding) -> String {
             string("actual_registrable_domain").unwrap_or_else(|| "another domain".into()),
             string("embedded_popular_domain").unwrap_or_else(|| "the domain it resembles".into()),
         ),
+        "near_contact_address" => {
+            let addresses = finding.evidence.get("similar_addresses")
+                .and_then(serde_json::Value::as_array)
+                .map(|values| values.iter().filter_map(|v| {
+                    let address = v.get("address")?.as_str()?;
+                    let edits = v.get("edits")?.as_u64()?;
+                    Some(format!("{address} ({edits} character edit{})", if edits == 1 { "" } else { "s" }))
+                }).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            format!("This unfamiliar sender's address closely resembles these saved addresses — {addresses}. Compare the exact addresses before trusting it. Similar spelling does not establish identity.")
+        },
         "confusable_sender_domain" => format!(
             "The sender domain resembles the saved domain {} but is not the same domain",
             string("confusable_with").unwrap_or_else(|| "of a contact".into()),

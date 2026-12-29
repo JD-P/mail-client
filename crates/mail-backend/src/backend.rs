@@ -5748,7 +5748,7 @@ impl Search {
 }
 
 #[derive(Clone)]
-pub struct Contacts(Backend);
+pub struct Contacts(pub(crate) Backend);
 
 impl Contacts {
     pub async fn add(&self, contact: NewContact) -> Result<Contact> {

@@ -31,6 +31,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $build 'lizard-mail-caldav-worker.exe') -Destination $outputPath
     Copy-Item -LiteralPath (Join-Path $fontSource 'LICENSE') -Destination (Join-Path $outputPath 'DejaVu-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $repo 'crates/mail-gui/assets/NotoSans-OFL.txt') -Destination $outputPath
+    Copy-Item -LiteralPath (Join-Path $repo 'crates/mail-gui/assets/AtkinsonHyperlegibleMono-OFL.txt') -Destination $outputPath
     Copy-Item -LiteralPath (Join-Path $repo 'vendor/ruzstd/LICENSE') -Destination (Join-Path $outputPath 'ruzstd-LICENSE.txt')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'initialize-windows-renderer.ps1') -Destination $outputPath
     & (Join-Path $outputPath 'initialize-windows-renderer.ps1')

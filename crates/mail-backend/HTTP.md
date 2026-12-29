@@ -1,5 +1,13 @@
 # Parr Mail over HTTP
 
+`contacts/similar_addresses` accepts an address and returns up to five
+distinct saved addresses and five active Blue inbox sender addresses,
+ranked by Unicode character edit distance with deterministic address ordering
+for ties. Exact addresses are omitted. The response includes aligned character
+columns for displaying substitutions and gaps. It requires Read access and
+uses the HTTP service's budget for expensive operations. Comparison does not
+change contact trust.
+
 The GUI and TUI start a backend automatically when you open a local profile.
 Both can share the same running backend. The launcher hands the server a fresh
 256-bit token through a private pipe and the server listens on a loopback port.

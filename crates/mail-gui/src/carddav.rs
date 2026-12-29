@@ -547,7 +547,7 @@ pub(super) fn view(app: &App) -> Element<'_, UiMessage> {
                     .spacing(5);
                     for email in &card.emails {
                         let mut line =
-                            row![text(&email.address).size(13).width(Length::Fill)].spacing(6);
+                            row![text(&email.address).font(super::address_review::FONT).size(13).width(Length::Fill)].spacing(6);
                         if email.trusted {
                             line = line.push(text("Warm").size(12).color(SUCCESS));
                         } else if book.mode == Mode::Review {
@@ -603,12 +603,12 @@ pub(super) fn suggestions<'a>(app: &'a App, composer: &'a Composer) -> Element<'
             _ => &composer.bcc,
         };
         for (name, address) in app.carddav.data.suggestions(recipients) {
-            rows = rows.push(cmd(
-                format!("{name}   <{address}>   ·   CardDAV"),
-                Complete(field, address.into()),
-                COLD,
-                true,
-            ));
+            rows = rows.push(
+                button(text(format!("{name}   <{address}>   ·   CardDAV"))
+                    .font(super::address_review::FONT).size(12))
+                    .on_press(msg(Complete(field, address.into())))
+                    .style(nav_button(false, COLD)).padding([7, 10])
+            );
         }
     }
     rows.into()

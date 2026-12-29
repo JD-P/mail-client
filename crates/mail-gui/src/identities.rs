@@ -298,7 +298,7 @@ pub(super) fn view(app: &App) -> Element<'_, UiMessage> {
         content = content.push(text(error).size(13).color(DANGER));
     }
     for identity in &view.items {
-        let mut detail = column![text(label(identity)).size(14).color(Color::WHITE)].spacing(3);
+        let mut detail = column![text(label(identity)).font(super::address_review::FONT).size(14).color(Color::WHITE)].spacing(3);
         if let Some(reply_to) = &identity.reply_to {
             detail = detail.push(
                 text(format!("Reply-To · {}", safe_single_line(reply_to)))
@@ -327,6 +327,7 @@ pub(super) fn view(app: &App) -> Element<'_, UiMessage> {
     if let Some(editor) = &view.editor {
         let input = |placeholder, value, field| {
             text_input(placeholder, value)
+                .font(if matches!(field, Field::Address | Field::ReplyTo) { super::address_review::FONT } else { iced::Font::DEFAULT })
                 .padding(8)
                 .style(search_style)
                 .on_input_maybe(

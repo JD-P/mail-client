@@ -148,6 +148,7 @@ impl SenderTable {
                 );
             let cells = columns(
                 text(&sender.name)
+                    .font(if matches!(sender.sender, Sender::Address(_)) { super::address_review::FONT } else { Font::DEFAULT })
                     .size(12)
                     .shaping(text::Shaping::Advanced)
                     .wrapping(text::Wrapping::WordOrGlyph)

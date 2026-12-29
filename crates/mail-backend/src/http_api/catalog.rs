@@ -48,6 +48,7 @@ mail_operations! {
         Write change(id: CardDavId, change: CardDavChange) -> ();
     }
     contacts Contacts {
+        Read similar_addresses(address: String) -> SimilarAddresses;
         Write add(contact: NewContact) -> Contact;
         Write add_with_relationship(contact: NewContact, relationship: crate::NewContactRelationship) -> Contact;
         Read list() -> Vec<Contact>;

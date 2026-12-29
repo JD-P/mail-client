@@ -1074,6 +1074,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(gui.app.screen, Screen::ContactEdit);
+        let comparisons = gui.app.contact_editor.as_ref().unwrap().comparisons.as_ref().unwrap().as_ref().unwrap();
+        assert!(comparisons.blue.iter().any(|row| row.address == "sender@example.test"));
+        assert!(comparisons.blue.iter().all(|row| row.address != "sender+alias@example.test"));
         assert_eq!(
             gui.app.contact_editor.as_ref().unwrap().display_name,
             "Claimed Name"

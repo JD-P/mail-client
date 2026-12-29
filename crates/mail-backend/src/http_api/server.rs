@@ -1008,6 +1008,7 @@ fn expensive_operation(operation: &str) -> bool {
     (operation.starts_with("imap/") && !matches!(operation, "imap/state" | "imap/mailbox_states"))
         || operation.starts_with("caldav/")
         || operation.starts_with("carddav/")
+        || operation == "contacts/similar_addresses"
         || matches!(
             operation,
             "filter_rules/preview"

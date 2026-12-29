@@ -1,6 +1,7 @@
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 mod initial_setup;
 mod carddav;
+mod address_review;
 mod account_focus;
 mod account_text_menu;
 use iced::{
@@ -165,6 +166,8 @@ pub fn run() -> iced::Result {
         .antialiasing(true)
         .font(include_bytes!("../assets/NotoSans-Regular.ttf").as_slice())
         .font(include_bytes!("../assets/NotoSans-SemiBold.ttf").as_slice())
+        .font(include_bytes!("../assets/AtkinsonHyperlegibleMono-Regular.ttf").as_slice())
+        .font(include_bytes!("../assets/AtkinsonHyperlegibleMono-SemiBold.ttf").as_slice())
         .window(window::Settings {
             size: Size::new(DEFAULT_WINDOW_WIDTH as f32, 920.0),
             icon: Some(icon),
@@ -969,6 +972,7 @@ impl ContactEditorOrigin {
 
 #[derive(Clone)]
 struct ContactEditor {
+    comparisons: Option<Result<lizard_mail_backend::SimilarAddresses, String>>,
     id: Option<ContactId>,
     origin: ContactEditorOrigin,
     sender_address: Option<String>,
@@ -982,6 +986,7 @@ impl ContactEditor {
         Self {
             id: None,
             origin: ContactEditorOrigin::Contacts,
+            comparisons: None,
             sender_address: None,
             display_name: String::new(),
             addresses: String::new(),
@@ -995,6 +1000,7 @@ impl ContactEditor {
             origin: ContactEditorOrigin::Contacts,
             sender_address: None,
             display_name: contact.display_name.clone(),
+            comparisons: None,
             addresses: contact
                 .addresses
                 .iter()
@@ -2133,6 +2139,7 @@ enum UiMessage {
     ContactManagementRefreshed(Screen, Result<ContactManagementData, String>),
     ContactNew,
     AddSenderContact(MessageId),
+    ContactSimilaritiesReady(MessageId, ContactId, String, Result<lizard_mail_backend::SimilarAddresses, String>),
     EditReaderContact(MessageId),
     ReaderContactLoaded(MessageId, Result<(Contact, ContactRelationship), String>),
     ContactEdit(ContactId),
@@ -5363,6 +5370,17 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
             app.screen = Screen::ContactEdit;
             Task::none()
         }
+        UiMessage::ContactSimilaritiesReady(id, request, address, result) => {
+            if app.screen == Screen::ContactEdit {
+                if let Some(editor) = app.contact_editor.as_mut().filter(|e|
+                    matches!(e.origin, ContactEditorOrigin::BlueSender(message) if message == id)
+                        && e.relationship.contact_id == request
+                        && e.sender_address.as_deref() == Some(address.as_str())) {
+                    editor.comparisons = Some(result);
+                }
+            }
+            Task::none()
+        }
         UiMessage::AddSenderContact(id) => {
             let Some(mail) = app.loaded.get(&id) else {
                 return Task::none();
@@ -5394,9 +5412,10 @@ fn apply_update(app: &mut App, message: UiMessage) -> Task<UiMessage> {
                 .unwrap_or_default();
             editor.relationship =
                 ContactRelationship::fyi(editor.relationship.contact_id, RelationshipKind::Person);
+            let compare_address = address.clone();
             app.contact_editor = Some(editor);
             app.screen = Screen::ContactEdit;
-            Task::none()
+            address_review::load(app, id, compare_address)
         }
         UiMessage::EditReaderContact(id) => {
             if app.screen != Screen::Mail || app.active_tab != Some(id) {
@@ -8829,6 +8848,7 @@ fn form_field<'a>(
     secure: bool,
 ) -> Element<'a, UiMessage> {
     let input = text_input(placeholder, value)
+        .font(if field == AccountField::Username { address_review::FONT } else { Font::DEFAULT })
         .id(account_field_input_id(field))
         .on_input(move |value| UiMessage::AccountFieldChanged(field, value))
         .secure(secure)
@@ -8894,7 +8914,7 @@ fn compose_account_view(app: &App) -> Element<'_, UiMessage> {
                 button(row![
                     column![
                         text(&account.name).size(15),
-                        text(address).size(11).color(MUTED)
+                        text(address).font(address_review::FONT).size(11).color(MUTED)
                     ]
                     .spacing(2),
                     Space::with_width(Length::Fill),
@@ -8939,16 +8959,19 @@ fn compose_view(app: &App) -> Element<'_, UiMessage> {
     let fields = column![
         compose_from_field(composer),
         text_input("To — comma separated addresses", &composer.to)
+            .font(address_review::FONT)
             .on_input(UiMessage::ComposeToChanged)
             .padding(9)
             .size(13)
             .style(search_style),
         text_input("Cc", &composer.cc)
+            .font(address_review::FONT)
             .on_input(UiMessage::ComposeCcChanged)
             .padding(9)
             .size(13)
             .style(search_style),
         text_input("Bcc", &composer.bcc)
+            .font(address_review::FONT)
             .on_input(UiMessage::ComposeBccChanged)
             .padding(9)
             .size(13)
@@ -9242,7 +9265,7 @@ fn compose_review_view(app: &App) -> Element<'_, UiMessage> {
                         || "Loading From identity…".into(),
                         |identity| format!("From · {}", identities::label(identity)),
                     )).size(13).color(Color::WHITE),
-                    text(recipients).size(13).color(Color::from_rgb(0.80, 0.83, 0.88)),
+                    text(recipients).font(address_review::FONT).size(13).color(Color::from_rgb(0.80, 0.83, 0.88)),
                     horizontal_rule(1).style(rule_style(LINE)),
                     text("Attachments").size(11).color(MUTED),
                     text(attachment_copy).size(12).color(Color::WHITE),
@@ -9922,6 +9945,7 @@ fn contacts_view(app: &App) -> Element<'_, UiMessage> {
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
+                .font(address_review::FONT)
                 .size(10)
                 .color(MUTED),
                 text(format!(
@@ -10044,7 +10068,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                     text("From address").size(12).color(MUTED),
                     text(reader_links::display_destination(address))
                         .size(26)
-                        .font(reader_control_font())
+                        .font(address_review::SEMIBOLD)
                         .wrapping(text::Wrapping::Glyph)
                         .color(Color::WHITE),
                 ]
@@ -10076,6 +10100,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
         scrollable(
             container(
                 column![
+                    address_review::view(editor),
                     delayed_tooltip::help(
                         text(if adding_sender { "Display name to save" } else { "Trusted display name" })
                             .size(11)
@@ -10094,6 +10119,7 @@ fn contact_editor_view(app: &App) -> Element<'_, UiMessage> {
                         "Enter the exact From addresses you recognize for this contact. Separate multiple addresses with commas.",
                     ),
                     text_input("abigail@example.com, other@example.net", &editor.addresses)
+                        .font(address_review::FONT)
                         .on_input(UiMessage::ContactAddressesChanged)
                         .padding(10)
                         .style(search_style),
@@ -12848,6 +12874,7 @@ fn message_row<'a>(
             column![
                 row![
                     text(shorten(sender, 29))
+                        .font(if sender == from_address { address_review::FONT } else { Font::DEFAULT })
                         .size(13)
                         .color(weight_color)
                         .width(Length::Fill),
@@ -13072,7 +13099,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
     let identity = identity_presentation(message, contact);
     let accent = inbox_accent(message.summary.inbox_class);
     let mut sender = row![text(identity.primary)
-        .font(reader_toolbar::SEMIBOLD)
+        .font(if contact.is_some() { reader_toolbar::SEMIBOLD } else { address_review::SEMIBOLD })
         .size(15)
         .line_height(iced::Pixels(22.0))
         .shaping(text::Shaping::Advanced)
@@ -13107,7 +13134,7 @@ fn reader_message<'a>(app: &'a App, mail: &'a LoadedMail) -> Element<'a, UiMessa
                     .color(INK),
                 sender,
                 text(identity.secondary)
-                    .font(reader_toolbar::REGULAR)
+                    .font(if contact.is_some() { address_review::FONT } else { reader_toolbar::REGULAR })
                     .size(13)
                     .line_height(iced::Pixels(18.0))
                     .shaping(text::Shaping::Advanced)

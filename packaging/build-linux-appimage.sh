@@ -59,6 +59,8 @@ install -Dm 0644 "$repo_root/vendor/ruzstd/LICENSE" "$appdir/usr/share/doc/lizar
 install -Dm 0644 "$repo_root/THIRD-PARTY.md" "$appdir/usr/share/doc/lizard-mail-gui/THIRD-PARTY.md"
 install -Dm 0644 "$repo_root/crates/mail-gui/assets/NotoSans-OFL.txt" \
     "$appdir/usr/share/doc/lizard-mail-gui/NotoSans-OFL.txt"
+install -Dm 0644 "$repo_root/crates/mail-gui/assets/AtkinsonHyperlegibleMono-OFL.txt" \
+    "$appdir/usr/share/doc/lizard-mail-gui/AtkinsonHyperlegibleMono-OFL.txt"
 
 appimage="$output/Parr-Mail-${version}-x86_64.AppImage"
 export LDAI_OUTPUT="$appimage"

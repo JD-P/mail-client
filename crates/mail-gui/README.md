@@ -1,5 +1,18 @@
 # Parr Mail GUI
 
+Application-owned email addresses use bundled Atkinson Hyperlegible Mono.
+The Add sender to Contacts review shows up to five closest saved contact
+addresses and five distinct addresses currently in the Blue inbox. It uses
+character edit distance, preserves local-part case and ignores domain case.
+Exact matches are omitted. Matches are blue, and differences are amber,
+semibold and underlined. A middle dot marks a gap in the aligned comparison.
+Invisible and direction-changing characters are shown as Unicode escapes.
+
+The shared backend also warns when an unfamiliar From address is one or
+two character edits from a saved address. Insertion, deletion and substitution
+each cost one edit. Transposition costs two. These findings do not grant
+trust or automatically classify mail as spam.
+
 The Iced desktop client opens the same local profile as `lizard-mail-tui` and
 uses the backend's Action, FYI, Cold, and Spam projections directly. Sender
 HTML is rendered by a one-message disposable Parr Mail worker with no network,
